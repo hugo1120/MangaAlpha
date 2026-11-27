@@ -859,7 +859,7 @@ UPDATE libraries SET last_scan_status=?,last_scan_completed_at=?,last_scan_error
 
 func isComic(name string) bool {
 	name = strings.ToLower(name)
-	if strings.HasSuffix(name, ".cbz") || strings.HasSuffix(name, ".zip") {
+	if strings.HasSuffix(name, ".cbz") || strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".pdf") {
 		return true
 	}
 	if !strings.HasSuffix(name, ".cbr") && !strings.HasSuffix(name, ".rar") {

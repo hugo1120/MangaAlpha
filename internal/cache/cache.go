@@ -16,16 +16,18 @@ import (
 )
 
 const (
-	TypeRange = "range"
-	TypePage  = "page"
+	TypeRange   = "range"
+	TypePage    = "page"
+	TypePDFPage = "pdf-pages"
 )
 
 type Manager struct {
 	store *database.Store
 	root  string
 
-	mu       sync.Mutex
-	inflight map[string]*flight
+	pageWrites sync.Mutex
+	mu         sync.Mutex
+	inflight   map[string]*flight
 }
 
 type flight struct {
@@ -35,7 +37,7 @@ type flight struct {
 }
 
 func New(store *database.Store, root string) (*Manager, error) {
-	for _, cacheType := range []string{TypeRange, TypePage} {
+	for _, cacheType := range []string{TypeRange, TypePage, TypePDFPage} {
 		if err := os.MkdirAll(filepath.Join(root, cacheType), 0o700); err != nil {
 			return nil, err
 		}
@@ -67,16 +69,21 @@ func (m *Manager) GetOrLoad(
 	m.inflight[flightKey] = current
 	m.mu.Unlock()
 
-	data, err := loader(ctx)
-	if err == nil {
-		err = m.Put(ctx, cacheType, key, data, maxBytes)
+	// A previous loader may have finished between the initial lookup and
+	// registration of this flight.
+	data, hit, err := m.Get(ctx, cacheType, key)
+	if err == nil && !hit {
+		data, err = loader(ctx)
+		if err == nil {
+			err = m.Put(ctx, cacheType, key, data, maxBytes)
+		}
 	}
 	current.data, current.err = data, err
 	close(current.done)
 	m.mu.Lock()
 	delete(m.inflight, flightKey)
 	m.mu.Unlock()
-	return data, false, err
+	return data, hit, err
 }
 
 func (m *Manager) Get(ctx context.Context, cacheType, key string) ([]byte, bool, error) {
@@ -96,6 +103,10 @@ UPDATE cache_entries SET last_access_at=? WHERE cache_key=? AND cache_type=?`,
 }
 
 func (m *Manager) Put(ctx context.Context, cacheType, key string, data []byte, maxBytes int64) error {
+	if cacheType == TypePage || cacheType == TypePDFPage {
+		m.pageWrites.Lock()
+		defer m.pageWrites.Unlock()
+	}
 	path := m.path(cacheType, key)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -132,6 +143,7 @@ ON CONFLICT(cache_key) DO UPDATE SET
  cache_type=excluded.cache_type,path=excluded.path,size=excluded.size,last_access_at=excluded.last_access_at`,
 		key, cacheType, path, len(data), now, now)
 	if err != nil {
+		_ = os.Remove(path)
 		return err
 	}
 	return m.enforceLimit(ctx, cacheType, maxBytes)
@@ -140,10 +152,16 @@ ON CONFLICT(cache_key) DO UPDATE SET
 func (m *Manager) Clear(ctx context.Context, cacheType string) error {
 	types := []string{cacheType}
 	if cacheType == "" || cacheType == "all" {
-		types = []string{TypeRange, TypePage}
+		types = []string{TypeRange, TypePage, TypePDFPage}
+	} else if cacheType == TypePage {
+		types = []string{TypePage, TypePDFPage}
+	}
+	if cacheType != TypeRange {
+		m.pageWrites.Lock()
+		defer m.pageWrites.Unlock()
 	}
 	for _, item := range types {
-		if item != TypeRange && item != TypePage {
+		if item != TypeRange && item != TypePage && item != TypePDFPage {
 			return fmt.Errorf("unknown cache type %q", item)
 		}
 		if err := os.RemoveAll(filepath.Join(m.root, item)); err != nil {
@@ -176,13 +194,24 @@ SELECT cache_type,count(*),coalesce(sum(size),0) FROM cache_entries GROUP BY cac
 		if err := rows.Scan(&item.Type, &item.Files, &item.Bytes); err != nil {
 			return nil, err
 		}
-		stats[item.Type] = item
+		if item.Type == TypePDFPage {
+			item.Type = TypePage
+		}
+		aggregate := stats[item.Type]
+		aggregate.Files += item.Files
+		aggregate.Bytes += item.Bytes
+		stats[item.Type] = aggregate
 	}
 	return []database.CacheStats{stats[TypeRange], stats[TypePage]}, rows.Err()
 }
 
 func (m *Manager) EnforceLimit(ctx context.Context, cacheType string, maxBytes int64) error {
-	if cacheType != TypeRange && cacheType != TypePage {
+	switch cacheType {
+	case TypePage, TypePDFPage:
+		m.pageWrites.Lock()
+		defer m.pageWrites.Unlock()
+	case TypeRange:
+	default:
 		return fmt.Errorf("unknown cache type %q", cacheType)
 	}
 	return m.enforceLimit(ctx, cacheType, maxBytes)
@@ -194,6 +223,8 @@ func (m *Manager) DeleteBookPages(ctx context.Context, bookIDs []string) error {
 	if m == nil || len(bookIDs) == 0 {
 		return nil
 	}
+	m.pageWrites.Lock()
+	defer m.pageWrites.Unlock()
 	seen := make(map[string]bool, len(bookIDs))
 	for _, bookID := range bookIDs {
 		if bookID == "" || seen[bookID] {
@@ -203,8 +234,8 @@ func (m *Manager) DeleteBookPages(ctx context.Context, bookIDs []string) error {
 		prefix := bookID + ":"
 		rows, err := m.store.DB().QueryContext(ctx, `
 SELECT cache_key, path FROM cache_entries
-WHERE cache_type=? AND cache_key >= ? AND cache_key < ?`,
-			TypePage, prefix, bookID+";")
+WHERE cache_type IN (?,?) AND cache_key >= ? AND cache_key < ?`,
+			TypePage, TypePDFPage, prefix, bookID+";")
 		if err != nil {
 			return err
 		}
@@ -226,7 +257,7 @@ WHERE cache_type=? AND cache_key >= ? AND cache_key < ?`,
 		for _, v := range victims {
 			_ = os.Remove(v.path)
 			if _, err := m.store.DB().ExecContext(ctx,
-				`DELETE FROM cache_entries WHERE cache_key=? AND cache_type=?`, v.key, TypePage); err != nil {
+				`DELETE FROM cache_entries WHERE cache_key=? AND cache_type IN (?,?)`, v.key, TypePage, TypePDFPage); err != nil {
 				return err
 			}
 		}
@@ -244,9 +275,16 @@ func (m *Manager) enforceLimit(ctx context.Context, cacheType string, maxBytes i
 	if maxBytes <= 0 {
 		return nil
 	}
+	other := cacheType
+	switch cacheType {
+	case TypePage:
+		other = TypePDFPage
+	case TypePDFPage:
+		other = TypePage
+	}
 	var total int64
 	if err := m.store.DB().QueryRowContext(ctx,
-		`SELECT coalesce(sum(size),0) FROM cache_entries WHERE cache_type=?`, cacheType).Scan(&total); err != nil {
+		`SELECT coalesce(sum(size),0) FROM cache_entries WHERE cache_type IN (?,?)`, cacheType, other).Scan(&total); err != nil {
 		return err
 	}
 	if total <= maxBytes {
@@ -254,7 +292,7 @@ func (m *Manager) enforceLimit(ctx context.Context, cacheType string, maxBytes i
 	}
 	rows, err := m.store.DB().QueryContext(ctx, `
 SELECT cache_key,path,size FROM cache_entries
-WHERE cache_type=? ORDER BY last_access_at ASC`, cacheType)
+WHERE cache_type IN (?,?) ORDER BY last_access_at ASC`, cacheType, other)
 	if err != nil {
 		return err
 	}
@@ -272,10 +310,18 @@ WHERE cache_type=? ORDER BY last_access_at ASC`, cacheType)
 		victims = append(victims, item)
 		total -= item.size
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 	for _, item := range victims {
 		_ = os.Remove(item.path)
-		_, _ = m.store.DB().ExecContext(ctx,
-			`DELETE FROM cache_entries WHERE cache_key=? AND cache_type=?`, item.key, cacheType)
+		if _, err := m.store.DB().ExecContext(ctx,
+			`DELETE FROM cache_entries WHERE cache_key=? AND cache_type IN (?,?)`, item.key, cacheType, other); err != nil {
+			return err
+		}
 	}
 	return nil
 }

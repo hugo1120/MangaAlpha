@@ -25,6 +25,7 @@ func TestArchiveMediaType(t *testing.T) {
 		"book.cbz": "application/zip",
 		"book.zip": "application/zip",
 		"book.cbr": "application/x-rar-compressed",
+		"book.PDF": "application/pdf",
 		"book.RAR": "application/x-rar-compressed",
 		"book.7z":  "application/octet-stream",
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/id"
 )
@@ -179,6 +180,9 @@ func webTime(value time.Time) string {
 }
 
 func webArchiveType(name string) string {
+	if archive.IsPDF(name) {
+		return "PDF"
+	}
 	extension := strings.TrimPrefix(path.Ext(name), ".")
 	if extension == "" {
 		return "漫画归档"

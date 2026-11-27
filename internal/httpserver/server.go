@@ -640,6 +640,10 @@ func (s *Server) archiveError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotImplemented, "RANGE_NOT_SUPPORTED", err.Error())
 	case errors.Is(err, archive.ErrPageTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "PAGE_TOO_LARGE", err.Error())
+	case errors.Is(err, archive.ErrEncryptedPDF):
+		writeError(w, http.StatusUnprocessableEntity, "PDF_PASSWORD_NOT_SUPPORTED", archive.ErrEncryptedPDF.Error())
+	case errors.Is(err, archive.ErrInvalidPDF):
+		writeError(w, http.StatusUnprocessableEntity, "INVALID_PDF", "无法读取此 PDF。")
 	case errors.Is(err, archive.ErrInvalidZIP), errors.Is(err, archive.ErrUnsupportedZIP):
 		writeError(w, http.StatusUnprocessableEntity, "INVALID_ZIP", err.Error())
 	case errors.Is(err, archive.ErrSolidRAR):

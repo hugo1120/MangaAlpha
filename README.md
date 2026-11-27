@@ -42,6 +42,7 @@
 
 - **纯前端自动裁切白边 / 黑边**：基于 `Suwayomi-WebUI`（无 GraphQL/WebSocket 纯 REST 宿主适配）打造，浏览器端本地采样边界并经 `OffscreenCanvas` 实时裁切缓存，**零服务端 CPU 占用**。手机/窄屏（`< 900px`）默认开启实现满屏沉浸阅读，桌面/宽屏（`>= 900px`）默认关闭保留原版比例，均可按全局默认或单部作品随时开关。
 - **日漫友好默认体验**：默认简体中文界面、纯黑护眼画布（无初始触摸区与模式弹窗干扰）；桌面端默认日漫右翻双页对开（宽幅跨页图自动独占一屏），移动端默认单页自适应；支持条漫长图模式、跨卷无缝连读与页级阅读进度双向同步。
+- **默认支持 PDF**：115、本地 / SMB 和 WebDAV 书库均可扫描并逐页阅读 PDF。常见单图扫描页按需直抽，JPEG 原图在无需旋转时原样传输。图文排版等复杂页由内置 PDFium WebAssembly 渲染并缓存。PDF 支持空用户密码的权限加密。
 - **网络串流加载进度可视化**：在阅读 115 / WebDAV 远程归档时，实时展示首次建索引与单页拉取/解压的来源、阶段、已缓冲字节、百分比进度条与耗时；本地或缓存命中页面零额外干扰。
 
 ### 2. 响应式书架、阅读历史时间线与 Komga 客户端生态
@@ -83,7 +84,7 @@
 ## 尚不支持
 
 - 固实（Solid）RAR、分卷 RAR、7z（非固实加密 ZIP / RAR4 / RAR5 已支持在网页阅读器输入并记住解压密码，同文件夹自动复用并在后台集中查看或清空）
-- PDF 以及 `epub`、`mobi` 等流式排版电子书格式（当前主动排除以保持纯 Go 按需流式读取边界清晰；扫描图片打包型 PDF 仅待后续评估远程 `Range` 按页解析可行性）
+- 设置了非空打开密码的 PDF，以及 `epub`、`mobi` 等流式排版电子书格式
 - 对远程网盘或本地磁盘上的原始文件执行上传、删除、移动或重命名（书库始终只读访问你的漫画源文件）
 - 公开自助注册（普通用户均由管理员在后台统一创建与授权）
 - 上游 `downurl` 或 WebDAV 服务端不支持 HTTP `Range` 时静默整包下载（会明确返回 `501 RANGE_NOT_SUPPORTED`）
@@ -231,6 +232,7 @@ systemctl --user start fake-komga-115
 - **[Mihon](https://mihon.app/) 与 [Koharia](https://github.com/Mister-album/Koharia)**：优秀的 Android 漫画阅读客户端（Koharia 原生支持 Komga 生态），推动了 Komga 客户端体验的普及与打磨。
 - **[KOReader](https://koreader.rocks/) 与 [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin)**（[@hugo1120](https://github.com/hugo1120)）：为墨水屏设备带来了体验极佳的 OPDS 逐页流式漫画阅读、预取低内存解码与章节导航能力。
 - **Go 核心开源库**：感谢 [`modernc.org/sqlite`](https://gitlab.com/cznic/sqlite)（纯 Go 无 CGO SQLite 引擎）、[`klauspost/compress`](https://github.com/klauspost/compress)（纯 Go Zstandard 流式解压）、[`nwaples/rardecode`](https://github.com/nwaples/rardecode)（纯 Go RAR4/RAR5 解码器）、[`go-chi/chi`](https://github.com/go-chi/chi) 与 Go 标准库及 `golang.org/x` 团队。
+- **PDF 阅读**由 [go-pdfium](https://github.com/klippa-app/go-pdfium)、[wazero](https://github.com/tetratelabs/wazero) 和 [PDFium](https://pdfium.googlesource.com/pdfium/) 提供支持。发行版包含[许可与声明](docs/licenses/pdf/)。
 - **[霞鹜文楷 (LXGW WenKai)](https://github.com/lxgw/LxgwWenKai)**（SIL OFL 1.1）：大版本代号展示所用中文字形子集取材自霞鹜文楷开源字体。
 - **[OpenCC](https://github.com/BYVoid/OpenCC)**（Apache-2.0）：繁简与日文异体字搜索折叠字表（`internal/cjk/table_data.go`）基于 OpenCC 开放词典生成。
 

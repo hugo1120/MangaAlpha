@@ -24,6 +24,9 @@ func TestIsComicArchive(t *testing.T) {
 		"book.part10.rar": false,
 		"book.r00":        false,
 		"book.7z":         false,
+		"book.pdf":        true,
+		"book.PDF":        true,
+		"book.pdf.tmp":    false,
 	}
 	for name, want := range tests {
 		if got := isComic(name); got != want {

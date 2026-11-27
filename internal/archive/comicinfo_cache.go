@@ -125,7 +125,7 @@ func (s *Service) SetComicInfoParser(parser ComicInfoParser) {
 
 func (s *Service) queueComicInfo(ctx context.Context, book, logical database.Book, hint comicInfoHint, readErr error) {
 	c := s.comicInfo
-	if c == nil || c.ctx.Err() != nil || ctx.Value(suppressComicInfoKey{}) == true {
+	if c == nil || c.ctx.Err() != nil || ctx.Value(suppressComicInfoKey{}) == true || IsPDF(book.Name) {
 		return
 	}
 	switch {
@@ -242,6 +242,9 @@ func (s *Service) extractPhysicalComicInfo(ctx context.Context, job comicInfoJob
 	}
 	var raw []byte
 	status := job.hint.status
+	if IsPDF(book.Name) {
+		status = ComicInfoSkippedUnsupported
+	}
 	if status == "" {
 		if job.hint.format != "" && job.hint.name == "" {
 			status = ComicInfoAbsent

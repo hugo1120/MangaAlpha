@@ -59,6 +59,7 @@ RUN apk add --no-cache ca-certificates tzdata \
     && chown -R fakekomga:fakekomga /data
 
 COPY --from=build /out/fake-komga-115 /usr/local/bin/fake-komga-115
+COPY docs/licenses/pdf /usr/share/licenses/mangaalpha/pdf
 
 ENV FK115_HOST=0.0.0.0 \
     FK115_PORT=25600 \

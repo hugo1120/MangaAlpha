@@ -115,7 +115,12 @@ INSERT INTO books(
 
 func waitRun(t *testing.T, manager *Manager, id string) Run {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	return waitRunTimeout(t, manager, id, 3*time.Second)
+}
+
+func waitRunTimeout(t *testing.T, manager *Manager, id string, timeout time.Duration) Run {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		run, err := manager.Run(context.Background(), id)
 		if err != nil {

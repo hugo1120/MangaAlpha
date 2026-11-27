@@ -22,23 +22,25 @@ import (
 const (
 	formatZIP = "zip"
 	formatRAR = "rar"
+	formatPDF = "pdf"
 )
 
 type PageEntry struct {
-	Number           int    `json:"number"`
-	Name             string `json:"name"`
-	Format           string `json:"format,omitempty"`
-	ArchiveIndex     int    `json:"archiveIndex,omitempty"`
-	CompressedSize   uint64 `json:"compressedSize"`
-	UncompressedSize uint64 `json:"uncompressedSize"`
-	Method           uint16 `json:"method,omitempty"`
-	MimeType         string `json:"mimeType"`
-	DataOffset       int64  `json:"dataOffset,omitempty"`
-	CRC32            uint32 `json:"crc32,omitempty"`
-	Encrypted        bool   `json:"encrypted,omitempty"`
-	EncScheme        string `json:"encScheme,omitempty"`
-	EncCheckByte     byte   `json:"encCheckByte,omitempty"`
-	EncAEVersion     uint16 `json:"encAEVersion,omitempty"`
+	PDF              *pdfPageIndex `json:"pdf,omitempty"`
+	Number           int           `json:"number"`
+	Name             string        `json:"name"`
+	Format           string        `json:"format,omitempty"`
+	ArchiveIndex     int           `json:"archiveIndex,omitempty"`
+	CompressedSize   uint64        `json:"compressedSize"`
+	UncompressedSize uint64        `json:"uncompressedSize"`
+	Method           uint16        `json:"method,omitempty"`
+	MimeType         string        `json:"mimeType"`
+	DataOffset       int64         `json:"dataOffset,omitempty"`
+	CRC32            uint32        `json:"crc32,omitempty"`
+	Encrypted        bool          `json:"encrypted,omitempty"`
+	EncScheme        string        `json:"encScheme,omitempty"`
+	EncCheckByte     byte          `json:"encCheckByte,omitempty"`
+	EncAEVersion     uint16        `json:"encAEVersion,omitempty"`
 }
 
 type PageData struct {
@@ -52,6 +54,7 @@ type Service struct {
 	logger         *slog.Logger
 	zip            *ZIPService
 	rar            *RARService
+	pdf            *pdfService
 	volumePrefetch *VolumeIndexPrefetcher
 	loadTracker    *LoadTracker
 	comicInfo      *comicInfoCache
@@ -83,6 +86,12 @@ func NewServiceWithWebDAV(
 		rar:         NewRARServiceWithWebDAV(store, client, webdavManager, cacheManager, logger),
 		loadTracker: newLoadTracker(),
 	}
+	service.pdf = &pdfService{
+		store: store, cache: cacheManager, renderer: newPDFRenderer(),
+		open: func(ctx context.Context, book database.Book) (ReaderAtCloser, int64, error) {
+			return openPDFBook(ctx, book, store, client, webdavManager, cacheManager, logger)
+		},
+	}
 	service.volumePrefetch = newVolumeIndexPrefetcher(
 		store, func(ctx context.Context, book database.Book) ([]PageEntry, error) {
 			return service.ListPages(WithoutComicInfoCaching(ctx), book)
@@ -107,7 +116,7 @@ func shouldFallbackReplica(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrNoRows) || isArchivePasswordError(err) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrEncryptedPDF) || isArchivePasswordError(err) {
 		return false
 	}
 	return true
@@ -163,6 +172,9 @@ func (s *Service) detectMagicFormat(ctx context.Context, book database.Book) str
 }
 
 func (s *Service) effectiveFormat(ctx context.Context, book database.Book) string {
+	if IsPDF(book.Name) {
+		return formatPDF
+	}
 	if cached := s.cachedArchiveFormat(ctx, book); cached != "" {
 		return cached
 	}
@@ -180,6 +192,8 @@ func (s *Service) listPagesDirect(ctx context.Context, book database.Book) ([]Pa
 		pages, err = s.zip.ListPages(ctx, book)
 	case formatRAR:
 		pages, err = s.rar.ListPages(ctx, book)
+	case formatPDF:
+		return s.pdf.listPages(ctx, book)
 	default:
 		return nil, ErrUnsupportedArchive
 	}
@@ -220,6 +234,8 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 		page, err = s.zip.ReadPage(ctx, book, pageNumber)
 	case formatRAR:
 		page, err = s.rar.ReadPage(ctx, book, pageNumber)
+	case formatPDF:
+		page, err = s.pdf.readPage(ctx, book, pageNumber)
 	default:
 		return PageData{}, ErrUnsupportedArchive
 	}
@@ -318,6 +334,9 @@ func (s *Service) ListPages(ctx context.Context, book database.Book) ([]PageEntr
 // (verifying decryption of its first image page) and persists the password binding
 // on success. Returns the page count or ErrArchivePasswordInvalid.
 func (s *Service) VerifyAndBindBookPassword(ctx context.Context, book database.Book, password string) (int, error) {
+	if IsPDF(book.Name) {
+		return 0, ErrEncryptedPDF
+	}
 	if password == "" {
 		return 0, ErrArchivePasswordRequired
 	}
@@ -391,7 +410,7 @@ func (s *Service) ReadPage(
 }
 
 func (s *Service) Prefetch(book database.Book, afterPage, count int) {
-	if count <= 0 {
+	if count <= 0 || IsPDF(book.Name) {
 		return
 	}
 	if s.store != nil {
@@ -424,6 +443,9 @@ func (s *Service) PrefetchNextVolumeIndex(
 }
 
 func (s *Service) Close() {
+	if s.pdf != nil {
+		s.pdf.renderer.close()
+	}
 	s.volumePrefetch.Close()
 	if s.comicInfo != nil {
 		s.comicInfo.cancel()
@@ -437,9 +459,15 @@ func MediaType(name string) string {
 		return "application/zip"
 	case formatRAR:
 		return "application/x-rar-compressed"
+	case formatPDF:
+		return "application/pdf"
 	default:
 		return "application/octet-stream"
 	}
+}
+
+func IsPDF(name string) bool {
+	return archiveFormat(name) == formatPDF
 }
 
 func archiveFormat(name string) string {
@@ -448,6 +476,8 @@ func archiveFormat(name string) string {
 		return formatZIP
 	case ".rar", ".cbr":
 		return formatRAR
+	case ".pdf":
+		return formatPDF
 	default:
 		return ""
 	}

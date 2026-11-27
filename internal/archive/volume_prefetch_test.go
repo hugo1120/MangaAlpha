@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -222,5 +223,19 @@ func assertNoVolumePrefetch(t *testing.T, started <-chan string) {
 	case id := <-started:
 		t.Fatalf("unexpected volume prefetch for %q", id)
 	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestVolumePrefetchPDFErrorReason(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{ErrEncryptedPDF, "encrypted_archive"},
+		{ErrInvalidPDF, "invalid_archive"},
+	} {
+		if got := volumePrefetchErrorReason(fmt.Errorf("prefetch PDF: %w", tc.err)); got != tc.want {
+			t.Errorf("volumePrefetchErrorReason(%v) = %s, want %s", tc.err, got, tc.want)
+		}
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/testutil/pdffixture"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
 
@@ -379,4 +380,66 @@ VALUES('book_wd','ser_wd','lib_wd','S/bad.cbz','S','bad.cbz',1024,'','',1,?,?,'s
 		t.Fatalf("ExtractPage1 retried failed archive: baseline=%d withExtractPage1=%d", baseline, got)
 	}
 	assertBatchTableCount(t, store, "book_thumbnails", 0)
+}
+
+func TestBatchPDFPageOneCoversAndComicInfoAccounting(t *testing.T) {
+	store, thumbs, manager, _ := bookBatchFixture(t)
+	ctx := t.Context()
+	lib, err := store.LibraryBasic(ctx, "library")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fixture := range []struct {
+		id, file, name string
+		data           []byte
+	}{
+		{"book-1", "file-1", "locked.pdf", pdffixture.Encrypted(t, "fixture password")},
+		{"book-2", "file-2", "readable.pdf", pdffixture.Blank(1)},
+	} {
+		if err := os.WriteFile(filepath.Join(lib.RootPath, fixture.file), fixture.data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, "UPDATE books SET name=?,size=? WHERE id=?", fixture.name, len(fixture.data), fixture.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := startBookBatch(t, manager, OperationBatchComicInfo, TargetSeries, "series", JobOptions{})
+	if run.Status != "success" || run.SkippedCount != 2 {
+		t.Fatalf("metadata-only PDF ComicInfo: %+v", run)
+	}
+	assertBatchTableCount(t, store, "zip_indexes", 0)
+	assertBatchTableCount(t, store, "book_thumbnails", 0)
+	for _, tc := range []struct {
+		operation string
+		options   JobOptions
+		generated int
+		skipped   int
+	}{
+		{OperationBatchComicInfo, JobOptions{ExtractPage1: true}, 0, 2},
+		{OperationBatchBookCovers, JobOptions{FallbackPage1: true, Force: true}, 1, 1},
+	} {
+		job, err := manager.StartJob(ctx, tc.operation, TargetSeries, "series", tc.options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A cold PDFium compile can take minutes under the race detector.
+		run := waitRunTimeout(t, manager, job.ID, 5*time.Minute)
+		if run.Status != "success" || run.ProcessedItems != 2 || run.GeneratedCount != tc.generated ||
+			run.SkippedCount != tc.skipped || run.FailedCount != 0 {
+			t.Fatalf("%s counters: %+v", tc.operation, run)
+		}
+		for _, id := range []string{"book-1", "book-2"} {
+			meta, found, err := store.BookMetadataByID(ctx, id)
+			if err != nil || !found || meta.ComicInfoStatus != archive.ComicInfoSkippedUnsupported {
+				t.Fatalf("%s ComicInfo status=%q found=%v err=%v", id, meta.ComicInfoStatus, found, err)
+			}
+			book, err := store.BookByID(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if has, err := thumbs.HasBookThumbnail(ctx, book); err != nil || has != (id == "book-2") {
+				t.Fatalf("%s thumbnail=%v err=%v", id, has, err)
+			}
+		}
+	}
 }

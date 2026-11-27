@@ -15,4 +15,6 @@ gh workflow run docker-promote.yml --ref main -f version="$VERSION" -f digest="$
 
 从 `v2.3.0` 起，GitHub Release 服务端归档与二进制名统一为 `mangaalpha_vX.Y.Z_<os>_<arch>` / `mangaalpha`（`mangaalpha.exe`）；`Promote Docker latest` 同时兼容新命名与历史 `fake-komga-115_vX.Y.Z_*` 归档以便回退。Docker 镜像名 `blacktal/fake-komga-115`、容器入口、`FK115_*` 环境变量与既有默认数据路径保持不变。
 
+更新 PDF 渲染依赖时，核对 [PDF 许可与声明](licenses/pdf/)。Release 压缩包、Android APK 与容器镜像均需携带与嵌入版本对应的许可文件。
+
 发布和部署是两件事。验证发布产物后再升级运行中的服务；重大版本升级前先备份原数据目录。Docker 用户可通过固定版本标签选择何时升级。

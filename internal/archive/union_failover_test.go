@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -12,12 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
+	"github.com/xJogger/fake-komga-115/internal/testutil/pdffixture"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
@@ -208,5 +211,80 @@ func TestUnionArchiveFailoverAndReadOnlyCoverReuse(t *testing.T) {
 	if err != nil || failPage1.TotalPages != 3 || !bytes.Equal(failPage1.Data, lowerImg) {
 		t.Fatalf("expected transparent failover to lower layer on page 1 after cache clear (3 pages, lowerImg), got total=%d match=%v err=%v",
 			failPage1.TotalPages, bytes.Equal(failPage1.Data, lowerImg), err)
+	}
+}
+
+func TestUnionPDFArchiveFailover(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	store, err := database.Open(filepath.Join(tmp, "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scans := scanner.NewWithWebDAV(store, nil, webdav.NewManager(), logger)
+	t.Cleanup(scans.Close)
+
+	for _, layer := range []struct {
+		id              string
+		locked, damaged []byte
+	}{
+		{"upper", pdffixture.Encrypted(t, "fixture password"), []byte("%PDF-1.4\nmissing cross-reference")},
+		{"lower", pdffixture.Blank(2), pdffixture.Blank(3)},
+	} {
+		root := filepath.Join(tmp, layer.id)
+		if err := os.MkdirAll(filepath.Join(root, "series"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for name, data := range map[string][]byte{"locked.pdf": layer.locked, "damaged.pdf": layer.damaged} {
+			if err := os.WriteFile(filepath.Join(root, "series", name), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.UpsertLibrary(ctx, database.Library{
+			ID: layer.id, Name: layer.id, ProviderType: database.ProviderLocal,
+			RootCID: "local:" + root, RootPath: root, Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		run, err := scans.StartLibrary(ctx, layer.id, "manual")
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for run.Status != "success" {
+			if run.Status == "failed" || run.Status == "canceled" || time.Now().After(deadline) {
+				t.Fatalf("scan did not succeed: %+v", run)
+			}
+			time.Sleep(10 * time.Millisecond)
+			run, err = scans.Run(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	union, _, err := store.CreateUnionLibrary(ctx, "Fixture union", true, []string{"upper", "lower"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	books, _, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{union.ID}, Size: 10})
+	if err != nil || len(books) != 2 {
+		t.Fatalf("union books=%+v err=%v", books, err)
+	}
+	archives := archive.NewService(store, nil, nil, logger)
+	t.Cleanup(archives.Close)
+	for _, book := range books {
+		pages, indexErr := archives.ListPages(ctx, book)
+		page, pageErr := archives.ReadPage(ctx, book, 1)
+		if book.Name == "locked.pdf" {
+			if !errors.Is(indexErr, archive.ErrEncryptedPDF) || !errors.Is(pageErr, archive.ErrEncryptedPDF) {
+				t.Fatalf("encrypted upper PDF fell through: index=%v page=%v", indexErr, pageErr)
+			}
+			continue
+		}
+		if indexErr != nil || pageErr != nil || len(pages) != 3 || page.TotalPages != 3 || len(page.Data) == 0 {
+			t.Fatalf("invalid upper PDF did not fall back to the healthy three-page PDF: index=%v page=%v total=%d", indexErr, pageErr, page.TotalPages)
+		}
 	}
 }

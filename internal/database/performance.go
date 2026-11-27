@@ -73,6 +73,35 @@ SELECT 1 FROM zip_indexes WHERE book_id=? AND version=?`, bookID, version).Scan(
 	return true, nil
 }
 
+// ArchiveIndexVersions returns cached versions for book IDs selected by the caller.
+func (s *Store) ArchiveIndexVersions(ctx context.Context, bookIDs []string) (map[string]string, error) {
+	versions := make(map[string]string, len(bookIDs))
+	for _, chunk := range chunkStrings(bookIDs, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT book_id,version FROM zip_indexes WHERE book_id IN `+Placeholders(len(chunk)), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, version string
+			if err := rows.Scan(&id, &version); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			versions[id] = version
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return versions, nil
+}
+
 func (s *Store) DeleteArchiveIndex(ctx context.Context, bookID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM zip_indexes WHERE book_id=?`, bookID)
 	return err

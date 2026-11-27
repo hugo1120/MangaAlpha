@@ -2,9 +2,19 @@ package archive
 
 import "errors"
 
+type archiveDiagnosticError struct {
+	message string
+	code    string
+}
+
+func (e archiveDiagnosticError) Error() string          { return e.message }
+func (e archiveDiagnosticError) DiagnosticCode() string { return e.code }
+
 var (
 	ErrRangeNotSupported       = errors.New("the 115 download URL does not support HTTP Range")
 	ErrUnsupportedArchive      = errors.New("unsupported comic archive format")
+	ErrInvalidPDF              = archiveDiagnosticError{"cannot parse PDF", "PDF_ERROR"}
+	ErrEncryptedPDF            = archiveDiagnosticError{"此 PDF 已设打开密码，暂不支持读取", "ENCRYPTED_ARCHIVE"}
 	ErrInvalidZIP              = errors.New("cannot parse ZIP/CBZ central directory")
 	ErrPageTooLarge            = errors.New("the page exceeds the configured maximum page size")
 	ErrUnsupportedZIP          = errors.New("the ZIP contains an unsupported image entry")

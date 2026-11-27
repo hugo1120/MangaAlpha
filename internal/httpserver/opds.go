@@ -1006,6 +1006,10 @@ func (s *Server) renderSuwayomiChapterList(
 	bookOrdinals map[string]int,
 	extraLinks []opdsLink,
 ) {
+	if err := s.checkOPDSPDFPageCounts(r.Context(), books); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	bookIDs := make([]string, len(books))
 	seriesIDs := make([]string, len(books))
 	for i, b := range books {
@@ -1348,6 +1352,9 @@ func (s *Server) opdsSuwayomiChapterMetadata(w http.ResponseWriter, r *http.Requ
 	}
 
 	pageStreamHref := fmt.Sprintf("%s/series/%d/chapter/%d/page/{pageNumber}?updateProgress=true", opdsSuwayomiBase, sRow, bRow)
+	if archive.IsPDF(book.Name) {
+		pageStreamHref += "&convert=jpeg"
+	}
 	thumbHref := fmt.Sprintf("%s/series/%d/thumbnail", opdsSuwayomiBase, sRow)
 	selfHref := fmt.Sprintf("%s/series/%d/chapter/%d/metadata", opdsSuwayomiBase, sRow, bRow)
 
@@ -1452,6 +1459,7 @@ func (s *Server) komgaOPDSRoutes(r chi.Router) {
 	r.Get("/series/{seriesID}", s.opdsKomgaSeriesBooks)
 	r.Get("/series/{seriesID}/thumbnail", s.opdsKomgaSeriesThumbnail)
 	r.Get("/books/{bookID}", s.opdsKomgaBookDetail)
+	r.Get("/books/{bookID}/read", s.opdsKomgaBookRead)
 	r.Get("/books/{bookID}/pages/{pageNumber}", s.opdsKomgaBookPage)
 	r.Get("/books/{bookID}/thumbnail", s.opdsKomgaBookThumbnail)
 	r.Get("/books/{bookID}/thumbnail/small", s.opdsKomgaBookThumbnail)
@@ -1886,10 +1894,14 @@ func buildKomgaOPDSBookEntry(
 		if hasProg && !prog.Completed && prog.Page != nil && *prog.Page > 0 {
 			lastRead = min(book.PageCount, *prog.Page)
 		}
+		href := opdsKomgaBase + "/books/" + url.PathEscape(book.ID) + "/pages/{pageNumber}?zero_based=true&updateProgress=true"
+		if archive.IsPDF(book.Name) {
+			href += "&convert=jpeg"
+		}
 		links = append(links, opdsLink{
 			Rel:          opdsRelPSEStream,
 			Type:         "image/jpeg",
-			Href:         opdsKomgaBase + "/books/" + url.PathEscape(book.ID) + "/pages/{pageNumber}?zero_based=true&updateProgress=true",
+			Href:         href,
 			Title:        "Page stream",
 			HasPSEStream: true,
 			PSECount:     book.PageCount,
@@ -1927,6 +1939,10 @@ func (s *Server) renderKomgaBookEntries(
 	page, size int,
 	includeSeriesTitle bool,
 ) {
+	if err := s.checkOPDSPDFPageCounts(r.Context(), books); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	bookIDs := make([]string, len(books))
 	seriesIDs := make([]string, len(books))
 	for i, b := range books {
@@ -1971,6 +1987,28 @@ func (s *Server) renderKomgaBookEntries(
 		Links:       opdsKomgaPageLinks(r, basePath, url.Values{}, page, size, total, true),
 		Entries:     entries,
 	})
+}
+
+func (s *Server) checkOPDSPDFPageCounts(ctx context.Context, books []database.Book) error {
+	var ids []string
+	for _, book := range books {
+		if book.PageCount > 0 && archive.IsPDF(book.Name) {
+			ids = append(ids, book.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	versions, err := s.store.ArchiveIndexVersions(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i, book := range books {
+		if book.PageCount > 0 && archive.IsPDF(book.Name) && versions[book.ID] != archive.BookVersion(book) {
+			books[i].PageCount = 0
+		}
+	}
+	return nil
 }
 
 func (s *Server) opdsKomgaKeepReading(w http.ResponseWriter, r *http.Request) {
@@ -2069,6 +2107,14 @@ func (s *Server) opdsKomgaSeriesBooks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) opdsKomgaBookDetail(w http.ResponseWriter, r *http.Request) {
+	s.opdsKomgaBookFeed(w, r, false)
+}
+
+func (s *Server) opdsKomgaBookRead(w http.ResponseWriter, r *http.Request) {
+	s.opdsKomgaBookFeed(w, r, true)
+}
+
+func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read bool) {
 	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -2083,28 +2129,47 @@ func (s *Server) opdsKomgaBookDetail(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	// Always validate against the archive's current bookVersion (instant SQLite hit when fresh;
-	// automatically re-indexes if the underlying archive file was replaced).
-	pages, lErr := s.listPagesDetached(r.Context(), book)
-	if lErr != nil {
-		s.archiveError(w, lErr)
-		return
+	detailHref := opdsKomgaBase + "/books/" + url.PathEscape(book.ID)
+	selfHref := detailHref
+	isPDF := archive.IsPDF(book.Name)
+	if read {
+		selfHref += "/read"
 	}
-	book.PageCount = len(pages)
-	if book.PageCount <= 0 {
-		writeError(w, http.StatusUnprocessableEntity, "EMPTY_ARCHIVE", "No readable image pages found in archive.")
-		return
+	if read || !isPDF {
+		pages, err := s.listPagesDetached(r.Context(), book)
+		if err != nil {
+			s.archiveError(w, err)
+			return
+		}
+		book.PageCount = len(pages)
+		if book.PageCount <= 0 {
+			writeError(w, http.StatusUnprocessableEntity, "EMPTY_ARCHIVE", "No readable image pages found in archive.")
+			return
+		}
+	} else if book.PageCount > 0 {
+		valid, err := s.store.HasArchiveIndexVersion(r.Context(), book.ID, archive.BookVersion(book))
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		if !valid {
+			book.PageCount = 0
+		}
 	}
 	meta, _ := s.store.SeriesMetadataByID(r.Context(), series)
 	prog, hasProg, _ := s.store.BookReadProgress(r.Context(), book.ID)
 	entry := buildKomgaOPDSBookEntry(book, opdsSeriesDisplayTitle(series, meta), meta, prog, hasProg, false)
+	if isPDF && book.PageCount == 0 {
+		entry.Links[0].Href = detailHref + "/read"
+		entry.Links[0].Title = "开始在线阅读"
+	}
 
 	writeOPDSFeed(w, opdsFeed{
 		ID:          "book:" + book.ID,
 		Title:       book.Name,
 		Updated:     opdsBookUpdatedAt(book),
 		Acquisition: true,
-		Links:       opdsKomgaBaseLinks(opdsKomgaBase+"/books/"+url.PathEscape(book.ID), true),
+		Links:       opdsKomgaBaseLinks(selfHref, true),
 		Entries:     []opdsEntry{entry},
 	})
 }

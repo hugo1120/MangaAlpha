@@ -216,8 +216,16 @@ func (m *Manager) batchBookComicInfo(ctx context.Context, book database.Book, op
 		return parsed, err
 	}
 	if !options.ExtractPage1 || status == archive.ComicInfoSkippedSolid ||
-		status == archive.ComicInfoSkippedEncrypted || status == archive.ComicInfoSkippedUnsupported {
+		status == archive.ComicInfoSkippedEncrypted {
 		return parsed, nil
+	}
+	if status == archive.ComicInfoSkippedUnsupported {
+		if archive.IsPDF(book.Name) {
+			// The cover is optional even when ComicInfo is unsupported. Keep
+			// the ComicInfo result counted as skipped after a successful cover.
+			_, err = m.batchPageOne(ctx, book, false)
+		}
+		return parsed, err
 	}
 	generated, pageErr := m.batchPageOne(ctx, book, false)
 	return parsed || generated, pageErr
@@ -234,6 +242,7 @@ func (m *Manager) batchPageOne(ctx context.Context, book database.Book, force bo
 	switch {
 	case errors.Is(err, archive.ErrSolidRAR), errors.Is(err, archive.ErrArchivePasswordRequired),
 		errors.Is(err, archive.ErrArchivePasswordInvalid), errors.Is(err, archive.ErrUnsupportedArchive),
+		errors.Is(err, archive.ErrEncryptedPDF),
 		errors.Is(err, sql.ErrNoRows):
 		return false, nil
 	case err != nil:

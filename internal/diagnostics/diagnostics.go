@@ -528,6 +528,10 @@ func ClassifyError(err error) string {
 	if errors.As(err, &dnsErr) {
 		return "DNS_ERROR"
 	}
+	var classified interface{ DiagnosticCode() string }
+	if errors.As(err, &classified) {
+		return classified.DiagnosticCode()
+	}
 	msg := strings.ToLower(SanitizeText(err.Error()))
 	switch {
 	case strings.Contains(msg, "ssrf"), strings.Contains(msg, "non-public ip"), strings.Contains(msg, "disallowed ip"),

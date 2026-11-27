@@ -3,6 +3,7 @@ package scanner
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,6 +49,9 @@ func TestScanAndReadLocalAndWebDAVLibraries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(seriesDir, "Vol.01.cbz"), cbzBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "Scanned.PDF"), []byte("opaque scan fixture"), 0o000); err != nil {
+		t.Fatal(err)
+	}
 	// SMB/Windows metadata files must be ignored during local directory scan
 	_ = os.WriteFile(filepath.Join(seriesDir, "Thumbs.db"), []byte("ignore"), 0o644)
 	_ = os.WriteFile(filepath.Join(seriesDir, "desktop.ini"), []byte("ignore"), 0o644)
@@ -65,6 +70,7 @@ func TestScanAndReadLocalAndWebDAVLibraries(t *testing.T) {
 
 	// 2. Prepare Mock WebDAV Server & WebDAV Library
 	davCBZ := buildSampleCBZ(t, "page1-webdav-bytes")
+	var archiveRequests atomic.Int64
 	davServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "PROPFIND":
@@ -80,11 +86,17 @@ func TestScanAndReadLocalAndWebDAVLibraries(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
 <d:response><d:href>/comics/SeriesB/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
 <d:response><d:href>/comics/SeriesB/Ch01.cbz</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/><d:getcontentlength>%d</d:getcontentlength><d:getetag>"v1"</d:getetag></d:prop></d:propstat></d:response>
+<d:response><d:href>/comics/SeriesB/Ch02.pdf</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/><d:getcontentlength>2048</d:getcontentlength><d:getetag>"v1"</d:getetag></d:prop></d:propstat></d:response>
 </d:multistatus>`, len(davCBZ))
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
 		case http.MethodGet:
+			archiveRequests.Add(1)
+			if r.URL.Path == "/comics/SeriesB/Ch02.pdf" {
+				w.WriteHeader(http.StatusOK) // This archive endpoint does not implement Range.
+				return
+			}
 			if r.URL.Path != "/comics/SeriesB/Ch01.cbz" {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -144,14 +156,28 @@ func TestScanAndReadLocalAndWebDAVLibraries(t *testing.T) {
 	}
 
 	books, total, err := store.BooksPage(ctx, database.BookQuery{Unpaged: true})
-	if err != nil || total != 2 || len(books) != 2 {
-		t.Fatalf("expected 2 scanned books across local+webdav, got total=%d err=%v", total, err)
+	if err != nil || total != 4 || len(books) != 4 {
+		t.Fatalf("expected 4 scanned books across local+webdav, got total=%d err=%v", total, err)
+	}
+	if got := archiveRequests.Load(); got != 0 {
+		t.Fatalf("scan requested %d archive bodies", got)
 	}
 
 	archiveSvc := archive.NewServiceWithWebDAV(store, nil, webdavMgr, cacheMgr, logger)
 	defer archiveSvc.Close()
 
 	for _, b := range books {
+		if archive.IsPDF(b.Name) {
+			if b.PageCount != 0 || b.Size == 0 {
+				t.Fatalf("PDF was not scanned as metadata only: %+v", b)
+			}
+			if b.LibraryID == davLib.ID {
+				if _, err := archiveSvc.ListPages(ctx, b); !errors.Is(err, archive.ErrRangeNotSupported) {
+					t.Fatalf("PDF through WebDAV without Range returned %v", err)
+				}
+			}
+			continue
+		}
 		page, err := archiveSvc.ReadPage(ctx, b, 1)
 		if err != nil {
 			t.Fatalf("ReadPage(%s): %v", b.Name, err)
@@ -188,7 +214,8 @@ func TestScanAndReadLocalAndWebDAVLibraries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for time.Now().Before(time.Now().Add(5 * time.Second)) {
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
 		cur, _ := scanMgr.Run(ctx, emptyScanRun.ID)
 		if cur.Status == "failed" || cur.Status == "success" {
 			emptyScanRun = cur
@@ -200,8 +227,8 @@ func TestScanAndReadLocalAndWebDAVLibraries(t *testing.T) {
 		t.Fatalf("expected empty SMB mountpoint scan to fail with protection error, got %+v", emptyScanRun)
 	}
 	preservedBooks, preservedTotal, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{localLib.ID}, Unpaged: true})
-	if err != nil || preservedTotal != 1 || len(preservedBooks) != 1 {
-		t.Fatalf("expected existing local book to be preserved after unmounted root scan, got total=%d err=%v", preservedTotal, err)
+	if err != nil || preservedTotal != 2 || len(preservedBooks) != 2 {
+		t.Fatalf("expected existing local books to be preserved after unmounted root scan, got total=%d err=%v", preservedTotal, err)
 	}
 }
 

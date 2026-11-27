@@ -13,7 +13,7 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/ap
        ├── 多源元数据市场、纯 Go 流式解压、只读 Sidecar、映射包与 SSRF 防护 ─ internal/extmeta
        ├── 多源递归扫描器（含 115 / 本地与 SMB / WebDAV 空根目录保护） ──── internal/scanner
        ├── 单库与联合库自动化定时流水线 ────────────────────────────────── internal/pipeline
-       ├── 统一归档读取器（普通及非固实加密 ZIP / RAR4 / RAR5 按页流式） ── internal/archive
+       ├── 统一归档读取器（ZIP / RAR / PDF 按页流式） ── internal/archive
        │     ├── 115 Open API（downurl + Range 分块缓存） ─────────────── internal/oneonefive + internal/cache
        │     ├── WebDAV（令牌桶限速 + HTTP Range + 分块缓存） ─────────── internal/webdav + internal/cache
        │     └── Local / SMB FS（*os.File 原生直读，跳过 Range 缓存） ─── internal/localfs
@@ -44,6 +44,8 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/ap
   - **WebDAV（`webdav`）**：支持多账号配置（CloudDrive2 / OpenList / NAS），令牌桶限速同时约束 `PROPFIND` 与 `FetchRange`，支持瞬断重试、重定向 Range 保留与空根目录保护。
   - **分层叠加联合库（`union`，OverlayFS 风格）**：按优先级将多个物理子库物化叠合为单一逻辑库（`union_layers` / `union_series_sources` / `union_book_sources`），按归一化相对路径对齐、卷级互补叠加、同名上层覆盖，读取失败透明回退下层副本；物理子库对前台隐藏，子库手动扫完自动静默刷新所属联合库；阅读进度双向回写底层单册，解散无损保留；任意物理源为 NSFW 时保守继承 `is_nsfw = 1`。
   - **普通与加密归档按页流式读取（`internal/archive`）**：纯 Go 支持普通及非固实加密 ZIP（ZipCrypto / WinZip AES-128/192/256）与 RAR4/RAR5（`-p` / `-hp`），保持 HTTP Range 按页流式解密；网页阅读器解锁后按同文件夹自动复用密码，明文密码本仅主管理员可在后台查看或清空。
+  - **PDF 按需索引与逐页读取**：扫描仅识别扩展名。显式阅读或管理任务从文件尾部定位交叉引用，以版本化条目复用 `zip_indexes`。联合库按物理副本缓存索引和渲染页。标准 OPDS 单册详情使用已知页数，冷缓存通过独立阅读入口建索引。KOReader 章节元数据与 Komga 页列表按需建索引。
+  - **PDF 图像直抽与 WebAssembly 渲染**：单图页优先直抽原始 JPEG 或解码为 PNG，空白页按原页比例生成。复杂页和空用户密码加密 PDF 使用懒初始化的 PDFium 实例池，使用 `io.ReaderAt` 回调读取，长边上限 2200 像素。渲染结果落盘在 `cache/pdf-pages`，与归档页共享缓存统计、容量和清理操作。非空打开密码返回 `PDF_PASSWORD_NOT_SUPPORTED`。
   - **隐藏书库（`enabled = 0`）**：保留全部数据与缓存，在前台、Komga API、OPDS、阅读器直链（统一返回 `404`）及扫库/刮削任务中彻底隔离，隐藏瞬间自动取消进行中任务。
 - **SQLite 并发写入策略**：主库启用 WAL 模式并在 DSN 中配置 `_txlock=immediate`，确保写事务在并发场景下（如后台 FTS5 回填与联合库刷新并行）正确等待 `busy_timeout` 而非立即抛出 `SQLITE_BUSY`。
 

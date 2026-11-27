@@ -99,7 +99,8 @@ func NewBatchManager(
 		started := time.Now()
 		page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(ctx), book, 1)
 		if err != nil {
-			if errors.Is(err, archive.ErrArchivePasswordRequired) || errors.Is(err, archive.ErrArchivePasswordInvalid) {
+			if errors.Is(err, archive.ErrArchivePasswordRequired) || errors.Is(err, archive.ErrArchivePasswordInvalid) ||
+				errors.Is(err, archive.ErrEncryptedPDF) {
 				// Skip locked encrypted archives silently during background cover generation.
 				return false, nil
 			}

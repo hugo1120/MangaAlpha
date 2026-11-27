@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,8 +31,40 @@ const (
 	SettingUpdateDismissedVersion = "update_dismissed_version"
 	SettingUpdateCacheJSON        = "update_check_cache_json"
 	DefaultCheckInterval          = 24 * time.Hour
-	updateUserAgent               = "MangaAlpha-Updater/2.5 (https://github.com/xJogger/MangaAlpha)"
+	updateUserAgent               = "MangaAlpha-Updater/3.5 (https://github.com/xJogger/MangaAlpha)"
+
+	SelfUpdateStateIdle        = "idle"
+	SelfUpdateStateBackingUp   = "backing_up"
+	SelfUpdateStateDownloading = "downloading"
+	SelfUpdateStateVerifying   = "verifying"
+	SelfUpdateStateExtracting  = "extracting"
+	SelfUpdateStateInstalling  = "installing"
+	SelfUpdateStateRestarting  = "restarting"
+	SelfUpdateStateFailed      = "failed"
+
+	StagingDirPrefix = ".mangaalpha-update-"
+
+	maxSelfUpdateArchiveBytes = 256 << 20 // 256 MiB
+	backupExtraBufferBytes    = 64 << 20  // 64 MiB
 )
+
+var (
+	ErrSelfUpdateUnsupported  = errors.New("self-update is not supported in this environment")
+	ErrSelfUpdateInProgress   = errors.New("a self-update is already in progress")
+	ErrNoUpdateAvailable      = errors.New("no newer release available")
+	ErrVersionRequired        = errors.New("请明确指定要升级到的版本")
+	errUpdateChecksumMismatch = errors.New("SHA-256 校验不匹配")
+	ErrVersionMismatch        = errors.New("requested version does not match latest checked release")
+	ErrInsufficientDiskSpace  = errors.New("insufficient disk space for database backup")
+)
+
+var allowedUpdateHosts = map[string]bool{
+	"github.com":                            true,
+	"api.github.com":                        true,
+	"objects.githubusercontent.com":         true,
+	"release-assets.githubusercontent.com":  true,
+	"github-releases.githubusercontent.com": true,
+}
 
 type Status struct {
 	CurrentVersion   string `json:"currentVersion"`
@@ -53,6 +86,47 @@ type Status struct {
 	CheckedAt        string `json:"checkedAt,omitempty"`
 	Checking         bool   `json:"checking"`
 	LastError        string `json:"lastError,omitempty"`
+
+	// Self-update capability, diagnostics & live progress fields (always populated).
+	SelfUpdateSupported     bool   `json:"selfUpdateSupported"`
+	SelfUpdateReason        string `json:"selfUpdateReason,omitempty"`
+	SelfUpdateLayout        string `json:"selfUpdateLayout"`
+	SelfUpdateState         string `json:"selfUpdateState"`
+	SelfUpdateTargetVersion string `json:"selfUpdateTargetVersion,omitempty"`
+	SelfUpdateProgressBytes int64  `json:"selfUpdateProgressBytes,omitempty"`
+	SelfUpdateTotalBytes    int64  `json:"selfUpdateTotalBytes,omitempty"`
+	SelfUpdateMessage       string `json:"selfUpdateMessage,omitempty"`
+	SelfUpdateError         string `json:"selfUpdateError,omitempty"`
+	SelfUpdateBackupPath    string `json:"selfUpdateBackupPath,omitempty"`
+	DBSizeBytes             int64  `json:"dbSizeBytes"`
+	BackupFreeBytes         int64  `json:"backupFreeBytes"`
+	BackupSpaceKnown        bool   `json:"backupSpaceKnown"`
+}
+
+type ApplyRequest struct {
+	Version  string `json:"version"`
+	BackupDB bool   `json:"backupDb"`
+}
+
+type SelfUpdatePlan struct {
+	TargetVersion   string
+	Layout          string
+	StagedBinPath   string
+	StagingDir      string
+	TargetBinPath   string
+	BaseDir         string
+	ReleasesDir     string
+	CurrentLinkPath string
+	BinaryName      string
+	CurrentRelDir   string
+	BackupPath      string
+}
+
+// CleanupStaging removes the temporary files owned by this update plan.
+func (p SelfUpdatePlan) CleanupStaging() {
+	if p.StagingDir != "" && strings.HasPrefix(filepath.Base(p.StagingDir), StagingDirPrefix) {
+		_ = os.RemoveAll(p.StagingDir)
+	}
 }
 
 type cachedRelease struct {
@@ -68,39 +142,60 @@ type cachedRelease struct {
 }
 
 type Service struct {
-	store          *database.Store
-	logger         *slog.Logger
-	releaseAPIURL  string
-	currentVersion string
-	goos           string
-	goarch         string
-	inDocker       bool
-	nowFunc        func() time.Time
+	store              *database.Store
+	logger             *slog.Logger
+	dataDir            string
+	releaseAPIURL      string
+	currentVersion     string
+	goos               string
+	goarch             string
+	inDocker           bool
+	nowFunc            func() time.Time
+	envProbe           *EnvProbe
+	allowLoopbackTest  bool
+	verifyBinaryFn     func(ctx context.Context, binPath, expectedVersion string) error
+	freeSpaceFn        func(dir string) (int64, error)
+	restartNotifyDelay time.Duration
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	applyWG   sync.WaitGroup
+	restartCh chan SelfUpdatePlan
 
-	mu        sync.RWMutex
-	checking  bool
-	lastError string
-	cached    cachedRelease
+	mu                 sync.RWMutex
+	checking           bool
+	lastError          string
+	cached             cachedRelease
+	applyActive        bool
+	selfUpdateState    string
+	selfUpdateTarget   string
+	selfUpdateProgress int64
+	selfUpdateTotal    int64
+	selfUpdateMessage  string
+	selfUpdateError    string
+	selfUpdateBackup   string
 }
 
 func NewService(store *database.Store, logger *slog.Logger) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		store:          store,
-		logger:         logger,
-		releaseAPIURL:  DefaultLatestReleaseURL,
-		currentVersion: buildinfo.Version,
-		goos:           runtime.GOOS,
-		goarch:         runtime.GOARCH,
-		inDocker:       detectDockerEnv(),
-		nowFunc:        time.Now,
-		ctx:            ctx,
-		cancel:         cancel,
-		done:           make(chan struct{}),
+		store:              store,
+		logger:             logger,
+		releaseAPIURL:      DefaultLatestReleaseURL,
+		currentVersion:     buildinfo.Version,
+		goos:               runtime.GOOS,
+		goarch:             runtime.GOARCH,
+		inDocker:           detectDockerEnv(),
+		nowFunc:            time.Now,
+		verifyBinaryFn:     verifyStagedBinaryVersion,
+		freeSpaceFn:        FreeSpaceBytes,
+		restartNotifyDelay: 500 * time.Millisecond,
+		ctx:                ctx,
+		cancel:             cancel,
+		done:               make(chan struct{}),
+		restartCh:          make(chan SelfUpdatePlan, 1),
+		selfUpdateState:    SelfUpdateStateIdle,
 	}
 	s.loadCached(ctx)
 	go s.backgroundLoop()
@@ -128,6 +223,60 @@ func (s *Service) Close() {
 	if s.done != nil {
 		<-s.done
 	}
+	s.applyWG.Wait()
+}
+
+func (s *Service) SetDataDir(dir string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.dataDir = filepath.Clean(strings.TrimSpace(dir))
+	s.mu.Unlock()
+}
+
+// SetEnvProbe overrides environment layout detection for automated testing.
+func (s *Service) SetEnvProbe(probe *EnvProbe) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if probe == nil {
+		s.envProbe = nil
+	} else {
+		cp := *probe
+		s.envProbe = &cp
+	}
+	s.mu.Unlock()
+}
+
+// SetAllowLoopbackTestURLs permits http://127.0.0.1 and http://localhost URLs in automated tests only.
+func (s *Service) SetAllowLoopbackTestURLs(allow bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.allowLoopbackTest = allow
+	s.mu.Unlock()
+}
+
+// SetRestartNotifyDelay overrides the brief delay between setting state="restarting" and signaling RestartCh.
+func (s *Service) SetRestartNotifyDelay(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.restartNotifyDelay = d
+	s.mu.Unlock()
+}
+
+// RestartCh delivers a validated SelfUpdatePlan once download, verification, extraction,
+// and optional database backup have completed and the server should gracefully shut down and restart.
+func (s *Service) RestartCh() <-chan SelfUpdatePlan {
+	if s == nil {
+		return nil
+	}
+	return s.restartCh
 }
 
 func (s *Service) SetCurrentVersion(v string) {
@@ -232,6 +381,45 @@ func (s *Service) maybeAutoCheck() {
 	_, _ = s.CheckNow(checkCtx)
 }
 
+func (s *Service) detectCapabilityLocked(goos, goarch, cur string, inDocker bool) SelfUpdateCapability {
+	var probe EnvProbe
+	if s.envProbe != nil {
+		probe = *s.envProbe
+		if probe.GOOS == "" {
+			probe.GOOS = goos
+		}
+		if probe.GOARCH == "" {
+			probe.GOARCH = goarch
+		}
+		if probe.CurrentVersion == "" {
+			probe.CurrentVersion = cur
+		}
+	} else {
+		probe = defaultEnvProbe(goos, goarch, cur, inDocker)
+	}
+	return DetectSelfUpdateCapability(probe)
+}
+
+func (s *Service) backupRootDirLocked() string {
+	if strings.TrimSpace(s.dataDir) != "" && s.dataDir != "." {
+		return filepath.Join(s.dataDir, "backups")
+	}
+	if s.store != nil && s.store.Path() != "" {
+		return filepath.Join(filepath.Dir(s.store.Path()), "backups")
+	}
+	return ""
+}
+
+func (s *Service) effectiveDataDirLocked() string {
+	if strings.TrimSpace(s.dataDir) != "" && s.dataDir != "." {
+		return s.dataDir
+	}
+	if s.store != nil && s.store.Path() != "" {
+		return filepath.Dir(s.store.Path())
+	}
+	return ""
+}
+
 func (s *Service) Status(ctx context.Context) Status {
 	s.mu.RLock()
 	cur := s.currentVersion
@@ -239,6 +427,19 @@ func (s *Service) Status(ctx context.Context) Status {
 	checking := s.checking
 	lastErr := s.lastError
 	goos, goarch, inDocker := s.goos, s.goarch, s.inDocker
+	capRes := s.detectCapabilityLocked(goos, goarch, cur, inDocker)
+	backupDir := s.backupRootDirLocked()
+	freeSpaceFn := s.freeSpaceFn
+	suState := s.selfUpdateState
+	if suState == "" {
+		suState = SelfUpdateStateIdle
+	}
+	suTarget := s.selfUpdateTarget
+	suProg := s.selfUpdateProgress
+	suTotal := s.selfUpdateTotal
+	suMsg := s.selfUpdateMessage
+	suErr := s.selfUpdateError
+	suBackup := s.selfUpdateBackup
 	s.mu.RUnlock()
 
 	autoEnabled := s.autoCheckEnabled(ctx)
@@ -251,26 +452,65 @@ func (s *Service) Status(ctx context.Context) Status {
 		dockerCmd = fmt.Sprintf("docker pull blacktal/fake-komga-115:%s", ensureVPrefix(c.LatestVersion))
 	}
 
+	if hasUpdate && capRes.Supported {
+		expectedAsset := expectedAssetFilename(c.LatestVersion, goos, goarch)
+		if !buildinfo.IsOfficialReleaseVersion(c.LatestVersion) {
+			capRes.Supported = false
+			capRes.Reason = "目标版本不是正式发布版本"
+		} else if c.AssetURL == "" || c.ChecksumsURL == "" || (expectedAsset != "" && c.AssetName != expectedAsset) {
+			capRes.Supported = false
+			capRes.Reason = fmt.Sprintf("最新发布版本缺少适配 %s/%s 的安装包或 SHA256SUMS 校验文件，请前往 GitHub Release 手动下载", goos, goarch)
+		}
+	}
+
+	var dbSize int64
+	if s.store != nil {
+		dbSize = s.store.DatabaseSizeBytes()
+	}
+	var (
+		backupFree  int64
+		backupKnown bool
+	)
+	if backupDir != "" && freeSpaceFn != nil {
+		if free, fErr := freeSpaceFn(backupDir); fErr == nil && free >= 0 {
+			backupFree = free
+			backupKnown = true
+		}
+	}
+
 	return Status{
-		CurrentVersion:   cur,
-		LatestVersion:    c.LatestVersion,
-		HasUpdate:        hasUpdate,
-		Dismissed:        dismissed,
-		DismissedVersion: dismissedVer,
-		AutoCheckEnabled: autoEnabled,
-		Platform:         goos + "/" + goarch,
-		InDocker:         inDocker,
-		DockerCommand:    dockerCmd,
-		ReleaseURL:       c.ReleaseURL,
-		ReleaseNotes:     c.ReleaseNotes,
-		PublishedAt:      c.PublishedAt,
-		AssetName:        c.AssetName,
-		AssetURL:         c.AssetURL,
-		AssetSize:        c.AssetSize,
-		ChecksumsURL:     c.ChecksumsURL,
-		CheckedAt:        c.CheckedAt,
-		Checking:         checking,
-		LastError:        lastErr,
+		CurrentVersion:          cur,
+		LatestVersion:           c.LatestVersion,
+		HasUpdate:               hasUpdate,
+		Dismissed:               dismissed,
+		DismissedVersion:        dismissedVer,
+		AutoCheckEnabled:        autoEnabled,
+		Platform:                goos + "/" + goarch,
+		InDocker:                inDocker,
+		DockerCommand:           dockerCmd,
+		ReleaseURL:              c.ReleaseURL,
+		ReleaseNotes:            c.ReleaseNotes,
+		PublishedAt:             c.PublishedAt,
+		AssetName:               c.AssetName,
+		AssetURL:                c.AssetURL,
+		AssetSize:               c.AssetSize,
+		ChecksumsURL:            c.ChecksumsURL,
+		CheckedAt:               c.CheckedAt,
+		Checking:                checking,
+		LastError:               lastErr,
+		SelfUpdateSupported:     capRes.Supported,
+		SelfUpdateReason:        capRes.Reason,
+		SelfUpdateLayout:        capRes.Layout,
+		SelfUpdateState:         suState,
+		SelfUpdateTargetVersion: suTarget,
+		SelfUpdateProgressBytes: suProg,
+		SelfUpdateTotalBytes:    suTotal,
+		SelfUpdateMessage:       suMsg,
+		SelfUpdateError:         suErr,
+		SelfUpdateBackupPath:    suBackup,
+		DBSizeBytes:             dbSize,
+		BackupFreeBytes:         backupFree,
+		BackupSpaceKnown:        backupKnown,
 	}
 }
 
@@ -290,6 +530,32 @@ func (s *Service) UpdateConfig(ctx context.Context, autoEnabled *bool, dismissVe
 	return s.Status(ctx), nil
 }
 
+func isAllowedUpdateURL(rawURL string, allowLoopbackTest bool) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return errors.New("empty update URL")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || u.User != nil {
+		return errors.New("invalid update URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return errors.New("update URL missing host")
+	}
+	if allowLoopbackTest && (host == "127.0.0.1" || host == "localhost" || host == "::1") && (scheme == "http" || scheme == "https") {
+		return nil
+	}
+	if scheme != "https" {
+		return fmt.Errorf("update URL must use https: %s", scheme)
+	}
+	if !allowedUpdateHosts[host] {
+		return fmt.Errorf("untrusted update download host: %s", host)
+	}
+	return nil
+}
+
 func (s *Service) httpClient(ctx context.Context, timeout time.Duration) (*http.Client, string) {
 	proxyRaw := ""
 	if s.store != nil {
@@ -302,7 +568,31 @@ func (s *Service) httpClient(ctx context.Context, timeout time.Duration) (*http.
 		tr, _ = bangumi.NewBangumiTransport("", timeout)
 		proxyRaw = ""
 	}
-	return &http.Client{Transport: tr, Timeout: timeout}, proxyRaw
+	s.mu.RLock()
+	allowLoopback := s.allowLoopbackTest
+	s.mu.RUnlock()
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if err := isAllowedUpdateURL(req.URL.String(), allowLoopback); err != nil {
+				return fmt.Errorf("redirect blocked: %w", err)
+			}
+			if len(via) > 0 {
+				orig := via[0].URL
+				if !strings.EqualFold(orig.Scheme, req.URL.Scheme) || !strings.EqualFold(orig.Host, req.URL.Host) {
+					req.Header.Del("Authorization")
+					req.Header.Del("Proxy-Authorization")
+					req.Header.Del("Cookie")
+				}
+			}
+			return nil
+		},
+	}
+	return client, proxyRaw
 }
 
 type githubReleaseDTO struct {
@@ -329,6 +619,7 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	s.lastError = ""
 	goos, goarch := s.goos, s.goarch
 	apiURL := s.releaseAPIURL
+	allowLoopback := s.allowLoopbackTest
 	s.mu.Unlock()
 
 	defer func() {
@@ -337,10 +628,16 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 		s.mu.Unlock()
 	}()
 
-	client, proxyRaw := s.httpClient(ctx, 25*time.Second)
+	if err := isAllowedUpdateURL(apiURL, allowLoopback); err != nil {
+		s.recordError(err)
+		return s.Status(ctx), err
+	}
+
+	client, _ := s.httpClient(ctx, 25*time.Second)
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
-		s.recordError(err, proxyRaw)
+		s.recordError(err)
 		return s.Status(ctx), err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -348,29 +645,29 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		s.recordError(err, proxyRaw)
+		s.recordError(err)
 		return s.Status(ctx), err
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	resp.Body.Close()
 	if readErr != nil {
-		s.recordError(readErr, proxyRaw)
+		s.recordError(readErr)
 		return s.Status(ctx), readErr
 	}
 	if resp.StatusCode != http.StatusOK {
 		err = fmt.Errorf("GitHub release check returned HTTP %d", resp.StatusCode)
-		s.recordError(err, proxyRaw)
+		s.recordError(err)
 		return s.Status(ctx), err
 	}
 	var dto githubReleaseDTO
 	if err := json.Unmarshal(body, &dto); err != nil {
-		s.recordError(err, proxyRaw)
+		s.recordError(err)
 		return s.Status(ctx), err
 	}
 	tag := strings.TrimSpace(dto.TagName)
 	if tag == "" {
 		err = errors.New("latest release missing tag_name")
-		s.recordError(err, proxyRaw)
+		s.recordError(err)
 		return s.Status(ctx), err
 	}
 
@@ -398,8 +695,8 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	return s.Status(ctx), nil
 }
 
-func (s *Service) recordError(err error, proxyRaw string) {
-	clean := bangumi.SanitizeProxyError(err, proxyRaw)
+func (s *Service) recordError(err error) {
+	clean := UpdateError("检查更新失败", err).Error()
 	s.mu.Lock()
 	s.lastError = clean
 	s.mu.Unlock()
@@ -413,16 +710,21 @@ func (s *Service) recordError(err error, proxyRaw string) {
 	})
 }
 
-func matchPlatformAsset(dto githubReleaseDTO, goos, goarch string) (name, url string, size int64, checksumsURL string) {
-	wantName := ""
+func expectedAssetFilename(tagName, goos, goarch string) string {
 	switch goos {
 	case "android":
-		wantName = "mangaalpha-arm64.apk"
+		return "mangaalpha-arm64.apk"
 	case "windows":
-		wantName = fmt.Sprintf("mangaalpha_%s_windows_%s.zip", dto.TagName, goarch)
+		return fmt.Sprintf("mangaalpha_%s_windows_%s.zip", tagName, goarch)
 	case "linux", "darwin":
-		wantName = fmt.Sprintf("mangaalpha_%s_%s_%s.tar.gz", dto.TagName, goos, goarch)
+		return fmt.Sprintf("mangaalpha_%s_%s_%s.tar.gz", tagName, goos, goarch)
+	default:
+		return ""
 	}
+}
+
+func matchPlatformAsset(dto githubReleaseDTO, goos, goarch string) (name, url string, size int64, checksumsURL string) {
+	wantName := expectedAssetFilename(dto.TagName, goos, goarch)
 	for _, a := range dto.Assets {
 		if a.Name == "SHA256SUMS" {
 			checksumsURL = a.BrowserDownloadURL
@@ -434,6 +736,399 @@ func matchPlatformAsset(dto githubReleaseDTO, goos, goarch string) (name, url st
 		}
 	}
 	return name, url, size, checksumsURL
+}
+
+// StartSelfUpdate validates eligibility, acquires the single-instance update lock,
+// and launches the background download -> SHA256SUMS verify -> extract -> --version verify
+// -> optional DB backup -> shutdown/restart handoff pipeline.
+func (s *Service) StartSelfUpdate(ctx context.Context, req ApplyRequest) (Status, error) {
+	if s == nil {
+		return Status{}, ErrSelfUpdateUnsupported
+	}
+	reqVer := strings.TrimSpace(req.Version)
+	if reqVer == "" {
+		return Status{}, ErrVersionRequired
+	}
+	s.mu.Lock()
+	if s.applyActive || s.selfUpdateState == SelfUpdateStateRestarting || s.selfUpdateState == SelfUpdateStateInstalling {
+		s.mu.Unlock()
+		return s.Status(ctx), ErrSelfUpdateInProgress
+	}
+
+	cur := s.currentVersion
+	c := s.cached
+	goos, goarch, inDocker := s.goos, s.goarch, s.inDocker
+	allowLoopback := s.allowLoopbackTest
+	capRes := s.detectCapabilityLocked(goos, goarch, cur, inDocker)
+	if !capRes.Supported {
+		s.mu.Unlock()
+		return Status{}, fmt.Errorf("%w: %s", ErrSelfUpdateUnsupported, capRes.Reason)
+	}
+	if c.LatestVersion == "" || CompareVersions(c.LatestVersion, cur) <= 0 {
+		s.mu.Unlock()
+		return Status{}, ErrNoUpdateAvailable
+	}
+	if normalizeVersionTag(reqVer) != normalizeVersionTag(c.LatestVersion) {
+		s.mu.Unlock()
+		return Status{}, fmt.Errorf("%w: 请求版本与最新检测版本不一致，请刷新后重试", ErrVersionMismatch)
+	}
+	if !buildinfo.IsOfficialReleaseVersion(c.LatestVersion) {
+		s.mu.Unlock()
+		return Status{}, fmt.Errorf("%w: 目标版本不是正式发布版本", ErrSelfUpdateUnsupported)
+	}
+	expectedAsset := expectedAssetFilename(c.LatestVersion, goos, goarch)
+	if c.AssetURL == "" || c.ChecksumsURL == "" || c.AssetName == "" || (expectedAsset != "" && c.AssetName != expectedAsset) {
+		s.mu.Unlock()
+		return Status{}, fmt.Errorf("%w: 最新发布版本缺少适配 %s/%s 的安装包或校验文件", ErrSelfUpdateUnsupported, goos, goarch)
+	}
+	if err := isAllowedUpdateURL(c.AssetURL, allowLoopback); err != nil {
+		s.mu.Unlock()
+		return Status{}, fmt.Errorf("%w: 安装包下载地址未通过安全校验", ErrSelfUpdateUnsupported)
+	}
+	if err := isAllowedUpdateURL(c.ChecksumsURL, allowLoopback); err != nil {
+		s.mu.Unlock()
+		return Status{}, fmt.Errorf("%w: 校验文件下载地址未通过安全校验", ErrSelfUpdateUnsupported)
+	}
+
+	backupDir := s.backupRootDirLocked()
+	dataDir := s.effectiveDataDirLocked()
+	freeSpaceFn := s.freeSpaceFn
+	s.mu.Unlock()
+
+	if req.BackupDB {
+		if s.store == nil || s.store.Path() == "" || dataDir == "" {
+			return Status{}, fmt.Errorf("%w: 数据库路径未就绪，无法创建备份", ErrInsufficientDiskSpace)
+		}
+		if err := checkBackupSpace(s.store.DatabaseSizeBytes(), backupDir, freeSpaceFn); err != nil {
+			return Status{}, err
+		}
+	}
+
+	s.mu.Lock()
+	if s.applyActive || s.selfUpdateState == SelfUpdateStateRestarting || s.selfUpdateState == SelfUpdateStateInstalling {
+		s.mu.Unlock()
+		return s.Status(ctx), ErrSelfUpdateInProgress
+	}
+	s.applyActive = true
+	s.selfUpdateState = SelfUpdateStateDownloading
+	s.selfUpdateTarget = c.LatestVersion
+	s.selfUpdateProgress = 0
+	s.selfUpdateTotal = c.AssetSize
+	s.selfUpdateMessage = fmt.Sprintf("正在下载 %s 更新包…", c.LatestVersion)
+	s.selfUpdateError = ""
+	s.selfUpdateBackup = ""
+	frozen := c
+	s.applyWG.Add(1)
+	s.mu.Unlock()
+
+	go s.runSelfUpdate(frozen, capRes, req.BackupDB, cur, goos, goarch, dataDir)
+	return s.Status(ctx), nil
+}
+
+func RequiredBackupSpaceBytes(dbSize int64) int64 {
+	if dbSize < 0 {
+		dbSize = 0
+	}
+	return dbSize + (dbSize+4)/5 + backupExtraBufferBytes
+}
+
+func checkBackupSpace(dbSize int64, backupDir string, freeSpaceFn func(string) (int64, error)) error {
+	if freeSpaceFn == nil || backupDir == "" {
+		return nil
+	}
+	free, err := freeSpaceFn(backupDir)
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrInsufficientDiskSpace, UpdateError("检测备份目录可用空间失败", err))
+	}
+	need := RequiredBackupSpaceBytes(dbSize)
+	if free < need {
+		return fmt.Errorf("%w: 备份目录磁盘空间不足（剩余 %s，至少需要 %s）", ErrInsufficientDiskSpace, formatBytesHuman(free), formatBytesHuman(need))
+	}
+	return nil
+}
+
+func (s *Service) setSelfUpdateProgress(state, msg string, done, total int64) {
+	s.mu.Lock()
+	s.selfUpdateState = state
+	s.selfUpdateMessage = msg
+	if done >= 0 {
+		s.selfUpdateProgress = done
+	}
+	if total >= 0 {
+		s.selfUpdateTotal = total
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) failSelfUpdate(err error) {
+	clean := err.Error()
+	s.mu.Lock()
+	s.applyActive = false
+	s.selfUpdateState = SelfUpdateStateFailed
+	s.selfUpdateError = clean
+	s.selfUpdateMessage = clean
+	targetVer := s.selfUpdateTarget
+	s.mu.Unlock()
+
+	diagnostics.Default().Record(diagnostics.Event{
+		Level:     diagnostics.LevelError,
+		Component: "updater",
+		Stage:     "self_update",
+		Action:    "failed",
+		Code:      diagnostics.ClassifyError(err),
+		Detail:    clean,
+		Meta:      map[string]any{"targetVersion": targetVer},
+	})
+}
+
+func (s *Service) runSelfUpdate(
+	rel cachedRelease,
+	capRes SelfUpdateCapability,
+	backupDB bool,
+	fromVer, goos, goarch, dataDir string,
+) {
+	defer s.applyWG.Done()
+
+	var stagingParent string
+	if capRes.Layout == LayoutSymlinkCurrent {
+		stagingParent = capRes.BaseDir
+	} else {
+		stagingParent = filepath.Dir(capRes.TargetBinPath)
+	}
+	stagingDir, err := os.MkdirTemp(stagingParent, StagingDirPrefix)
+	if err != nil {
+		s.failSelfUpdate(UpdateError("创建更新暂存目录失败", err))
+		return
+	}
+	cleanupStaging := true
+	cleanupNow := func() {
+		if cleanupStaging && stagingDir != "" {
+			_ = os.RemoveAll(stagingDir)
+			cleanupStaging = false
+		}
+	}
+	defer cleanupNow()
+	failWithCleanup := func(err error) {
+		cleanupNow()
+		s.failSelfUpdate(err)
+	}
+
+	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Minute)
+	defer cancel()
+
+	client, _ := s.httpClient(ctx, 10*time.Minute)
+	defer client.CloseIdleConnections()
+	expectedHex, err := fetchExpectedSHA256(ctx, client, rel.ChecksumsURL, rel.AssetName)
+	if err != nil {
+		failWithCleanup(UpdateError("获取或解析 SHA256SUMS 失败", err))
+		return
+	}
+
+	archivePath := filepath.Join(stagingDir, sanitizePathToken(rel.LatestVersion)+"-"+filepath.Base(rel.AssetName))
+	if err := s.downloadReleaseArchive(ctx, client, rel.AssetURL, archivePath, rel.AssetSize, expectedHex); err != nil {
+		failWithCleanup(UpdateError("下载更新包失败", err))
+		return
+	}
+
+	s.setSelfUpdateProgress(SelfUpdateStateVerifying, "正在核验安装包 SHA-256 与目录结构…", rel.AssetSize, rel.AssetSize)
+	if actualHex, err := sha256File(archivePath); err != nil {
+		failWithCleanup(UpdateError("读取更新包以校验 SHA-256 失败", err))
+		return
+	} else if actualHex != expectedHex {
+		failWithCleanup(errUpdateChecksumMismatch)
+		return
+	}
+
+	// Inside release archives the binary is always mangaalpha / mangaalpha.exe;
+	// symlink_current preserves the deployed BinaryName when installing into releases/<ver>/.
+	binName := expectedReleaseBinaryName(goos)
+	stagedBinPath := filepath.Join(stagingDir, binName)
+	s.setSelfUpdateProgress(SelfUpdateStateExtracting, "正在解压并校验可执行文件版本…", -1, -1)
+	if err := ExtractVerifiedBinary(ctx, archivePath, rel.LatestVersion, goos, goarch, stagedBinPath); err != nil {
+		failWithCleanup(UpdateError("解压安装包失败", err))
+		return
+	}
+	// Remove archive immediately after extraction to reclaim disk space before optional DB backup.
+	_ = os.Remove(archivePath)
+
+	s.mu.RLock()
+	verifyFn := s.verifyBinaryFn
+	freeSpaceFn := s.freeSpaceFn
+	notifyDelay := s.restartNotifyDelay
+	s.mu.RUnlock()
+	if verifyFn == nil {
+		verifyFn = verifyStagedBinaryVersion
+	}
+	if err := verifyFn(ctx, stagedBinPath, rel.LatestVersion); err != nil {
+		failWithCleanup(UpdateError("新版本程序自检失败", err))
+		return
+	}
+
+	var backupRelPath string
+	var backupAbsPath string
+	if backupDB {
+		s.setSelfUpdateProgress(SelfUpdateStateBackingUp, "正在创建数据库一致性备份…", -1, -1)
+		backupRoot := filepath.Join(dataDir, "backups")
+		if err := checkBackupSpace(s.store.DatabaseSizeBytes(), backupRoot, freeSpaceFn); err != nil {
+			failWithCleanup(err)
+			return
+		}
+		utcTS := s.nowFunc().UTC().Format("20060102T150405Z")
+		folderName := fmt.Sprintf("db-before-self-update-%s-to-%s-%s",
+			sanitizePathToken(fromVer), sanitizePathToken(rel.LatestVersion), utcTS)
+		backupDir := filepath.Join(backupRoot, folderName)
+		backupAbsPath = filepath.Join(backupDir, "fake-komga-115.db")
+		backupRelPath = filepath.ToSlash(filepath.Join("backups", folderName, "fake-komga-115.db"))
+		if err := s.store.BackupTo(ctx, backupAbsPath); err != nil {
+			_ = os.RemoveAll(backupDir)
+			failWithCleanup(UpdateError("数据库备份失败", err))
+			return
+		}
+		s.mu.Lock()
+		s.selfUpdateBackup = backupRelPath
+		s.mu.Unlock()
+	}
+
+	s.mu.Lock()
+	s.selfUpdateState = SelfUpdateStateInstalling
+	s.selfUpdateMessage = fmt.Sprintf("校验完成，准备切换至 %s 并重启服务…", rel.LatestVersion)
+	s.mu.Unlock()
+
+	plan := SelfUpdatePlan{
+		TargetVersion:   ensureVPrefix(rel.LatestVersion),
+		Layout:          capRes.Layout,
+		StagedBinPath:   stagedBinPath,
+		StagingDir:      stagingDir,
+		TargetBinPath:   capRes.TargetBinPath,
+		BaseDir:         capRes.BaseDir,
+		ReleasesDir:     capRes.ReleasesDir,
+		CurrentLinkPath: capRes.CurrentLinkPath,
+		BinaryName:      capRes.BinaryName,
+		CurrentRelDir:   capRes.CurrentRelDir,
+		BackupPath:      backupAbsPath,
+	}
+
+	diagnostics.Default().Record(diagnostics.Event{
+		Level:     diagnostics.LevelInfo,
+		Component: "updater",
+		Stage:     "self_update",
+		Action:    "ready_to_restart",
+		Detail:    fmt.Sprintf("verified %s (%s) ready for handoff", rel.LatestVersion, capRes.Layout),
+		Meta:      map[string]any{"layout": capRes.Layout, "backupDb": backupDB},
+	})
+
+	s.mu.Lock()
+	s.selfUpdateState = SelfUpdateStateRestarting
+	s.selfUpdateMessage = fmt.Sprintf("正在平滑重启并切换至 %s…", rel.LatestVersion)
+	s.mu.Unlock()
+
+	if notifyDelay > 0 {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(notifyDelay):
+		}
+	}
+
+	cleanupStaging = false
+	select {
+	case s.restartCh <- plan:
+	case <-s.ctx.Done():
+		_ = os.RemoveAll(stagingDir)
+	}
+}
+
+func (s *Service) downloadReleaseArchive(
+	ctx context.Context,
+	client *http.Client,
+	assetURL string,
+	destPath string,
+	hintSize int64,
+	expectedHex string,
+) error {
+	if hintSize > maxSelfUpdateArchiveBytes {
+		return fmt.Errorf("安装包体积 (%d 字节) 超过安全上限 (%d 字节)", hintSize, maxSelfUpdateArchiveBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", updateUserAgent)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("下载更新包失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("下载更新包返回 HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxSelfUpdateArchiveBytes {
+		return fmt.Errorf("安装包体积 (%d 字节) 超过安全上限 (%d 字节)", resp.ContentLength, maxSelfUpdateArchiveBytes)
+	}
+
+	total := resp.ContentLength
+	if total <= 0 {
+		total = hintSize
+	}
+
+	partPath := destPath + ".part"
+	out, err := os.OpenFile(partPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+
+	hasher := sha256.New()
+	limited := io.LimitReader(resp.Body, maxSelfUpdateArchiveBytes+1)
+	buf := make([]byte, 128<<10)
+	var downloaded int64
+	var lastUpdate time.Time
+
+	for {
+		n, rErr := limited.Read(buf)
+		if n > 0 {
+			if downloaded+int64(n) > maxSelfUpdateArchiveBytes {
+				out.Close()
+				_ = os.Remove(partPath)
+				return fmt.Errorf("安装包体积超过安全上限 (%d 字节)", maxSelfUpdateArchiveBytes)
+			}
+			if _, wErr := out.Write(buf[:n]); wErr != nil {
+				out.Close()
+				_ = os.Remove(partPath)
+				return wErr
+			}
+			_, _ = hasher.Write(buf[:n])
+			downloaded += int64(n)
+			now := time.Now()
+			if lastUpdate.IsZero() || now.Sub(lastUpdate) >= 120*time.Millisecond {
+				lastUpdate = now
+				s.setSelfUpdateProgress(SelfUpdateStateDownloading, "正在下载更新包…", downloaded, total)
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			out.Close()
+			_ = os.Remove(partPath)
+			return fmt.Errorf("下载更新包中断: %w", rErr)
+		}
+	}
+	s.setSelfUpdateProgress(SelfUpdateStateDownloading, "下载完成，准备校验…", downloaded, max(total, downloaded))
+
+	if err := out.Close(); err != nil {
+		_ = os.Remove(partPath)
+		return err
+	}
+	actualHex := hex.EncodeToString(hasher.Sum(nil))
+	if actualHex != expectedHex {
+		_ = os.Remove(partPath)
+		return errUpdateChecksumMismatch
+	}
+	if err := os.Rename(partPath, destPath); err != nil {
+		_ = os.Remove(partPath)
+		return err
+	}
+	return nil
 }
 
 // DownloadVerifiedAsset downloads the matched platform asset (e.g. mangaalpha-arm64.apk)
@@ -459,6 +1154,16 @@ func (s *Service) DownloadVerifiedAsset(
 		return "", errors.New("SHA256SUMS not found in latest release; refusing unverified download")
 	}
 
+	s.mu.RLock()
+	allowLoopback := s.allowLoopbackTest
+	s.mu.RUnlock()
+	if err := isAllowedUpdateURL(st.ChecksumsURL, allowLoopback); err != nil {
+		return "", err
+	}
+	if err := isAllowedUpdateURL(st.AssetURL, allowLoopback); err != nil {
+		return "", err
+	}
+
 	client, proxyRaw := s.httpClient(ctx, 10*time.Minute)
 	expectedHex, err := fetchExpectedSHA256(ctx, client, st.ChecksumsURL, st.AssetName)
 	if err != nil {
@@ -468,12 +1173,7 @@ func (s *Service) DownloadVerifiedAsset(
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return "", err
 	}
-	safeVer := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, st.LatestVersion)
+	safeVer := sanitizePathToken(st.LatestVersion)
 	finalPath := filepath.Join(destDir, safeVer+"-"+filepath.Base(st.AssetName))
 	if existingHex, hErr := sha256File(finalPath); hErr == nil && existingHex == expectedHex {
 		if onProgress != nil {
@@ -497,6 +1197,9 @@ func (s *Service) DownloadVerifiedAsset(
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download update package returned HTTP %d", resp.StatusCode)
 	}
+	if resp.ContentLength > maxSelfUpdateArchiveBytes {
+		return "", fmt.Errorf("update package exceeds max size limit (%d bytes)", maxSelfUpdateArchiveBytes)
+	}
 
 	tmpPath := finalPath + ".part"
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -508,11 +1211,17 @@ func (s *Service) DownloadVerifiedAsset(
 		total = st.AssetSize
 	}
 	hasher := sha256.New()
+	limited := io.LimitReader(resp.Body, maxSelfUpdateArchiveBytes+1)
 	buf := make([]byte, 128<<10)
 	var downloaded int64
 	for {
-		n, rErr := resp.Body.Read(buf)
+		n, rErr := limited.Read(buf)
 		if n > 0 {
+			if downloaded+int64(n) > maxSelfUpdateArchiveBytes {
+				out.Close()
+				_ = os.Remove(tmpPath)
+				return "", fmt.Errorf("update package exceeds max size limit (%d bytes)", maxSelfUpdateArchiveBytes)
+			}
 			if _, wErr := out.Write(buf[:n]); wErr != nil {
 				out.Close()
 				_ = os.Remove(tmpPath)
@@ -575,6 +1284,7 @@ func fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumsURL,
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("SHA256SUMS HTTP %d", resp.StatusCode)
 	}
+	var matched string
 	for _, line := range strings.Split(string(raw), "\n") {
 		fields := strings.Fields(strings.TrimSpace(line))
 		if len(fields) < 2 {
@@ -582,11 +1292,30 @@ func fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumsURL,
 		}
 		hash := strings.ToLower(fields[0])
 		name := strings.TrimPrefix(fields[1], "*")
-		if name == assetName && len(hash) == 64 {
-			return hash, nil
+		if name == assetName && isValidSHA256Hex(hash) {
+			if matched != "" && matched != hash {
+				return "", fmt.Errorf("conflicting SHA256SUMS entries for %s", assetName)
+			}
+			matched = hash
 		}
 	}
+	if matched != "" {
+		return matched, nil
+	}
 	return "", fmt.Errorf("%s not listed in SHA256SUMS", assetName)
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func sha256File(path string) (string, error) {
@@ -600,6 +1329,34 @@ func sha256File(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func sanitizePathToken(raw string) string {
+	s := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(raw))
+	if s == "" || s == "." || s == ".." {
+		return "unknown"
+	}
+	return s
+}
+
+func formatBytesHuman(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB"}
+	v := float64(n)
+	for _, u := range units {
+		v /= 1024
+		if v < 1024 || u == "TiB" {
+			return fmt.Sprintf("%.1f %s", v, u)
+		}
+	}
+	return fmt.Sprintf("%d B", n)
 }
 
 type parsedSemver struct {

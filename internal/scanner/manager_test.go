@@ -281,3 +281,35 @@ VALUES(?,'Old series title',1,?)`, id.Series(lib.ID, mixed.CID), time.Now().UTC(
 		}
 	}
 }
+
+func TestReadLocalScanFSReturnsOnCancelWhileReadIsBlocked(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	slot := make(chan struct{}, 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	done := make(chan error, 1)
+	go func() {
+		_, err := readLocalScanFS(ctx, slot, func() (int, error) {
+			close(started)
+			<-release
+			return 1, nil
+		})
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("filesystem read did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scanner waited for the blocked filesystem read")
+	}
+}

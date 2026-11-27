@@ -172,6 +172,11 @@ WHERE status IN ('queued','running')`, now)
 	return manager
 }
 
+// Stop cancels queued and active work. Close waits for it to finish.
+func (m *Manager) Stop() {
+	m.cancel()
+}
+
 func (m *Manager) Close() {
 	m.cancel()
 	m.mu.Lock()

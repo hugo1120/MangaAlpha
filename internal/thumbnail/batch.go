@@ -74,6 +74,8 @@ type BatchManager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	jobs   chan batchJob
+	wg     sync.WaitGroup
+	stop   sync.Once
 
 	mu          sync.Mutex
 	queued      map[string]string
@@ -134,17 +136,26 @@ WHERE status IN ('queued','running')`, now)
 		ctx: ctx, cancel: cancel, jobs: make(chan batchJob, 64),
 		queued: make(map[string]string),
 	}
+	manager.wg.Add(1)
 	go manager.worker()
 	return manager
 }
 
-func (m *BatchManager) Close() {
+// Stop cancels queued and active work. Close waits for it to finish.
+func (m *BatchManager) Stop() {
 	m.cancel()
-	m.mu.Lock()
-	if m.activeStop != nil {
-		m.activeStop()
-	}
-	m.mu.Unlock()
+}
+
+func (m *BatchManager) Close() {
+	m.stop.Do(func() {
+		m.cancel()
+		m.mu.Lock()
+		if m.activeStop != nil {
+			m.activeStop()
+		}
+		m.mu.Unlock()
+		m.wg.Wait()
+	})
 }
 
 func (m *BatchManager) Start(
@@ -330,6 +341,7 @@ func scanBatchRun(row rowScanner) (BatchRun, error) {
 }
 
 func (m *BatchManager) worker() {
+	defer m.wg.Done()
 	for {
 		select {
 		case <-m.ctx.Done():

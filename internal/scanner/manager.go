@@ -34,7 +34,10 @@ type Manager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	jobs   chan job
+	wg     sync.WaitGroup
+	stop   sync.Once
 
+	localIOSlot chan struct{}
 	mu          sync.Mutex
 	queued      map[string]string
 	activeRunID string
@@ -87,15 +90,17 @@ WHERE last_scan_status='running'`, now)
 	_, _ = store.DB().ExecContext(ctx, `DELETE FROM scan_books_staging`)
 	_, _ = store.DB().ExecContext(ctx, `DELETE FROM scan_series_staging`)
 	m := &Manager{
-		store:  store,
-		client: client,
-		webdav: webdavManager,
-		logger: logger,
-		ctx:    ctx,
-		cancel: cancel,
-		jobs:   make(chan job, 64),
-		queued: make(map[string]string),
+		store:       store,
+		client:      client,
+		webdav:      webdavManager,
+		logger:      logger,
+		ctx:         ctx,
+		cancel:      cancel,
+		jobs:        make(chan job, 64),
+		localIOSlot: make(chan struct{}, 1),
+		queued:      make(map[string]string),
 	}
+	m.wg.Add(1)
 	go m.worker()
 	return m
 }
@@ -119,13 +124,21 @@ func (m *Manager) notifyCompleted(libraryID, runID, trigger, status string) {
 	}
 }
 
-func (m *Manager) Close() {
+// Stop cancels queued and active work. Close waits for it to finish.
+func (m *Manager) Stop() {
 	m.cancel()
-	m.mu.Lock()
-	if m.activeStop != nil {
-		m.activeStop()
-	}
-	m.mu.Unlock()
+}
+
+func (m *Manager) Close() {
+	m.stop.Do(func() {
+		m.cancel()
+		m.mu.Lock()
+		if m.activeStop != nil {
+			m.activeStop()
+		}
+		m.mu.Unlock()
+		m.wg.Wait()
+	})
 }
 
 func (m *Manager) StartAll(ctx context.Context, trigger string) ([]database.ScanRun, error) {
@@ -284,6 +297,7 @@ FROM scan_runs r LEFT JOIN libraries l ON l.id=r.library_id WHERE r.id=?`, id).S
 }
 
 func (m *Manager) worker() {
+	defer m.wg.Done()
 	for {
 		select {
 		case <-m.ctx.Done():
@@ -494,15 +508,58 @@ func (m *Manager) scan115(ctx context.Context, item job) (counters, error) {
 	return counts, nil
 }
 
+// readLocalScanFS lets cancellation release the scanner when a filesystem call
+// blocks. The abandoned call owns no database or scanner state. Limit the
+// number of calls so repeated cancellations cannot accumulate blocked readers.
+func readLocalScanFS[T any](ctx context.Context, slot chan struct{}, read func() (T, error)) (T, error) {
+	var zero T
+	select {
+	case slot <- struct{}{}:
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+	type result struct {
+		value T
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-slot }()
+		if err := ctx.Err(); err != nil {
+			done <- result{err: err}
+			return
+		}
+		value, err := read()
+		done <- result{value, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case res := <-done:
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		return res.value, res.err
+	}
+}
+
 func (m *Manager) scanLocal(ctx context.Context, item job) (counters, error) {
-	rootClean, err := localfs.CleanRoot(item.library.RootPath)
+	type localRoot struct{ clean, resolved string }
+	root, err := readLocalScanFS(ctx, m.localIOSlot, func() (localRoot, error) {
+		clean, err := localfs.CleanRoot(item.library.RootPath)
+		if err != nil {
+			return localRoot{}, err
+		}
+		resolved, err := filepath.EvalSymlinks(clean)
+		if err != nil || resolved == "" {
+			resolved = clean
+		}
+		return localRoot{clean, resolved}, nil
+	})
 	if err != nil {
 		return counters{}, fmt.Errorf("local library root: %w", err)
 	}
-	rootResolved := rootClean
-	if resolved, err := filepath.EvalSymlinks(rootClean); err == nil && resolved != "" {
-		rootResolved = resolved
-	}
+	rootClean, rootResolved := root.clean, root.resolved
 	rootName := path.Base(strings.ReplaceAll(rootClean, "\\", "/"))
 	if localfs.IsDocumentRoot(rootClean) || rootName == "" || rootName == "/" || rootName == "." {
 		rootName = item.library.Name
@@ -525,7 +582,9 @@ func (m *Manager) scanLocal(ctx context.Context, item job) (counters, error) {
 		}
 		current := queue[0]
 		queue = queue[1:]
-		entries, err := localfs.ListDirectory(rootClean, current.CID)
+		entries, err := readLocalScanFS(ctx, m.localIOSlot, func() ([]localfs.Entry, error) {
+			return localfs.ListDirectory(rootClean, current.CID)
+		})
 		if err != nil {
 			return counts, fmt.Errorf("list %s: %w", current.RelativePath, err)
 		}

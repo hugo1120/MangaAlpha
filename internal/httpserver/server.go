@@ -153,6 +153,13 @@ func (s *Server) WithUpdater(u *updater.Service) *Server {
 
 func (s *Server) Handler() http.Handler { return s.router }
 
+// CloseSSE closes active SSE connections prior to HTTP server shutdown.
+func (s *Server) CloseSSE() {
+	if s != nil && s.sse != nil {
+		s.sse.DisconnectAll()
+	}
+}
+
 const staleServiceWorkerScript = `self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {

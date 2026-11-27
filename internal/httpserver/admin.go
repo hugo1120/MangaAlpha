@@ -147,11 +147,12 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Get("/diagnostics/export", s.exportDiagnostics)
 		ar.Delete("/diagnostics", s.clearDiagnostics)
 
-		// Cross-platform release update detection
+		// Cross-platform release update detection & self-update
 		ar.Get("/update", s.getUpdateStatus)
 		ar.Get("/update/status", s.getUpdateStatus)
 		ar.Post("/update/check", s.postUpdateCheck)
 		ar.Put("/update/config", s.putUpdateConfig)
+		ar.Post("/update/apply", s.postUpdateApply)
 
 		// Global Bangumi scraping, proxy & offline archive management
 		ar.Get("/bangumi/status", s.bangumiStatus)

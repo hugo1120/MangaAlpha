@@ -50,6 +50,7 @@ type Options struct {
 
 type App struct {
 	server     *http.Server
+	httpSrv    *httpserver.Server
 	rawHandler http.Handler
 	store      *database.Store
 	scanner    *scanner.Manager
@@ -66,6 +67,9 @@ type App struct {
 	warmCancel context.CancelFunc
 	warmDone   chan struct{}
 	publicCov  *publicBangumiCoverFetcher
+	closeOnce  sync.Once
+	closeDone  chan struct{}
+	closeErr   error
 
 	lanMu     sync.Mutex
 	lanServer *http.Server
@@ -255,6 +259,7 @@ func New(_ context.Context, options Options) (*App, error) {
 		}()
 	})
 	updaterService := updater.NewService(store, options.Logger)
+	updaterService.SetDataDir(dataDir)
 	handler := httpserver.New(
 		store, client, scanManager, cacheManager, archiveService, thumbnailService,
 		coverManager, maintenanceManager, httpserver.RuntimeInfo{
@@ -278,7 +283,7 @@ func New(_ context.Context, options Options) (*App, error) {
 	}
 	bangumiService.StartLegacyArchiveAutoUpgrade(5 * time.Second)
 	return &App{
-		server: server, rawHandler: rawHandler, store: store, scanner: scanManager, pipelines: pipelineManager,
+		server: server, httpSrv: handler, rawHandler: rawHandler, store: store, scanner: scanManager, pipelines: pipelineManager,
 		covers: coverManager, tasks: maintenanceManager, archive: archiveService, bangumi: bangumiService,
 		updater: updaterService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
 		publicCov: publicCoverFetcher,
@@ -287,6 +292,12 @@ func New(_ context.Context, options Options) (*App, error) {
 
 func (a *App) Diagnostics() *diagnostics.Recorder { return a.diag }
 func (a *App) Updater() *updater.Service          { return a.updater }
+func (a *App) UpdateRestartCh() <-chan updater.SelfUpdatePlan {
+	if a == nil || a.updater == nil {
+		return nil
+	}
+	return a.updater.RestartCh()
+}
 
 func (a *App) HasAdmin(ctx context.Context) (bool, error) {
 	return a.store.HasAdmin(ctx)
@@ -413,6 +424,10 @@ func (a *App) StartLANServer(port int) (string, error) {
 }
 
 func (a *App) StopLANServer() error {
+	return a.stopLANServer(context.Background())
+}
+
+func (a *App) stopLANServer(ctx context.Context) error {
 	a.lanMu.Lock()
 	srv := a.lanServer
 	port := a.lanPort
@@ -424,9 +439,12 @@ func (a *App) StopLANServer() error {
 	if srv == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	err := srv.Shutdown(ctx)
+	if err != nil {
+		_ = srv.Close()
+	}
 	a.logger.Info("LAN server stopped", "port", port)
 	a.diag.Record(diagnostics.Event{
 		Level:     diagnostics.LevelInfo,
@@ -503,6 +521,7 @@ func (a *App) Start() (<-chan error, error) {
 }
 
 func (a *App) Shutdown(ctx context.Context) error {
+	a.cancelWork()
 	a.diag.Record(diagnostics.Event{
 		Level:     diagnostics.LevelInfo,
 		Component: "app",
@@ -510,18 +529,58 @@ func (a *App) Shutdown(ctx context.Context) error {
 		Action:    "stop",
 		Detail:    "HTTP server shutting down",
 	})
-	_ = a.StopLANServer()
+	lanErr := a.stopLANServer(ctx)
 	err := a.server.Shutdown(ctx)
-	if a.metadata != nil {
-		a.metadata.Close()
+	if err != nil {
+		_ = a.server.Close()
 	}
-	return err
+	return errors.Join(lanErr, err)
+}
+
+func (a *App) cancelWork() {
+	if a.httpSrv != nil {
+		a.httpSrv.CloseSSE()
+	}
+	if a.warmCancel != nil {
+		a.warmCancel()
+	}
+	if a.pipelines != nil {
+		a.pipelines.Stop()
+	}
+	a.tasks.Stop()
+	a.covers.Stop()
+	a.scanner.Stop()
+	if a.bangumi != nil {
+		a.bangumi.Stop()
+	}
 }
 
 func (a *App) Close() error {
+	return a.CloseContext(context.Background())
+}
+
+// CloseContext bounds the wait for teardown. Cleanup continues on timeout,
+// but callers replacing the process must wait for successful closure.
+func (a *App) CloseContext(ctx context.Context) error {
+	a.closeOnce.Do(func() {
+		a.cancelWork()
+		a.closeDone = make(chan struct{})
+		go func() {
+			defer close(a.closeDone)
+			a.closeErr = a.closeResources()
+		}()
+	})
+	select {
+	case <-a.closeDone:
+		return a.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *App) closeResources() error {
 	_ = a.StopLANServer()
-	if a.warmCancel != nil {
-		a.warmCancel()
+	if a.warmDone != nil {
 		<-a.warmDone
 	}
 	if a.pipelines != nil {
@@ -537,13 +596,14 @@ func (a *App) Close() error {
 	if a.updater != nil {
 		a.updater.Close()
 	}
+	var bgmErr error
 	if a.bangumi != nil {
-		_ = a.bangumi.Close()
+		bgmErr = a.bangumi.Close()
 	}
 	if a.publicCov != nil {
 		a.publicCov.closeIdleConnections()
 	}
-	return a.store.Close()
+	return errors.Join(bgmErr, a.store.Close())
 }
 
 type publicBangumiCoverFetcher struct {

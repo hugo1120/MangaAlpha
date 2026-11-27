@@ -20,6 +20,7 @@ var ErrLibraryInUnion = errors.New("library is enrolled in a union library; remo
 
 type Store struct {
 	db                   *sql.DB
+	path                 string
 	shelf                shelfCache
 	unpagedBookThreshold int64
 
@@ -64,8 +65,13 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	ftsCtx, ftsCancel := context.WithCancel(context.Background())
+	absPath := path
+	if resolved, aErr := filepath.Abs(path); aErr == nil {
+		absPath = filepath.Clean(resolved)
+	}
 	s := &Store{
 		db:             db,
+		path:           absPath,
 		basicAuthCache: make(map[string]time.Time),
 		ftsStopCtx:     ftsCtx,
 		ftsStopCancel:  ftsCancel,
@@ -88,6 +94,60 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 func (s *Store) DB() *sql.DB { return s.db }
+
+// Path returns the resolved file path of the main SQLite database.
+func (s *Store) Path() string {
+	if s == nil {
+		return ""
+	}
+	return s.path
+}
+
+// DatabaseSizeBytes returns the combined byte size of the main SQLite database and its WAL/SHM sidecars.
+func (s *Store) DatabaseSizeBytes() int64 {
+	if s == nil || s.path == "" {
+		return 0
+	}
+	var total int64
+	for _, p := range []string{s.path, s.path + "-wal", s.path + "-shm"} {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+// BackupTo writes a consistent standalone SQLite snapshot to destPath using VACUUM INTO
+// via a staging temporary file and atomic rename.
+func (s *Store) BackupTo(ctx context.Context, destPath string) error {
+	if s == nil || s.db == nil {
+		return errors.New("database store is not open")
+	}
+	destPath = filepath.Clean(strings.TrimSpace(destPath))
+	if destPath == "" || destPath == "." {
+		return errors.New("backup destination path is required")
+	}
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create backup directory: %w", err)
+	}
+	tmpPath := destPath + ".tmp"
+	_ = os.Remove(tmpPath)
+	escaped := strings.ReplaceAll(filepath.ToSlash(tmpPath), "'", "''")
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("sqlite vacuum backup: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod backup file: %w", err)
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("finalize backup file: %w", err)
+	}
+	return nil
+}
 
 func (s *Store) ensureDefaults(ctx context.Context) error {
 	defaults := map[string]string{

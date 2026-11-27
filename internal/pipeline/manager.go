@@ -46,6 +46,8 @@ type Manager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	jobs   chan pipelineJob
+	wg     sync.WaitGroup
+	stop   sync.Once
 
 	mu                sync.Mutex
 	queued            map[string]string
@@ -81,6 +83,7 @@ WHERE status IN ('queued','running')`, now)
 		jobs:         make(chan pipelineJob, 64),
 		queued:       make(map[string]string),
 	}
+	m.wg.Add(2)
 	go m.worker()
 	go m.scheduler()
 	return m
@@ -90,18 +93,26 @@ func (m *Manager) SetMetadataManager(meta *extmeta.Manager) {
 	m.metadata.Store(meta)
 }
 
-func (m *Manager) Close() {
+// Stop cancels queued and active work. Close waits for it to finish.
+func (m *Manager) Stop() {
 	m.cancel()
-	m.mu.Lock()
-	stop := m.activeStop
-	childCancel := m.activeChildCancel
-	m.mu.Unlock()
-	if childCancel != nil {
-		childCancel()
-	}
-	if stop != nil {
-		stop()
-	}
+}
+
+func (m *Manager) Close() {
+	m.stop.Do(func() {
+		m.cancel()
+		m.mu.Lock()
+		stop := m.activeStop
+		childCancel := m.activeChildCancel
+		m.mu.Unlock()
+		if childCancel != nil {
+			childCancel()
+		}
+		if stop != nil {
+			stop()
+		}
+		m.wg.Wait()
+	})
 }
 
 func (m *Manager) Start(ctx context.Context, libraryID, trigger string) (database.PipelineRun, error) {
@@ -200,6 +211,7 @@ func (m *Manager) Run(ctx context.Context, runID string) (database.PipelineRun, 
 }
 
 func (m *Manager) worker() {
+	defer m.wg.Done()
 	for {
 		select {
 		case <-m.ctx.Done():
@@ -211,6 +223,7 @@ func (m *Manager) worker() {
 }
 
 func (m *Manager) scheduler() {
+	defer m.wg.Done()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {

@@ -54,12 +54,13 @@ type Service struct {
 	tracker *trackerManager
 	logger  *slog.Logger
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	jobs      chan scrapeJob
-	rankDone  chan struct{}
-	schedDone chan struct{}
-	nowFunc   func() time.Time
+	ctx        context.Context
+	cancel     context.CancelFunc
+	jobs       chan scrapeJob
+	scrapeDone chan struct{}
+	rankDone   chan struct{}
+	schedDone  chan struct{}
+	nowFunc    func() time.Time
 
 	mu                    sync.Mutex
 	archiveWorkers        sync.WaitGroup
@@ -103,17 +104,18 @@ WHERE status IN ('queued','running')`, now)
 	}
 
 	svc := &Service{
-		store:     store,
-		archive:   archiveIdx,
-		live:      liveClient,
-		logger:    logger,
-		ctx:       ctx,
-		cancel:    cancel,
-		jobs:      make(chan scrapeJob, 32),
-		queued:    make(map[string]string),
-		rankDone:  make(chan struct{}),
-		schedDone: make(chan struct{}),
-		nowFunc:   time.Now,
+		store:      store,
+		archive:    archiveIdx,
+		live:       liveClient,
+		logger:     logger,
+		ctx:        ctx,
+		cancel:     cancel,
+		jobs:       make(chan scrapeJob, 32),
+		scrapeDone: make(chan struct{}),
+		queued:     make(map[string]string),
+		rankDone:   make(chan struct{}),
+		schedDone:  make(chan struct{}),
+		nowFunc:    time.Now,
 	}
 	syncPending := make(chan syncRequest, 1)
 	enqueueSync := func(force bool) {
@@ -155,14 +157,22 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
-func (s *Service) Close() error {
+// Stop cancels background Bangumi work so shutdown can drain it.
+func (s *Service) Stop() {
 	s.cancel()
+}
+
+func (s *Service) Close() error {
+	s.Stop()
 	s.mu.Lock()
 	if s.activeStop != nil {
 		s.activeStop()
 	}
 	s.mu.Unlock()
 	s.archiveWorkers.Wait()
+	if s.scrapeDone != nil {
+		<-s.scrapeDone
+	}
 	if s.schedDone != nil {
 		<-s.schedDone
 	}
@@ -299,6 +309,9 @@ func (s *Service) StartArchiveUpdateWithOptions(force bool) (ArchiveStatus, erro
 	managed := s.metadataManagesArchive(s.ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return s.ArchiveStatus(), err
+	}
 	var factory func(context.Context) *http.Client
 	if managed {
 		factory = s.metadataArchiveClient
@@ -996,6 +1009,7 @@ func scanScrapeRun(scanner interface{ Scan(...any) error }) (database.BangumiScr
 }
 
 func (s *Service) worker() {
+	defer close(s.scrapeDone)
 	for {
 		select {
 		case <-s.ctx.Done():

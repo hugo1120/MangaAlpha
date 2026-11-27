@@ -103,6 +103,7 @@
     adminTab: 'overview',
     bgmProxyProbeHTML: '',
     updateStatus: null,
+    selfUpdateTracker: null,
     extSourceNames: {},
     extMetaGuideOpen: false,
     extMetaRepoDraft: null,
@@ -4249,11 +4250,38 @@
   function paintAdminUpdateBanner(st) {
     const slot = document.getElementById('admin-update-banner');
     if (!slot) return;
-    if (!st || !st.hasUpdate || st.dismissed || !st.latestVersion) {
+    if (!st) {
       slot.innerHTML = '';
       return;
     }
     const isAndroid = navigator.userAgent.includes('FK115Android/');
+    const busy = typeof isSelfUpdateBusyState === 'function' && isSelfUpdateBusyState(st.selfUpdateState);
+    if (busy) {
+      slot.innerHTML = `
+        <div class="update-banner">
+          <div class="update-banner-main">
+            <span class="badge badge-accent">升级进行中</span>
+            <span>${esc(st.selfUpdateMessage || `正在升级至 ${st.selfUpdateTargetVersion || st.latestVersion || '新版本'}…`)}</span>
+          </div>
+          <div class="update-banner-actions">
+            <button type="button" class="btn btn-sm btn-primary" id="upd-banner-detail">查看升级进度</button>
+          </div>
+        </div>
+      `;
+      const detailBtn = document.getElementById('upd-banner-detail');
+      if (detailBtn) {
+        detailBtn.onclick = () => {
+          state.adminTab = 'settings';
+          navigate('/admin?tab=settings', true);
+        };
+      }
+      return;
+    }
+    if (!st.hasUpdate || st.dismissed || !st.latestVersion) {
+      slot.innerHTML = '';
+      return;
+    }
+    const canSelfUpdate = !isAndroid && Boolean(st.selfUpdateSupported);
     slot.innerHTML = `
       <div class="update-banner">
         <div class="update-banner-main">
@@ -4264,11 +4292,28 @@
         <div class="update-banner-actions">
           ${isAndroid
             ? `<a class="btn btn-sm btn-primary" href="/__android/settings">手机端下载并安装</a>`
-            : `<button type="button" class="btn btn-sm btn-primary" id="upd-banner-detail">查看更新与下载</button>`}
+            : (canSelfUpdate
+              ? `<button type="button" class="btn btn-sm btn-primary" id="upd-banner-apply">一键下载并升级</button>
+                 <button type="button" class="btn btn-sm" id="upd-banner-detail">查看详情</button>`
+              : `<button type="button" class="btn btn-sm btn-primary" id="upd-banner-detail">查看更新与下载</button>`)}
           <button type="button" class="btn btn-sm" id="upd-banner-dismiss">忽略此版本</button>
         </div>
       </div>
     `;
+    const applyBtn = document.getElementById('upd-banner-apply');
+    if (applyBtn && typeof openSelfUpdateConfirmModal === 'function') {
+      applyBtn.onclick = () => {
+        openSelfUpdateConfirmModal(st, () => {
+          const tabBody = document.getElementById('admin-tab-body');
+          if (state.adminTab === 'settings' && tabBody) {
+            renderAdminSettings(tabBody);
+          } else {
+            state.adminTab = 'settings';
+            navigate('/admin?tab=settings', true);
+          }
+        });
+      };
+    }
     const detailBtn = document.getElementById('upd-banner-detail');
     if (detailBtn) {
       detailBtn.onclick = () => {
@@ -4293,7 +4338,7 @@
 
   async function refreshAdminUpdateBanner() {
     try {
-      const st = await api('/admin/api/update');
+      const st = await api('/admin/api/update/status');
       state.updateStatus = st;
       paintAdminUpdateBanner(st);
     } catch (_) {}
@@ -7822,12 +7867,354 @@
 
   // --- Admin Cache & Settings Tab ---
 
+  function normalizeUpdateVersion(raw) {
+    return String(raw || '').trim().replace(/^[vV]/, '');
+  }
+
+  function isSelfUpdateBusyState(stName) {
+    return ['backing_up', 'downloading', 'verifying', 'extracting', 'installing', 'restarting'].includes(String(stName || ''));
+  }
+
+  function selfUpdateLayoutLabel(layout) {
+    switch (String(layout || '')) {
+      case 'standalone': return '独立单文件';
+      case 'symlink_current': return '软链接目录 (current → releases)';
+      case 'docker': return 'Docker 容器';
+      case 'android': return 'Android 客户端';
+      case 'go_run': return '临时构建目录';
+      case 'unsupported': return '自定义 / 不可自动替换布局';
+      default: return layout ? String(layout) : '未检测';
+    }
+  }
+
+  function requiredBackupBytesEstimate(dbSizeBytes) {
+    const db = Math.max(0, Number(dbSizeBytes || 0));
+    return db + Math.ceil(db / 5) + 64 * 1024 * 1024;
+  }
+
+  function reloadAfterSelfUpdate() {
+    if (typeof location !== 'undefined' && typeof location.reload === 'function') {
+      location.reload();
+    }
+  }
+
+  function selfUpdateProgressHTML(upd, tracker) {
+    const t = tracker || {};
+    const stName = t.active && t.phase === 'restarting'
+      ? 'restarting'
+      : (t.active && t.phase === 'completed' ? 'completed' : String((upd && upd.selfUpdateState) || 'idle'));
+    if (!stName || stName === 'idle') return '';
+
+    if (stName === 'failed') {
+      const errText = (upd && (upd.selfUpdateError || upd.selfUpdateMessage)) || '自升级失败';
+      return `<div class="update-notice update-notice-danger" id="upd-self-progress-box">自升级失败：${esc(errText)}</div>`;
+    }
+
+    const stageLabels = {
+      downloading: '下载安装包',
+      verifying: 'SHA-256 校验',
+      extracting: '解压与版本验证',
+      backing_up: '备份数据库',
+      installing: '替换程序文件',
+      restarting: '平滑重启中',
+      completed: '升级完成',
+    };
+    const badgeLabel = stageLabels[stName] || stName;
+    let pct = 15;
+    let detail = (upd && upd.selfUpdateMessage) || '';
+    let sizeInfo = '';
+
+    if (stName === 'downloading') {
+      const done = Number(upd && upd.selfUpdateProgressBytes) || 0;
+      const total = Number(upd && upd.selfUpdateTotalBytes) || 0;
+      if (total > 0) {
+        pct = Math.max(4, Math.min(100, Math.round((done * 100) / total)));
+        sizeInfo = `${fmtBytes(done)} / ${fmtBytes(total)} (${pct}%)`;
+      } else if (done > 0) {
+        pct = 35;
+        sizeInfo = fmtBytes(done);
+      }
+      if (!detail) detail = '正在下载更新包…';
+    } else if (stName === 'verifying') {
+      pct = 55;
+    } else if (stName === 'extracting') {
+      pct = 72;
+    } else if (stName === 'backing_up') {
+      pct = 84;
+    } else if (stName === 'installing' || stName === 'restarting') {
+      pct = 94;
+      if (t.active && t.phase === 'restarting') {
+        detail = `正在等待新版本 ${t.targetVersion || ''} 重新上线（期间短暂断连属正常现象）…`;
+      }
+    } else if (stName === 'completed') {
+      pct = 100;
+      detail = `已升级至 ${t.targetVersion || (upd && upd.currentVersion) || ''}，正在刷新页面…`;
+    }
+
+    return `
+      <div class="update-progress-box" id="upd-self-progress-box">
+        <div class="update-progress-head">
+          <span><span class="badge badge-accent">${esc(badgeLabel)}</span> ${esc(detail)}</span>
+          ${sizeInfo ? `<span style="color:var(--text-muted)">${esc(sizeInfo)}</span>` : ''}
+        </div>
+        <div class="progress-track"><span style="width:${pct}%"></span></div>
+        ${upd && upd.selfUpdateBackupPath ? `<div style="font-size:12px;color:var(--text-muted)">数据库备份已保存：<code>${esc(upd.selfUpdateBackupPath)}</code></div>` : ''}
+      </div>
+    `;
+  }
+
+  function updateSelfUpdateProgressDOM(upd) {
+    const slot = document.getElementById('upd-self-progress');
+    if (slot) {
+      slot.innerHTML = selfUpdateProgressHTML(upd, state.selfUpdateTracker);
+    }
+    const applyBtn = document.getElementById('upd-apply-btn');
+    if (applyBtn) {
+      const busy = Boolean((state.selfUpdateTracker && state.selfUpdateTracker.active) || isSelfUpdateBusyState(upd && upd.selfUpdateState));
+      applyBtn.disabled = busy;
+      applyBtn.textContent = busy ? '升级进行中…' : '一键下载并升级';
+    }
+  }
+
+  function scheduleSelfUpdateTick(fn, ms) {
+    if (typeof schedulePoll === 'function') {
+      schedulePoll(fn, ms);
+      return;
+    }
+    setTimeout(fn, ms);
+  }
+
+  function stopSelfUpdateTick() {
+    if (typeof stopPolling === 'function') {
+      stopPolling();
+    }
+  }
+
+  function enterSelfUpdateRestart(tracker) {
+    tracker.phase = 'restarting';
+    tracker.restartStartedAt ??= Date.now();
+  }
+
+  async function pollSelfUpdateProgress() {
+    const tracker = state.selfUpdateTracker;
+    if (!tracker || !tracker.active) return;
+    const targetVer = tracker.targetVersion;
+
+    if (tracker.phase === 'applying') {
+      try {
+        const st = await api('/admin/api/update/status');
+        if (!state.selfUpdateTracker || !state.selfUpdateTracker.active) return;
+        state.updateStatus = st;
+        paintAdminUpdateBanner(st);
+        if (st && st.selfUpdateState === 'failed') {
+          tracker.active = false;
+          stopSelfUpdateTick();
+          updateSelfUpdateProgressDOM(st);
+          toast(st.selfUpdateError || '自升级失败', 'error');
+          return;
+        }
+        if (st && st.selfUpdateState === 'idle' && targetVer && normalizeUpdateVersion(st.currentVersion) === normalizeUpdateVersion(targetVer)) {
+          tracker.phase = 'completed';
+          tracker.active = false;
+          stopSelfUpdateTick();
+          updateSelfUpdateProgressDOM(st);
+          toast(`已升级至 ${st.currentVersion}`);
+          setTimeout(reloadAfterSelfUpdate, 700);
+          return;
+        }
+        if (st && st.selfUpdateState === 'restarting') {
+          enterSelfUpdateRestart(tracker);
+          updateSelfUpdateProgressDOM(st);
+          scheduleSelfUpdateTick(pollSelfUpdateProgress, 800);
+          return;
+        }
+        if (st && st.selfUpdateState === 'idle') {
+          tracker.active = false;
+          stopSelfUpdateTick();
+          updateSelfUpdateProgressDOM(st);
+          return;
+        }
+        updateSelfUpdateProgressDOM(st);
+        scheduleSelfUpdateTick(pollSelfUpdateProgress, 700);
+      } catch (err) {
+        if (!state.selfUpdateTracker || !state.selfUpdateTracker.active) return;
+        if (err && (err.status === 401 || err.status === 403 || err.code === 'USER_CONTEXT_MISMATCH')) {
+          tracker.active = false;
+          stopSelfUpdateTick();
+          return;
+        }
+        // Network drop or gateway 502/503/504 during shutdown is expected; silently wait for /health.
+        enterSelfUpdateRestart(tracker);
+        updateSelfUpdateProgressDOM(state.updateStatus);
+        scheduleSelfUpdateTick(pollSelfUpdateProgress, 800);
+      }
+      return;
+    }
+
+    // Phase 2: restarting -> poll /health without raising red error toasts on temporary disconnects.
+    if (Date.now() - tracker.restartStartedAt > 90000) {
+      tracker.active = false;
+      stopSelfUpdateTick();
+      const slot = document.getElementById('upd-self-progress');
+      if (slot) {
+        slot.innerHTML = `<div class="update-notice update-notice-warn" id="upd-self-progress-box">等待服务重启超时，请手动刷新页面确认当前运行版本。</div>`;
+      }
+      return;
+    }
+
+    let healthy = false;
+    try {
+      const resp = await fetch('/health', { method: 'GET', cache: 'no-store' });
+      if (resp && resp.ok) {
+        const body = await resp.json().catch(() => null);
+        if (body && body.status === 'ok') {
+          healthy = true;
+        }
+      }
+    } catch (_) {
+      healthy = false;
+    }
+
+    if (!state.selfUpdateTracker || !state.selfUpdateTracker.active) return;
+    if (healthy) {
+      try {
+        const st = await api('/admin/api/update/status');
+        if (!state.selfUpdateTracker || !state.selfUpdateTracker.active) return;
+        state.updateStatus = st;
+        if (st && st.selfUpdateState === 'failed') {
+          tracker.active = false;
+          stopSelfUpdateTick();
+          paintAdminUpdateBanner(st);
+          updateSelfUpdateProgressDOM(st);
+          toast(st.selfUpdateError || '自升级失败，已保留原版本运行', 'error');
+          return;
+        }
+        if (st && targetVer && normalizeUpdateVersion(st.currentVersion) === normalizeUpdateVersion(targetVer)) {
+          tracker.phase = 'completed';
+          tracker.active = false;
+          stopSelfUpdateTick();
+          paintAdminUpdateBanner(st);
+          updateSelfUpdateProgressDOM(st);
+          toast(`已升级至 ${st.currentVersion}`);
+          setTimeout(reloadAfterSelfUpdate, 700);
+          return;
+        }
+        if (st && isSelfUpdateBusyState(st.selfUpdateState) && st.selfUpdateState !== 'restarting') {
+          // A connection drop during preparation can recover before restart starts.
+          tracker.phase = 'applying';
+          tracker.restartStartedAt = null;
+          paintAdminUpdateBanner(st);
+        }
+      } catch (_) {
+        // Old process may still be tearing down or new process may still be initializing; keep polling quietly.
+      }
+    }
+    updateSelfUpdateProgressDOM(state.updateStatus);
+    scheduleSelfUpdateTick(pollSelfUpdateProgress, 800);
+  }
+
+  function startSelfUpdateTracking(targetVersion, initialStatus) {
+    const tracker = {
+      active: true,
+      phase: 'applying',
+      targetVersion: String(targetVersion || (initialStatus && initialStatus.selfUpdateTargetVersion) || ''),
+      restartStartedAt: null,
+    };
+    if (initialStatus && initialStatus.selfUpdateState === 'restarting') {
+      enterSelfUpdateRestart(tracker);
+    }
+    state.selfUpdateTracker = tracker;
+    updateSelfUpdateProgressDOM(initialStatus);
+    scheduleSelfUpdateTick(pollSelfUpdateProgress, 600);
+  }
+
+  function openSelfUpdateConfirmModal(upd, onStarted) {
+    if (typeof openModal !== 'function') return;
+    const notesRaw = String((upd && upd.releaseNotes) || '').trim();
+    const notesSummary = notesRaw.length > 1200 ? (notesRaw.slice(0, 1200) + '\n…') : notesRaw;
+    const dbBytes = Number((upd && upd.dbSizeBytes) || 0);
+    const freeBytes = Number((upd && upd.backupFreeBytes) || 0);
+    const spaceKnown = Boolean(upd && upd.backupSpaceKnown);
+    const reqBytes = requiredBackupBytesEstimate(dbBytes);
+    const lowSpace = spaceKnown && freeBytes < reqBytes;
+
+    openModal({
+      title: `一键下载并升级至 ${upd.latestVersion || ''}`,
+      maxWidth: '580px',
+      bodyHTML: `
+        <div style="display:grid;gap:12px;font-size:13.5px">
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+            <span>当前版本：<code>${esc(upd.currentVersion || '-')}</code></span>
+            <span>→</span>
+            <span>目标版本：<span class="badge badge-accent">${esc(upd.latestVersion || '-')}</span></span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12.5px;color:var(--text-secondary)">
+            <span>运行平台：<code>${esc(upd.platform || '-')}</code></span>
+            <span>部署布局：<span class="badge">${esc(selfUpdateLayoutLabel(upd.selfUpdateLayout))}</span></span>
+          </div>
+          ${notesSummary ? `
+            <div>
+              <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:4px">更新说明摘要</div>
+              <pre class="diag-log-view" style="max-height:170px;margin-top:0">${esc(notesSummary)}</pre>
+            </div>` : ''}
+          <div style="padding:10px 12px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg-input);display:grid;gap:6px">
+            <label class="check-row" for="upd-backup-db-checkbox" style="font-weight:600;color:var(--text)">
+              <input type="checkbox" id="upd-backup-db-checkbox">
+              <span>升级前备份数据库</span>
+            </label>
+            <div id="upd-backup-space-hint" style="font-size:12px;color:var(--text-muted)">
+              当前数据库（fake-komga-115.db）体积：${esc(fmtBytes(dbBytes))} · 备份盘可用空间：${spaceKnown ? esc(fmtBytes(freeBytes)) : '未知'}
+            </div>
+            ${lowSpace ? `<div class="update-notice update-notice-warn" id="upd-backup-space-warn" style="margin-bottom:0">备份盘剩余空间低于建议阈值（约 ${esc(fmtBytes(reqBytes))}），勾选备份将被拦截，建议先清理磁盘或取消勾选备份。</div>` : ''}
+          </div>
+          <div style="font-size:12px;color:var(--text-muted)">
+            升级过程会先下载并严格校验 SHA256SUMS 与新版本可执行文件，校验全部通过后才会短暂重启服务（期间页面将自动重连并刷新）。
+          </div>
+        </div>
+      `,
+      footHTML: `
+        <button type="button" class="btn btn-sm" id="upd-confirm-cancel">取消</button>
+        <button type="button" class="btn btn-sm btn-primary" id="upd-confirm-submit">确认并开始升级</button>
+      `,
+      onMount: () => {
+        const cancelBtn = document.getElementById('upd-confirm-cancel');
+        if (cancelBtn) {
+          cancelBtn.onclick = () => { if (typeof closeModal === 'function') closeModal(); };
+        }
+        const submitBtn = document.getElementById('upd-confirm-submit');
+        if (submitBtn) {
+          submitBtn.onclick = async () => {
+            const backupDb = Boolean(document.getElementById('upd-backup-db-checkbox')?.checked);
+            submitBtn.disabled = true;
+            submitBtn.textContent = '启动升级中…';
+            try {
+              const nextSt = await api('/admin/api/update/apply', {
+                method: 'POST',
+                body: { version: upd.latestVersion || '', backupDb },
+              });
+              if (typeof closeModal === 'function') closeModal();
+              state.updateStatus = nextSt;
+              paintAdminUpdateBanner(nextSt);
+              startSelfUpdateTracking(upd.latestVersion || (nextSt && nextSt.selfUpdateTargetVersion) || '', nextSt);
+              toast('已开始下载并校验新版本');
+              if (typeof onStarted === 'function') onStarted(nextSt);
+            } catch (err) {
+              toast(err.message, 'error');
+              submitBtn.disabled = false;
+              submitBtn.textContent = '确认并开始升级';
+            }
+          };
+        }
+      },
+    });
+  }
+
   async function renderAdminSettings(body) {
     const [cache, settings, diagData, updStatus, apwData] = await Promise.all([
       api('/admin/api/cache'),
       api('/admin/api/settings'),
       api('/admin/api/diagnostics?limit=80').catch(() => ({ status: {}, events: [] })),
-      api('/admin/api/update').catch(() => null),
+      api('/admin/api/update/status').catch(() => null),
       api('/admin/api/archive-passwords').catch(() => ({ groups: [], totalPasswords: 0, totalBindings: 0 })),
     ]);
     if (updStatus) {
@@ -7838,6 +8225,8 @@
     const apwGroups = (apwData && Array.isArray(apwData.groups)) ? apwData.groups : [];
     const apwTotalBindings = Number(apwData && apwData.totalBindings) || 0;
     const isAndroidUA = navigator.userAgent.includes('FK115Android/');
+    const selfUpdateBusy = isSelfUpdateBusyState(upd.selfUpdateState) || Boolean(state.selfUpdateTracker && state.selfUpdateTracker.active);
+    const canSelfUpdate = !isAndroidUA && Boolean(upd.selfUpdateSupported) && Boolean(upd.hasUpdate);
     const entries = cache.entries || {};
     const rangeStat = entries.range || {};
     const pageStat = entries.page || {};
@@ -7866,7 +8255,7 @@
           <div>
             <h3 style="margin:0 0 4px">软件版本与更新检测</h3>
             <div style="font-size:12.5px;color:var(--text-secondary)">
-              默认每 24 小时后台静默检查一次 GitHub Releases（自动复用「元数据刮削」页配置的网络代理；未配置则直连）。服务端/桌面端提供更新提示、变更日志与对应平台下载/Docker 更新命令，不强行原地替换程序；Android 客户端可在「手机端设置」中校验 SHA256 后直接安装。
+              默认每 24 小时后台静默检查一次 GitHub Releases（自动复用「元数据刮削」页配置的网络代理；未配置则直连）。单文件与标准软链接目录部署支持后台一键下载、SHA-256 校验与平滑重启自升级；Docker / 只读 / 开发构建提供明确提示与手动下载链接。
             </div>
           </div>
           <label class="check-row" style="font-weight:600;color:var(--text)">
@@ -7877,6 +8266,7 @@
         <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0;font-size:13px">
           <span>当前版本：<code>${esc(upd.currentVersion || '-')}</code></span>
           <span class="badge">${esc(upd.platform || '-')}</span>
+          ${upd.selfUpdateLayout ? `<span class="badge" id="upd-layout-badge">${esc(selfUpdateLayoutLabel(upd.selfUpdateLayout))}</span>` : ''}
           ${upd.inDocker ? `<span class="badge badge-accent">Docker 容器</span>` : ''}
           ${isAndroidUA ? `<span class="badge badge-accent">Android 客户端</span>` : ''}
           ${upd.hasUpdate
@@ -7885,19 +8275,22 @@
           ${upd.checkedAt ? `<span style="font-size:12px;color:var(--text-muted)">最近检查：${fmtTime(upd.checkedAt)}</span>` : ''}
         </div>
         ${upd.lastError ? `<div style="font-size:12.5px;color:var(--danger);margin-bottom:10px">最近检查失败：${esc(upd.lastError)}（若无法直连 GitHub，可在「元数据刮削」页配置网络代理）</div>` : ''}
+        ${!isAndroidUA && !upd.selfUpdateSupported && upd.selfUpdateReason ? `<div class="update-notice" id="upd-self-update-reason">${esc(upd.selfUpdateReason)}</div>` : ''}
         ${upd.inDocker && upd.dockerCommand ? `
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
             <div class="code-box" style="flex:1 1 200px;min-width:0;max-width:100%">${esc(upd.dockerCommand)}</div>
             <button type="button" class="btn btn-sm btn-primary" id="upd-copy-docker">复制拉取命令</button>
           </div>` : ''}
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-          <button type="button" class="btn btn-sm btn-primary" id="upd-check-now" ${upd.checking ? 'disabled' : ''}>${upd.checking ? '检查中…' : '立即检查更新'}</button>
+          <button type="button" class="btn btn-sm btn-primary" id="upd-check-now" ${upd.checking || selfUpdateBusy ? 'disabled' : ''}>${upd.checking ? '检查中…' : '立即检查更新'}</button>
           ${isAndroidUA && upd.hasUpdate ? `<a class="btn btn-sm btn-primary" href="/__android/settings">打开手机端下载并校验安装</a>` : ''}
-          ${!isAndroidUA && !upd.inDocker && upd.hasUpdate && upd.assetUrl ? `<a class="btn btn-sm btn-primary" href="${esc(upd.assetUrl)}" target="_blank" rel="noopener noreferrer">下载 ${esc(upd.assetName)}${upd.assetSize ? ` (${fmtBytes(upd.assetSize)})` : ''}</a>` : ''}
+          ${canSelfUpdate ? `<button type="button" class="btn btn-sm btn-primary" id="upd-apply-btn" ${selfUpdateBusy ? 'disabled' : ''}>${selfUpdateBusy ? '升级进行中…' : '一键下载并升级'}</button>` : ''}
+          ${!isAndroidUA && !upd.inDocker && upd.hasUpdate && upd.assetUrl ? `<a class="btn btn-sm ${canSelfUpdate ? '' : 'btn-primary'}" href="${esc(upd.assetUrl)}" target="_blank" rel="noopener noreferrer">${canSelfUpdate ? '手动下载 ' : '下载 '}${esc(upd.assetName)}${upd.assetSize ? ` (${fmtBytes(upd.assetSize)})` : ''}</a>` : ''}
           ${upd.releaseUrl ? `<a class="btn btn-sm" href="${esc(upd.releaseUrl)}" target="_blank" rel="noopener noreferrer">查看 GitHub Release 页面</a>` : ''}
           ${upd.hasUpdate && !upd.dismissed ? `<button type="button" class="btn btn-sm" id="upd-dismiss-ver">忽略 ${esc(upd.latestVersion)}</button>` : ''}
           ${upd.hasUpdate && upd.dismissed ? `<button type="button" class="btn btn-sm" id="upd-undismiss-ver">恢复顶部提示</button>` : ''}
         </div>
+        <div id="upd-self-progress">${selfUpdateProgressHTML(upd, state.selfUpdateTracker)}</div>
         ${upd.releaseNotes ? `<details style="margin-top:10px" ${upd.hasUpdate ? 'open' : ''}><summary style="cursor:pointer;font-size:12.5px;color:var(--text-secondary)">查看 ${esc(upd.latestVersion || '最新')} 更新日志</summary><pre class="diag-log-view" style="max-height:220px">${esc(upd.releaseNotes)}</pre></details>` : ''}
       </div>
 
@@ -8019,6 +8412,19 @@
       </div>
     `;
 
+    const updApplyBtn = document.getElementById('upd-apply-btn');
+    if (updApplyBtn && canSelfUpdate) {
+      updApplyBtn.onclick = () => openSelfUpdateConfirmModal(upd);
+    }
+    if (upd.selfUpdateState === 'failed' && state.selfUpdateTracker) {
+      state.selfUpdateTracker.active = false;
+    }
+    if (isSelfUpdateBusyState(upd.selfUpdateState) && !(state.selfUpdateTracker && state.selfUpdateTracker.active)) {
+      startSelfUpdateTracking(upd.selfUpdateTargetVersion || upd.latestVersion || '', upd);
+    } else if (state.selfUpdateTracker && state.selfUpdateTracker.active) {
+      updateSelfUpdateProgressDOM(upd);
+      scheduleSelfUpdateTick(pollSelfUpdateProgress, 700);
+    }
     const updCheckBtn = document.getElementById('upd-check-now');
     if (updCheckBtn) {
       updCheckBtn.onclick = async () => {

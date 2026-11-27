@@ -3,6 +3,7 @@ package httpserver
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ type sseEvent struct {
 
 type sseHub struct {
 	mu      sync.Mutex
+	closed  bool
 	clients map[chan sseEvent]string
 }
 
@@ -71,26 +73,28 @@ func (h *sseHub) PublishMatching(eventType string, payload any, allow func(userI
 		return
 	}
 	evt := sseEvent{Event: eventType, Data: string(raw)}
+	// Visibility checks may query SQLite. Do not hold the hub mutex while
+	// checking permissions or shutdown can block behind an in-flight publish.
 	h.mu.Lock()
-	var targets []chan sseEvent
-	checked := make(map[string]bool)
-	for ch, uid := range h.clients {
-		ok, seen := checked[uid]
-		if !seen {
-			ok = allow == nil || allow(uid)
-			checked[uid] = ok
-		}
-		if ok {
-			targets = append(targets, ch)
+	clients := maps.Clone(h.clients)
+	h.mu.Unlock()
+	allowed := make(map[string]bool)
+	for _, uid := range clients {
+		if _, checked := allowed[uid]; !checked {
+			allowed[uid] = allow == nil || allow(uid)
 		}
 	}
-	for _, ch := range targets {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch, uid := range clients {
+		if !allowed[uid] || h.clients[ch] != uid {
+			continue
+		}
 		select {
 		case ch <- evt:
 		default:
 		}
 	}
-	h.mu.Unlock()
 }
 
 func (h *sseHub) DisconnectUser(userID string) {
@@ -111,17 +115,31 @@ func (h *sseHub) DisconnectUser(userID string) {
 	h.mu.Unlock()
 }
 
+// DisconnectAll closes active streams and prevents new subscriptions during shutdown.
+func (h *sseHub) DisconnectAll() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.closed = true
+	for ch := range h.clients {
+		delete(h.clients, ch)
+		close(ch)
+	}
+	h.mu.Unlock()
+}
+
 func (h *sseHub) subscribe(userID string) (chan sseEvent, func(), bool) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
 		userID = database.PrimaryAdminUserID
 	}
-	ch := make(chan sseEvent, 64)
 	h.mu.Lock()
-	if len(h.clients) >= maxSSEClients {
+	if h.closed || len(h.clients) >= maxSSEClients {
 		h.mu.Unlock()
 		return nil, nil, false
 	}
+	ch := make(chan sseEvent, 64)
 	h.clients[ch] = userID
 	h.mu.Unlock()
 	unsubscribe := func() {
@@ -144,7 +162,7 @@ func (s *Server) komgaSSEEvents(w http.ResponseWriter, r *http.Request) {
 	userID := database.UserIDFromContext(r.Context())
 	ch, unsubscribe, ok := s.sse.subscribe(userID)
 	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "SSE_CAPACITY_EXCEEDED", "Too many concurrent event streams.")
+		writeError(w, http.StatusServiceUnavailable, "SSE_CAPACITY_EXCEEDED", "Event streams are unavailable or at capacity.")
 		return
 	}
 	defer unsubscribe()

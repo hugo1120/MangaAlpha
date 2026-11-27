@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/buildinfo"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
+	"github.com/xJogger/fake-komga-115/internal/updater"
 )
 
 func main() {
@@ -44,12 +46,17 @@ func main() {
 			"comma-separated trusted reverse proxy IPs/CIDRs (default: loopback and private networks; use 'none' to disable)",
 		)
 		showVersion = flag.Bool("version", false, "print version and exit")
+		waitPID     = flag.Int("wait-pid", 0, "internal: wait for previous process PID to exit before starting")
 	)
 	flag.Parse()
 	if *showVersion {
 		printVersionForPlatform(buildinfo.Version)
 		return
 	}
+	if *waitPID > 0 {
+		waitForPIDExit(*waitPID, 30*time.Second)
+	}
+	cleanupStaleUpdateFilesForCurrentExe()
 
 	trayMode := isWindowsTrayEnabled(*noTray)
 	logger, logPath, closeLogger := newServerLogger(*dataDir, trayMode)
@@ -80,8 +87,6 @@ func main() {
 		}
 		os.Exit(1)
 	}
-	defer a.Close()
-
 	errCh, err := a.Start()
 	if err != nil {
 		diagnostics.WriteStartupFailure(*dataDir, "server", "startup", err)
@@ -92,11 +97,33 @@ func main() {
 		}
 		os.Exit(1)
 	}
+	// Start has finished initializing SQLite and successfully bound the listener.
+	cleanupPreviousExecutableForCurrentExe()
 	if *openBrowser {
 		go func() {
 			time.Sleep(250 * time.Millisecond)
 			if err := openURL(runtime.GOOS, shelfURL); err != nil {
 				logger.Warn("open browser", "error", err, "url", shelfURL)
+			}
+		}()
+	}
+
+	var (
+		updatePlanMu sync.Mutex
+		updatePlan   *updater.SelfUpdatePlan
+	)
+	if restartCh := a.UpdateRestartCh(); restartCh != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+			case plan, ok := <-restartCh:
+				if ok {
+					updatePlanMu.Lock()
+					p := plan
+					updatePlan = &p
+					updatePlanMu.Unlock()
+					cancel()
+				}
 			}
 		}()
 	}
@@ -129,10 +156,42 @@ func main() {
 		os.Exit(1)
 	}
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	updatePlanMu.Lock()
+	pendingPlan := updatePlan
+	updatePlanMu.Unlock()
+
+	shutdownTimeout := 15 * time.Second
+	if pendingPlan != nil {
+		shutdownTimeout = 10 * time.Second
+	}
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer shutdownCancel()
 	if err := a.Shutdown(shutdownCtx); err != nil {
+		if pendingPlan != nil {
+			err = updater.UpdateError("关闭 HTTP 服务时遇到问题", err)
+		}
 		logger.Error("shutdown", "error", err)
+	}
+	closeErr := a.CloseContext(shutdownCtx)
+	if pendingPlan == nil {
+		if closeErr != nil {
+			logger.Error("close application", "error", closeErr)
+		}
+		return
+	}
+
+	if closeErr != nil {
+		pendingPlan.CleanupStaging()
+		safeErr := updater.UpdateError("服务资源未能及时关闭，已停止自升级", closeErr)
+		logger.Error(safeErr.Error())
+		closeLogger()
+		_, _ = fmt.Fprintln(os.Stderr, safeErr)
+		os.Exit(1)
+	}
+	closeLogger()
+	if err := applySelfUpdateAndRestart(*pendingPlan, os.Args, os.Environ(), trayMode); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, diagnostics.SanitizeText(err.Error()))
+		os.Exit(1)
 	}
 }
 

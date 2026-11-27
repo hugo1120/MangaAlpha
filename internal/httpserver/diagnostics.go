@@ -1,8 +1,12 @@
 package httpserver
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -142,13 +146,67 @@ func (s *Server) putBangumiArchiveSource(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) getUpdateStatus(w http.ResponseWriter, r *http.Request) {
 	if s.updater == nil {
+		var dbSize, freeBytes int64
+		var spaceKnown bool
+		if s.store != nil {
+			dbSize = s.store.DatabaseSizeBytes()
+		}
+		if s.runtime.DataDir != "" {
+			if free, err := updater.FreeSpaceBytes(filepath.Join(s.runtime.DataDir, "backups")); err == nil && free >= 0 {
+				freeBytes = free
+				spaceKnown = true
+			}
+		}
 		writeJSON(w, http.StatusOK, updater.Status{
 			CurrentVersion:   buildinfo.Version,
 			AutoCheckEnabled: true,
+			SelfUpdateLayout: updater.LayoutUnsupported,
+			SelfUpdateState:  updater.SelfUpdateStateIdle,
+			SelfUpdateReason: "更新服务未初始化",
+			DBSizeBytes:      dbSize,
+			BackupFreeBytes:  freeBytes,
+			BackupSpaceKnown: spaceKnown,
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, s.updater.Status(r.Context()))
+}
+
+func (s *Server) postUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if s.updater == nil {
+		writeError(w, http.StatusServiceUnavailable, "UPDATER_UNAVAILABLE", "Update checker is not initialized.")
+		return
+	}
+	var req updater.ApplyRequest
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "升级请求格式无效。")
+			return
+		}
+	}
+	st, err := s.updater.StartSelfUpdate(r.Context(), req)
+	if err != nil {
+		switch {
+		case errors.Is(err, updater.ErrSelfUpdateInProgress):
+			writeError(w, http.StatusConflict, "SELF_UPDATE_IN_PROGRESS", err.Error())
+		case errors.Is(err, updater.ErrSelfUpdateUnsupported):
+			writeError(w, http.StatusBadRequest, "SELF_UPDATE_UNSUPPORTED", err.Error())
+		case errors.Is(err, updater.ErrNoUpdateAvailable):
+			writeError(w, http.StatusBadRequest, "NO_UPDATE_AVAILABLE", err.Error())
+		case errors.Is(err, updater.ErrVersionRequired):
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", updater.ErrVersionRequired.Error())
+		case errors.Is(err, updater.ErrVersionMismatch):
+			writeError(w, http.StatusBadRequest, "VERSION_MISMATCH", err.Error())
+		case errors.Is(err, updater.ErrInsufficientDiskSpace):
+			writeError(w, http.StatusBadRequest, "INSUFFICIENT_DISK_SPACE", err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "SELF_UPDATE_FAILED", updater.UpdateError("启动自升级失败", err).Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, st)
 }
 
 func (s *Server) postUpdateCheck(w http.ResponseWriter, r *http.Request) {

@@ -137,6 +137,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Delete("/books/{bookID}/cover", s.deleteBookCustomCover)
 		ar.Patch("/books/{bookID}/cover-source", s.patchBookCoverSource)
 		ar.Post("/books/{bookID}/comicinfo/refresh", s.refreshBookComicInfo)
+		s.registerBookBangumiRoutes(ar, "manual")
 		ar.Get("/cache", s.cacheStats)
 		ar.Delete("/cache/{cacheType}", s.clearCache)
 
@@ -1565,27 +1566,28 @@ func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
 	rawBookMeta["updatedAt"] = webTime(bookMeta.UpdatedAt)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"book":              bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, hasProgress, bookMeta),
-		"rawBookMeta":       rawBookMeta,
-		"seriesId":          series.ID,
-		"seriesTitle":       seriesMeta.Title,
-		"originalSeries":    series.Name,
-		"libraryId":         library.ID,
-		"libraryName":       library.Name,
-		"providerType":      library.ProviderType,
-		"webdavAccountName": library.WebDAVAccountName,
-		"unionSources":      unionSources,
-		"relativePath":      webBookPath(series, book),
-		"archiveType":       webArchiveType(book.Name),
-		"previousBookId":    prevBookID,
-		"nextBookId":        nextBookID,
-		"indexStatus":       indexText,
-		"indexDuration":     indexDuration,
-		"indexUpdated":      indexUpdated,
-		"downloadSpeed":     dlSpeed,
-		"downloadBytes":     dlBytes,
-		"downloadAt":        dlUpdated,
-		"inferred":          inferred,
+		"book":               bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, hasProgress, bookMeta),
+		"rawBookMeta":        rawBookMeta,
+		"seriesId":           series.ID,
+		"seriesTitle":        seriesMeta.Title,
+		"seriesBangumiBound": seriesMeta.BgmSubjectID != nil && *seriesMeta.BgmSubjectID > 0,
+		"originalSeries":     series.Name,
+		"libraryId":          library.ID,
+		"libraryName":        library.Name,
+		"providerType":       library.ProviderType,
+		"webdavAccountName":  library.WebDAVAccountName,
+		"unionSources":       unionSources,
+		"relativePath":       webBookPath(series, book),
+		"archiveType":        webArchiveType(book.Name),
+		"previousBookId":     prevBookID,
+		"nextBookId":         nextBookID,
+		"indexStatus":        indexText,
+		"indexDuration":      indexDuration,
+		"indexUpdated":       indexUpdated,
+		"downloadSpeed":      dlSpeed,
+		"downloadBytes":      dlBytes,
+		"downloadAt":         dlUpdated,
+		"inferred":           inferred,
 	})
 }
 

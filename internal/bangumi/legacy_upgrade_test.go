@@ -28,8 +28,8 @@ func TestLegacyArchiveAutoUpgrade(t *testing.T) {
 	}{
 		{name: "v4 same dump upgrades", edit: `UPDATE meta SET value='4' WHERE key='import_format_version'`, wantLegacy: true, managed: true},
 		{name: "failed attempt with anonymous legacy dump", edit: `DELETE FROM meta WHERE key IN ('import_format_version','dump_name','dump_created_at','dump_digest')`, wantLegacy: true, fail: true},
-		{name: "v5 with relations"},
-		{name: "v5 custom without relations", edit: `DELETE FROM bgm_subject_relations`},
+		{name: "v5 same dump upgrades", edit: `UPDATE meta SET value='5' WHERE key='import_format_version'`, wantLegacy: true},
+		{name: "v6 without offprints", edit: `DELETE FROM bgm_subject_relations`},
 		{name: "new installation"},
 		{name: "shutdown during delay", edit: `UPDATE meta SET value='4' WHERE key='import_format_version'`, wantLegacy: true, delay: time.Hour},
 	} {

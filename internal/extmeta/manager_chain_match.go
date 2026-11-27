@@ -487,8 +487,7 @@ func (m *Manager) mergeBangumiBooks(ctx context.Context, series database.Series,
 	if len(locals) == 0 {
 		return nil
 	}
-	offlineCtx := database.WithUserScope(ctx, database.UserScope{IsAdmin: true, AllowNSFW: true, ShowNSFW: true})
-	tankobons, _, err := m.bangumi.OfflineTankobons(offlineCtx, hit.meta.SubjectID)
+	relations, err := m.bangumi.OfflineBookRelations(ctx, hit.meta.SubjectID)
 	if err != nil {
 		return err
 	}
@@ -497,10 +496,13 @@ func (m *Manager) mergeBangumiBooks(ctx context.Context, series database.Series,
 		volumes = append(volumes, bangumi.VolumeMatchBook{BookID: local.ID, Name: local.Name, Number: local.MetadataNumber})
 	}
 	parent := strconv.FormatInt(hit.meta.SubjectID, 10)
-	for _, aligned := range bangumi.MatchBooksToTankobons(hit.meta.SubjectID, series.OneShot || len(locals) == 1, volumes, tankobons) {
+	for _, aligned := range bangumi.MatchBooksToSeriesRelations(hit.meta.SubjectID, series.OneShot || len(locals) == 1, volumes, relations) {
 		if aligned.MatchedBy == "oneshot_fallback" {
 			aligned.NSFWKnown, aligned.NSFW = true, hit.meta.IsNSFW
 			aligned.CoverURL = hit.meta.CoverURL
+		}
+		if aligned.NSFW && !hit.meta.IsNSFW && strings.HasPrefix(aligned.MatchedBy, "related_") {
+			continue
 		}
 		id := strconv.FormatInt(aligned.SubjectID, 10)
 		gen := sourceGeneration(hit.source)

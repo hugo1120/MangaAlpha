@@ -36,7 +36,7 @@ func (s *Store) ApplyMetadataChain(ctx context.Context, series Series, match Cha
 	if match.Replace {
 		ctx = context.WithValue(ctx, rematchLegacyKey{}, true)
 	}
-	current, err := s.applyScrapedMetadataTx(ctx, tx, series, match.Metadata, true, match.Replace, match.ExpectedSubjectID, match.MarkUnmatched)
+	current, booksChanged, err := s.applyScrapedMetadataTx(ctx, tx, series, match.Metadata, true, match.Replace, match.ExpectedSubjectID, match.MarkUnmatched)
 	if err != nil {
 		return SeriesMetadata{}, nil, err
 	}
@@ -59,13 +59,13 @@ func (s *Store) ApplyMetadataChain(ctx context.Context, series Series, match Cha
 			return SeriesMetadata{}, nil, err
 		}
 	}
-	if err := applyChainBooks(ctx, tx, series.ID, match, &refs); err != nil {
+	if err := applyChainBooks(ctx, tx, current, match, &refs); err != nil {
 		return SeriesMetadata{}, nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return SeriesMetadata{}, nil, err
 	}
-	if len(match.Books) > 0 || match.Replace {
+	if booksChanged || len(match.Books) > 0 || match.Replace {
 		s.NotifyBookSearchDirty()
 	}
 	return current, refs, nil
@@ -83,7 +83,8 @@ func collectReplacedCover(ctx context.Context, tx *sql.Tx, entity, id, sourceID,
 	return err
 }
 
-func applyChainBooks(ctx context.Context, tx *sql.Tx, seriesID string, match ChainSeriesMatch, refs *[]string) error {
+func applyChainBooks(ctx context.Context, tx *sql.Tx, series SeriesMetadata, match ChainSeriesMatch, refs *[]string) error {
+	seriesID := series.SeriesID
 	if len(match.Books) == 0 && !match.Replace {
 		return nil
 	}
@@ -109,9 +110,9 @@ func applyChainBooks(ctx context.Context, tx *sql.Tx, seriesID string, match Cha
 	if match.Replace {
 		for _, query := range []string{
 			`DELETE FROM book_source_bindings WHERE match_origin NOT IN ('manual','agent') AND book_id IN (
-   SELECT b.id FROM books b LEFT JOIN book_metadata m ON m.book_id=b.id WHERE b.series_id=? AND coalesce(m.match_origin,'') NOT IN ('manual','agent'))`,
+   SELECT b.id FROM books b LEFT JOIN book_metadata m ON m.book_id=b.id WHERE b.series_id=? AND coalesce(m.match_origin,'') NOT IN ('manual','agent','manual_unmatched'))`,
 			`DELETE FROM book_cover_candidates WHERE cover_kind<>'imported_file' AND source_id NOT IN ('manual','agent') AND book_id IN (
-   SELECT b.id FROM books b LEFT JOIN book_metadata m ON m.book_id=b.id WHERE b.series_id=? AND coalesce(m.match_origin,'') NOT IN ('manual','agent'))`,
+   SELECT b.id FROM books b LEFT JOIN book_metadata m ON m.book_id=b.id WHERE b.series_id=? AND coalesce(m.match_origin,'') NOT IN ('manual','agent','manual_unmatched'))`,
 		} {
 			if _, err := tx.ExecContext(ctx, query, seriesID); err != nil {
 				return err
@@ -133,7 +134,8 @@ func applyChainBooks(ctx context.Context, tx *sql.Tx, seriesID string, match Cha
 			current = BookMetadata{BookID: book.BookID}
 		}
 		legacy := automated && current.MatchOrigin == "" && (current.BgmSubjectID > 0 || current.ExtEntryID != "")
-		if automated && (current.MatchOrigin == "manual" || current.MatchOrigin == "agent" || (legacy && !match.Replace)) {
+		if ProtectedBookMatch(current.MatchOrigin) || (legacy && !match.Replace) ||
+			(series.NSFWLock && !series.IsNSFW && book.Metadata.BgmIsNSFW) {
 			for _, c := range book.Covers {
 				if c.CoverKind == CoverKindImportedFile {
 					*refs = append(*refs, c.CoverRef)
@@ -169,7 +171,7 @@ func applyChainBooks(ctx context.Context, tx *sql.Tx, seriesID string, match Cha
 	}
 	if match.Replace {
 		for _, current := range existing {
-			if current.ExtEntryID == "" || current.MatchOrigin == "" || current.MatchOrigin == "manual" || current.MatchOrigin == "agent" {
+			if current.ExtEntryID == "" || current.MatchOrigin == "" || ProtectedBookMatch(current.MatchOrigin) {
 				continue
 			}
 			if current.BgmSubjectID > 0 {

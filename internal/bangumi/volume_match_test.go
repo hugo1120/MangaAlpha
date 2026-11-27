@@ -365,3 +365,94 @@ func TestMatchBooksToTankobonsCircledFullwidthChineseAndMarkers(t *testing.T) {
 		t.Fatalf("expected Vol.02 to beat [全十卷], got %+v", fullGot)
 	}
 }
+
+func TestMatchBooksToSeriesRelations(t *testing.T) {
+	book := func(id int64, kind int, name string) TankobonSubject {
+		return TankobonSubject{SubjectID: id, RelationType: kind, Name: name, NSFWKnown: true}
+	}
+	colorWalk := book(30, relationTypeAlbum, "ONE PIECE COLOR WALK 画集")
+	colorWalk.IsSeries = true
+	colorWalk.SubTankobons = []TankobonSubject{
+		book(31, relationTypeTankobon, "ONE PIECE COLOR WALK 1"),
+		book(33, relationTypeTankobon, "ONE PIECE COLOR WALK 第3卷"),
+	}
+	guide := book(40, relationTypeOther, "TSUBASA翼公式导读手册")
+	guide.IsSeries = true
+	guide.SubTankobons = []TankobonSubject{book(42, relationTypeTankobon, "TSUBASA翼公式导读手册 (2)")}
+	for _, tc := range []struct {
+		name, parent, local string
+		related, offprints  []TankobonSubject
+		want                int64
+		by                  string
+	}{
+		{"side story zero", "Another", "Another 0.cbz", []TankobonSubject{book(11, relationTypeSideStory, "Another 0卷")}, nil, 11, "related_volume_zero"},
+		{"prequel zero", "咒术回战", "Vol_00", []TankobonSubject{book(12, relationTypePrequel, "咒术回战 0")}, nil, 12, "related_volume_zero"},
+		{"Japanese zero", "聖闘士星矢EPISODE.G", "聖鬥士星矢EPISODE.G Vol_00.zip", []TankobonSubject{book(13, relationTypePrequel, "聖闘士星矢EPISODE.G (0)")}, nil, 13, "related_volume_zero"},
+		{"bracketed zero", "Another", "Another [0].cbz", []TankobonSubject{book(15, relationTypeOther, "Another Vol.0")}, nil, 15, "related_volume_zero"},
+		{"zero chapter in CJK", "Another", "Another 第0话.cbz", []TankobonSubject{book(11, relationTypeSideStory, "Another 0卷")}, nil, 0, ""},
+		{"zero chapter in Latin", "Another", "Another Ch.00.zip", []TankobonSubject{book(11, relationTypeSideStory, "Another 0卷")}, nil, 0, ""},
+		{"no explicit zero in candidate", "Another", "Another 第0集.cbz", []TankobonSubject{book(11, relationTypeSideStory, "Another 番外篇")}, nil, 0, ""},
+		{"no related zero", "Another", "Another Vol.00.cbz", nil, nil, 0, ""},
+		{"zero ambiguity", "Another", "Another 00.cbz", []TankobonSubject{book(11, relationTypeSideStory, "Another 0卷"), book(12, relationTypeOther, "Another (0)")}, nil, 0, ""},
+		{"side story title", "蟲師", "蟲師 特別篇 蝕日之影.cbz", []TankobonSubject{book(21, relationTypeSideStory, "蟲師 蝕日之影")}, nil, 21, "related_title"},
+		{"independent subtitle", "蟲師", "蝕日之影.cbz", []TankobonSubject{book(21, relationTypeSideStory, "蟲師 蝕日之影")}, nil, 21, "related_title"},
+		{"unique album", "ONE PIECE", "ONE PIECE (画集).cbz", []TankobonSubject{book(22, relationTypeAlbum, "Color Walk")}, nil, 22, "related_title"},
+		{"ambiguous album", "ONE PIECE", "ONE PIECE artbook.cbz", []TankobonSubject{book(22, relationTypeAlbum, "Color Walk"), book(26, relationTypeAlbum, "Color Walk Special")}, nil, 0, ""},
+		{"compound title across relation types", "Fixture", "Fixture 公式画集 Moonlight.cbz", []TankobonSubject{book(24, relationTypeOther, "Fixture 公式画集 Moonlight"), book(25, relationTypeAlbum, "Sunrise")}, nil, 24, "related_title"},
+		{"compound type hints include other", "Fixture", "Fixture 公式画集.cbz", []TankobonSubject{book(24, relationTypeOther, "Fixture 设定集 Moonlight")}, nil, 24, "related_title"},
+		{"compound type hints remain ambiguous", "Fixture", "Fixture 公式画集.cbz", []TankobonSubject{book(24, relationTypeOther, "Fixture 设定集 Moonlight"), book(25, relationTypeAlbum, "Sunrise")}, nil, 0, ""},
+		{"sole album marked complete", "Fixture", "Fixture 画集（全一卷）.cbz", []TankobonSubject{book(24, relationTypeAlbum, "Moonlight")}, nil, 24, "related_title"},
+		{"sole guide marked complete", "Fixture", "Fixture 公式书 全1卷.cbz", []TankobonSubject{book(24, relationTypeOther, "Fixture Fanbook Moonlight")}, nil, 24, "related_title"},
+		{"only one actual guide", "TSUBASA翼", "TSUBASA翼 公式书.cbz", []TankobonSubject{book(23, relationTypeOther, "羽翼设定集"), book(24, relationTypeOther, "羽翼特典")}, nil, 23, "related_title"},
+		{"unknown subtitle never uses type fallback", "TSUBASA翼", "TSUBASA翼 画集 完全不同.cbz", []TankobonSubject{book(23, relationTypeAlbum, "羽翼画集")}, nil, 0, ""},
+		{"album child", "ONE PIECE", "color.walk.3.cbz", []TankobonSubject{colorWalk}, nil, 33, "related_title"},
+		{"guide child", "TSUBASA翼", "公式导读手册 Vol_02.zip", []TankobonSubject{guide}, nil, 42, "related_title"},
+		{"ambiguous related series by type", "TSUBASA翼", "公式导读手册 Vol_02.zip", []TankobonSubject{guide, {SubjectID: 50, RelationType: relationTypeOther, Name: "TSUBASA翼公式导读手册", IsSeries: true, SubTankobons: []TankobonSubject{book(52, relationTypeTankobon, "TSUBASA翼公式导读手册 (2)")}}}, nil, 0, ""},
+		{"no parent fallback for missing child", "ONE PIECE", "COLOR WALK 画集 Vol.4.cbz", []TankobonSubject{colorWalk}, nil, 0, ""},
+		{"main series still wins", "ONE PIECE", "ONE PIECE Vol.3.cbz", []TankobonSubject{colorWalk, book(35, relationTypeVersion, "ONE PIECE (3)")}, []TankobonSubject{book(3, relationTypeTankobon, "ONE PIECE (3)")}, 3, "volume_number"},
+		{"collaboration, alternative, and sequel excluded", "Example", "Example Hidden Story.cbz", []TankobonSubject{book(71, relationTypeCollaboration, "Example Hidden Story"), book(72, relationTypeVersion, "Example Hidden Story"), book(73, relationTypeSequel, "Example Hidden Story")}, nil, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			books := []VolumeMatchBook{{BookID: "first", Name: tc.local}, {BookID: "copy", Name: tc.local}}
+			got := MatchBooksToSeriesRelations(100, false, books, SeriesBookRelations{
+				Parent: TankobonSubject{SubjectID: 100, Name: tc.parent}, Tankobons: tc.offprints, Related: tc.related,
+			})
+			if tc.want == 0 {
+				if len(got) != 0 {
+					t.Fatalf("unexpected match: %+v", got)
+				}
+				return
+			}
+			if len(got) != 2 {
+				t.Fatalf("expected both copies to match %d, got %+v", tc.want, got)
+			}
+			for i, result := range got {
+				if result.BookID != books[i].BookID || result.SubjectID != tc.want || result.MatchedBy != tc.by {
+					t.Fatalf("match = %+v, want book %s, subject %d via %s", result, books[i].BookID, tc.want, tc.by)
+				}
+			}
+		})
+	}
+}
+
+func TestOneshotFallbackWithRelatedBooksAndEditionTags(t *testing.T) {
+	relations := SeriesBookRelations{
+		Parent:  TankobonSubject{SubjectID: 100, Name: "Fixture Main"},
+		Related: []TankobonSubject{{SubjectID: 101, RelationType: relationTypeSideStory, Name: "Moonlight"}},
+	}
+	for _, suffix := range []string{"(台版)", "（完全版）", "[单行本]", "(全一卷)", "全1卷"} {
+		t.Run(suffix, func(t *testing.T) {
+			books := []VolumeMatchBook{{BookID: "main", Name: "Fixture Main " + suffix + ".cbz"}}
+			got := MatchBooksToSeriesRelations(100, false, books, relations)
+			if len(got) != 1 || got[0].SubjectID != 100 || got[0].MatchedBy != "oneshot_fallback" {
+				t.Fatalf("expected parent for edition tag %q, got %+v", suffix, got)
+			}
+		})
+	}
+	for _, suffix := range []string{"(Extra) (台版)", "(公式书) (完全版)", "Vol.00 (全一卷)"} {
+		books := []VolumeMatchBook{{BookID: "extra", Name: "Fixture Main " + suffix + ".cbz"}}
+		if got := MatchBooksToSeriesRelations(100, false, books, relations); len(got) > 0 && got[0].SubjectID == 100 {
+			t.Fatalf("supplement unexpectedly matched the parent for %q: %+v", suffix, got)
+		}
+	}
+}

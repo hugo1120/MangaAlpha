@@ -1922,7 +1922,7 @@ test('chain change warning banner, rematch shortcut, Bangumi tankobon reimport b
   const reimportBanner = h.doc.getElementById('bgm-arch-tankobon-banner');
   const reimportBtn = h.doc.getElementById('bgm-arch-reimport-tankobon-btn');
   assert.ok(reimportBanner && reimportBtn);
-  assert.match(html, /当前 Bangumi 离线库缺少单行本分卷关系索引（旧版或不含关系表的快照），重新导入包含单行本关系的新版离线库后即可自动匹配并显示单卷封面。/);
+  assert.match(html, /当前 Bangumi 离线库版本早于 v6。重新导入后即可使用完整书籍关联，并自动补匹配番外、画集和第 0 卷。/);
   await reimportBtn.onclick();
   assert.deepEqual(requests[0], ['/admin/api/bangumi/archive/update', 'POST', { force: true }]);
   assert.equal(requests.some((r) => r[0].includes('/archive/sync')), false);

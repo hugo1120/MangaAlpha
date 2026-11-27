@@ -777,7 +777,7 @@ INSERT INTO bgm_subjects VALUES(200,1001,1,0,'Legacy Series','旧版系列','','
 		t.Fatalf("v4 same-dump upgrade was skipped: %+v downloads=%d", status, downloads)
 	}
 	var format string
-	if err := svc.archive.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='import_format_version'`).Scan(&format); err != nil || format != "5" {
+	if err := svc.archive.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='import_format_version'`).Scan(&format); err != nil || format != "6" {
 		t.Fatalf("import version: %q err=%v", format, err)
 	}
 	if status := update(); status.LastCheckResult != "up_to_date" || downloads != 1 {

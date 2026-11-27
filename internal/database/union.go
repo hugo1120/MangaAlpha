@@ -1999,7 +1999,7 @@ func mergeUnionBookMetadata(dst *BookMetadata, exists bool, srcs []unionSourceBo
 			dst.StoryArcNumber = src.StoryArcNumber
 			changed = true
 		}
-		if dst.BgmSubjectID == 0 && src.BgmSubjectID > 0 && dst.MatchOrigin != "manual" && dst.MatchOrigin != "agent" {
+		if dst.BgmSubjectID == 0 && src.BgmSubjectID > 0 && !ProtectedBookMatch(dst.MatchOrigin) {
 			dst.BgmSubjectID = src.BgmSubjectID
 			dst.BgmCoverURL = src.BgmCoverURL
 			dst.BgmCoverPath = src.BgmCoverPath

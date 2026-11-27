@@ -323,7 +323,7 @@ func (s *Service) StartArchiveUpdateWithOptions(force bool) (ArchiveStatus, erro
 	return status, err
 }
 
-const settingArchiveLegacyUpgradeAttempt = "bangumi_archive_auto_upgrade_attempted_v5"
+const settingArchiveLegacyUpgradeAttempt = "bangumi_archive_auto_upgrade_attempted_v6"
 
 // StartLegacyArchiveAutoUpgrade gives each legacy dump one automatic upgrade
 // attempt across restarts, using the configured archive source and transport.

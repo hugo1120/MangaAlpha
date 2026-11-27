@@ -256,7 +256,7 @@ func (s *Store) PatchBookMetadata(ctx context.Context, bookID string, patch Book
 func (s *Store) UpsertBookScrapedMetadata(ctx context.Context, bookID string, meta BookScrapedMetadata) error {
 	return s.updateBookMetadata(ctx, bookID, func(m *BookMetadata) error {
 		if automated, _ := ctx.Value(automaticMetadataKey{}).(bool); automated &&
-			(m.MatchOrigin == "manual" || m.MatchOrigin == "agent" ||
+			(ProtectedBookMatch(m.MatchOrigin) ||
 				(m.MatchOrigin == "" && (m.BgmSubjectID > 0 || m.ExtEntryID != ""))) {
 			return ErrMetadataChanged
 		}
@@ -273,6 +273,10 @@ func (s *Store) BackfillBookComicInfo(ctx context.Context, bookID string, meta B
 			return nil
 		}
 		onlyEmpty := !force || m.ExtEntryID != "" || m.BgmSubjectID != 0
+		if m.MatchOrigin == BookMatchManualUnmatched {
+			meta.MatchOrigin = ""
+			meta.BgmSubjectID = 0
+		}
 		applyBookScrapedFields(m, meta, onlyEmpty)
 		return nil
 	})

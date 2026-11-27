@@ -1,0 +1,151 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+)
+
+const BookMatchManualUnmatched = "manual_unmatched"
+
+func ProtectedBookMatch(origin string) bool {
+	return origin == "manual" || origin == "agent" || origin == BookMatchManualUnmatched
+}
+
+var (
+	ErrBookBangumiSeriesUnbound = errors.New("请先为所属系列绑定 Bangumi 条目")
+	ErrBookBangumiNSFWConflict  = errors.New("所属系列已锁定为非 NSFW，无法绑定 NSFW 单卷")
+)
+
+// SetBookBangumiBinding commits an administrator-verified book subject. The
+// expected parent must still match after the candidate lookup and rating check.
+func (s *Store) SetBookBangumiBinding(ctx context.Context, book Book, expectedParent int64, incoming BookScrapedMetadata) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var libraryID, seriesID string
+	var parent int64
+	var nsfw, nsfwLock bool
+	err = tx.QueryRowContext(ctx, `
+SELECT b.library_id,b.series_id,coalesce(m.bgm_subject_id,0),coalesce(m.is_nsfw,0),coalesce(m.nsfw_lock,0)
+FROM books b JOIN libraries l ON l.id=b.library_id
+LEFT JOIN series_metadata m ON m.series_id=b.series_id
+WHERE b.id=? AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers WHERE member_library_id=l.id)`, book.ID).
+		Scan(&libraryID, &seriesID, &parent, &nsfw, &nsfwLock)
+	if err != nil {
+		return err
+	}
+	if scope, ok := UserScopeFromContext(ctx); ok && (!scope.AllowsLibrary(libraryID) || (nsfw && !scope.EffectiveShowNSFW())) {
+		return sql.ErrNoRows
+	}
+	bind := incoming.BgmSubjectID > 0
+	if bind && parent <= 0 {
+		return ErrBookBangumiSeriesUnbound
+	}
+	if seriesID != book.SeriesID || (bind && parent != expectedParent) {
+		return ErrMetadataChanged
+	}
+	if bind && incoming.BgmIsNSFW {
+		if !nsfw && nsfwLock {
+			return ErrBookBangumiNSFWConflict
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE series_metadata SET is_nsfw=1,updated_at=? WHERE series_id=?`, nowText(), seriesID); err != nil {
+			return err
+		}
+	}
+
+	m, err := scanBookMetadata(tx.QueryRowContext(ctx, `SELECT `+bookMetadataColumns+` FROM book_metadata WHERE book_id=?`, book.ID))
+	if errors.Is(err, sql.ErrNoRows) {
+		m.BookID = book.ID
+	} else if err != nil {
+		return err
+	}
+	// Remove unlocked adult text when clearing its verified rating.
+	if !bind && m.BgmIsNSFW {
+		resetUnlocked(&m.Title, m.TitleLock)
+		resetUnlocked(&m.Summary, m.SummaryLock)
+	}
+	// Clear the previous source projection before setting the new selection.
+	// External and custom cover projections are independent of this choice.
+	m.BgmSubjectID, m.BgmCoverURL, m.BgmCoverPath, m.BgmIsNSFW = 0, "", "", false
+	m.MatchOrigin = BookMatchManualUnmatched
+	if bind {
+		// These four fields are the selected volume's projection. A missing
+		// value must not retain the previous volume's date, ISBN, or text.
+		resetUnlocked(&m.Title, m.TitleLock)
+		resetUnlocked(&m.Summary, m.SummaryLock)
+		resetUnlocked(&m.ReleaseDate, m.ReleaseDateLock)
+		resetUnlocked(&m.ISBN, m.ISBNLock)
+		applyBookScrapedFields(&m, incoming, false)
+	}
+
+	for _, query := range []string{
+		`DELETE FROM book_source_bindings WHERE book_id=? AND (` + bangumiBindingSource + ` OR source_id IN (
+SELECT source_id FROM book_cover_candidates WHERE book_id=book_source_bindings.book_id AND cover_kind='bangumi'))`,
+		`DELETE FROM book_cover_candidates WHERE book_id=? AND (` + bangumiBindingSource + ` OR cover_kind='bangumi')`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, book.ID); err != nil {
+			return err
+		}
+	}
+	if bind {
+		sourceID, rank, err := bookBangumiSourceRank(ctx, tx, libraryID)
+		if err != nil {
+			return err
+		}
+		parentID, entryID := strconv.FormatInt(parent, 10), strconv.FormatInt(incoming.BgmSubjectID, 10)
+		if err := upsertBookSourceBindingsTx(ctx, tx, []BookSourceBinding{{
+			BookID: book.ID, SourceID: sourceID, SeriesEntryID: parentID, EntryID: entryID,
+			MatchOrigin: incoming.MatchOrigin, Confidence: 1,
+		}}); err != nil {
+			return err
+		}
+		if incoming.BgmCoverURL != "" {
+			if err := upsertBookCoverCandidatesTx(ctx, tx, []BookCoverCandidate{{
+				BookID: book.ID, SourceID: sourceID, SeriesEntryID: parentID, EntryID: entryID,
+				CoverKind: CoverKindBangumi, CoverRef: incoming.BgmCoverURL, RankOrder: rank,
+				IsNSFW: incoming.BgmIsNSFW, NSFWKnown: true,
+			}}); err != nil {
+				return err
+			}
+		}
+	}
+	stmt, err := tx.PrepareContext(ctx, upsertBookMetadataSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	if err := execBookMetadataUpsert(ctx, stmt, m, nowText()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.NotifyBookSearchDirty()
+	return nil
+}
+
+func bookBangumiSourceRank(ctx context.Context, tx *sql.Tx, libraryID string) (string, int, error) {
+	var sourceID string
+	var rank int
+	err := tx.QueryRowContext(ctx, `
+WITH chain AS (
+ SELECT ls.source_id,ls.enabled,ms.kind,ms.enabled AS source_enabled,ms.ready,
+ row_number() OVER (ORDER BY ls.priority)-1 AS rank_order
+ FROM library_metadata_sources ls LEFT JOIN metadata_sources ms ON ms.id=ls.source_id WHERE ls.library_id=?
+)
+SELECT source_id,rank_order FROM chain
+WHERE enabled=1 AND source_enabled=1 AND (source_id='bangumi' OR (kind='bangumi_archive' AND ready=1))
+ORDER BY rank_order LIMIT 1`, libraryID).Scan(&sourceID, &rank)
+	if errors.Is(err, sql.ErrNoRows) {
+		sourceID = "bangumi"
+		err = tx.QueryRowContext(ctx, `SELECT count(*) FROM library_metadata_sources WHERE library_id=?`, libraryID).Scan(&rank)
+	}
+	return sourceID, rank, err
+}

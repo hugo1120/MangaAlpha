@@ -41,6 +41,7 @@ func (s *Server) agentRoutes(r chi.Router) {
 		ar.Get("/series/{seriesID}", s.agentGetSeries)
 		ar.Get("/series/{seriesID}/bangumi/candidates", s.agentSearchSeriesBangumi)
 		ar.Post("/series/batch", s.agentBatchSeries)
+		s.registerBookBangumiRoutes(ar, "agent")
 
 		ar.Post("/bangumi/scrape", s.startBangumiRun)
 		ar.Get("/bangumi/archive/source", s.getBangumiArchiveSource)
@@ -99,6 +100,9 @@ func (s *Server) agentManifest(w http.ResponseWriter, _ *http.Request) {
 			{"method": "GET", "path": "/api/agent/v1/series", "summary": "Compact paginated series query (search, scrape_status, nsfw=all|only|exclude, include_hidden)"},
 			{"method": "GET", "path": "/api/agent/v1/series/{seriesID}", "summary": "Full series metadata, field locks, and book list"},
 			{"method": "GET", "path": "/api/agent/v1/series/{seriesID}/bangumi/candidates", "summary": "Search Bangumi candidates or subject ID for a series (?q=...)"},
+			{"method": "GET", "path": "/api/agent/v1/books/{bookID}/bangumi/candidates", "summary": "List the parent series and its related Bangumi books (?live=1 refreshes online)"},
+			{"method": "PUT", "path": "/api/agent/v1/books/{bookID}/bangumi/binding", "summary": "Bind an eligible Bangumi book (subjectId) to this volume"},
+			{"method": "DELETE", "path": "/api/agent/v1/books/{bookID}/bangumi/binding", "summary": "Clear the Bangumi volume binding and suppress automatic rematching"},
 			{"method": "POST", "path": "/api/agent/v1/series/batch", "summary": "Batch bind_bangumi, patch_metadata, auto_scrape, or clear_bangumi (up to 200 items)"},
 			{"method": "POST", "path": "/api/agent/v1/bangumi/scrape", "summary": "Start batch Bangumi scrape (mode: incremental | retry_unmatched | force)"},
 			{"method": "GET", "path": "/api/agent/v1/bangumi/archive/source", "summary": "Read active Bangumi offline archive source (zh_cn | official | custom)"},

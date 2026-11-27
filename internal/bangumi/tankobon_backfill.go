@@ -15,7 +15,7 @@ import (
 
 const (
 	tankobonSeriesBatchSize     = 50
-	tankobonBackfillAlgoVersion = "v2"
+	tankobonBackfillAlgoVersion = "v3"
 )
 
 func tankobonBackfillSignature(status ArchiveStatus) string {
@@ -90,7 +90,6 @@ func (s *Service) tankobonBackfillPlan(ctx context.Context) (tankobonBackfillPla
 type tankobonSeriesRow struct {
 	database.Series
 	rowID, subjectID int64
-	isNSFW           bool
 	chain            tankobonChain
 	chainVersion     string
 }
@@ -100,7 +99,7 @@ const visibleTankobonLibrary = `l.enabled=1 AND NOT EXISTS (
 
 func (s *Service) tankobonSeriesBatch(ctx context.Context, after int64, plan tankobonBackfillPlan) ([]tankobonSeriesRow, error) {
 	rows, err := s.store.DB().QueryContext(ctx, `
-SELECT sm.rowid, s.id, s.library_id, s.one_shot, s.one_shot_override, s.books_count, sm.bgm_subject_id, coalesce(sm.is_nsfw, 0)
+SELECT sm.rowid, s.id, s.library_id, s.one_shot, s.one_shot_override, s.books_count, sm.bgm_subject_id
 FROM series_metadata sm CROSS JOIN series s ON s.id=sm.series_id
 JOIN libraries l ON l.id=s.library_id
 WHERE sm.rowid>? AND sm.bgm_subject_id>0 AND `+visibleTankobonLibrary+`
@@ -112,7 +111,7 @@ ORDER BY sm.rowid LIMIT ?`, after, tankobonSeriesBatchSize)
 	batch := make([]tankobonSeriesRow, 0, tankobonSeriesBatchSize)
 	for rows.Next() {
 		var row tankobonSeriesRow
-		if err := rows.Scan(&row.rowID, &row.ID, &row.LibraryID, &row.OneShot, &row.OneShotOverride, &row.BooksCount, &row.subjectID, &row.isNSFW); err != nil {
+		if err := rows.Scan(&row.rowID, &row.ID, &row.LibraryID, &row.OneShot, &row.OneShotOverride, &row.BooksCount, &row.subjectID); err != nil {
 			return nil, err
 		}
 		chain, ok := plan.chains[row.LibraryID]
@@ -150,6 +149,7 @@ type tankobonBookRow struct {
 	titleLock, summaryLock         bool
 	releaseDateLock, isbnLock      bool
 	exists, higherPriority         bool
+	seriesNSFW, seriesNSFWLock     bool
 }
 
 type tankobonBatchQueryer interface {
@@ -165,7 +165,7 @@ func loadTankobonBookBatch(ctx context.Context, db tankobonBatchQueryer, targets
 	rows, err := db.QueryContext(ctx, `
 WITH targets(series_id,source_id) AS (VALUES `+values+`)
 SELECT b.id,b.series_id,b.name,sm.bgm_subject_id,coalesce(cs.chain_version,''),
- coalesce(m.number,''),m.book_id IS NOT NULL,coalesce(m.match_origin,''),coalesce(m.ext_source_id,''),
+ coalesce(sm.is_nsfw,0),coalesce(sm.nsfw_lock,0),coalesce(m.number,''),m.book_id IS NOT NULL,coalesce(m.match_origin,''),coalesce(m.ext_source_id,''),
  coalesce(m.title,''),coalesce(m.summary,''),coalesce(m.release_date,''),coalesce(m.isbn,''),
  coalesce(m.title_lock,0),coalesce(m.summary_lock,0),coalesce(m.release_date_lock,0),coalesce(m.isbn_lock,0),
  coalesce(m.bgm_subject_id,0),coalesce(m.bgm_cover_url,''),coalesce(m.bgm_cover_path,''),coalesce(m.bgm_is_nsfw,0),
@@ -192,7 +192,7 @@ ORDER BY b.series_id,b.effective_number_sort,b.name COLLATE NOCASE,b.id,sb.sourc
 		var binding tankobonBookBinding
 		m, c := &row.metadata, &row.cover
 		if err := rows.Scan(&row.BookID, &row.seriesID, &row.Name, &row.parentID, &row.chainVersion,
-			&row.Number, &row.exists, &row.origin, &extSource,
+			&row.seriesNSFW, &row.seriesNSFWLock, &row.Number, &row.exists, &row.origin, &extSource,
 			&m.title, &m.summary, &m.releaseDate, &m.isbn, &row.titleLock, &row.summaryLock, &row.releaseDateLock, &row.isbnLock,
 			&m.subjectID, &m.coverURL, &m.coverPath, &m.nsfw,
 			&source, &binding.parent, &binding.entry, &binding.origin,
@@ -207,6 +207,9 @@ ORDER BY b.series_id,b.effective_number_sort,b.name COLLATE NOCASE,b.id,sb.sourc
 		}
 		book := &books[len(books)-1]
 		book.higherPriority = book.higherPriority || higher[source]
+		if (source == "bangumi" || source == chain.sourceID) && (binding.origin == "manual" || binding.origin == "agent") {
+			book.origin = binding.origin
+		}
 		if source == chain.sourceID {
 			book.binding = binding
 		}
@@ -226,7 +229,7 @@ type tankobonBookUpdate struct {
 }
 
 func diffTankobonBook(book tankobonBookRow, match VolumeMatchResult, chain tankobonChain) (tankobonBookUpdate, bool) {
-	if !match.NSFWKnown || book.origin == "manual" || book.origin == "agent" ||
+	if !match.NSFWKnown || book.origin == "manual" || book.origin == "agent" || book.origin == "manual_unmatched" ||
 		book.binding.origin == "manual" || book.binding.origin == "agent" {
 		return tankobonBookUpdate{}, false
 	}
@@ -272,33 +275,7 @@ func diffTankobonBook(book tankobonBookRow, match VolumeMatchResult, chain tanko
 	return update, update.writeMetadata || update.writeBinding || update.writeCover
 }
 
-func loadArchiveSubjectNSFWBatch(ctx context.Context, db *sql.DB, parents []int64) (map[int64]bool, error) {
-	if len(parents) == 0 {
-		return nil, nil
-	}
-	args := make([]any, len(parents))
-	for i, id := range parents {
-		args[i] = id
-	}
-	rows, err := db.QueryContext(ctx, `
-SELECT id, coalesce(is_nsfw, 0) FROM bgm_subjects WHERE id IN `+database.Placeholders(len(parents)), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[int64]bool, len(parents))
-	for rows.Next() {
-		var id int64
-		var isNSFW bool
-		if err := rows.Scan(&id, &isNSFW); err != nil {
-			return nil, err
-		}
-		out[id] = isNSFW
-	}
-	return out, rows.Err()
-}
-
-func diffTankobonBatch(ctx context.Context, books []tankobonBookRow, targets map[string]tankobonSeriesRow, items map[int64][]TankobonSubject, parentNSFW map[int64]bool) ([]tankobonBookUpdate, int, error) {
+func diffTankobonBatch(ctx context.Context, books []tankobonBookRow, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations) ([]tankobonBookUpdate, int, error) {
 	var updates []tankobonBookUpdate
 	matchedSeries := 0
 	for start := 0; start < len(books); {
@@ -325,16 +302,19 @@ func diffTankobonBatch(ctx context.Context, books []tankobonBookRow, targets map
 			volumes = append(volumes, book.VolumeMatchBook)
 			byID[book.BookID] = book
 		}
-		matches := MatchBooksToTankobons(target.subjectID, target.EffectiveOneShot(), volumes, items[target.subjectID])
+		relations := items[target.subjectID]
+		matches := MatchBooksToSeriesRelations(target.subjectID, target.EffectiveOneShot(), volumes, relations)
 		if len(matches) != 0 {
 			matchedSeries++
 		}
 		for i := range matches {
 			match := &matches[i]
 			if match.MatchedBy == "oneshot_fallback" {
-				nsfw, found := parentNSFW[target.subjectID]
-				match.NSFWKnown = found
-				match.NSFW = target.isNSFW || (found && nsfw)
+				match.NSFWKnown = relations.Parent.NSFWKnown
+				match.NSFW = batch[0].seriesNSFW || relations.Parent.NSFW
+			}
+			if match.NSFW && !batch[0].seriesNSFW && (batch[0].seriesNSFWLock || strings.HasPrefix(match.MatchedBy, "related_")) {
+				continue
 			}
 			if update, changed := diffTankobonBook(byID[match.BookID], *match, target.chain); changed {
 				updates = append(updates, update)
@@ -402,33 +382,20 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 		if len(targets) == 0 {
 			continue
 		}
-		items, err := loadArchiveTankobonsBatch(ctx, db, hasISBN, parents)
+		items, err := loadArchiveBookRelations(ctx, db, hasISBN, parents, true)
 		if err != nil {
 			return updatedBooks, err
 		}
-		var oneshotParents []int64
-		oneshotSeen := make(map[int64]bool)
 		for id, target := range targets {
-			if len(items[target.subjectID]) == 0 {
-				if target.BooksCount != 1 {
-					delete(targets, id)
-					continue
-				}
-				if !oneshotSeen[target.subjectID] {
-					oneshotSeen[target.subjectID] = true
-					oneshotParents = append(oneshotParents, target.subjectID)
-				}
+			rels := items[target.subjectID]
+			if len(rels.Tankobons) == 0 && len(rels.Related) == 0 && target.BooksCount != 1 {
+				delete(targets, id)
 			}
 		}
 		if len(targets) == 0 {
 			continue
 		}
-		parentNSFW, err := loadArchiveSubjectNSFWBatch(ctx, db, oneshotParents)
-		if err != nil {
-			return updatedBooks, err
-		}
-
-		n, matched, err := s.applyTankobonBookBatch(ctx, db, targets, items, parentNSFW, completed)
+		n, matched, err := s.applyTankobonBookBatch(ctx, db, targets, items, completed)
 		if errors.Is(err, database.ErrMetadataChanged) && planRetries < 3 {
 			// A metadata-source sync can change a chain's version just after
 			// the archive import queued us. Retry this batch with a fresh plan.
@@ -484,13 +451,13 @@ WHERE settings.value<>excluded.value`, settingArchiveSyncedBooksDump, signature,
 	return s.commitForArchive(tx, archiveDB)
 }
 
-func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, targets map[string]tankobonSeriesRow, items map[int64][]TankobonSubject, parentNSFW map[int64]bool, clearCompletion bool) (int, int, error) {
+func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations, clearCompletion bool) (int, int, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		books, err := loadTankobonBookBatch(ctx, s.store.DB(), targets)
 		if err != nil {
 			return 0, 0, err
 		}
-		updates, matched, err := diffTankobonBatch(ctx, books, targets, items, parentNSFW)
+		updates, matched, err := diffTankobonBatch(ctx, books, targets, items)
 		if err != nil || len(updates) == 0 {
 			return 0, matched, err
 		}

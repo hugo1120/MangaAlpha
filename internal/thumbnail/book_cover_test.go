@@ -356,6 +356,13 @@ func TestBookCoverOfflineMatchAndNSFWCacheIsolation(t *testing.T) {
 	if _, ok, err := s.GetBookCover(restricted, book.ID); err != nil || ok || matchCalls != 2 || fetchCalls != 1 {
 		t.Fatalf("private image served from disk after switching scopes: %v %v", ok, err)
 	}
+	if err := store.SetBookBangumiBinding(ctx, book, 0, database.BookScrapedMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.GetBookCover(database.WithUserScope(ctx, scope), book.ID); err != nil || ok || matchCalls != 2 || fetchCalls != 1 {
+		t.Fatalf("cover lookup rematched a cleared volume: ok=%t matches=%d fetches=%d err=%v", ok, matchCalls, fetchCalls, err)
+	}
+
 }
 
 func TestUnknownTankobonCoverRequiresPublicVerification(t *testing.T) {

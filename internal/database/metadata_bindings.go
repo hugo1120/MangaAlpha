@@ -401,18 +401,53 @@ ORDER BY cover_ref`, seriesID, seriesID)
 	return refs, nil
 }
 
-func clearSparseSeriesBangumiBinding(ctx context.Context, tx *sql.Tx, seriesID string) error {
+func clearSparseSeriesBangumiBinding(ctx context.Context, tx *sql.Tx, seriesID string) (bool, error) {
 	for _, query := range []string{
 		"DELETE FROM series_source_bindings WHERE series_id=? AND " + bangumiBindingSource,
 		"DELETE FROM series_cover_candidates WHERE series_id=? AND " + bangumiBindingSource,
-		"DELETE FROM book_source_bindings WHERE " + booksInMetadataSeries + " AND " + bangumiBindingSource,
-		"DELETE FROM book_cover_candidates WHERE " + booksInMetadataSeries + " AND " + bangumiBindingSource,
 	} {
 		if _, err := tx.ExecContext(ctx, query, seriesID); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return clearAutomaticSeriesBookBangumi(ctx, tx, seriesID, false)
+}
+
+func clearAutomaticSeriesBookBangumi(ctx context.Context, tx *sql.Tx, seriesID string, nsfwOnly bool) (bool, error) {
+	const automaticBinding = "match_origin NOT IN ('manual','agent','manual_unmatched')"
+	const unprotectedBookBangumi = `NOT EXISTS (
+ SELECT 1 FROM book_metadata m WHERE m.book_id=target.book_id AND m.match_origin IN ('manual','agent','manual_unmatched'))`
+	const noProtectedBinding = `
+NOT EXISTS (SELECT 1 FROM book_source_bindings sb WHERE sb.book_id=target.book_id
+AND sb.source_id=target.source_id AND sb.match_origin IN ('manual','agent'))`
+	selectedBooks := booksInMetadataSeries
+	if nsfwOnly {
+		selectedBooks += " AND EXISTS (SELECT 1 FROM book_metadata nsfw WHERE nsfw.book_id=target.book_id AND nsfw.bgm_is_nsfw=1)"
+	}
+	for _, query := range []string{
+		"DELETE FROM book_cover_candidates AS target WHERE " + selectedBooks + " AND (" + bangumiBindingSource + " OR cover_kind='bangumi') AND " + unprotectedBookBangumi + " AND " + noProtectedBinding,
+		"DELETE FROM book_source_bindings AS target WHERE " + selectedBooks + " AND " + bangumiBindingSource + " AND " + automaticBinding + " AND " + unprotectedBookBangumi,
+	} {
+		if _, err := tx.ExecContext(ctx, query, seriesID); err != nil {
+			return false, err
+		}
+	}
+	result, err := tx.ExecContext(ctx, `
+UPDATE book_metadata AS target SET
+title=CASE WHEN bgm_is_nsfw=1 AND title_lock=0 THEN '' ELSE title END,
+summary=CASE WHEN bgm_is_nsfw=1 AND summary_lock=0 THEN '' ELSE summary END,
+release_date=CASE WHEN bgm_is_nsfw=1 AND release_date_lock=0 THEN '' ELSE release_date END,
+isbn=CASE WHEN bgm_is_nsfw=1 AND isbn_lock=0 THEN '' ELSE isbn END,
+bgm_subject_id=0,bgm_cover_url='',bgm_cover_path='',bgm_is_nsfw=0
+WHERE `+selectedBooks+" AND bgm_subject_id>0 AND "+automaticBinding+`
+AND NOT EXISTS (SELECT 1 FROM book_source_bindings sb WHERE sb.book_id=target.book_id
+ AND sb.entry_id=CAST(target.bgm_subject_id AS TEXT) AND sb.match_origin IN ('manual','agent')
+ AND (sb.source_id='bangumi' OR sb.source_id IN (SELECT id FROM metadata_sources WHERE kind='bangumi_archive')))`, seriesID)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
 }
 
 // These column lists use newlines only for SQL formatting.

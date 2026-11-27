@@ -39,22 +39,25 @@ const (
 	SettingArchiveCustomMetaURL = "bangumi_archive_custom_url"
 	archiveUserAgent            = "xJogger/fake-komga-115/2.5 (https://github.com/xJogger/MangaAlpha)"
 	currentTermsSchemaVersion   = "5"
-	currentImportFormatVersion  = "5"
-	relationTypeTankobon        = 1003
+	currentImportFormatVersion  = "6"
 )
 
 // TankobonSubject describes a single-volume (tankobon) entry linked from a series subject.
 type TankobonSubject struct {
-	SubjectID int64  `json:"subjectId"`
-	Name      string `json:"name"`
-	NameCN    string `json:"nameCn"`
-	Date      string `json:"date"`
-	Summary   string `json:"summary"`
-	ISBN      string `json:"isbn"`
-	Order     int    `json:"order"`
-	NSFW      bool   `json:"nsfw"`
-	NSFWKnown bool   `json:"nsfwKnown"`
-	CoverURL  string `json:"coverUrl"`
+	RelationType  int               `json:"relationType"`
+	RelationLabel string            `json:"relationLabel"`
+	IsSeries      bool              `json:"isSeries"`
+	SubTankobons  []TankobonSubject `json:"-"`
+	SubjectID     int64             `json:"subjectId"`
+	Name          string            `json:"name"`
+	NameCN        string            `json:"nameCn"`
+	Date          string            `json:"date"`
+	Summary       string            `json:"summary"`
+	ISBN          string            `json:"isbn"`
+	Order         int               `json:"order"`
+	NSFW          bool              `json:"nsfw"`
+	NSFWKnown     bool              `json:"nsfwKnown"`
+	CoverURL      string            `json:"coverUrl"`
 }
 
 type ArchiveSourceConfig struct {
@@ -213,13 +216,11 @@ func (a *ArchiveIndex) Status() ArchiveStatus {
 	return a.status
 }
 
-// NeedsLegacyFormatUpgrade reports whether a ready index predates tankobon
-// imports. A current snapshot may legitimately have no tankobon relations.
+// NeedsLegacyFormatUpgrade reports whether a ready index predates the current relation import.
 func (a *ArchiveIndex) NeedsLegacyFormatUpgrade() (bool, string) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	version, _ := strconv.Atoi(a.importFormatVersion)
-	if !a.status.Ready || version >= 5 {
+	if !a.status.Ready || !legacyArchiveFormat(a.importFormatVersion) {
 		return false, ""
 	}
 	signature := archiveDumpSignature(a.status)
@@ -383,7 +384,7 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 
 	if !force {
 		a.mu.RLock()
-		curReady := a.status.Ready && a.importFormatVersion == currentImportFormatVersion
+		curReady := a.status.Ready && !legacyArchiveFormat(a.importFormatVersion)
 		curName := strings.TrimSpace(a.status.DumpName)
 		curDigest := strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
 		a.mu.RUnlock()
@@ -566,35 +567,25 @@ func (a *ArchiveIndex) ImportFromZipFileWithDigest(
 		return err
 	}
 
-	// Pass 2: identify tankobon single volumes linked from a parent Series (relation_type == 1003)
-	// and collect all 1003 relations between valid book subjects.
-	type tankobonRel struct {
-		subjectID int64
-		relatedID int64
-		sortOrder int
-	}
+	// Only offprints of a series are excluded from series search. Store all
+	// valid book-to-book edges independently of that search decision.
 	childTankobons := make(map[int64]struct{}, 150000)
-	var tankobonRels []tankobonRel
+	var bookRelations []archiveRelationLine
 	if relFile, ok := files["subject-relations.jsonlines"]; ok {
 		if err := streamZipLines(ctx, relFile, func(line []byte) error {
 			var rel archiveRelationLine
-			if err := json.Unmarshal(line, &rel); err != nil {
+			if json.Unmarshal(line, &rel) != nil || rel.RelationType <= 0 || rel.SubjectID == rel.RelatedSubjectID {
 				return nil
 			}
-			if rel.RelationType == relationTypeTankobon && rel.SubjectID > 0 && rel.RelatedSubjectID > 0 && rel.SubjectID != rel.RelatedSubjectID {
-				if isParentSeries, exists := bookIDs[rel.SubjectID]; exists {
-					if isChildSeries, childExists := bookIDs[rel.RelatedSubjectID]; childExists {
-						if isParentSeries && !isChildSeries {
-							childTankobons[rel.RelatedSubjectID] = struct{}{}
-						}
-						tankobonRels = append(tankobonRels, tankobonRel{
-							subjectID: rel.SubjectID,
-							relatedID: rel.RelatedSubjectID,
-							sortOrder: rel.Order,
-						})
-					}
-				}
+			isParentSeries, parentExists := bookIDs[rel.SubjectID]
+			isChildSeries, childExists := bookIDs[rel.RelatedSubjectID]
+			if !parentExists || !childExists {
+				return nil
 			}
+			if rel.RelationType == relationTypeTankobon && isParentSeries && !isChildSeries {
+				childTankobons[rel.RelatedSubjectID] = struct{}{}
+			}
+			bookRelations = append(bookRelations, rel)
 			return nil
 		}); err != nil {
 			return err
@@ -794,7 +785,7 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 		tx.Rollback()
 		return err
 	}
-	if len(tankobonRels) > 0 {
+	if len(bookRelations) > 0 {
 		relStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO bgm_subject_relations(subject_id,relation_type,related_subject_id,sort_order)
 VALUES(?,?,?,?)
@@ -803,8 +794,8 @@ ON CONFLICT(subject_id,relation_type,related_subject_id) DO UPDATE SET sort_orde
 			tx.Rollback()
 			return err
 		}
-		for _, rel := range tankobonRels {
-			if _, err := relStmt.ExecContext(ctx, rel.subjectID, relationTypeTankobon, rel.relatedID, rel.sortOrder); err != nil {
+		for _, rel := range bookRelations {
+			if _, err := relStmt.ExecContext(ctx, rel.SubjectID, rel.RelationType, rel.RelatedSubjectID, rel.Order); err != nil {
 				relStmt.Close()
 				tx.Rollback()
 				return err
@@ -1126,7 +1117,6 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 	if hasRelTable {
 		_ = db.QueryRow(`SELECT count(*) FROM bgm_subject_relations WHERE relation_type=1003`).Scan(&tankobons)
 	}
-	version, _ := strconv.Atoi(meta["import_format_version"])
 
 	a.mu.Lock()
 	if a.db != nil {
@@ -1138,7 +1128,7 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 	a.hasISBNCol = hasISBNCol
 	a.status.Ready = count > 0
 	a.status.TankobonRelationCount = tankobons
-	a.status.NeedsTankobonReimport = a.status.Ready && (version < 5 || tankobons == 0)
+	a.status.NeedsTankobonReimport = a.status.Ready && legacyArchiveFormat(a.importFormatVersion)
 	a.status.DumpName = meta["dump_name"]
 	a.status.DumpCreatedAt = meta["dump_created_at"]
 	a.status.DumpDigest = meta["dump_digest"]
@@ -1350,55 +1340,7 @@ func (a *ArchiveIndex) Tankobons(ctx context.Context, parentSubjectID int64) ([]
 }
 
 func loadArchiveTankobonsBatch(ctx context.Context, db *sql.DB, hasISBN bool, parents []int64) (map[int64][]TankobonSubject, error) {
-	args := make([]any, 1, 1+len(parents))
-	args[0] = relationTypeTankobon
-	for _, id := range parents {
-		args = append(args, id)
-	}
-	isbnExpr := "''"
-	if hasISBN {
-		isbnExpr = "coalesce(s.isbn, '')"
-	}
-	query := `
-SELECT r.subject_id, r.related_subject_id, coalesce(s.name,''), coalesce(s.name_cn,''),
-       coalesce(s.release_date,''), coalesce(s.summary,''), ` + isbnExpr + `,
-       r.sort_order, coalesce(s.is_nsfw, 0)
-FROM bgm_subject_relations r
-JOIN bgm_subjects s ON s.id = r.related_subject_id
-WHERE r.relation_type = ? AND r.subject_id IN ` + database.Placeholders(len(parents)) + `
-ORDER BY r.subject_id, r.sort_order, r.related_subject_id`
-
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make(map[int64][]TankobonSubject)
-	for rows.Next() {
-		var (
-			parent int64
-			item   TankobonSubject
-			isNSFW int
-		)
-		if err := rows.Scan(
-			&parent, &item.SubjectID, &item.Name, &item.NameCN,
-			&item.Date, &item.Summary, &item.ISBN,
-			&item.Order, &isNSFW,
-		); err != nil {
-			return nil, err
-		}
-		item.Name = strings.TrimSpace(item.Name)
-		item.NameCN = strings.TrimSpace(item.NameCN)
-		item.Date = strings.TrimSpace(item.Date)
-		item.Summary = strings.TrimSpace(item.Summary)
-		item.ISBN = strings.TrimSpace(item.ISBN)
-		item.NSFW = isNSFW != 0
-		item.NSFWKnown = true
-		item.CoverURL = CoverEndpointURL(item.SubjectID)
-		out[parent] = append(out[parent], item)
-	}
-	return out, rows.Err()
+	return loadArchiveRelatedRows(ctx, db, hasISBN, parents, []int{relationTypeTankobon})
 }
 
 func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCandidate, error) {

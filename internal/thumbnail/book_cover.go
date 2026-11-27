@@ -26,11 +26,12 @@ type VolumeMatchBook struct {
 }
 
 type VolumeMatchResult struct {
-	BookID    string
-	SubjectID int64
-	CoverURL  string
-	NSFW      bool
-	NSFWKnown bool
+	BookID          string
+	SubjectID       int64
+	ParentSubjectID int64
+	CoverURL        string
+	NSFW            bool
+	NSFWKnown       bool
 }
 
 // TankobonMatcher aligns local volume names with a series' Bangumi volumes.
@@ -122,6 +123,7 @@ func (s *Service) GetBookCover(ctx context.Context, bookID string) (Data, bool, 
 		mode = "ext"
 	}
 	if mode != database.CoverSourceBook {
+		memberBangumi := !database.ProtectedBookMatch(candidates[0].meta.MatchOrigin)
 		var hasOwnChain bool
 		for i, item := range candidates {
 			if !item.allowed {
@@ -131,7 +133,7 @@ func (s *Service) GetBookCover(ctx context.Context, bookID string) (Data, bool, 
 			if i == 0 && mode != database.CoverSourceBangumi {
 				members = candidates[1:]
 			}
-			cover, hasChain := s.resolveBookMetadataCover(ctx, item, mode, members)
+			cover, hasChain := s.resolveBookMetadataCover(ctx, item, mode, members, i == 0 || memberBangumi, memberBangumi)
 			if i == 0 {
 				hasOwnChain = hasChain
 			}
@@ -161,10 +163,15 @@ func (s *Service) GetBookCover(ctx context.Context, bookID string) (Data, bool, 
 	return Data{}, false, nil
 }
 
-func (s *Service) resolveBookMetadataCover(ctx context.Context, item bookCoverCandidate, mode string, members []bookCoverCandidate) (Data, bool) {
+func (s *Service) resolveBookMetadataCover(ctx context.Context, item bookCoverCandidate, mode string, members []bookCoverCandidate, allowBangumi, memberBangumi bool) (Data, bool) {
 	candidates, err := s.store.ListBookCoverCandidates(ctx, item.book.ID)
 	if err != nil {
 		return Data{}, true
+	}
+	if !allowBangumi {
+		candidates = slices.DeleteFunc(candidates, func(c database.BookCoverCandidate) bool {
+			return c.CoverKind == database.CoverKindBangumi
+		})
 	}
 	var chain []database.LibraryMetadataSource
 	chainLoaded := false
@@ -199,7 +206,7 @@ func (s *Service) resolveBookMetadataCover(ctx context.Context, item bookCoverCa
 		}
 		// Check higher-priority member covers before loading a lower-priority union cover.
 		if len(members) > 0 && c.RankOrder > 0 {
-			if data := s.fetchHigherMemberBookCover(ctx, members, higherChain(c.RankOrder), c.RankOrder, mode); len(data.Bytes) > 0 {
+			if data := s.fetchHigherMemberBookCover(ctx, members, higherChain(c.RankOrder), c.RankOrder, mode, memberBangumi); len(data.Bytes) > 0 {
 				return data
 			}
 		}
@@ -218,7 +225,7 @@ func (s *Service) resolveBookMetadataCover(ctx context.Context, item bookCoverCa
 				return data, false
 			}
 		}
-		if item.meta.BgmSubjectID > 0 {
+		if allowBangumi && item.meta.BgmSubjectID > 0 {
 			if data, _ := s.getBookBangumiCover(ctx, item.meta); len(data.Bytes) > 0 {
 				return data, false
 			}
@@ -249,7 +256,7 @@ func (s *Service) fetchLegacyBookCoverInChain(ctx context.Context, item bookCove
 	return Data{}
 }
 
-func (s *Service) fetchHigherMemberBookCover(ctx context.Context, members []bookCoverCandidate, chain []database.LibraryMetadataSource, rank int, mode string) Data {
+func (s *Service) fetchHigherMemberBookCover(ctx context.Context, members []bookCoverCandidate, chain []database.LibraryMetadataSource, rank int, mode string, allowBangumi bool) Data {
 	for _, member := range members {
 		if !member.allowed {
 			continue
@@ -259,7 +266,7 @@ func (s *Service) fetchHigherMemberBookCover(ctx context.Context, members []book
 			continue
 		}
 		for _, c := range covers {
-			if (mode == "ext" && c.CoverKind == database.CoverKindBangumi) ||
+			if ((mode == "ext" || !allowBangumi) && c.CoverKind == database.CoverKindBangumi) ||
 				!s.coverRatingAllowed(ctx, c.IsNSFW, c.NSFWKnown) {
 				continue
 			}
@@ -338,6 +345,9 @@ func (s *Service) fetchExternalBookCover(ctx context.Context, sourceID, entryID,
 }
 
 func (s *Service) matchBookCover(ctx context.Context, book database.Book, meta database.BookMetadata) Data {
+	if database.ProtectedBookMatch(meta.MatchOrigin) {
+		return Data{}
+	}
 	series, err := s.store.SeriesByID(ctx, book.SeriesID)
 	if err != nil {
 		return Data{}
@@ -380,7 +390,7 @@ LEFT JOIN book_metadata m ON m.book_id=b.id WHERE b.series_id=?`, series.ID)
 
 // CacheBookBangumiCover resolves an existing binding or an eligible new match.
 func (s *Service) CacheBookBangumiCover(ctx context.Context, bookID string, meta database.BookMetadata, match *VolumeMatchResult, force bool) (Data, bool, error) {
-	if match != nil && match.SubjectID > 0 && (meta.BgmSubjectID == 0 || force) {
+	if match != nil && match.SubjectID > 0 && !database.ProtectedBookMatch(meta.MatchOrigin) && (meta.BgmSubjectID == 0 || force) {
 		if !match.NSFWKnown {
 			if !s.store.ShowNSFW(ctx) {
 				return Data{}, false, nil
@@ -412,17 +422,19 @@ func (s *Service) bindBookBangumiCover(ctx context.Context, bookID string, previ
 	// manual bindings and matches stored while this lookup was in flight.
 	_, err := s.store.DB().ExecContext(ctx, `
 INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_cover_url,bgm_is_nsfw,match_origin,updated_at)
-SELECT id,?,?,?,'auto',? FROM books WHERE id=?
+SELECT b.id,?,?,?,'auto',? FROM books b WHERE b.id=?
+ AND (?=0 OR EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.bgm_subject_id=?))
+ AND (NOT ? OR NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.nsfw_lock=1 AND sm.is_nsfw=0))
 ON CONFLICT(book_id) DO UPDATE SET
  bgm_subject_id=excluded.bgm_subject_id,bgm_cover_url=excluded.bgm_cover_url,bgm_is_nsfw=excluded.bgm_is_nsfw,
  bgm_cover_path=CASE WHEN book_metadata.bgm_subject_id=excluded.bgm_subject_id
  AND book_metadata.bgm_cover_url=excluded.bgm_cover_url THEN book_metadata.bgm_cover_path ELSE '' END,
  match_origin=CASE WHEN book_metadata.match_origin='' AND book_metadata.ext_entry_id='' THEN 'auto' ELSE book_metadata.match_origin END,
  updated_at=excluded.updated_at
-WHERE book_metadata.bgm_subject_id=? AND coalesce(book_metadata.match_origin,'') NOT IN ('manual','agent')
+WHERE book_metadata.bgm_subject_id=? AND coalesce(book_metadata.match_origin,'') NOT IN ('manual','agent','manual_unmatched')
  AND (book_metadata.bgm_subject_id=0 OR (? AND book_metadata.match_origin<>''))`,
 		match.SubjectID, match.CoverURL, match.NSFW, time.Now().UTC().Format(time.RFC3339Nano),
-		bookID, previousID, force)
+		bookID, match.ParentSubjectID, match.ParentSubjectID, match.NSFW, previousID, force)
 	if err != nil {
 		return database.BookMetadata{}, err
 	}
@@ -456,6 +468,9 @@ func (s *Service) HasSourceBookBangumiCover(ctx context.Context, book database.B
 	if err != nil {
 		return false, err
 	}
+	if database.ProtectedBookMatch(candidates[0].meta.MatchOrigin) {
+		return false, nil
+	}
 	for _, candidate := range candidates[1:] {
 		if candidate.meta.BgmSubjectID <= 0 {
 			continue
@@ -482,13 +497,15 @@ func (s *Service) hasBookMetadataCover(ctx context.Context, book database.Book, 
 		return false, err
 	}
 	showNSFW := s.store.ShowNSFW(ctx)
-	for _, candidate := range candidates {
+	memberBangumi := !database.ProtectedBookMatch(candidates[0].meta.MatchOrigin)
+	for i, candidate := range candidates {
 		if !candidate.allowed {
 			continue
 		}
 		m := candidate.meta
+		allowBangumi := includeBangumi && (i == 0 || memberBangumi)
 		if m.CustomCoverPath != "" || m.CustomCoverURL != "" || m.ExtCoverPath != "" || m.ExtCoverURL != "" ||
-			(includeBangumi && m.BgmSubjectID > 0 && (showNSFW || !m.BgmIsNSFW)) {
+			(allowBangumi && m.BgmSubjectID > 0 && (showNSFW || !m.BgmIsNSFW)) {
 			return true, nil
 		}
 		covers, err := s.store.ListBookCoverCandidates(ctx, candidate.book.ID)
@@ -499,7 +516,7 @@ func (s *Service) hasBookMetadataCover(ctx context.Context, book database.Book, 
 			if cover.IsExternalCover(showNSFW) {
 				return true, nil
 			}
-			if includeBangumi && cover.CoverKind == database.CoverKindBangumi && cover.CoverRef != "" &&
+			if allowBangumi && cover.CoverKind == database.CoverKindBangumi && cover.CoverRef != "" &&
 				(showNSFW || (cover.NSFWKnown && !cover.IsNSFW)) {
 				if id, err := strconv.ParseInt(cover.EntryID, 10, 64); err == nil && id > 0 {
 					return true, nil

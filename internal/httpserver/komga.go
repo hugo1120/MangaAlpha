@@ -248,7 +248,11 @@ func (s *Server) patchKomgaSeriesMetadata(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if _, err := s.store.PatchSeriesMetadata(r.Context(), item, patch); err != nil {
-		s.writeDBError(w, r, err)
+		if errors.Is(err, database.ErrBookBangumiNSFWConflict) {
+			writeError(w, http.StatusConflict, "BANGUMI_NSFW_CONFLICT", "请先清除手工绑定的 NSFW 单卷，再将所属系列锁定为非 NSFW。")
+		} else {
+			s.writeDBError(w, r, err)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

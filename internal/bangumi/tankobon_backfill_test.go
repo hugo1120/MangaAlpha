@@ -238,7 +238,7 @@ INSERT INTO libraries(id,name,root_cid,enabled,created_at,updated_at) VALUES ('d
 CREATE TABLE bgm_subject_relations(subject_id,related_subject_id,relation_type,sort_order);
 CREATE VIEW bgm_subjects AS
  SELECT 101 AS id, 'Fixture Vol.1' AS name, '' AS name_cn, '' AS release_date, '' AS summary,
- change_tankobon_chain_fixture() AS is_nsfw;
+ change_tankobon_chain_fixture() AS is_nsfw, 0 AS is_series;
 INSERT INTO bgm_subject_relations VALUES (100,101,?,1);
 `, relationTypeTankobon); err != nil {
 		t.Fatal(err)
@@ -420,7 +420,7 @@ VALUES ('b-multi-2','s-multi','default','b-multi-2','s-multi','Vol.02.cbz',100,'
 	archiveDB.SetMaxOpenConns(1)
 	if _, err := archiveDB.ExecContext(ctx, `
 CREATE TABLE bgm_subject_relations(subject_id,related_subject_id,relation_type,sort_order);
-CREATE TABLE bgm_subjects(id INTEGER PRIMARY KEY, name TEXT, name_cn TEXT, release_date TEXT, summary TEXT, is_nsfw INTEGER);
+CREATE TABLE bgm_subjects(id INTEGER PRIMARY KEY, name TEXT, name_cn TEXT, release_date TEXT, summary TEXT, is_nsfw INTEGER, is_series INTEGER DEFAULT 0);
 INSERT INTO bgm_subjects(id,name,name_cn,release_date,summary,is_nsfw) VALUES
  (200,'Safe Parent','安全单篇','','',0),
  (201,'NSFW Parent','成人单篇','','',1);

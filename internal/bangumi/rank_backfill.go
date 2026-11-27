@@ -57,6 +57,7 @@ type storedSeriesMetaRow struct {
 	UpdatedAt           string
 	KeepChainFields     bool
 	NSFWUnionMember     bool
+	NSFWBoundVolume     bool
 }
 
 // syncOfflineMetadata incrementally diffs and updates all unlocked Bangumi
@@ -105,7 +106,9 @@ SELECT sm.series_id, s.name, s.relative_path, sm.bgm_subject_id,
  ))),
  EXISTS(SELECT 1 FROM union_series_sources us
  JOIN series_metadata member ON member.series_id=us.source_series_id
- WHERE us.union_series_id=sm.series_id AND member.is_nsfw=1)
+ WHERE us.union_series_id=sm.series_id AND member.is_nsfw=1),
+ (sm.is_nsfw=1 AND EXISTS(SELECT 1 FROM books b CROSS JOIN book_metadata bm ON bm.book_id=b.id
+ WHERE b.series_id=sm.series_id AND bm.bgm_subject_id>0 AND bm.bgm_is_nsfw=1))
 FROM series_metadata sm
 JOIN series s ON s.id = sm.series_id
 JOIN libraries l ON l.id=s.library_id
@@ -137,7 +140,7 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 			&r.AuthorsJSON, &authorsLock,
 			&r.AlternateTitlesJSON, &altLock,
 			&r.LinksJSON, &linksLock,
-			&isNSFW, &nsfwLock, &r.UpdatedAt, &r.KeepChainFields, &r.NSFWUnionMember,
+			&isNSFW, &nsfwLock, &r.UpdatedAt, &r.KeepChainFields, &r.NSFWUnionMember, &r.NSFWBoundVolume,
 		); err != nil {
 			rows.Close()
 			return 0, err
@@ -315,7 +318,10 @@ UPDATE series_metadata SET
  status=?,title=?,title_sort=?,summary=?,publisher=?,
  total_book_count=?,release_date=?,
  genres_json=?,tags_json=?,authors_json=?,alternate_titles_json=?,links_json=?,
- is_nsfw=?,updated_at=?
+ is_nsfw=CASE WHEN ?=1 OR (is_nsfw=1 AND EXISTS(
+  SELECT 1 FROM books b CROSS JOIN book_metadata bm ON bm.book_id=b.id
+  WHERE b.series_id=series_metadata.series_id AND bm.bgm_subject_id>0 AND bm.bgm_is_nsfw=1
+ )) THEN 1 ELSE 0 END,updated_at=?
 WHERE series_id=? AND updated_at=? AND bgm_subject_id=? AND match_origin NOT IN ('manual','agent')
  AND EXISTS (SELECT 1 FROM series s JOIN libraries l ON l.id=s.library_id
  WHERE s.id=series_metadata.series_id AND l.enabled=1
@@ -561,7 +567,7 @@ func diffOfflineMetadataRow(cur storedSeriesMetaRow, cand SubjectCandidate) (pen
 			changed = true
 		}
 	}
-	if nsfw := inc.IsNSFW || cur.NSFWUnionMember; !cur.NSFWLock && nsfw != cur.IsNSFW {
+	if nsfw := inc.IsNSFW || cur.NSFWUnionMember || cur.NSFWBoundVolume; !cur.NSFWLock && nsfw != cur.IsNSFW {
 		upd.isNSFW = boolToInt(nsfw)
 		changed = true
 	}

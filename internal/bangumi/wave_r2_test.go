@@ -26,7 +26,7 @@ func TestArchiveTankobonReimportStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	if st := archive.Status(); !st.Ready || st.NeedsTankobonReimport || st.TankobonRelationCount != 1 {
-		t.Fatalf("v5 archive: %+v", st)
+		t.Fatalf("v6 archive: %+v", st)
 	}
 	db, err := sql.Open("sqlite", archive.dbPath)
 	if err != nil {

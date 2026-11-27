@@ -255,9 +255,14 @@ func scanRawSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMe
 }
 
 func (s *Store) SeriesMetadataByID(ctx context.Context, series Series) (SeriesMetadata, error) {
-	row := s.db.QueryRowContext(ctx,
-		`SELECT `+seriesMetadataColumns+` FROM series_metadata WHERE series_id=?`, series.ID)
-	item, err := scanSeriesMetadataRow(row)
+	return readSeriesMetadata(ctx, s.db, series)
+}
+
+func readSeriesMetadata(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, series Series) (SeriesMetadata, error) {
+	item, err := scanSeriesMetadataRow(db.QueryRowContext(ctx,
+		`SELECT `+seriesMetadataColumns+` FROM series_metadata WHERE series_id=?`, series.ID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return defaultSeriesMetadata(series), nil
 	}
@@ -341,16 +346,20 @@ func (s *Store) ApplyScrapedMetadata(
 		return SeriesMetadata{}, err
 	}
 	defer tx.Rollback()
-	if _, err := s.applyScrapedMetadataTx(ctx, tx, series, incoming, false, false, nil, false); err != nil {
+	_, booksChanged, err := s.applyScrapedMetadataTx(ctx, tx, series, incoming, false, false, nil, false)
+	if err != nil {
 		return SeriesMetadata{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return SeriesMetadata{}, err
 	}
+	if booksChanged {
+		s.NotifyBookSearchDirty()
+	}
 	return s.SeriesMetadataByID(ctx, series)
 }
 
-func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series Series, incoming ScrapedMetadata, chain, replace bool, expectedSubjectID *int64, markUnmatched bool) (SeriesMetadata, error) {
+func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series Series, incoming ScrapedMetadata, chain, replace bool, expectedSubjectID *int64, markUnmatched bool) (SeriesMetadata, bool, error) {
 	scan := scanSeriesMetadataRow
 	if chain {
 		scan = scanRawSeriesMetadataRow
@@ -363,14 +372,14 @@ func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series S
 			current.Title, current.TitleSort, current.Status = "", "", ""
 		}
 	} else if err != nil {
-		return SeriesMetadata{}, err
+		return SeriesMetadata{}, false, err
 	}
 	prevSubjectID := int64(0)
 	if current.BgmSubjectID != nil {
 		prevSubjectID = *current.BgmSubjectID
 	}
 	if expectedSubjectID != nil && *expectedSubjectID != prevSubjectID {
-		return SeriesMetadata{}, ErrMetadataChanged
+		return SeriesMetadata{}, false, ErrMetadataChanged
 	}
 	extSourceID := strings.TrimSpace(incoming.ExtSourceID)
 	extEntryID := strings.TrimSpace(incoming.ExtEntryID)
@@ -402,8 +411,16 @@ func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series S
 	} else if incoming.SubjectID > 0 || replace {
 		current.ExtSourceID, current.ExtEntryID, current.ExtCoverURL, current.ExtCoverPath = "", "", "", ""
 	}
+	var booksChanged bool
+	wasNSFW := current.IsNSFW
 	if !externalOnly && prevSubjectID != incoming.SubjectID {
 		current.BgmCoverURL, current.BgmCoverPath = "", ""
+		if prevSubjectID > 0 {
+			booksChanged, err = clearSparseSeriesBangumiBinding(ctx, tx, series.ID)
+			if err != nil {
+				return SeriesMetadata{}, false, err
+			}
+		}
 	}
 	if extCoverPath != "" {
 		current.ExtCoverPath = extCoverPath
@@ -414,7 +431,7 @@ func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series S
 	current.ScrapeStatus = ScrapeStatusMatched
 	if markUnmatched {
 		if legacy {
-			return SeriesMetadata{}, ErrMetadataChanged
+			return SeriesMetadata{}, false, ErrMetadataChanged
 		}
 		current.ScrapeStatus = ScrapeStatusUnmatched
 		current.MatchOrigin = ""
@@ -453,14 +470,23 @@ func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series S
 		if !current.IsNSFW {
 			current.IsNSFW, err = queryUnionHasNSFWSource(ctx, tx, series.ID)
 			if err != nil {
-				return SeriesMetadata{}, err
+				return SeriesMetadata{}, false, err
 			}
 		}
 	}
 	if err := saveSeriesMetadataTx(ctx, tx, current, now); err != nil {
-		return SeriesMetadata{}, err
+		return SeriesMetadata{}, false, err
 	}
-	return current, nil
+	// A same-subject refresh can lower the official series rating while
+	// volumes still carry their earlier automatic adult projection.
+	if wasNSFW && !current.IsNSFW && (externalOnly || prevSubjectID == incoming.SubjectID) {
+		cleared, err := clearNSFWBooksOnSafeSeries(ctx, tx, series.ID)
+		if err != nil {
+			return SeriesMetadata{}, false, err
+		}
+		booksChanged = booksChanged || cleared
+	}
+	return current, booksChanged, nil
 }
 
 // SeriesComicInfoBackfill contains series-level fields extracted during an
@@ -652,14 +678,18 @@ func (s *Store) ClearSeriesBangumiBinding(ctx context.Context, series Series) (S
 	if !current.TitleSortLock {
 		current.TitleSort = series.Name
 	}
-	if err := saveSeriesMetadataTx(ctx, tx, current, nowText()); err != nil {
+	booksChanged, err := clearSparseSeriesBangumiBinding(ctx, tx, series.ID)
+	if err != nil {
 		return SeriesMetadata{}, err
 	}
-	if err := clearSparseSeriesBangumiBinding(ctx, tx, series.ID); err != nil {
+	if err := saveSeriesMetadataTx(ctx, tx, current, nowText()); err != nil {
 		return SeriesMetadata{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return SeriesMetadata{}, err
+	}
+	if booksChanged {
+		s.NotifyBookSearchDirty()
 	}
 	return s.SeriesMetadataByID(ctx, series)
 }
@@ -669,7 +699,12 @@ func (s *Store) PatchSeriesMetadata(
 	series Series,
 	patch SeriesMetadataPatch,
 ) (SeriesMetadata, error) {
-	current, err := s.SeriesMetadataByID(ctx, series)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return SeriesMetadata{}, err
+	}
+	defer tx.Rollback()
+	current, err := readSeriesMetadata(ctx, tx, series)
 	if err != nil {
 		return SeriesMetadata{}, err
 	}
@@ -833,8 +868,21 @@ func (s *Store) PatchSeriesMetadata(
 			current.CoverSource = CoverSourceAuto
 		}
 	}
-	if err := s.saveSeriesMetadata(ctx, current, nowText()); err != nil {
+	if err := saveSeriesMetadataTx(ctx, tx, current, nowText()); err != nil {
 		return SeriesMetadata{}, err
+	}
+	var booksChanged bool
+	if !current.IsNSFW && (patch.IsNSFW != nil || (patch.NSFWLock != nil && *patch.NSFWLock)) {
+		booksChanged, err = clearNSFWBooksOnSafeSeries(ctx, tx, series.ID)
+		if err != nil {
+			return SeriesMetadata{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return SeriesMetadata{}, err
+	}
+	if booksChanged {
+		s.NotifyBookSearchDirty()
 	}
 	return s.SeriesMetadataByID(ctx, series)
 }
@@ -932,7 +980,7 @@ SET ext_source_id='',
     ext_cover_url='',
     ext_cover_path='',
     cover_source=CASE WHEN cover_source='ext' THEN 'auto' ELSE cover_source END,
-    match_origin=CASE WHEN bgm_subject_id<=0 THEN '' ELSE match_origin END,
+    match_origin=CASE WHEN bgm_subject_id<=0 AND match_origin<>'manual_unmatched' THEN '' ELSE match_origin END,
     updated_at=?
 WHERE book_id IN (SELECT id FROM books WHERE series_id=?)
   AND match_origin NOT IN ('manual','agent')
@@ -980,7 +1028,32 @@ func (s *Store) saveSeriesMetadata(ctx context.Context, m SeriesMetadata, now st
 	return tx.Commit()
 }
 
+func clearNSFWBooksOnSafeSeries(ctx context.Context, tx *sql.Tx, seriesID string) (bool, error) {
+	var nsfw bool
+	err := tx.QueryRowContext(ctx, "SELECT is_nsfw FROM series_metadata WHERE series_id=?", seriesID).Scan(&nsfw)
+	if err != nil || nsfw {
+		return false, err
+	}
+	return clearAutomaticSeriesBookBangumi(ctx, tx, seriesID, true)
+}
+
 func saveSeriesMetadataTx(ctx context.Context, tx *sql.Tx, m SeriesMetadata, now string) error {
+	if !m.IsNSFW {
+		var restricted bool
+		err := tx.QueryRowContext(ctx, `
+SELECT EXISTS (SELECT 1 FROM books b CROSS JOIN book_metadata bm ON bm.book_id=b.id
+ WHERE b.series_id=? AND bm.bgm_subject_id>0 AND bm.bgm_is_nsfw=1
+ AND bm.match_origin IN ('manual','agent'))`, m.SeriesID).Scan(&restricted)
+		if err != nil {
+			return err
+		}
+		if restricted {
+			if m.NSFWLock {
+				return ErrBookBangumiNSFWConflict
+			}
+			m.IsNSFW = true
+		}
+	}
 
 	if automated, _ := ctx.Value(automaticMetadataKey{}).(bool); automated {
 		var origin, updatedAt, extEntryID string

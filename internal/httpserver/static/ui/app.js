@@ -3714,7 +3714,154 @@
     });
   }
 
-  async function renderBookDetail(bookID) {
+  function openBookBangumiModal(bookID, seriesBangumiBound, selectedID) {
+    const seq = routeSeq;
+    const uid = currentUserId();
+    const base = `/admin/api/books/${encodeURIComponent(bookID)}/bangumi`;
+    const isCurrent = () => uid && uid === currentUserId() && seq === routeSeq;
+    const scoped = { headers: { 'X-FK115-User-Id': uid }, isCurrent };
+    openModal({
+      title: '选择 Bangumi 单卷',
+      maxWidth: '620px',
+      bodyHTML: `
+        <div class="field" id="bkb-filter-field">
+          <label for="bkb-filter">筛选关联书籍</label>
+          <input id="bkb-filter" type="search" placeholder="标题、卷号或关系">
+        </div>
+        <button type="button" class="btn btn-sm" id="bkb-refresh">刷新在线关联</button>
+        <p class="book-bangumi-status" id="bkb-status" role="status"></p>
+        <div id="bkb-candidates"></div>`,
+      footHTML: '<button type="button" class="book-bangumi-clear" id="bkb-clear" hidden>清除当前卷匹配</button>',
+      onMount: () => {
+        const filter = document.getElementById('bkb-filter');
+        const filterField = document.getElementById('bkb-filter-field');
+        const list = document.getElementById('bkb-candidates');
+        const status = document.getElementById('bkb-status');
+        const refresh = document.getElementById('bkb-refresh');
+        const clear = document.getElementById('bkb-clear');
+        let candidates = [];
+        let busy = false;
+        let useLive = false;
+        let seriesBound = seriesBangumiBound;
+        let currentID = Number(selectedID || 0);
+
+        const active = () => isCurrent() && list.isConnected;
+        const normalized = (value) => String(value || '').normalize('NFKC').toLowerCase().trim();
+        const setBusy = (value) => {
+          busy = value;
+          refresh.disabled = value || !seriesBound;
+          clear.disabled = value;
+          list.querySelectorAll('button[data-bkb-subject]').forEach((button) => {
+            button.disabled = value;
+          });
+        };
+        const save = async (candidate) => {
+          if (busy || !active() || (candidate && !seriesBound)) return;
+          const subjectID = Number(candidate?.subjectId || 0);
+          setBusy(true);
+          const method = subjectID ? 'PUT' : 'DELETE';
+          try {
+            const result = await api(`${base}/binding${subjectID && useLive ? '?live=1' : ''}`, {
+              ...scoped, method, ...(subjectID ? { body: { subjectId: subjectID } } : {}),
+            });
+            if (!isCurrent()) return;
+            if (active()) closeModal();
+            state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+            const visible = await renderBookDetail(bookID, {
+              boundNSFW: Boolean(subjectID && (result?.isNsfw ?? candidate?.isNsfw)),
+            });
+            if (visible && isCurrent()) toast(subjectID ? '已更新单卷 Bangumi 匹配' : '已清除当前卷匹配');
+          } catch (err) {
+            if (active()) {
+              status.textContent = err.message;
+              toast(err.message, 'error');
+            }
+          } finally {
+            if (active()) setBusy(false);
+          }
+        };
+        const paint = () => {
+          filterField.hidden = refresh.hidden = !seriesBound;
+          clear.hidden = currentID <= 0;
+          if (!seriesBound) {
+            status.textContent = '所属系列未绑定 Bangumi，暂不支持重新选择关联书籍';
+            list.innerHTML = '';
+            return;
+          }
+          const query = normalized(filter.value).split(/\s+/).filter(Boolean);
+          const visible = candidates.filter((item) => {
+            const searchable = normalized([item.name, item.nameCn, item.relationLabel, item.relatedSeriesName].join(' '));
+            return query.every((part) => searchable.includes(part));
+          });
+          const groups = [
+            ['tankobon', '单行本'],
+            ['related', '番外 / 前传 / 画集 / 其他关联书籍'],
+            ['parent', '所属系列'],
+          ];
+          list.innerHTML = groups.map(([group, label]) => {
+            const items = visible.filter((item) => item.group === group);
+            if (!items.length) return '';
+            return `<section class="book-bangumi-group">
+              <h4>${esc(label)}</h4>
+              ${items.map((item) => {
+                const subjectID = Number(item.subjectId);
+                const selected = item.selected || subjectID === currentID;
+                const title = item.nameCn || item.name;
+                const cover = bookSafeHttpURL(item.coverUrl);
+                return `<button type="button" class="card book-bangumi-candidate" data-bkb-subject="${subjectID}"
+                  aria-pressed="${Boolean(selected)}">
+                  ${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}
+                  <span class="book-bangumi-candidate-info">
+                    <strong>${esc(title)}</strong>
+                    ${item.name && item.name !== title ? `<span>${esc(item.name)}</span>` : ''}
+                    ${item.relatedSeriesName ? `<span>${esc(item.relatedSeriesName)}</span>` : ''}
+                    <span class="book-bangumi-candidate-labels">
+                      <span class="badge">${esc(item.relationLabel || '关联书籍')}</span>
+                      ${item.isNsfw ? '<span class="badge badge-danger" title="绑定此条目会将所属系列标记为 NSFW">NSFW</span>' : ''}
+                      ${item.date ? `<span>${esc(item.date)}</span>` : ''}
+                      ${selected ? '<span class="badge badge-accent">当前匹配</span>' : ''}
+                    </span>
+                  </span>
+                </button>`;
+              }).join('')}
+            </section>`;
+          }).join('') || '<p class="book-bangumi-status">没有符合条件的关联书籍</p>';
+          list.querySelectorAll('button[data-bkb-subject]').forEach((button) => {
+            button.disabled = busy;
+            const candidate = visible.find((item) => Number(item.subjectId) === Number(button.getAttribute('data-bkb-subject')));
+            if (candidate) button.onclick = () => save(candidate);
+          });
+        };
+        const load = async (live = false) => {
+          if (busy || !active()) return;
+          setBusy(true);
+          status.textContent = live ? '正在刷新在线关联…' : '正在读取关联书籍…';
+          try {
+            const data = await api(`${base}/candidates${live ? '?live=1' : ''}`, scoped);
+            if (!active()) return;
+            seriesBound = data.seriesBound;
+            currentID = Number(data.currentSubjectId || 0);
+            candidates = data.candidates || [];
+            useLive = live;
+            status.textContent = data.liveUnavailable ? '在线关联暂不可用，当前显示离线结果' : '';
+            paint();
+          } catch (err) {
+            if (active()) status.textContent = err.message;
+          } finally {
+            if (active()) setBusy(false);
+          }
+        };
+        if (!seriesBound) paint();
+        clear.hidden = currentID <= 0;
+        clear.onclick = () => save();
+        refresh.onclick = () => load(true);
+        filter.oninput = paint;
+        return load();
+      },
+    });
+  }
+
+  async function renderBookDetail(bookID, { boundNSFW = false } = {}) {
     const seq = routeSeq;
     const uid = state.auth.userId || '';
     renderShell('libraries', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在读取单册详情…</p></div>`);
@@ -3727,8 +3874,14 @@
       ]);
       if (seq !== routeSeq || (state.auth.userId || '') !== uid) return;
       paintBookDetail(bookID, detail, jobs || []);
+      return true;
     } catch (err) {
-      if (seq !== routeSeq) return;
+      if (seq !== routeSeq || (state.auth.userId || '') !== uid) return;
+      if (boundNSFW && !state.auth.showNsfw && (err.status === 404 || err.code === 'NOT_FOUND')) {
+        toast('已绑定 Bangumi。所属系列已标记为 NSFW，在当前显示设置下已隐藏。');
+        navigate('/libraries');
+        return;
+      }
       toast(err.message, 'error');
     }
   }
@@ -3840,6 +3993,9 @@
             ${detail.previousBookId ? `<a href="/book/${encodeURIComponent(detail.previousBookId)}" data-nav class="btn">← 上一卷</a>` : ''}
             ${detail.nextBookId ? `<a href="/book/${encodeURIComponent(detail.nextBookId)}" data-nav class="btn">下一卷 →</a>` : ''}
             ${admin ? `<button type="button" class="btn" id="bk-edit-meta">编辑卷元数据</button>
+            ${detail.seriesBangumiBound || Number(rawBookMeta.bgmSubjectId || 0) > 0
+              ? `<button type="button" class="btn" id="bk-bind-bangumi">${detail.seriesBangumiBound ? '选择 Bangumi 单卷' : '管理单卷 Bangumi 匹配'}</button>`
+              : ''}
             <button type="button" class="btn" id="bk-refresh-comicinfo">读取 ComicInfo.xml</button>` : ''}
             <button type="button" class="btn btn-sm" id="bk-add-readlist">+ 阅读列表</button>
             <button type="button" class="btn btn-sm" id="bk-mark-read">标记已读</button>
@@ -3942,6 +4098,10 @@
       const editBookMetaBtn = document.getElementById('bk-edit-meta');
       if (editBookMetaBtn) {
         editBookMetaBtn.onclick = () => openBookMetadataEditModal(bookID, detail);
+      }
+      const bindBangumiBtn = document.getElementById('bk-bind-bangumi');
+      if (bindBangumiBtn) {
+        bindBangumiBtn.onclick = () => openBookBangumiModal(bookID, detail.seriesBangumiBound, rawBookMeta.bgmSubjectId);
       }
       const refreshCiBtn = document.getElementById('bk-refresh-comicinfo');
       if (refreshCiBtn) {
@@ -6523,7 +6683,7 @@
           <div class="extmeta-warn-banner" id="bgm-arch-tankobon-banner" role="alert">
             <div class="extmeta-warn-banner-body">
               <strong>⚠ 需要重新导入：</strong>
-              <span>当前 Bangumi 离线库缺少单行本分卷关系索引（旧版或不含关系表的快照），重新导入包含单行本关系的新版离线库后即可自动匹配并显示单卷封面。</span>
+              <span>当前 Bangumi 离线库版本早于 v6。重新导入后即可使用完整书籍关联，并自动补匹配番外、画集和第 0 卷。</span>
             </div>
             <button type="button" class="btn btn-sm btn-primary" id="bgm-arch-reimport-tankobon-btn" ${arch.updating ? 'disabled' : ''}>重新导入离线库</button>
           </div>` : ''}

@@ -489,6 +489,7 @@ button, input, select, textarea {
 }
 
 .field input[type="text"],
+.field input[type="search"],
 .field input[type="password"],
 .field input[type="number"],
 .field input[type="url"],
@@ -3905,4 +3906,67 @@ table.data-table .btn {
     flex: 0 0 auto;
     width: 100%;
   }
+}
+
+.book-bangumi-status {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.book-bangumi-group h4 {
+  margin: 14px 0 8px;
+}
+
+.book-bangumi-candidate {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 10px;
+  text-align: left;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.book-bangumi-candidate[aria-pressed="true"] {
+  border-color: var(--accent);
+}
+
+.book-bangumi-candidate img {
+  flex: 0 0 48px;
+  width: 48px;
+  height: 68px;
+  object-fit: cover;
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.book-bangumi-candidate-info {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.book-bangumi-candidate-labels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+.book-bangumi-clear {
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+#bkb-filter-field[hidden],
+#bkb-refresh[hidden] {
+  display: none;
 }

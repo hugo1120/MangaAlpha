@@ -148,31 +148,26 @@ func New(_ context.Context, options Options) (*App, error) {
 	thumbnailService.SetBangumiCoverFetcher(bangumiService.FetchCoverBytes)
 	thumbnailService.SetTankobonMatcher(func(ctx context.Context, series database.Series, meta database.SeriesMetadata, books []thumbnail.VolumeMatchBook, allowLive bool) ([]thumbnail.VolumeMatchResult, error) {
 		subjectID := *meta.BgmSubjectID
-		var items []bangumi.TankobonSubject
-		var err error
-		// Preserve offline relation ordering even when the caller hides adult entries.
-		offlineCtx := database.WithUserScope(ctx, database.UserScope{AllowNSFW: true, ShowNSFW: true})
-		items, _, err = bangumiService.OfflineTankobons(offlineCtx, subjectID)
-		if err == nil && len(items) == 0 && allowLive {
-			items, err = bangumiService.TankobonsForSubject(ctx, subjectID, true)
+		relations, err := bangumiService.OfflineBookRelations(ctx, subjectID)
+		if err == nil && len(relations.Tankobons) == 0 && len(relations.Related) == 0 && allowLive {
+			relations.Tankobons, err = bangumiService.TankobonsForSubject(ctx, subjectID, true)
 		}
 		if err != nil {
 			return nil, err
 		}
-		if len(items) == 0 && series.BooksCount > 1 {
+		if len(relations.Tankobons) == 0 && len(relations.Related) == 0 && series.BooksCount > 1 {
 			return nil, nil
 		}
 		volumes := make([]bangumi.VolumeMatchBook, len(books))
 		for i, book := range books {
 			volumes[i] = bangumi.VolumeMatchBook{BookID: book.BookID, Name: book.Name, Number: book.Number}
 		}
-		matches := bangumi.MatchBooksToTankobons(subjectID, series.EffectiveOneShot(), volumes, items)
+		matches := bangumi.MatchBooksToSeriesRelations(subjectID, series.EffectiveOneShot(), volumes, relations)
 		for i := range matches {
 			match := &matches[i]
 			if match.MatchedBy == "oneshot_fallback" {
-				official, found, err := bangumiService.OfflineSubject(offlineCtx, series, subjectID)
-				match.NSFWKnown = err == nil && found
-				match.NSFW = meta.IsNSFW || (match.NSFWKnown && official.IsNSFW)
+				match.NSFWKnown = relations.Parent.NSFWKnown
+				match.NSFW = meta.IsNSFW || relations.Parent.NSFW
 			}
 		}
 		if allowLive {
@@ -180,8 +175,11 @@ func New(_ context.Context, options Options) (*App, error) {
 		}
 		out := make([]thumbnail.VolumeMatchResult, 0, len(matches))
 		for _, match := range matches {
+			if match.NSFW && !meta.IsNSFW && (meta.NSFWLock || strings.HasPrefix(match.MatchedBy, "related_")) {
+				continue
+			}
 			out = append(out, thumbnail.VolumeMatchResult{
-				BookID: match.BookID, SubjectID: match.SubjectID, CoverURL: match.CoverURL, NSFW: match.NSFW, NSFWKnown: match.NSFWKnown,
+				BookID: match.BookID, SubjectID: match.SubjectID, ParentSubjectID: subjectID, CoverURL: match.CoverURL, NSFW: match.NSFW, NSFWKnown: match.NSFWKnown,
 			})
 		}
 		return out, nil

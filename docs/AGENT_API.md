@@ -160,6 +160,12 @@ curl -fsS -X POST \
 - `POST /api/agent/v1/jobs/{jobType}/{runID}/cancel`：取消任务（`jobType` 支持 `scan`、`bangumi`、`cover`）。
 - `GET /api/agent/v1/settings` / `PATCH /api/agent/v1/settings`：读取或修改系统参数（例如 `{"showNsfw": false}` 或 `{"show_nsfw": true}`）。
 
+### 2.6 单卷 Bangumi 关联绑定
+
+- `GET /api/agent/v1/books/{bookID}/bangumi/candidates` 返回 `seriesBound`、`seriesSubjectId`、`currentSubjectId` 和 `candidates`。系列未绑定时，`seriesBound` 为 `false`，列表为空。候选按 `group` 分为 `tankobon`（单行本）、`related`（关联书籍及其一层子单行本）和 `parent`（所属系列条目）。每项包含 `subjectId`、`relationType`、`relationLabel`、`selected`、`isNsfw`、`nsfwKnown`、标题和可用的书籍元数据。旧版离线库会尝试在线补全，`?live=1` 可从 Bangumi 刷新候选与官方分级。当前只能读取离线结果时，`liveUnavailable` 为 `true`。
+- `PUT /api/agent/v1/books/{bookID}/bangumi/binding` 接受 `{"subjectId": 12345}`，返回 `bookId`、`subjectId`、`isNsfw` 和 `matchOrigin: "agent"`。使用 `?live=1` 刷新列表后，提交时可带同一参数在线复核。未绑定所属系列或系列锁定为非 NSFW 时，分别返回 `409 BANGUMI_SERIES_UNBOUND` 或 `409 BANGUMI_NSFW_CONFLICT`。无关条目返回 `400 UNRELATED_BANGUMI_SUBJECT`。关联或官方分级暂时无法核验时返回 `502 BANGUMI_SUBJECT_UNVERIFIED`。
+- `DELETE /api/agent/v1/books/{bookID}/bangumi/binding` 清除当前卷的 Bangumi 绑定与封面候选，保留其他源、自定义封面、字段锁和阅读进度。返回 `subjectId: 0` 与 `matchOrigin: "manual_unmatched"`，后续自动回填会跳过此卷，管理员或 Agent 可以再次手动选择。
+
 ---
 
 ## 3. 推荐的 Agent 书库治理工作流

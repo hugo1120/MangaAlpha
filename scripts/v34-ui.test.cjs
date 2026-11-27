@@ -2012,3 +2012,175 @@ test('admin overview and account client cards include updated e-ink reader guida
   assert.match(accountHTML, /性能较强的 Android 墨水屏设备同样推荐，建议在设置中开启无动画模式/);
   assert.match(accountHTML, /封闭式墨水屏阅读器.*opdsforcomic\.koplugin/);
 });
+
+test('book Bangumi modal lists and filters relations, then refreshes metadata and the cover on bind and clear', async () => {
+  const base = '/admin/api/books/fixture/bangumi';
+  const detail = {
+    seriesId: 'series',
+    seriesTitle: 'Fixture series',
+    book: { name: 'Volume.cbz', metadata: { title: 'Local title' } },
+    rawBookMeta: { bgmSubjectId: 0 },
+  };
+  let failWrite = '';
+  const candidates = [
+    { subjectId: 101, group: 'tankobon', relationLabel: '单行本', name: 'Volume 1', date: '2020-01-01' },
+    { subjectId: 102, group: 'related', relationLabel: '前传', nameCn: '第０卷', name: 'ゼロ巻', coverUrl: 'https://covers.example/prequel' },
+    { subjectId: 103, group: 'related', relationLabel: '番外篇', name: 'Side story', isNsfw: true },
+    { subjectId: 100, group: 'parent', relationLabel: '所属系列', name: 'Fixture series' },
+  ];
+  const h = createV34Harness({
+    includeBookDetail: true,
+    pathname: '/book/fixture',
+    apiHandler: async (url, opts = {}) => {
+      if (url === '/admin/api/books/fixture/detail') return detail;
+      if (url.startsWith(base + '/candidates')) {
+        return {
+          seriesBound: detail.seriesBangumiBound,
+          currentSubjectId: detail.rawBookMeta.bgmSubjectId,
+          candidates,
+        };
+      }
+      if (url.startsWith(base + '/binding')) {
+        if (opts.method === failWrite) throw new Error('匹配操作失败');
+        detail.rawBookMeta.bgmSubjectId = opts.method === 'PUT' ? opts.body.subjectId : 0;
+        detail.book.metadata.title = opts.method === 'PUT' ? '新卷标题' : 'Local title';
+        return {};
+      }
+      return [];
+    },
+  });
+  const byID = (id) => h.doc.getElementById(id);
+  h.ctx.paintBookDetail('fixture', detail, []);
+  assert.equal(byID('bk-bind-bangumi'), null);
+
+  detail.seriesBangumiBound = true;
+  h.ctx.paintBookDetail('fixture', detail, []);
+  assert.match(byID('bk-bind-bangumi').textContent, /选择 Bangumi 单卷/);
+  assert.equal(byID('bkb-clear'), null);
+  byID('bk-bind-bangumi').onclick();
+  await flushMicrotasks();
+  const list = byID('bkb-candidates');
+  assert.match(list.innerHTML, /<h4>单行本<\/h4>/);
+  assert.match(list.innerHTML, /番外 \/ 前传 \/ 画集 \/ 其他关联书籍/);
+  assert.match(list.innerHTML, /2020-01-01/);
+  assert.match(list.innerHTML, /https:\/\/covers\.example\/prequel/);
+  assert.equal(byID('bkb-clear').hidden, true);
+  assert.match(list.querySelector('button[data-bkb-subject="103"]').innerHTML, /badge-danger.*>NSFW<\/span>/);
+  assert.doesNotMatch(list.querySelector('button[data-bkb-subject="101"]').innerHTML, />NSFW<\/span>/);
+  const filter = byID('bkb-filter');
+  for (const query of ['0', '前传', 'ゼロ巻']) {
+    filter.value = query;
+    filter.oninput();
+    assert.ok(list.querySelector('button[data-bkb-subject="102"]'));
+    assert.equal(list.querySelector('button[data-bkb-subject="101"]'), null);
+    assert.equal(list.querySelector('button[data-bkb-subject="103"]'), null);
+  }
+
+  await byID('bkb-refresh').onclick();
+  assert.ok(h.apiCalls.some(({ url }) => url === base + '/candidates?live=1'));
+  const before = byID('book-cover-img').src;
+  failWrite = 'PUT';
+  await list.querySelector('button[data-bkb-subject="102"]').onclick();
+  assert.equal(byID('bkb-status').textContent, '匹配操作失败');
+  assert.deepEqual(h.toasts.at(-1), { msg: '匹配操作失败', kind: 'error' });
+  assert.ok(byID('bkb-refresh'));
+  failWrite = '';
+  await list.querySelector('button[data-bkb-subject="102"]').onclick();
+  const bind = h.apiCalls.find(({ method }) => method === 'PUT');
+  assert.equal(bind.url, base + '/binding?live=1');
+  assert.equal(bind.opts.body.subjectId, 102);
+  assert.equal(bind.opts.headers['X-FK115-User-Id'], h.state.auth.userId);
+  assert.equal(h.modalRoot.innerHTML, '');
+  const page = byID('page-content');
+  assert.equal(page.querySelector('.badge-bgm').href, 'https://bgm.tv/subject/102');
+  assert.match(page.innerHTML, /新卷标题/);
+  const boundCover = byID('book-cover-img').src;
+  assert.notEqual(boundCover, before);
+
+  byID('bk-bind-bangumi').onclick();
+  await flushMicrotasks();
+  assert.equal(byID('bkb-clear').hidden, false);
+  assert.equal(byID('bkb-clear').className, 'book-bangumi-clear');
+  assert.equal(byID('bkb-candidates').querySelector('button[data-bkb-subject="102"]').getAttribute('aria-pressed'), 'true');
+  failWrite = 'DELETE';
+  await byID('bkb-clear').onclick();
+  assert.equal(byID('bkb-status').textContent, '匹配操作失败');
+  assert.deepEqual(h.toasts.at(-1), { msg: '匹配操作失败', kind: 'error' });
+  assert.equal(byID('bkb-clear').hidden, false);
+  failWrite = '';
+  await byID('bkb-clear').onclick();
+  assert.ok(h.apiCalls.some(({ url, method }) => url === base + '/binding' && method === 'DELETE'));
+  assert.equal(byID('page-content').querySelector('.badge-bgm'), null);
+  assert.notEqual(byID('book-cover-img').src, boundCover);
+
+  h.state.auth.isAdmin = false;
+  h.ctx.paintBookDetail('fixture', detail, []);
+  assert.equal(byID('bk-bind-bangumi'), null);
+});
+
+
+test('book Bangumi modal navigates away when a newly NSFW series is hidden', async () => {
+  const detail = {
+    seriesId: 'fixture-series', seriesBangumiBound: true,
+    book: { name: 'Volume.cbz', metadata: {} }, rawBookMeta: {},
+  };
+  let saved = false;
+  const h = createV34Harness({
+    includeBookDetail: true,
+    pathname: '/book/fixture',
+    apiHandler: async (url, opts) => {
+      if (url.endsWith('/candidates')) return {
+        seriesBound: true,
+        candidates: [{ subjectId: 101, group: 'tankobon', name: 'Volume', isNsfw: true }],
+      };
+      if (url.endsWith('/binding') && opts.method === 'PUT') {
+        saved = true;
+        return { isNsfw: true };
+      }
+      if (url.endsWith('/detail') && saved) throw Object.assign(new Error('Book not found.'), { status: 404 });
+      return [];
+    },
+  });
+  h.state.auth.showNsfw = false;
+  h.ctx.paintBookDetail('fixture', detail, []);
+  h.doc.getElementById('bk-bind-bangumi').onclick();
+  await flushMicrotasks();
+  await h.doc.getElementById('bkb-candidates').querySelector('button[data-bkb-subject="101"]').onclick();
+  assert.equal(h.modalRoot.innerHTML, '');
+  assert.deepEqual(h.navigated, ['/libraries']);
+  assert.match(h.toasts.at(-1).msg, /NSFW.*已隐藏/);
+  assert.ok(!h.toasts.some((toast) => toast.kind === 'error'));
+});
+
+test('book details let admins clear a residual Bangumi binding after the series is unbound', async () => {
+  const detail = {
+    seriesId: 'fixture-series', seriesBangumiBound: false,
+    book: { name: 'Volume.cbz', metadata: {} }, rawBookMeta: { bgmSubjectId: 101 },
+  };
+  const h = createV34Harness({
+    includeBookDetail: true,
+    pathname: '/book/fixture',
+    apiHandler: async (url, opts) => {
+      if (url.endsWith('/candidates')) return {
+        seriesBound: false, currentSubjectId: detail.rawBookMeta.bgmSubjectId, candidates: [],
+      };
+      if (url.endsWith('/binding') && opts.method === 'DELETE') detail.rawBookMeta.bgmSubjectId = 0;
+      if (url.endsWith('/detail')) return detail;
+      return [];
+    },
+  });
+  const byID = (id) => h.doc.getElementById(id);
+  h.ctx.paintBookDetail('fixture', detail, []);
+  assert.match(byID('bk-bind-bangumi').textContent, /管理单卷 Bangumi 匹配/);
+  byID('bk-bind-bangumi').onclick();
+  await flushMicrotasks();
+  assert.match(byID('bkb-status').textContent, /所属系列未绑定 Bangumi，暂不支持重新选择关联书籍/);
+  assert.equal(byID('bkb-refresh').hidden, true);
+  assert.equal(byID('bkb-filter-field').hidden, true);
+  assert.equal(byID('bkb-clear').hidden, false);
+  assert.equal(byID('bkb-candidates').innerHTML, '');
+  await byID('bkb-clear').onclick();
+  assert.ok(h.apiCalls.some(({ method, url }) => method === 'DELETE' && url.endsWith('/bangumi/binding')));
+  assert.equal(byID('bk-bind-bangumi'), null);
+  assert.equal(byID('page-content').querySelector('.badge-bgm'), null);
+});

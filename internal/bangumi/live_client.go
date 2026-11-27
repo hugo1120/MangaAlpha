@@ -433,6 +433,10 @@ func (c *LiveClient) fetchSubjectPersons(ctx context.Context, subjectID int64, t
 
 // SubjectRelations fetches linked tankobon ("单行本") subjects for subjectID via Bangumi API v0.
 func (c *LiveClient) SubjectRelations(ctx context.Context, subjectID int64) ([]TankobonSubject, error) {
+	return c.subjectRelations(ctx, subjectID, false)
+}
+
+func (c *LiveClient) subjectRelations(ctx context.Context, subjectID int64, allBooks bool) ([]TankobonSubject, error) {
 	if subjectID <= 0 {
 		return nil, ErrSubjectNotFound
 	}
@@ -468,10 +472,11 @@ func (c *LiveClient) SubjectRelations(ctx context.Context, subjectID int64) ([]T
 	out := make([]TankobonSubject, 0, len(rawItems))
 	order := 0
 	for _, item := range rawItems {
-		if item.ID <= 0 || strings.TrimSpace(item.Relation) != "单行本" {
-			continue
-		}
-		if item.Type != 0 && item.Type != 1 {
+		label := strings.TrimSpace(item.Relation)
+		kind := RelationTypeFromLabel(label)
+		if item.ID <= 0 || item.ID == subjectID ||
+			(allBooks && item.Type != 1) ||
+			(!allBooks && (kind != relationTypeTankobon || (item.Type != 0 && item.Type != 1))) {
 			continue
 		}
 		order++
@@ -487,15 +492,17 @@ func (c *LiveClient) SubjectRelations(ctx context.Context, subjectID int64) ([]T
 			coverURL = CoverEndpointURL(item.ID)
 		}
 		out = append(out, TankobonSubject{
-			SubjectID: item.ID,
-			Name:      strings.TrimSpace(item.Name),
-			NameCN:    strings.TrimSpace(item.NameCN),
-			Date:      strings.TrimSpace(item.Date),
-			Summary:   strings.TrimSpace(item.Summary),
-			Order:     order,
-			NSFW:      isNSFW,
-			NSFWKnown: item.NSFW != nil,
-			CoverURL:  coverURL,
+			RelationType:  kind,
+			RelationLabel: label,
+			SubjectID:     item.ID,
+			Name:          strings.TrimSpace(item.Name),
+			NameCN:        strings.TrimSpace(item.NameCN),
+			Date:          strings.TrimSpace(item.Date),
+			Summary:       strings.TrimSpace(item.Summary),
+			Order:         order,
+			NSFW:          isNSFW,
+			NSFWKnown:     item.NSFW != nil,
+			CoverURL:      coverURL,
 		})
 	}
 	return out, nil

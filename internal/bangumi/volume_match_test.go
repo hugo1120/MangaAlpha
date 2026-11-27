@@ -449,10 +449,138 @@ func TestOneshotFallbackWithRelatedBooksAndEditionTags(t *testing.T) {
 			}
 		})
 	}
+	relations.Parent.IsSeries = true
 	for _, suffix := range []string{"(Extra) (台版)", "(公式书) (完全版)", "Vol.00 (全一卷)"} {
 		books := []VolumeMatchBook{{BookID: "extra", Name: "Fixture Main " + suffix + ".cbz"}}
 		if got := MatchBooksToSeriesRelations(100, false, books, relations); len(got) > 0 && got[0].SubjectID == 100 {
 			t.Fatalf("supplement unexpectedly matched the parent for %q: %+v", suffix, got)
 		}
+	}
+}
+
+func TestRelatedVolumeMatchProtectsSingleVolumeParent(t *testing.T) {
+	parent := TankobonSubject{SubjectID: 100, Name: "Fixture Orbit Guidebook"}
+	main := TankobonSubject{
+		SubjectID: 200, RelationType: relationTypeOther, Name: "Fixture Orbit", IsSeries: true,
+		SubTankobons: []TankobonSubject{
+			{SubjectID: 201, Name: "Fixture Orbit Vol.01"},
+			{SubjectID: 202, Name: "Fixture Orbit Vol.02"},
+		},
+	}
+	guideSeries := main
+	guideSeries.NameCN = "Fixture Orbit Guidebook"
+	unmarkedSeries := guideSeries
+	unmarkedSeries.IsSeries = false
+	unnumberedSeries := main
+	unnumberedSeries.SubTankobons = nil
+	singleRelated := unnumberedSeries
+	singleRelated.IsSeries = false
+	extra := TankobonSubject{SubjectID: 300, RelationType: relationTypeSideStory, Name: "Fixture Copper Signal"}
+	numberedExtra := extra
+	numberedExtra.Name += " Vol.02"
+	zero := TankobonSubject{SubjectID: 400, RelationType: relationTypeSideStory, Name: "Fixture Orbit Vol.00"}
+
+	for _, tc := range []struct {
+		name, filename string
+		seriesParent   bool
+		related        TankobonSubject
+		want           int64
+		by             string
+	}{
+		{name: "guide keeps its parent", filename: "Fixture Orbit Guidebook Vol.01.zip", related: main, want: 100, by: "oneshot_fallback"},
+		{name: "even a guide series cannot replace the parent", filename: "Fixture Orbit Guidebook Vol.01.zip", related: guideSeries, want: 100, by: "oneshot_fallback"},
+		{name: "children alone identify a related series", filename: "Fixture Orbit Guidebook Vol.01.zip", related: unmarkedSeries, want: 100, by: "oneshot_fallback"},
+		{name: "series without children cannot replace the parent", filename: "Fixture Orbit.zip", related: unnumberedSeries, want: 100, by: "oneshot_fallback"},
+		{name: "parent title keeps its own match", filename: "Fixture Orbit Guidebook.zip", related: singleRelated, want: 100, by: "oneshot_fallback"},
+		{name: "exact unnumbered extra", filename: "Fixture Copper Signal.zip", related: extra, want: 300, by: "related_title"},
+		{name: "partial extra title keeps parent", filename: "Fixture Copper.zip", related: extra, want: 100, by: "oneshot_fallback"},
+		{name: "numbered extra keeps parent", filename: "Fixture Copper Signal Vol.02.zip", related: numberedExtra, want: 100, by: "oneshot_fallback"},
+		{name: "numbered candidate keeps parent", filename: "Fixture Copper Signal.zip", related: numberedExtra, want: 100, by: "oneshot_fallback"},
+		{name: "type alone keeps parent", filename: "番外篇.zip", related: extra, want: 100, by: "oneshot_fallback"},
+		{name: "explicit zero can match", filename: "Fixture Orbit Vol.00.zip", related: zero, want: 400, by: "related_volume_zero"},
+		{name: "missing zero stays unmatched", filename: "Fixture Orbit Vol.00.zip", related: main},
+		{name: "guide hint rules out plain other series", filename: "Fixture Orbit Guidebook Vol.01.zip", seriesParent: true, related: main},
+		{name: "guide hint accepts guide series", filename: "Fixture Orbit Guidebook Vol.01.zip", seriesParent: true, related: guideSeries, want: 201, by: "related_title"},
+		{name: "plain other series can still match", filename: "Fixture Orbit Vol.01.zip", seriesParent: true, related: main, want: 201, by: "related_title"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relations := SeriesBookRelations{Parent: parent, Related: []TankobonSubject{tc.related}}
+			relations.Parent.IsSeries = tc.seriesParent
+			books := []VolumeMatchBook{{BookID: "book", Name: tc.filename}}
+			got := MatchBooksToSeriesRelations(parent.SubjectID, false, books, relations)
+			if tc.want == 0 {
+				if len(got) != 0 {
+					t.Fatalf("unexpected match for %q: %+v", tc.filename, got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].BookID != "book" || got[0].SubjectID != tc.want || got[0].MatchedBy != tc.by {
+				t.Fatalf("match for %q = %+v, want subject %d via %s", tc.filename, got, tc.want, tc.by)
+			}
+		})
+	}
+}
+
+func TestRelatedVolumeMatchRejectsNumberedTypeFallback(t *testing.T) {
+	relations := SeriesBookRelations{
+		Parent: TankobonSubject{SubjectID: 100, Name: "Fixture Orbit 7", IsSeries: true},
+		Related: []TankobonSubject{
+			{SubjectID: 200, RelationType: relationTypeSideStory, Name: "Fixture Copper Signal"},
+		},
+	}
+	books := []VolumeMatchBook{
+		{BookID: "one", Name: "番外篇01.zip"},
+		{BookID: "two", Name: "番外篇02.zip"},
+		{BookID: "unicode", Name: "番外篇٠٣.zip"},
+		{BookID: "bracketed", Name: "番外篇[٠٤].zip"},
+		{BookID: "parent-and-noise", Name: "Fixture Orbit 7 番外篇 (台版) [2021] 300dpi.zip"},
+	}
+	got := MatchBooksToSeriesRelations(relations.Parent.SubjectID, false, books, relations)
+	if len(got) != 1 || got[0].BookID != "parent-and-noise" || got[0].SubjectID != 200 {
+		t.Fatalf("expected only the unnumbered extra to use type fallback, got %+v", got)
+	}
+}
+
+func TestRelatedVolumeMatchDisambiguatesTypeFallbacks(t *testing.T) {
+	relations := SeriesBookRelations{
+		Parent: TankobonSubject{SubjectID: 100, Name: "Fixture Orbit", IsSeries: true},
+		Related: []TankobonSubject{
+			{SubjectID: 200, RelationType: relationTypeSideStory, Name: "Fixture Copper Signal"},
+			{SubjectID: 300, RelationType: relationTypeAlbum, Name: "Fixture Saffron Plates"},
+		},
+	}
+	for _, tc := range []struct {
+		name, secondFile string
+		wantCopies       bool
+	}{
+		{name: "distinct extras", secondFile: "特别篇.zip"},
+		{name: "same filename", secondFile: "后日谈.zip", wantCopies: true},
+		{name: "same normalized stem", secondFile: "後日談.CBZ", wantCopies: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			books := []VolumeMatchBook{
+				{BookID: "first", Name: "后日谈.zip"},
+				{BookID: "named", Name: "Fixture Copper Signal.zip"},
+				{BookID: "second", Name: tc.secondFile},
+				{BookID: "album", Name: "画集.zip"},
+			}
+			got := MatchBooksToSeriesRelations(relations.Parent.SubjectID, false, books, relations)
+			wantIDs := []string{"named", "album"}
+			if tc.wantCopies {
+				wantIDs = []string{"first", "named", "second", "album"}
+			}
+			if len(got) != len(wantIDs) {
+				t.Fatalf("matches = %+v, want books %v", got, wantIDs)
+			}
+			for i, id := range wantIDs {
+				wantSubject := int64(200)
+				if id == "album" {
+					wantSubject = 300
+				}
+				if got[i].BookID != id || got[i].SubjectID != wantSubject {
+					t.Fatalf("match = %+v, want book %s, subject %d", got[i], id, wantSubject)
+				}
+			}
+		})
 	}
 }

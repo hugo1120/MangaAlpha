@@ -57,6 +57,14 @@ func MatchBooksToSeriesRelations(parentID int64, isOneShot bool, books []VolumeM
 		NormalizeMatchKey(relations.Parent.Name),
 		NormalizeMatchKey(relations.Parent.NameCN),
 	}
+	boundSingleVolume := len(books) == 1 && len(relations.Tankobons) == 0 &&
+		relations.Parent.SubjectID > 0 && !relations.Parent.IsSeries
+	type fallbackClaim struct {
+		stem      string
+		ambiguous bool
+	}
+	var fallbackClaims map[int64]fallbackClaim
+	var fallbackIndexes []int
 	for _, book := range books {
 		if matched[book.BookID] || isSingleChapterFilename(book.Name) {
 			continue
@@ -85,24 +93,53 @@ func MatchBooksToSeriesRelations(parentID int64, isOneShot bool, books []VolumeM
 		if relatedChapterZero.MatchString(stem) || hasVolumeRange(stem) {
 			continue
 		}
-		stem = relatedEditionTag.ReplaceAllString(stem, " ")
-		stem = vmFullOneVolRe.ReplaceAllString(stem, " ")
+		stem = stripRelatedEditionTags(stem)
 		vol, hasVol, _ := extractVolumeAndPart(stem, true)
 		hints := supplementalTitleTypes(stem)
 		keys := relatedTitleKeys(stem, prefixes, true)
-		item := matchSupplementalTitle(keys, stem, hints, vol, hasVol, prefixes, extras)
+		item, typeFallback := matchSupplementalTitle(keys, stem, hints, vol, hasVol, prefixes, extras, boundSingleVolume)
 		if item.SubjectID > 0 {
+			if typeFallback && len(books) > 1 {
+				if fallbackClaims == nil {
+					fallbackClaims = make(map[int64]fallbackClaim)
+				}
+				key := NormalizeMatchKey(stripArchiveExt(book.Name))
+				claim, exists := fallbackClaims[item.SubjectID]
+				if !exists {
+					claim.stem = key
+				}
+				claim.ambiguous = claim.ambiguous || claim.stem != key
+				fallbackClaims[item.SubjectID] = claim
+				fallbackIndexes = append(fallbackIndexes, len(results))
+			}
 			results = append(results, toVolumeMatchResult(book.BookID, item, "related_title"))
-		} else if len(books) == 1 && len(relations.Tankobons) == 0 && len(hints) == 0 && !relatedOtherMarkers.MatchString(stem) &&
+		} else if boundSingleVolume || (len(books) == 1 && len(relations.Tankobons) == 0 && len(hints) == 0 && !relatedOtherMarkers.MatchString(stem) &&
 			(!hasVol || (vol == 1 && isOneShot)) &&
-			(relations.Parent.SubjectID == 0 || len(keys) == 0) {
+			(relations.Parent.SubjectID == 0 || len(keys) == 0)) {
 			results = append(results, MatchBooksToTankobons(parentID, isOneShot, books, nil)...)
 		}
 	}
-	return results
+	if len(fallbackIndexes) == 0 {
+		return results
+	}
+	// Only discard type fallbacks. A title match can point at the same subject.
+	kept := results[:0]
+	for i, result := range results {
+		if len(fallbackIndexes) > 0 && i == fallbackIndexes[0] {
+			fallbackIndexes = fallbackIndexes[1:]
+			if fallbackClaims[result.SubjectID].ambiguous {
+				continue
+			}
+		}
+		kept = append(kept, result)
+	}
+	return kept
 }
 
-func matchSupplementalTitle(keys []string, stem string, hints []int, vol float64, hasVol bool, prefixes []string, extras []TankobonSubject) TankobonSubject {
+func matchSupplementalTitle(keys []string, stem string, hints []int, vol float64, hasVol bool, prefixes []string, extras []TankobonSubject, boundSingleVolume bool) (subject TankobonSubject, typeFallback bool) {
+	if boundSingleVolume && (hasVol || relatedTitleHasDigit(stem, prefixes) || relatedTypedTitleKey(stem, prefixes) == "") {
+		return TankobonSubject{}, false
+	}
 	var best, fallback TankobonSubject
 	bestScore := 0.0
 	tied, fallbackAmbiguous := false, false
@@ -110,14 +147,24 @@ func matchSupplementalTitle(keys []string, stem string, hints []int, vol float64
 	if len(hints) != 0 {
 		typedTitle = relatedTypedTitleKey(stem, prefixes)
 	}
+	guideHint := slices.Contains(hints, relationTypeOther)
 	for _, item := range extras {
 		if !isSupplementRelation(item.RelationType) {
 			continue
 		}
+		if boundSingleVolume && (item.IsSeries || len(item.SubTankobons) > 0) {
+			continue
+		}
+		matchesType := slices.Contains(hints, item.RelationType)
+		if item.RelationType == relationTypeOther && guideHint {
+			matchesType = slices.Contains(supplementalTitleTypes(normalizeVolumeText(item.Name+" "+item.NameCN)), relationTypeOther)
+			if !matchesType && len(item.SubTankobons) > 0 {
+				continue
+			}
+		}
 		// A type-only fallback may use just one single-volume entry in the category.
 		// For Other, the candidate must itself identify a guide or reference book.
-		if slices.Contains(hints, item.RelationType) && (item.RelationType != relationTypeOther ||
-			slices.Contains(supplementalTitleTypes(normalizeVolumeText(item.Name+" "+item.NameCN)), relationTypeOther)) {
+		if !boundSingleVolume && matchesType {
 			if fallback.SubjectID > 0 && fallback.SubjectID != item.SubjectID {
 				fallbackAmbiguous = true
 			}
@@ -134,7 +181,7 @@ func matchSupplementalTitle(keys []string, stem string, hints []int, vol float64
 				}
 			}
 		}
-		if score < 0.85 {
+		if score < 0.85 || (boundSingleVolume && (score != 1 || relatedSubjectIsNumbered(item, prefixes))) {
 			continue
 		}
 		if len(item.SubTankobons) > 0 {
@@ -159,12 +206,13 @@ func matchSupplementalTitle(keys []string, stem string, hints []int, vol float64
 		}
 	}
 	if best.SubjectID > 0 && !tied {
-		return best
+		return best, false
 	}
-	if len(keys) == 0 && !hasVol && !fallbackAmbiguous && !fallback.IsSeries && len(fallback.SubTankobons) == 0 {
-		return fallback
+	if fallback.SubjectID > 0 && len(keys) == 0 && !hasVol && !fallbackAmbiguous && !fallback.IsSeries &&
+		len(fallback.SubTankobons) == 0 && !relatedTitleHasDigit(stem, prefixes) {
+		return fallback, true
 	}
-	return TankobonSubject{}
+	return TankobonSubject{}, false
 }
 
 func matchRelatedChild(parent TankobonSubject, vol float64) TankobonSubject {
@@ -190,6 +238,16 @@ func relatedSubjectHasVolume(item TankobonSubject, vol float64) bool {
 	return false
 }
 
+func relatedSubjectIsNumbered(item TankobonSubject, prefixes []string) bool {
+	for _, name := range []string{item.Name, item.NameCN} {
+		stem := stripRelatedEditionTags(normalizeVolumeText(name))
+		if _, numbered, _ := extractVolumeAndPart(stem, true); numbered || relatedTitleHasDigit(stem, prefixes) {
+			return true
+		}
+	}
+	return false
+}
+
 func supplementalTitleTypes(stem string) []int {
 	var kinds []int
 	for _, entry := range relatedTypePatterns {
@@ -206,11 +264,7 @@ func relatedTitleKeys(stem string, prefixes []string, local bool) []string {
 	if local {
 		stem = bookTitlePrefixSurface(stem)
 	}
-	stem = stripRelatedVolumeMarkers(stem)
-	for _, entry := range relatedTypePatterns {
-		stem = entry.words.ReplaceAllString(stem, " ")
-	}
-	stem = relatedOtherMarkers.ReplaceAllString(stem, " ")
+	stem = stripRelatedTypeMarkers(stripRelatedVolumeMarkers(stem))
 
 	var keys []string
 	for _, title := range []string{stem, parenGroupRe.ReplaceAllString(stem, " ")} {
@@ -226,10 +280,31 @@ func relatedTypedTitleKey(stem string, prefixes []string) string {
 	return relatedTitleKeyWithoutParent(stripRelatedVolumeMarkers(bookTitlePrefixSurface(stem)), prefixes)
 }
 
-func stripRelatedVolumeMarkers(stem string) string {
+func relatedTitleHasDigit(stem string, prefixes []string) bool {
+	// Keep digits in groups that title matching might discard, such as [٠١].
+	key := relatedTitleKeyWithoutParent(stripRelatedTypeMarkers(stripRelatedTitleNoise(stem)), prefixes)
+	return strings.ContainsFunc(key, unicode.IsDigit)
+}
+
+func stripRelatedEditionTags(stem string) string {
+	return vmFullOneVolRe.ReplaceAllString(relatedEditionTag.ReplaceAllString(stem, " "), " ")
+}
+
+func stripRelatedTypeMarkers(stem string) string {
+	for _, entry := range relatedTypePatterns {
+		stem = entry.words.ReplaceAllString(stem, " ")
+	}
+	return relatedOtherMarkers.ReplaceAllString(stem, " ")
+}
+
+func stripRelatedTitleNoise(stem string) string {
 	stem = vmSeriesCompleteBracketRe.ReplaceAllString(stem, " ")
 	stem = vmDateNoiseRe.ReplaceAllString(stem, " ")
-	stem = vmResNoiseRe.ReplaceAllString(stem, " ")
+	return vmResNoiseRe.ReplaceAllString(stem, " ")
+}
+
+func stripRelatedVolumeMarkers(stem string) string {
+	stem = stripRelatedTitleNoise(stem)
 	stem = vmCJKVolRe.ReplaceAllString(stem, " ")
 	stem = vmVolWordPrefixRe.ReplaceAllString(stem, " ")
 	stem = vmVLetterPrefixRe.ReplaceAllString(stem, " ")

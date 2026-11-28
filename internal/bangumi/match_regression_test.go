@@ -3,6 +3,7 @@ package bangumi
 import (
 	"archive/zip"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -85,6 +86,161 @@ func TestSeriesNameReleaseSuffixes(t *testing.T) {
 	parsed = ParseSeriesName("猎魔战记（大剑）[DL版][1600px][JPG]")
 	if !slices.Contains(parsed.Candidates, "猎魔战记") || !slices.Contains(parsed.Candidates, "大剑") {
 		t.Fatalf("legitimate alternate title lost: %+v", parsed)
+	}
+}
+
+func TestMixedCoAuthorBrackets(t *testing.T) {
+	for _, tc := range []struct {
+		title, credit, volumes string
+		authors                []string
+	}{
+		{"Synthetic Long Title", "青木太郎×白石花子×penname", "[Vol.01-Vol.14]", []string{"青木太郎", "白石花子", "penname"}},
+		{"Synthetic Short", "PENONE×黑川次郎×pentwo", "[Vol.01-Vol.05]", []string{"PENONE", "黑川次郎", "pentwo"}},
+		{"Synthetic Work", "星野明×PENONE", "", []string{"星野明", "PENONE"}},
+		{"Synthetic Proof", "Xen-Fox.2✕白石花子✕Pen Two", "", []string{"Xen-Fox.2", "白石花子", "Pen Two"}},
+		{"Synthetic Relay", "白石花子 X Xen-Fox.2", "", []string{"白石花子", "Xen-Fox.2"}},
+		{"Synthetic Draft", "青木太郎x白石花子", "", []string{"青木太郎", "白石花子"}},
+		{"Synthetic Script", "原作:PENONE×作画:pentwo", "", []string{"PENONE", "pentwo"}},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			parsed := ParseSeriesName("[" + tc.title + "][" + tc.credit + "]" + tc.volumes)
+			if !slices.Equal(parsed.Candidates, []string{tc.title}) {
+				t.Errorf("candidates = %q, want only %q", parsed.Candidates, tc.title)
+			}
+			if got := splitAuthorsToken(tc.credit); !slices.Equal(got, tc.authors) {
+				t.Errorf("splitAuthorsToken(%q) = %q, want %q", tc.credit, got, tc.authors)
+			}
+			for _, author := range tc.authors {
+				if !slices.Contains(parsed.Authors, author) {
+					t.Errorf("authors = %q, missing %q", parsed.Authors, author)
+				}
+			}
+		})
+	}
+
+	for _, title := range []string{"ALPHA×BETA", "STAR×QUEST", "青木太郎×青木太郎"} {
+		parsed := ParseSeriesName("[" + title + "]")
+		if isCoAuthorBracket(title) || len(parsed.Authors) != 0 || !slices.Equal(parsed.Candidates, []string{title}) {
+			t.Errorf("%q lost its title or yielded co-authors: %+v", title, parsed)
+		}
+	}
+}
+
+func TestLikelyLatinPersonName(t *testing.T) {
+	for _, name := range []string{" AB ", "Xen_Fox.2", "Pen Two", "Abcdefghijklmnop"} {
+		if !isLikelyLatinPersonName(name) {
+			t.Errorf("valid pen name %q was rejected", name)
+		}
+	}
+	for _, name := range []string{
+		"A", "A.42", "Abcdefghijklmnopq", "Pén", "Pen@Two", "Pen\tTwo",
+		"Vol.01", "Ch.01", "Ep.01", "1080p", "1080px", "RAW", "dl", "END", "Fin", "BILI",
+		"@comic", "square enix",
+	} {
+		if isLikelyLatinPersonName(name) || isCoAuthorBracket("青木太郎×"+name) {
+			t.Errorf("invalid pen name %q was accepted", name)
+		}
+	}
+}
+
+func TestSplitLatinCJKPairGuardsListSeparators(t *testing.T) {
+	for _, sep := range []string{"×", "✕", "、", ",", "，"} {
+		for _, input := range []string{"青木太郎" + sep + "Penname", "PENONE" + sep + "黑川次郎"} {
+			if got := splitLatinCJKPair(input); got != nil {
+				t.Errorf("splitLatinCJKPair(%q) = %q, want nil", input, got)
+			}
+		}
+	}
+	for _, input := range []string{"雾港便笺HARBOR MEMO", "HARBOR MEMO 雾港便笺", "HARBOR MEMO雾港便笺"} {
+		want := []string{"雾港便笺", "HARBOR MEMO"}
+		if got := splitLatinCJKPair(input); !slices.Equal(got, want) {
+			t.Errorf("splitLatinCJKPair(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestArchiveSearchShortenedTitlePrefixes(t *testing.T) {
+	const (
+		shortTitle = "雾港记录员与纸鸢修复站"
+		prefix     = shortTitle + "的夜"
+		alias      = prefix + "间新简报"
+		halfAlias  = "铜塔校对员与玻璃风铃工坊的午后文档"
+		penName    = "penname"
+		comicID    = 91001
+		novelID    = 91002
+		halfID     = 91003
+		shortID    = 91006
+		authorWiki = "{{Infobox animanga/Book\n|作者= " + penName + "\n}}"
+	)
+	ctx := t.Context()
+	dir := t.TempDir()
+	idx, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	f, err := os.Create(filepath.Join(dir, "synthetic-dump.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("subject.jsonlines")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoder := json.NewEncoder(w)
+	for _, subject := range []archiveSubjectLine{
+		{ID: comicID, Type: 1, Platform: PlatformComic, Series: true, Name: "雾港试刊甲", Infobox: "{{Infobox animanga/Manga\n|别名={\n[" + alias + "]\n}\n|作者= " + penName + "\n}}"},
+		{ID: novelID, Type: 1, Platform: PlatformNovel, Series: true, Name: alias, Infobox: authorWiki},
+		{ID: halfID, Type: 1, Platform: PlatformComic, Series: true, Name: halfAlias, Infobox: authorWiki},
+		{ID: 91004, Type: 1, Platform: PlatformComic, Series: true, Name: prefix + "班走廊图", Infobox: authorWiki},
+		{ID: 91005, Type: 1, Platform: PlatformComic, Series: true, Name: penName},
+		{ID: shortID, Type: 1, Platform: PlatformComic, Series: true, Name: shortTitle, Infobox: authorWiki},
+	} {
+		if err := encoder.Encode(subject); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ImportFromZipFile(ctx, f.Name(), "synthetic-dump.zip", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, title string
+		wantIDs     []int64
+		exact       bool
+	}{
+		{"two thirds", alias + "附录本", []int64{comicID, novelID}, false},
+		{"half", halfAlias + "增订附录留存样本稿件", []int64{halfID}, false},
+		{"exact hit skips shortened probes", alias, []int64{comicID, novelID}, true},
+		{"full prefix hit skips shortened probes", prefix + "间新简", []int64{comicID, novelID}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := ParseSeriesName("[" + tc.title + "][青木太郎×白石花子×" + penName + "]")
+			got, err := idx.Search(ctx, parsed, false, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []int64
+			for _, cand := range got {
+				ids = append(ids, cand.ID)
+			}
+			if !slices.Equal(ids, tc.wantIDs) {
+				t.Fatalf("subject IDs = %v, want %v", ids, tc.wantIDs)
+			}
+			best := got[0]
+			if best.Platform != PlatformComic || best.Confidence < AutoMatchMinConfidence ||
+				best.Breakdown.ExactTitle != tc.exact || best.Breakdown.AuthorDelta != 0.14 {
+				t.Errorf("expected a confident comic match with exact title = %t and the pen name bonus, got %+v (%+v)", tc.exact, best, best.Breakdown)
+			}
+		})
 	}
 }
 

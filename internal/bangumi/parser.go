@@ -42,6 +42,7 @@ var (
 	scanlatorSuffixRe      = regexp.MustCompile(`(?i)(?:汉化组|汉化社|翻译组|制作组|扫图组|数码组|个人汉化|联合汉化|自扫|自购|手打|出品|压制|收集|整理|补档)$`)
 	releaseTagRe           = regexp.MustCompile(`(?i)(?:^(?:jpe?g|png|webp|avif|\d{3,5}\s*px)$|(?:汉化|翻译|扫图|压制|上传|发布)(?:组|版)?$|^(?:扫图|压制|上传|发布)[:：])`)
 	coAuthorSplitRe        = regexp.MustCompile(`\s*[×✕xX]\s*`)
+	coAuthorExplicitRe     = regexp.MustCompile(`\s*[×✕]\s*|\s+[xX]\s+`)
 	numberedSubfolder      = regexp.MustCompile(`(?i)^\s*(?:\d{1,2}\s*[._\- ]+\s*)?(第一部|第二部|第三部|第四部|第\d+部|前篇|后篇|本篇|正篇|外传|番外|番外篇|特别篇|短篇|短篇集|新版|旧版|新系列|r系列|sp|ova|oad|oped|特典|单行本|非单行本|连载|连载汉化|台版|港版|日版|完全版|爱藏版|新装版|文库版|全彩版|彩版|合集|公式书|设定集|画集)\s*$`)
 	r18BoundaryRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(r-?18|18\+|18禁|18rin)(?:$|[^a-z0-9])`)
 
@@ -267,6 +268,10 @@ func parseCoreName(rawName string) ParsedQuery {
 		for i, tok := range cleanBrackets {
 			if i < 3 {
 				titleTokens = append(titleTokens, tok)
+			}
+			// Cross titles that failed the co-author check are title hints only.
+			if strings.ContainsAny(tok, "×✕") {
+				continue
 			}
 			for _, a := range splitAuthorsToken(tok) {
 				authors = appendUniqueText(authors, a)
@@ -614,22 +619,44 @@ func isCoAuthorBracket(token string) bool {
 	if !strings.ContainsAny(token, "×✕xX") {
 		return false
 	}
-	parts := coAuthorSplitRe.Split(parenGroupRe.ReplaceAllString(token, ""), -1)
+	parts := splitCoAuthorParts(parenGroupRe.ReplaceAllString(token, ""))
 	if len(parts) < 2 || len(parts) > 4 {
 		return false
 	}
 	var prev string
+	cjkCount := 0
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
-		if !isLikelyCJKPersonName(p) {
+		if isLikelyCJKPersonName(p) {
+			cjkCount++
+		} else if !isLikelyLatinPersonName(p) {
 			return false
 		}
 		if strings.EqualFold(p, prev) {
-			return false // e.g. 猎人×猎人
+			return false
 		}
 		prev = p
 	}
-	return true
+	return cjkCount >= 1
+}
+
+func splitCoAuthorParts(s string) []string {
+	if strings.ContainsAny(s, "xX") {
+		// An unspaced x is ambiguous in Latin pen names. Keep the legacy
+		// spelling for CJK names on both sides of each separator.
+		parts := coAuthorSplitRe.Split(s, -1)
+		allCJK := true
+		for _, part := range parts {
+			if !isLikelyCJKPersonName(part) {
+				allCJK = false
+				break
+			}
+		}
+		if allCJK {
+			return parts
+		}
+	}
+	return coAuthorExplicitRe.Split(s, -1)
 }
 
 func isLikelyCJKPersonName(s string) bool {
@@ -654,6 +681,32 @@ func isLikelyCJKPersonName(s string) bool {
 	return cjkCount >= 2
 }
 
+func isLikelyLatinPersonName(s string) bool {
+	s = strings.TrimSpace(s)
+	// Only ASCII is accepted, so its byte length and rune count are equal.
+	if len(s) < 2 || len(s) > 16 {
+		return false
+	}
+	letters := 0
+	for _, r := range s {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
+			letters++
+		case r >= '0' && r <= '9', r == '.', r == '_', r == ' ', r == '-':
+		default:
+			return false
+		}
+	}
+	if letters < 2 || editionRe.MatchString(s) || isNoiseBracket(s) || matchPublisher(s) != "" {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "dl", "end", "fin":
+		return false
+	}
+	return true
+}
+
 func isStrongDashPart(s string) bool {
 	runes := []rune(s)
 	han := 0
@@ -669,6 +722,9 @@ func isStrongDashPart(s string) bool {
 }
 
 func splitLatinCJKPair(s string) []string {
+	if strings.ContainsAny(s, "×✕、,，") {
+		return nil
+	}
 	runes := []rune(strings.TrimSpace(s))
 	if len(runes) < 5 {
 		return nil
@@ -754,7 +810,7 @@ func splitAuthorsToken(token string) []string {
 		cleaned = strings.ReplaceAll(cleaned, prefix, " ")
 	}
 	if isCoAuthorBracket(token) {
-		cleaned = coAuthorSplitRe.ReplaceAllString(cleaned, " / ")
+		cleaned = strings.Join(splitCoAuthorParts(cleaned), " / ")
 	}
 	fields := strings.FieldsFunc(cleaned, func(r rune) bool {
 		switch r {

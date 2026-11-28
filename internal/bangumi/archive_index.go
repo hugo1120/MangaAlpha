@@ -1188,25 +1188,43 @@ func (a *ArchiveIndex) Search(
 	}
 	rows.Close()
 
+	probePrefix := func(prefix string) {
+		pRows, err := db.QueryContext(ctx,
+			`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 60`,
+			prefix, prefix+"\uffff")
+		if err != nil {
+			return
+		}
+		defer pRows.Close()
+		for pRows.Next() {
+			var id int64
+			if pRows.Scan(&id) == nil {
+				subjectIDSet[id] = true
+			}
+		}
+	}
+	prefixKeys := keys[:min(2, len(keys))]
+
 	// Prefix fallback on top candidate keys if exact term_key returned few hits and key has >= 3 runes.
 	if len(subjectIDSet) < 8 {
-		maxPrefixKeys := min(2, len(keys))
-		for i := 0; i < maxPrefixKeys; i++ {
-			pk := keys[i]
-			if len([]rune(pk)) < 3 {
+		for _, key := range prefixKeys {
+			if len([]rune(key)) >= 3 {
+				probePrefix(key)
+			}
+		}
+	}
+
+	// A local title may extend an indexed alias. Use shorter lookup prefixes
+	// only after the exact and full-prefix probes miss, and score the full titles.
+	if len(subjectIDSet) == 0 {
+		for _, key := range prefixKeys {
+			runes := []rune(key)
+			if len(runes) < 8 {
 				continue
 			}
-			pRows, err := db.QueryContext(ctx,
-				`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 60`,
-				pk, pk+"\uffff")
-			if err == nil {
-				for pRows.Next() {
-					var id int64
-					if pRows.Scan(&id) == nil {
-						subjectIDSet[id] = true
-					}
-				}
-				pRows.Close()
+			probePrefix(string(runes[:max(6, len(runes)*2/3)]))
+			if len(subjectIDSet) == 0 && len(runes) >= 12 {
+				probePrefix(string(runes[:max(6, len(runes)/2)]))
 			}
 		}
 	}

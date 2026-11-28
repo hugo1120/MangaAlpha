@@ -75,6 +75,31 @@ func TestPDFOPDSBrowseAndRead(t *testing.T) {
 	if page.Header().Get("Content-Type") != "image/jpeg" || page.Header().Get("Cache-Control") != "private, no-store" {
 		t.Fatalf("PDF page headers: %v", page.Header())
 	}
+
+	// Reading page one queues asynchronous thumbnail writes. Wait for both
+	// writes before checking the effective source and cleaning the fixture.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var cached bool
+		err := f.store.DB().QueryRowContext(t.Context(), `
+SELECT EXISTS(SELECT 1 FROM book_thumbnails WHERE book_id='book')
+   AND EXISTS(SELECT 1 FROM series_thumbnails WHERE series_id='series')`).Scan(&cached)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cached {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("page one thumbnails were not cached")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	detail := f.request(t, "owner", http.MethodGet, "/admin/api/books/book/detail", "", http.StatusOK)
+	raw := decodeV33[struct{ RawBookMeta map[string]any }](t, detail).RawBookMeta
+	assertAdminV34Fields(t, raw, map[string]any{
+		"effectiveCoverSource": "book", "effectiveCoverLabel": "归档首页（已缓存）",
+	})
 }
 
 func TestPDFOpeningPasswordEndpoints(t *testing.T) {

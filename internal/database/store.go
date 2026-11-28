@@ -415,6 +415,15 @@ LEFT JOIN (SELECT library_id, count(*) AS cnt, coalesce(sum(size),0) AS bytes FR
 }
 
 func (s *Store) populateUnionLayers(ctx context.Context, libs []Library) error {
+	return populateUnionLayers(ctx, s.db, libs)
+}
+
+type catalogQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func populateUnionLayers(ctx context.Context, q catalogQuerier, libs []Library) error {
 	unionIdx := make(map[string]int)
 	var unionIDs []string
 	for i := range libs {
@@ -431,7 +440,7 @@ func (s *Store) populateUnionLayers(ctx context.Context, libs []Library) error {
 	for i, id := range unionIDs {
 		args[i] = id
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 SELECT ul.union_library_id,ul.member_library_id,ml.name,ml.provider_type,coalesce(w.name,''),ul.priority
 FROM union_layers ul
 JOIN libraries ml ON ml.id=ul.member_library_id
@@ -538,8 +547,12 @@ WHERE l.id=?`, id).Scan(
 
 // LibraryBasic fetches a single library without running Series/Book aggregate subqueries.
 func (s *Store) LibraryBasic(ctx context.Context, id string) (Library, error) {
+	return s.libraryBasic(ctx, s.db, id)
+}
+
+func (s *Store) libraryBasic(ctx context.Context, q catalogQuerier, id string) (Library, error) {
 	var item Library
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 SELECT l.id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
  l.enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
@@ -563,7 +576,7 @@ WHERE l.id=?`, id).Scan(
 	item.ProviderType = item.EffectiveProvider()
 	if item.ProviderType == ProviderUnion {
 		list := []Library{item}
-		if err := s.populateUnionLayers(ctx, list); err != nil {
+		if err := populateUnionLayers(ctx, q, list); err != nil {
 			return Library{}, err
 		}
 		item = list[0]

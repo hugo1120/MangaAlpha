@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +56,9 @@ func openBookReaderAtWithSize(
 	library, err := store.LibraryBasic(ctx, book.LibraryID)
 	if err != nil {
 		return nil, 0, err
+	}
+	if !library.Enabled {
+		return nil, 0, sql.ErrNoRows
 	}
 	actualSize := book.Size
 	switch library.EffectiveProvider() {
@@ -117,6 +121,9 @@ func openBookReaderAtWithSize(
 		return noopCloseReaderAt{NewWebDAVReaderAt(
 			ctx, book, library, account, store, webdavMgr, cacheManager, logger, blockSize,
 		)}, actualSize, nil
+
+	case database.ProviderUnion:
+		return nil, 0, sql.ErrNoRows
 
 	default:
 		reportLoadProvider(ctx, database.Provider115)

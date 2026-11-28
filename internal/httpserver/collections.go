@@ -312,6 +312,36 @@ func (s *Server) komgaCreateReadList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, readListDTO(item))
 }
 
+func (s *Server) komgaAppendReadLists(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ReadListIDs []string `json:"readlistIds"`
+		BookIDs     []string `json:"bookIds"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	ctx := r.Context()
+	updated, err := s.store.AppendBooksToReadLists(ctx, req.ReadListIDs, req.BookIDs)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "ReadList not found.")
+	case errors.Is(err, database.ErrInvalidReadListAppend), errors.Is(err, database.ErrReadListBookUnavailable):
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+	case err != nil:
+		s.writeDBError(w, r, err)
+	default:
+		if s.sse != nil {
+			userID := database.UserIDFromContext(ctx)
+			for _, item := range updated {
+				if item.AddedCount > 0 {
+					s.sse.PublishForUser(userID, "ReadListChanged", map[string]any{"readListId": item.ID})
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"updated": updated})
+	}
+}
+
 func (s *Server) komgaUpdateReadList(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var req struct {

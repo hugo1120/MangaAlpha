@@ -93,9 +93,59 @@ LEFT JOIN series_metadata sm ON sm.series_id=? WHERE l.id=?`, source.SeriesID, s
 
 // GetBookCover resolves a visible book's cover using metadata and image caches.
 func (s *Service) GetBookCover(ctx context.Context, bookID string) (Data, bool, error) {
+	s.externalMu.RLock()
+	external := s.bookExternalFetcher
+	s.externalMu.RUnlock()
+	hit, err := (bookCoverResolver{Service: s, external: external}).resolve(ctx, bookID)
+	return hit.Data, hit.source != "", err
+}
+
+type bookCoverHit struct {
+	Data
+	source, sourceID string
+}
+
+type bookCoverResolver struct {
+	*Service
+	external  BookExternalCoverFetcher
+	cacheOnly bool
+}
+
+type EffectiveBookCover struct {
+	Source string `json:"effectiveCoverSource"`
+	Label  string `json:"effectiveCoverLabel"`
+}
+
+// ResolveEffectiveBookCover reports the custom binding or the first available
+// fallback in rendering order, without downloading images.
+func (s *Service) ResolveEffectiveBookCover(ctx context.Context, bookID string, cachedExternal BookExternalCoverFetcher) (EffectiveBookCover, error) {
+	s.externalMu.RLock()
+	externalConfigured := s.bookExternalFetcher != nil
+	s.externalMu.RUnlock()
+	if !externalConfigured {
+		cachedExternal = nil
+	}
+	hit, err := (bookCoverResolver{Service: s, external: cachedExternal, cacheOnly: true}).resolve(ctx, bookID)
+	if err != nil {
+		return EffectiveBookCover{}, err
+	}
+	label := map[string]string{"custom": "自定义封面", "ext": "离线库封面", "bangumi": "Bangumi 单卷封面", "book": "归档首页（已缓存）"}[hit.source]
+	if hit.source == "" {
+		return EffectiveBookCover{Source: "placeholder", Label: "默认占位图"}, nil
+	}
+	scope, scoped := database.UserScopeFromContext(ctx)
+	if hit.source == "ext" && hit.sourceID != "" && (!scoped || scope.IsAdmin) {
+		if source, err := s.store.GetMetadataSource(ctx, hit.sourceID); err == nil && source.Name != "" {
+			label += "（" + source.Name + "）"
+		}
+	}
+	return EffectiveBookCover{Source: hit.source, Label: label}, nil
+}
+
+func (s bookCoverResolver) resolve(ctx context.Context, bookID string) (bookCoverHit, error) {
 	book, err := s.store.BookByID(ctx, bookID)
 	if err != nil {
-		return Data{}, false, err
+		return bookCoverHit{}, err
 	}
 	bookID = book.ID
 	if _, scoped := database.UserScopeFromContext(ctx); !scoped {
@@ -105,11 +155,14 @@ func (s *Service) GetBookCover(ctx context.Context, bookID string) (Data, bool, 
 	}
 	candidates, err := s.bookCoverCandidates(ctx, book)
 	if err != nil {
-		return Data{}, false, err
+		return bookCoverHit{}, err
 	}
 	for _, item := range candidates {
 		if !item.allowed {
 			continue
+		}
+		if s.cacheOnly && (item.meta.CustomCoverPath != "" || item.meta.CustomCoverURL != "") {
+			return s.visibleBookCover(ctx, bookID, bookCoverHit{source: "custom"})
 		}
 		if data := s.fetchBookUserCover(ctx, item.book, item.meta, "custom"); len(data.Bytes) > 0 {
 			return s.visibleBookCover(ctx, bookID, data)
@@ -142,31 +195,31 @@ func (s *Service) GetBookCover(ctx context.Context, bookID string) (Data, bool, 
 			}
 		}
 		if !hasOwnChain && (mode == "" || mode == database.CoverSourceAuto || mode == database.CoverSourceBangumi) && candidates[0].meta.BgmSubjectID <= 0 {
-			if data := s.matchBookCover(ctx, book, candidates[0].meta); len(data.Bytes) > 0 {
-				return s.visibleBookCover(ctx, bookID, data)
+			if hit := s.matchBookCover(ctx, book, candidates[0].meta); len(hit.Bytes) > 0 {
+				return s.visibleBookCover(ctx, bookID, hit)
 			}
 		}
 	}
 	for _, item := range candidates {
 		data, ok, err := s.readBookThumbnail(ctx, item.book)
 		if err != nil {
-			return Data{}, false, err
+			return bookCoverHit{}, err
 		}
 		if ok {
-			return s.visibleBookCover(ctx, bookID, data)
+			return s.visibleBookCover(ctx, bookID, bookCoverHit{Data: data, source: "book"})
 		}
 	}
 
 	if err := ctx.Err(); err != nil {
-		return Data{}, false, err
+		return bookCoverHit{}, err
 	}
-	return Data{}, false, nil
+	return bookCoverHit{}, nil
 }
 
-func (s *Service) resolveBookMetadataCover(ctx context.Context, item bookCoverCandidate, mode string, members []bookCoverCandidate, allowBangumi, memberBangumi bool) (Data, bool) {
+func (s bookCoverResolver) resolveBookMetadataCover(ctx context.Context, item bookCoverCandidate, mode string, members []bookCoverCandidate, allowBangumi, memberBangumi bool) (bookCoverHit, bool) {
 	candidates, err := s.store.ListBookCoverCandidates(ctx, item.book.ID)
 	if err != nil {
-		return Data{}, true
+		return bookCoverHit{}, true
 	}
 	if !allowBangumi {
 		candidates = slices.DeleteFunc(candidates, func(c database.BookCoverCandidate) bool {
@@ -200,9 +253,9 @@ func (s *Service) resolveBookMetadataCover(ctx context.Context, item bookCoverCa
 			return true
 		}
 	}
-	fetchCandidate := func(c database.BookCoverCandidate) Data {
+	fetchCandidate := func(c database.BookCoverCandidate) bookCoverHit {
 		if !s.coverRatingAllowed(ctx, c.IsNSFW, c.NSFWKnown) {
-			return Data{}
+			return bookCoverHit{}
 		}
 		// Check higher-priority member covers before loading a lower-priority union cover.
 		if len(members) > 0 && c.RankOrder > 0 {
@@ -226,7 +279,7 @@ func (s *Service) resolveBookMetadataCover(ctx context.Context, item bookCoverCa
 			}
 		}
 		if allowBangumi && item.meta.BgmSubjectID > 0 {
-			if data, _ := s.getBookBangumiCover(ctx, item.meta); len(data.Bytes) > 0 {
+			if data := s.loadBangumi(ctx, item.meta); len(data.Bytes) > 0 {
 				return data, false
 			}
 		}
@@ -238,12 +291,12 @@ func (s *Service) resolveBookMetadataCover(ctx context.Context, item bookCoverCa
 			}
 		}
 	}
-	return Data{}, len(candidates) > 0
+	return bookCoverHit{}, len(candidates) > 0
 }
 
-func (s *Service) fetchLegacyBookCoverInChain(ctx context.Context, item bookCoverCandidate, chain []database.LibraryMetadataSource) Data {
+func (s bookCoverResolver) fetchLegacyBookCoverInChain(ctx context.Context, item bookCoverCandidate, chain []database.LibraryMetadataSource) bookCoverHit {
 	if item.meta.ExtSourceID == "" || item.meta.ExtCoverURL == "" {
-		return Data{}
+		return bookCoverHit{}
 	}
 	for _, link := range chain {
 		if link.SourceID == "bangumi" || link.SourceKind == "bangumi_archive" {
@@ -253,10 +306,10 @@ func (s *Service) fetchLegacyBookCoverInChain(ctx context.Context, item bookCove
 			return s.fetchBookUserCover(ctx, item.book, item.meta, "ext")
 		}
 	}
-	return Data{}
+	return bookCoverHit{}
 }
 
-func (s *Service) fetchHigherMemberBookCover(ctx context.Context, members []bookCoverCandidate, chain []database.LibraryMetadataSource, rank int, mode string, allowBangumi bool) Data {
+func (s bookCoverResolver) fetchHigherMemberBookCover(ctx context.Context, members []bookCoverCandidate, chain []database.LibraryMetadataSource, rank int, mode string, allowBangumi bool) bookCoverHit {
 	for _, member := range members {
 		if !member.allowed {
 			continue
@@ -282,33 +335,32 @@ func (s *Service) fetchHigherMemberBookCover(ctx context.Context, members []book
 			return data
 		}
 	}
-	return Data{}
+	return bookCoverHit{}
 }
 
-func (s *Service) fetchRankedBookCover(ctx context.Context, c database.BookCoverCandidate) Data {
+func (s bookCoverResolver) fetchRankedBookCover(ctx context.Context, c database.BookCoverCandidate) bookCoverHit {
 	switch c.CoverKind {
 	case database.CoverKindImportedFile:
-		return s.importedCover(c.CoverRef)
+		return bookCoverHit{Data: s.importedCover(c.CoverRef), source: "ext", sourceID: c.SourceID}
 	case database.CoverKindBangumi:
 		id, _ := strconv.ParseInt(c.EntryID, 10, 64)
 		if id > 0 {
-			data, _ := s.getBookBangumiCover(ctx, database.BookMetadata{BgmSubjectID: id, BgmCoverURL: c.CoverRef, BgmIsNSFW: c.IsNSFW || !c.NSFWKnown})
-			return data
+			return s.loadBangumi(ctx, database.BookMetadata{BgmSubjectID: id, BgmCoverURL: c.CoverRef, BgmIsNSFW: c.IsNSFW || !c.NSFWKnown})
 		}
 	case database.CoverKindHTTPURL:
 		return s.fetchExternalBookCover(ctx, c.SourceID, c.EntryID, c.SeriesEntryID, c.CoverRef)
 	}
-	return Data{}
+	return bookCoverHit{}
 }
 
-func (s *Service) visibleBookCover(ctx context.Context, id string, data Data) (Data, bool, error) {
+func (s bookCoverResolver) visibleBookCover(ctx context.Context, id string, data bookCoverHit) (bookCoverHit, error) {
 	if _, err := s.store.BookByID(ctx, id); err != nil {
-		return Data{}, false, err
+		return bookCoverHit{}, err
 	}
-	return data, true, nil
+	return data, nil
 }
 
-func (s *Service) fetchBookUserCover(ctx context.Context, book database.Book, m database.BookMetadata, source string) Data {
+func (s bookCoverResolver) fetchBookUserCover(ctx context.Context, book database.Book, m database.BookMetadata, source string) bookCoverHit {
 	var sourceID, entryID, parentEntryID, coverURL string
 	switch source {
 	case "custom":
@@ -318,7 +370,7 @@ func (s *Service) fetchBookUserCover(ctx context.Context, book database.Book, m 
 			raw, err := os.ReadFile(path)
 			s.bookCoverMu.RUnlock()
 			if err == nil && len(raw) > 0 {
-				return Data{Bytes: raw, MediaType: "image/jpeg"}
+				return bookCoverHit{Data: Data{Bytes: raw, MediaType: "image/jpeg"}, source: "custom"}
 			}
 		}
 		entryID, coverURL = book.ID, m.CustomCoverURL
@@ -329,63 +381,89 @@ func (s *Service) fetchBookUserCover(ctx context.Context, book database.Book, m 
 SELECT ext_entry_id FROM series_metadata WHERE series_id=? AND ext_source_id=?`, book.SeriesID, sourceID).Scan(&parentEntryID)
 		}
 	}
-	return s.fetchExternalBookCover(ctx, sourceID, entryID, parentEntryID, coverURL)
+	hit := s.fetchExternalBookCover(ctx, sourceID, entryID, parentEntryID, coverURL)
+	hit.source = source
+	return hit
 }
 
-func (s *Service) fetchExternalBookCover(ctx context.Context, sourceID, entryID, parentEntryID, coverURL string) Data {
-	s.externalMu.RLock()
-	fetch := s.bookExternalFetcher
-	s.externalMu.RUnlock()
-	if fetch != nil && coverURL != "" {
-		if raw, mediaType, err := fetch(ctx, sourceID, entryID, parentEntryID, coverURL); err == nil {
-			return Data{Bytes: raw, MediaType: mediaType}
+func (s bookCoverResolver) fetchExternalBookCover(ctx context.Context, sourceID, entryID, parentEntryID, coverURL string) bookCoverHit {
+	if s.external != nil && coverURL != "" {
+		if raw, mediaType, err := s.external(ctx, sourceID, entryID, parentEntryID, coverURL); err == nil {
+			return bookCoverHit{Data: Data{Bytes: raw, MediaType: mediaType}, source: "ext", sourceID: sourceID}
 		}
 	}
-	return Data{}
+	return bookCoverHit{}
 }
 
-func (s *Service) matchBookCover(ctx context.Context, book database.Book, meta database.BookMetadata) Data {
-	if database.ProtectedBookMatch(meta.MatchOrigin) {
-		return Data{}
+func (s bookCoverResolver) loadBangumi(ctx context.Context, meta database.BookMetadata) bookCoverHit {
+	var data Data
+	if s.cacheOnly {
+		showNSFW := s.store.ShowNSFW(ctx)
+		if !meta.BgmIsNSFW || showNSFW {
+			data = Data{Bytes: s.readBangumiCover(s.bookBangumiPath(meta.BgmSubjectID), !showNSFW || !meta.BgmIsNSFW), MediaType: "image/jpeg"}
+		}
+	} else {
+		data, _ = s.getBookBangumiCover(ctx, meta)
+	}
+	return bookCoverHit{Data: data, source: "bangumi"}
+}
+
+func (s bookCoverResolver) matchBookCover(ctx context.Context, book database.Book, meta database.BookMetadata) bookCoverHit {
+	match, ok := s.findBookCoverMatch(ctx, book, meta)
+	if !ok {
+		return bookCoverHit{}
+	}
+	if s.cacheOnly {
+		return s.loadBangumi(ctx, database.BookMetadata{BgmSubjectID: match.SubjectID, BgmIsNSFW: match.NSFW})
+	}
+	data, _, _ := s.CacheBookBangumiCover(ctx, book.ID, meta, &match, false)
+	return bookCoverHit{Data: data, source: "bangumi"}
+}
+
+func (s *Service) findBookCoverMatch(ctx context.Context, book database.Book, meta database.BookMetadata) (VolumeMatchResult, bool) {
+	s.externalMu.RLock()
+	hasMatcher := s.tankobonMatcher != nil
+	s.externalMu.RUnlock()
+	if !hasMatcher || database.ProtectedBookMatch(meta.MatchOrigin) {
+		return VolumeMatchResult{}, false
 	}
 	series, err := s.store.SeriesByID(ctx, book.SeriesID)
 	if err != nil {
-		return Data{}
+		return VolumeMatchResult{}, false
 	}
 	seriesMeta, err := s.store.SeriesMetadataByID(ctx, series)
-	if err != nil {
-		return Data{}
+	if err != nil || seriesMeta.BgmSubjectID == nil || *seriesMeta.BgmSubjectID <= 0 {
+		return VolumeMatchResult{}, false
 	}
 	rows, err := s.store.DB().QueryContext(ctx, `
 SELECT b.id,b.name,coalesce(m.number,'') FROM books b
 LEFT JOIN book_metadata m ON m.book_id=b.id WHERE b.series_id=?`, series.ID)
 	if err != nil {
-		return Data{}
+		return VolumeMatchResult{}, false
 	}
 	defer rows.Close()
 	var volumes []VolumeMatchBook
 	for rows.Next() {
 		var volume VolumeMatchBook
 		if err := rows.Scan(&volume.BookID, &volume.Name, &volume.Number); err != nil {
-			return Data{}
+			return VolumeMatchResult{}, false
 		}
 		volumes = append(volumes, volume)
 	}
 	if rows.Err() != nil {
-		return Data{}
+		return VolumeMatchResult{}, false
 	}
 	rows.Close()
 	matches, err := s.MatchTankobons(ctx, series, seriesMeta, volumes, false)
 	if err != nil {
-		return Data{}
+		return VolumeMatchResult{}, false
 	}
 	for _, match := range matches {
-		if match.BookID == book.ID && match.NSFWKnown {
-			data, _, _ := s.CacheBookBangumiCover(ctx, book.ID, meta, &match, false)
-			return data
+		if match.BookID == book.ID && match.NSFWKnown && match.SubjectID > 0 {
+			return match, true
 		}
 	}
-	return Data{}
+	return VolumeMatchResult{}, false
 }
 
 // CacheBookBangumiCover resolves an existing binding or an eligible new match.
@@ -569,10 +647,10 @@ func (s *Service) readBookThumbnail(ctx context.Context, book database.Book) (Da
 		return Data{}, false, err
 	}
 	raw, err := os.ReadFile(filepath.Join(s.bookThumbnailDir, filepath.Base(item.Path)))
-	if errors.Is(err, fs.ErrNotExist) {
+	if err != nil {
 		return Data{}, false, nil
 	}
-	return Data{Bytes: raw, MediaType: item.MediaType, Width: item.Width, Height: item.Height}, err == nil, err
+	return Data{Bytes: raw, MediaType: item.MediaType, Width: item.Width, Height: item.Height}, len(raw) > 0, nil
 }
 
 // GenerateBookThumbnail caches the first page already read by a reader or maintenance job.
@@ -678,14 +756,19 @@ func (s *Service) DeleteBookCustomCover(ctx context.Context, bookID string) erro
 	}
 	s.bookCoverMu.Lock()
 	defer s.bookCoverMu.Unlock()
+	meta, _, err := s.store.BookMetadataByID(ctx, book.ID)
+	if err != nil {
+		return err
+	}
 	if err := s.store.ClearBookCustomCover(ctx, book.ID); err != nil {
 		return err
 	}
-	err = os.Remove(filepath.Join(s.bookCoverDir, bookCustomCoverName(book.ID)))
-	if errors.Is(err, fs.ErrNotExist) {
+	if meta.CustomCoverPath == "" || !filepath.IsLocal(meta.CustomCoverPath) || filepath.Base(meta.CustomCoverPath) != meta.CustomCoverPath {
 		return nil
 	}
-	return err
+	// The binding has been removed. A stale disk entry cannot affect resolution.
+	_ = os.Remove(filepath.Join(s.bookCoverDir, meta.CustomCoverPath))
+	return nil
 }
 
 func bookCustomCoverName(id string) string {

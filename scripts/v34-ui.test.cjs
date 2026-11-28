@@ -1286,14 +1286,18 @@ test('book detail renders two-column metadata, edits 9 fields + 9 locks + clearN
       if (url === '/admin/api/books/bk-1/detail') return sampleBookDetail;
       if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/books/bk-1/comicinfo/refresh') return { bookId: 'bk-1', status: 'parsed' };
-      if (url === '/admin/api/books/bk-1/cover' && opts.method === 'POST') {
-        Object.assign(sampleBookDetail.rawBookMeta, { coverSource: 'custom', customCoverUrl: opts.body.url });
+      if (url.endsWith('/cover-source')) return { ...opts.body, effectiveCoverSource: 'custom' };
+      if (url.endsWith('/cover') && opts.method === 'DELETE') {
+        return { coverSource: 'ext', hasCustomCover: false, customCoverUrl: '', effectiveCoverSource: 'bangumi', effectiveCoverLabel: 'Bangumi 封面 · 已缓存' };
+      }
+      if (url.endsWith('/cover') && opts.method === 'POST') {
+        return { coverSource: 'custom', hasCustomCover: true, customCoverUrl: opts.body.url,
+          effectiveCoverSource: 'custom', effectiveCoverLabel: '自定义封面' };
       }
       return {};
     },
     xhrHandler: (xhr) => {
-      Object.assign(sampleBookDetail.rawBookMeta, { coverSource: 'custom', customCoverUrl: '' });
-      xhr.responseText = JSON.stringify({ coverSource: 'custom', hasCustomCover: true });
+      xhr.responseText = JSON.stringify({ hasCustomCover: true, effectiveCoverSource: 'custom', effectiveCoverLabel: '本地上传封面' });
       xhr.onload();
     },
   });
@@ -1327,55 +1331,60 @@ test('book detail renders two-column metadata, edits 9 fields + 9 locks + clearN
   sampleBookDetail.rawBookMeta.bgmSubjectId = 100;
   h.ctx.paintBookDetail('bk-1', sampleBookDetail, []);
 
-  // 1. Cover source switch
-  const bgmCoverBtn = h.doc.getElementById('page-content').querySelector('button[data-book-cover-src="bangumi"]');
-  await bgmCoverBtn.onclick();
-  await flushMicrotasks();
+  const byID = (id) => h.doc.getElementById(id);
+  assert.deepEqual(Array.from(h.doc.getElementById('page-content').querySelector('.detail-cover-col').querySelectorAll('button'), (btn) => btn.textContent), ['管理封面']);
+  assert.equal(byID('bk-add-readlist').textContent, '+ 阅读列表');
+
+  sampleBookDetail.rawBookMeta.coverSource = 'custom';
+  byID('bk-manage-cover').onclick();
+  assert.match(h.modalRoot.innerHTML, /管理单卷封面/);
+  const strategies = () => Array.from(h.modalRoot.querySelectorAll('button[data-book-cover-src]'));
+  assert.deepEqual(strategies().map((btn) => btn.getAttribute('data-book-cover-src')), ['auto', 'ext', 'bangumi', 'book']);
+  assert.equal(strategies()[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(byID('bkc-effective').textContent, '自定义封面');
+  assert.equal(byID('bkc-custom-note').hidden, false);
+
+  let previousVersion = h.state.coverVer;
+  const assertRefreshedCover = (label) => {
+    assert.equal(byID('bkc-effective').textContent, label);
+    assert.ok(h.state.coverVer > previousVersion);
+    assert.ok(byID('book-cover-img').src.endsWith('/thumbnail?v=' + h.state.coverVer));
+    previousVersion = h.state.coverVer;
+  };
+
+  await strategies()[2].onclick();
   const csCall = h.apiCalls.find((c) => c.url === '/admin/api/books/bk-1/cover-source' && c.method === 'PATCH');
   assert.deepEqual(JSON.parse(JSON.stringify(csCall.opts.body)), { coverSource: 'bangumi' });
+  assert.equal(strategies()[2].getAttribute('aria-pressed'), 'true');
+  assert.equal(sampleBookDetail.rawBookMeta.coverSource, 'bangumi');
+  assertRefreshedCover('自定义封面');
 
-  // 2. Clear custom cover
-  await h.doc.getElementById('bk-clear-cover').onclick();
-  await flushMicrotasks();
-  const delCoverCall = h.apiCalls.find((c) => c.url === '/admin/api/books/bk-1/cover' && c.method === 'DELETE');
-  assert.ok(delCoverCall);
+  await byID('bkc-clear').onclick();
+  assert.ok(h.apiCalls.some((c) => c.url === '/admin/api/books/bk-1/cover' && c.method === 'DELETE'));
+  assert.equal(byID('bkc-clear').hidden, true);
+  assert.equal(byID('bkc-custom-note').hidden, true);
+  assert.equal(strategies()[1].getAttribute('aria-pressed'), 'true');
+  assertRefreshedCover('Bangumi 封面 · 已缓存');
 
-  // 3. Upload custom cover file via FormData + XHR
-  const bookPage = () => h.doc.getElementById('page-content');
-  const prepareExternalCover = () => {
-    sampleBookDetail.rawBookMeta.coverSource = 'ext';
-    h.state.coverVer = 1;
-    h.ctx.paintBookDetail('bk-1', sampleBookDetail, []);
-    assert.ok(bookPage().querySelector('button[data-book-cover-src="ext"]').classList.contains('active'));
-  };
-  const assertCustomCoverReloaded = () => {
-    assert.ok(bookPage().querySelector('button[data-book-cover-src="custom"]').classList.contains('active'));
-    assert.notEqual(h.state.coverVer, 1);
-    assert.ok(bookPage().querySelector('img').src.endsWith('/thumbnail?v=' + h.state.coverVer));
-  };
-  prepareExternalCover();
-  h.doc.getElementById('bk-upload-cover').onclick();
   const fakeImgFile = { name: 'cover.jpg', size: 2048 };
-  h.doc.getElementById('bkc-file').files = [fakeImgFile];
-  await h.doc.getElementById('bkc-submit').onclick();
-  await flushMicrotasks();
+  byID('bkc-file').files = [fakeImgFile];
+  await byID('bkc-submit').onclick();
   assert.equal(h.xhrCalls.length, 1);
   assert.equal(h.xhrCalls[0].url, '/admin/api/books/bk-1/cover');
   assert.equal(h.xhrCalls[0].withCredentials, true);
   assert.equal(h.xhrCalls[0].headers['X-FK115-User-Id'], 'u-admin');
   assert.equal(h.xhrCalls[0].body.get('file'), fakeImgFile);
-  assertCustomCoverReloaded();
+  assertRefreshedCover('本地上传封面');
 
-  prepareExternalCover();
-  h.doc.getElementById('bk-upload-cover').onclick();
   h.modalRoot.querySelector('button[data-bkc-tab="url"]').onclick();
   const coverURL = 'https://covers.example.invalid/another.jpg';
-  h.doc.getElementById('bkc-url').value = coverURL;
-  await h.doc.getElementById('bkc-submit').onclick();
-  await flushMicrotasks();
+  byID('bkc-url').value = coverURL;
+  await byID('bkc-submit').onclick();
   const coverURLCall = h.apiCalls.find((c) => c.url === '/admin/api/books/bk-1/cover' && c.method === 'POST');
   assert.equal(coverURLCall.opts.body.url, coverURL);
-  assertCustomCoverReloaded();
+  assert.equal(sampleBookDetail.rawBookMeta.customCoverUrl, coverURL);
+  assert.equal(byID('bkc-clear').hidden, false);
+  assertRefreshedCover('自定义封面');
 
   // Saving the inherited/default values unchanged sends no PATCH.
   sampleBookDetail.rawBookMeta.numberSortExplicit = false;
@@ -2200,66 +2209,336 @@ test('book details let admins clear a residual Bangumi binding after the series 
   assert.equal(byID('page-content').querySelector('.badge-bgm'), null);
 });
 
-test('account reader offset merges current remote settings and updates only the signed-in user caches', async () => {
-  const setting = 'webui.reader.globalMeta';
-  const offset = 'webUI_shouldOffsetDoubleSpreads';
-  const readerCache = 'fk115_reader_global_meta_v2:u:u-admin';
-  const alternateCache = 'fk115_suwayomi_global_meta:u:u-admin';
-  const otherCache = 'fk115_suwayomi_global_meta:u:someone-else';
-  let remote = { [offset]: 'true' };
-  let saveFailed = false;
-  let holdRead;
+test('series batch append preserves display order and retries only the failed create step', async () => {
+  let failCreate = true;
+  let hasLists = true;
+  let createCount = 1;
   const h = createV34Harness({
-    includeAccount: true,
-    pathname: '/account',
-    apiHandler: async (url, opts) => {
-      if (url === '/admin/api/me') return { user: { id: 'u-admin' }, isAdmin: true };
-      if (url === '/api/v1/client-settings/user/list') {
-        if (holdRead) await holdRead;
-        return { [setting]: { value: JSON.stringify(remote) } };
+    includeSeriesDetail: true,
+    pathname: '/series/title',
+    apiHandler: async (url) => {
+      if (url === '/api/v1/readlists?unpaged=true') {
+        return { content: hasLists ? [
+          { id: 'list-a', name: '列表 A', bookIds: ['title-b1', 'other'] },
+          { id: 'list-b', name: '列表 B', bookIds: [] },
+        ] : [] };
       }
-      if (url === '/api/v1/client-settings/user') {
-        if (saveFailed) throw new Error('保存失败');
-        remote = JSON.parse(opts.body[setting].value);
+      if (url === '/api/v1/readlists/batch-append') {
+        return { updated: [
+          { id: 'list-a', addedCount: 1, skippedCount: 1, totalBooks: 3 },
+          { id: 'list-b', addedCount: 2, skippedCount: 0, totalBooks: 2 },
+        ] };
       }
-      return [];
+      if (url === '/api/v1/readlists' && failCreate) throw new Error('名称已存在');
+      if (url === '/api/v1/readlists') return { bookIds: ['title-b1', 'title-b3'].slice(0, createCount) };
+      return {};
     },
   });
-  for (const key of [readerCache, alternateCache, otherCache]) {
-    h.storage.setItem(key, JSON.stringify({ [offset]: 'true', localOnly: 'kept' }));
+  const byID = (id) => h.doc.getElementById(id);
+  const callsTo = (url) => h.apiCalls.filter((call) => call.url === url);
+  h.ctx.paintSeriesDetail('title', makeSeriesFixture('title', 3), []);
+  byID('btn-books-batch-toggle').onclick();
+  assert.equal(byID('btn-books-batch-readlist').disabled, true);
+  const volumes = byID('series-books-body').querySelectorAll('input[data-book-select]');
+  for (const index of [2, 0]) {
+    volumes[index].checked = true;
+    volumes[index].onchange();
   }
-  await h.ctx.renderAccountPage();
-  const toggle = h.doc.getElementById('acc-reader-offset');
-  assert.equal(toggle.checked, true);
-  assert.match(h.doc.getElementById('page-content').innerHTML, /默认调整双页错位/);
-
-  remote.webUI_cropBorders = 'true';
-  toggle.checked = false;
-  await toggle.onchange();
-  const saves = () => h.apiCalls.filter(({ method, url }) => method === 'PATCH' && url === '/api/v1/client-settings/user');
-  assert.equal(saves()[0].opts.headers['X-FK115-User-Id'], 'u-admin');
-  assert.equal(saves()[0].opts.body[setting].allowUnauthenticated, false);
-  assert.deepEqual(remote, { [offset]: 'false', webUI_cropBorders: 'true' });
-  for (const key of [readerCache, alternateCache]) {
-    assert.deepEqual(JSON.parse(h.storage.getItem(key)), { [offset]: 'false', localOnly: 'kept' });
+  await byID('btn-books-batch-readlist').onclick();
+  const checkboxes = h.modalRoot.querySelectorAll('input[data-batch-readlist]');
+  assert.equal(checkboxes.length, 2);
+  assert.ok(checkboxes.every((box) => !box.checked));
+  assert.equal(byID('batch-rl-save').disabled, true);
+  for (const box of checkboxes) {
+    box.checked = true;
+    box.onchange();
   }
-  assert.equal(JSON.parse(h.storage.getItem(otherCache))[offset], 'true');
+  byID('batch-rl-name').value = ' 新列表 ';
+  byID('batch-rl-summary').value = ' 简介 ';
+  await byID('batch-rl-save').onclick();
+  const [append] = callsTo('/api/v1/readlists/batch-append');
+  assert.equal(append.method, 'POST');
+  assert.equal(append.opts.headers['X-FK115-User-Id'], 'u-admin');
+  assert.deepEqual(JSON.parse(JSON.stringify(append.opts.body)), {
+    readlistIds: ['list-a', 'list-b'], bookIds: ['title-b1', 'title-b3'],
+  });
+  assert.match(h.toasts.at(-1).msg, /新增 3 册，去重跳过 1 册。名称已存在/);
+  assert.ok(checkboxes.every((box) => !box.checked));
 
-  saveFailed = true;
-  toggle.checked = true;
-  await toggle.onchange();
-  assert.equal(toggle.checked, false);
-  assert.equal(toggle.disabled, false);
-  assert.equal(JSON.parse(h.storage.getItem(readerCache))[offset], 'false');
+  failCreate = false;
+  await byID('batch-rl-save').onclick();
+  assert.equal(callsTo('/api/v1/readlists/batch-append').length, 1);
+  const created = callsTo('/api/v1/readlists').at(-1);
+  assert.equal(created.method, 'POST');
+  assert.deepEqual(JSON.parse(JSON.stringify(created.opts.body)), {
+    name: '新列表', summary: '简介', ordered: true, bookIds: ['title-b1', 'title-b3'],
+  });
+  assert.match(h.toasts.at(-1).msg, /新增 4 册，去重跳过 1 册/);
+  assert.equal(h.modalRoot.innerHTML, '');
+  assert.equal(byID('series-books-selected-count').textContent, '2');
+  hasLists = false;
+  createCount = 2;
+  await byID('btn-books-batch-readlist').onclick();
+  assert.match(h.modalRoot.innerHTML, /还没有阅读列表/);
+  const nameInput = byID('batch-rl-name');
+  nameInput.value = '第一个列表';
+  nameInput.oninput();
+  assert.equal(byID('batch-rl-save').disabled, false);
+  await byID('batch-rl-save').onclick();
+  assert.equal(callsTo('/api/v1/readlists/batch-append').length, 1);
+  assert.equal(callsTo('/api/v1/readlists').at(-1).opts.body.name, '第一个列表');
+  assert.match(h.toasts.at(-1).msg, /新增 2 册，去重跳过 0 册/);
+  assert.match(appSource, /可在系列页开启「批量选择」后点「加入阅读列表」，或在单卷详情页点击「\+ 阅读列表」/);
+});
 
-  let unblockRead;
-  holdRead = new Promise((resolve) => { unblockRead = resolve; });
-  toggle.checked = true;
-  const pending = toggle.onchange();
-  h.state.auth.userId = 'someone-else';
-  unblockRead();
-  await pending;
-  assert.equal(saves().length, 2);
+test('series batch append enforces the book and list limits before writing', async () => {
+  const h = createV34Harness({
+    includeSeriesDetail: true,
+    apiHandler: async () => ({
+      content: Array.from({ length: 101 }, (_, i) => ({ id: `list-${i}`, name: `列表 ${i}` })),
+    }),
+  });
+  await h.ctx.openBatchAppendReadlistsModal(Array.from({ length: 501 }, (_, i) => `book-${i}`), 'u-admin', () => true);
+  assert.equal(h.apiCalls.length, 0);
+  assert.match(h.toasts.at(-1).msg, /最多加入 500 卷/);
+
+  await h.ctx.openBatchAppendReadlistsModal(['book'], 'u-admin', () => true);
+  for (const box of h.modalRoot.querySelectorAll('input[data-batch-readlist]')) {
+    box.checked = true;
+    box.onchange();
+  }
+  await h.doc.getElementById('batch-rl-save').onclick();
+  assert.equal(h.apiCalls.length, 1);
+  assert.match(h.toasts.at(-1).msg, /最多追加到 100 个阅读列表/);
+});
+
+test('library batch selection separates scan and scrape targets and survives folding', async () => {
+  const libraries = [
+    { id: 'standalone', name: '独立库', providerType: 'local', enabled: true },
+    { id: 'inactive', name: '隐藏库', providerType: 'local', enabled: false },
+    { id: 'union', name: '联合库', providerType: 'union', enabled: true },
+    { id: 'member-a', name: '子库 A', providerType: 'local', enabled: true, unionParentId: 'union' },
+    { id: 'member-b', name: '子库 B', providerType: 'webdav', enabled: true, unionParentId: 'union' },
+    { id: 'hidden-member', name: '隐藏子库', providerType: 'local', enabled: false, unionParentId: 'union' },
+  ];
+  const h = createV34Harness({
+    includeAdminLibraries: true,
+    apiHandler: async (url, opts) => {
+      if (url === '/admin/api/libraries') return libraries;
+      if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/scans') {
+        if (opts.body.libraryId === 'member-a') {
+          throw Object.assign(new Error('library scan is already queued or running'), { code: 'SCAN_START_FAILED', status: 409 });
+        }
+        if (opts.body.libraryId === 'member-b') throw new Error('扫描失败');
+      }
+      return {};
+    },
+  });
+  const body = h.doc.createElement('div');
+  await h.ctx.renderAdminLibraries(body);
+  const byID = (id) => h.doc.getElementById(id);
+  const box = (id) => body.querySelector(`input[data-lib-select="${id}"]`);
+  const select = (id, checked = true) => {
+    const checkbox = box(id);
+    checkbox.checked = checked;
+    checkbox.onchange();
+  };
+  const scan = byID('lib-batch-scan');
+  const scrape = byID('lib-batch-scrape');
+  const hint = byID('lib-batch-hint');
+  assert.equal(byID('lib-scan-all').textContent, '扫描全部物理书库');
+  assert.equal(box('inactive').disabled, true);
+  assert.equal(box('hidden-member').disabled, true);
+  assert.ok(scan.disabled && scrape.disabled);
+
+  select('union');
+  assert.equal(box('member-a').checked, false);
+  assert.ok(scan.disabled);
+  assert.equal(scrape.disabled, false);
+  assert.match(hint.textContent, /展开联合库并勾选物理子库/);
+  const toggle = body.querySelector('button[data-union-toggle="union"]');
+  const tree = body.querySelector('[data-union-children="union"]');
+  const badge = body.querySelector('[data-union-selected="union"]');
+  toggle.onclick();
+  assert.ok(!tree.hasAttribute('hidden'));
+  select('member-a');
+  select('member-b');
+  toggle.onclick();
+  assert.ok(tree.hasAttribute('hidden'));
+  assert.equal(badge.textContent, '已选 2 个子库');
+  select('union', false);
+  assert.ok(scrape.disabled);
+  assert.match(hint.textContent, /请选择联合库或独立物理库/);
+  toggle.onclick();
+  assert.equal(box('member-a').checked, true);
+  select('union');
+  select('standalone');
+  assert.equal(byID('lib-batch-count').textContent, '已选 4 个');
+  assert.equal(scan.textContent, '批量扫描 (3)');
+  assert.equal(scrape.textContent, '批量刮削元数据 (2)');
+  assert.match(hint.textContent, /刮削仅提交已选的顶层书库/);
+
+  await scan.onclick();
+  const scans = h.apiCalls.filter(({ url }) => url === '/admin/api/scans');
+  assert.deepEqual(scans.map(({ opts }) => opts.body.libraryId), ['member-a', 'member-b', 'standalone']);
+  assert.ok(scans.every(({ method, opts }) => method === 'POST' && opts.headers['X-FK115-User-Id'] === 'u-admin'));
+  assert.match(h.toasts.at(-1).msg, /成功 1 个，已在队列或运行 1 个，失败 1 个/);
+
+  await scrape.onclick();
+  const batch = h.apiCalls.find(({ url }) => url === '/admin/api/metadata/scrape');
+  assert.equal(batch.method, 'POST');
+  assert.deepEqual(JSON.parse(JSON.stringify(batch.opts.body)), {
+    libraryIds: ['union', 'standalone'], mode: 'retry_unmatched', allowOnline: false,
+  });
+  byID('lib-batch-clear').onclick();
+  assert.equal(badge.hidden, true);
+  assert.ok(scan.disabled && scrape.disabled);
+  assert.equal(box('member-b').checked, false);
+});
+
+test('union creation checks both One-Shots fields and editing submits the shared rule', async () => {
+  const libraries = [
+    { id: 'standard', name: '标准源库', providerType: 'local', enabled: true },
+    { id: 'directory', name: '目录源库', providerType: 'local', enabled: true, oneshotsDirectory: '_oneshots' },
+    { id: 'directory-case', name: '目录副本', providerType: 'local', enabled: true, oneshotsDirectory: '\u0085_ONESHOTS ' },
+    { id: 'single', name: '单篇源库', providerType: 'local', enabled: true, oneShot: true, oneshotsDirectory: 'Shorts' },
+    { id: 'single-alt', name: '单篇副本', providerType: 'local', enabled: true, oneShot: true, oneshotsDirectory: 'Other' },
+    { id: 'union', name: '联合书库', providerType: 'union', enabled: true, oneShot: true,
+      unionLayers: [{ memberLibraryId: 'member', memberLibraryName: '物理子库' }] },
+    { id: 'member', name: '物理子库', providerType: 'local', enabled: true, unionParentId: 'union', oneShot: true },
+  ];
+  const h = createV34Harness({
+    includeAdminLibraries: true,
+    apiHandler: async (url, opts) => {
+      if (url === '/admin/api/libraries' && !opts.method) return libraries;
+      if (url === '/admin/api/webdav-accounts') return [];
+      if (url.endsWith('/union') && opts.method === 'PUT') return { regrouped: true, regroupMovedBooks: 3 };
+      if (url.endsWith('/standard') && opts.method === 'PUT') return { regroupNeedsRescan: true };
+      return {};
+    },
+  });
+  const body = h.doc.createElement('div');
+  await h.ctx.renderAdminLibraries(body);
+  const byID = (id) => h.doc.getElementById(id);
+  assert.match(byID('nl-union-picker').innerHTML, /标准连载/);
+  assert.match(byID('nl-union-picker').innerHTML, /单篇目录：_oneshots/);
+  assert.match(byID('nl-union-picker').innerHTML, /全库单篇/);
+  const select = (id, checked = true) => {
+    const box = byID('nl-union-picker').querySelector(`input[data-upick-id="${id}"]`);
+    box.checked = checked;
+    box.onchange();
+  };
+  byID('nl-provider').value = 'union';
+  byID('nl-provider').onchange();
+  byID('nl-name').value = '测试联合库';
+  select('standard');
+  const warning = byID('nl-union-rule-warning');
+  const create = () => byID('nl-create-btn').onclick({ currentTarget: byID('nl-create-btn') });
+  for (const id of ['directory', 'single']) {
+    select(id);
+    assert.equal(warning.hidden, false);
+    assert.match(warning.textContent, /One-Shots 模式与单篇目录名必须一致/);
+    await create();
+    assert.equal(h.apiCalls.filter(({ method }) => method === 'POST').length, 0);
+    select(id, false);
+    assert.equal(warning.hidden, true);
+  }
+  await create();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.apiCalls.find(({ method }) => method === 'POST').opts.body)), {
+    name: '测试联合库', providerType: 'union', enabled: true, oneShot: false, oneshotsDirectory: '', memberLibraryIds: ['standard'],
+  });
+  select('standard', false);
+  select('directory');
+  select('directory-case');
+  assert.equal(warning.hidden, true);
+  select('directory', false);
+  select('directory-case', false);
+  select('single');
+  select('single-alt');
+  assert.equal(warning.hidden, true);
+
+  const union = body.querySelector('button[data-lib-edit-union]');
+  union.onclick();
+  assert.match(byID('eu-picker').innerHTML, /全库单篇/);
+  byID('eu-oneshots-fill').onclick();
+  const oneShot = byID('eu-oneshot');
+  oneShot.checked = false;
+  oneShot.onchange();
+  assert.equal(byID('eu-save').textContent, '保存并重新分组…');
+  await byID('eu-save').onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.apiCalls.find(({ url }) => url.endsWith('/union')).opts.body)), {
+    name: '联合书库', enabled: true, memberLibraryIds: ['member'], oneShot: false, oneshotsDirectory: '_oneshots',
+  });
+  assert.match(h.toasts.at(-1).msg, /本地完成重新分组（移动 3 册），无需重扫存储源/);
+
+  const editLibrary = (id) => Array.from(body.querySelectorAll('button[data-lib-edit]'))
+    .find((button) => JSON.parse(button.getAttribute('data-lib-edit')).id === id).onclick();
+  editLibrary('member');
+  assert.equal(byID('el-oneshot').disabled, true);
+  assert.equal(byID('el-oneshots-dir').disabled, true);
+  assert.match(byID('el-oneshots-dir-hint').textContent, /由所属联合库统一管理，请在联合库编辑中修改/);
+  await byID('el-save').onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.apiCalls.find(({ url }) => url.endsWith('/member')).opts.body)), {
+    name: '物理子库', enabled: true,
+  });
+
+  editLibrary('standard');
+  assert.match(byID('el-oneshots-dir-hint').textContent, /修改后将自动在本地重新分组（无需重扫存储源）/);
+  byID('el-oneshots-fill').onclick();
+  assert.equal(byID('el-save').textContent, '保存并重新分组…');
+  await byID('el-save').onclick();
+  assert.match(h.toasts.at(-1).msg, /历史数据需要手动扫描一次/);
+});
+
+test('mixed union editing submits the displayed default rule only when explicitly selected', async () => {
+  const libraries = [
+    { id: 'union', name: '联合书库', providerType: 'union', enabled: true,
+      unionLayers: [{ memberLibraryId: 'regular' }, { memberLibraryId: 'single' }] },
+    { id: 'regular', name: '标准层', providerType: 'local', enabled: true, unionParentId: 'union' },
+    { id: 'single', name: '单篇层', providerType: 'local', enabled: true, unionParentId: 'union', oneShot: true },
+  ];
+  const h = createV34Harness({
+    includeAdminLibraries: true,
+    apiHandler: async (url) => {
+      if (url === '/admin/api/libraries') return libraries;
+      if (url === '/admin/api/webdav-accounts') return [];
+      return {};
+    },
+  });
+  const body = h.doc.createElement('div');
+  await h.ctx.renderAdminLibraries(body);
+  const edit = () => body.querySelector('button[data-lib-edit-union]').onclick();
+  const byID = (id) => h.doc.getElementById(id);
+  edit();
+  byID('eu-name').value = '重命名';
+  await byID('eu-save').onclick();
+  edit();
+  byID('eu-unify-rule').checked = true;
+  await byID('eu-save').onclick();
+  const updates = h.apiCalls.filter(({ method }) => method === 'PUT').map(({ opts }) => opts.body);
+  assert.equal(Object.hasOwn(updates[0], 'oneShot'), false);
+  assert.equal(Object.hasOwn(updates[0], 'oneshotsDirectory'), false);
+  assert.equal(updates[1].oneShot, false);
+  assert.equal(updates[1].oneshotsDirectory, '');
+});
+
+test('account links both roles to the global reader settings without issuing client settings requests', async () => {
+  for (const isAdmin of [false, true]) {
+    const h = createV34Harness({
+      includeAccount: true,
+      pathname: '/account',
+      auth: { authenticated: true, isAdmin, userId: 'account-fixture' },
+      apiHandler: async (url) => url === '/admin/api/me' ? { user: { id: 'account-fixture' }, isAdmin } : [],
+    });
+    await h.ctx.renderAccountPage();
+    const page = h.doc.getElementById('page-content');
+    const link = page.querySelector('a[href="/reader/settings/reader?from=account"]');
+    assert.equal(link.textContent, '打开全局阅读器设置');
+    assert.match(page.innerHTML, /所有阅读模式、双页错位、翻页方向、滤镜与快捷键默认值均按账号云端同步/);
+    assert.equal(h.doc.getElementById('acc-reader-offset'), null);
+    assert.ok(h.apiCalls.every(({ url }) => !url.startsWith('/api/v1/client-settings/')));
+  }
 });
 
 test('series and book actions follow reading state for readers and admins', async () => {
@@ -2289,7 +2568,7 @@ test('series and book actions follow reading state for readers and admins', asyn
   await h.doc.getElementById('btn-reset-series-read').onclick();
   assert.ok(h.apiCalls.some(({ url, method }) => url === '/api/v1/series/title/read-progress' && method === 'DELETE'));
 
-  const readLabels = [['阅读', '+ 列表', '标未读'], ['继续读', '+ 列表', '标已读']];
+  const readLabels = [['阅读', '标未读'], ['继续读', '标已读']];
   const bookButtons = (className) => h.doc.getElementById('series-books-body').querySelectorAll(className);
   assert.deepEqual(Array.from(bookButtons('.volume-actions'), actionLabels), readLabels);
   h.doc.getElementById('page-content').querySelector('button[data-books-view="cover"]').onclick();
@@ -2312,11 +2591,14 @@ test('series and book actions follow reading state for readers and admins', asyn
   secondBook.readProgress.completed = false;
   h.ctx.paintBookDetail(secondBook.id, bookDetail, []);
   assert.equal(cta().querySelector('.action-menu-panel').querySelector('#bk-idx-force').textContent, '强制重建归档索引');
+  assert.ok(h.doc.getElementById('bk-manage-cover'));
   assert.ok(h.doc.getElementById('book-maint-jobs'));
 
   h.state.auth.isAdmin = false;
   h.ctx.paintBookDetail(secondBook.id, bookDetail, []);
   assert.equal(h.doc.getElementById('bk-mark-read').textContent, '标为已读');
+  assert.equal(h.doc.getElementById('bk-manage-cover'), null);
+  assert.equal(h.doc.getElementById('bk-add-readlist').textContent, '+ 阅读列表');
   assert.equal(cta().querySelector('.action-menu-trigger').textContent, '⋯');
   assert.equal(cta().querySelector('.action-menu-panel').querySelector('#bk-mark-unread').textContent, '重置未读');
   h.ctx.renderBookDetail = () => {};

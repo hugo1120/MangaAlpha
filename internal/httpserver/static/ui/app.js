@@ -2052,6 +2052,100 @@
 
   // --- Series Detail View (/series/:id) ---
 
+  async function openBatchAppendReadlistsModal(bookIds, userId, isCurrent) {
+    if (bookIds.length > 500) {
+      toast('每次最多加入 500 卷，请减少选择。', 'error');
+      return;
+    }
+    const headers = { 'X-FK115-User-Id': userId };
+    let readlists;
+    try {
+      const page = await api('/api/v1/readlists?unpaged=true', { headers });
+      readlists = page?.content || [];
+    } catch (err) {
+      if (isCurrent()) toast(err.message, 'error');
+      return;
+    }
+    if (!isCurrent()) return;
+
+    openModal({
+      title: `加入阅读列表 · ${bookIds.length} 卷`,
+      maxWidth: '520px',
+      bodyHTML: `
+        ${readlists.length ? '<p>勾选要追加所选卷的阅读列表。</p>' : ''}
+        ${readlists.length ? `<div class="org-picker-list">${readlists.map((rl) => `
+          <label class="org-check-item">
+            <input type="checkbox" data-batch-readlist="${esc(rl.id)}">
+            <span class="org-check-name">${esc(rl.name)}</span>
+            <span class="badge">${(rl.bookIds || []).length} 册</span>
+          </label>`).join('')}</div>` : '<div class="empty-box">还没有阅读列表。</div>'}
+        <section class="modal-form-section">
+          <h4>或新建阅读列表并加入</h4>
+          <div class="field"><label for="batch-rl-name">名称</label><input id="batch-rl-name" type="text"></div>
+          <div class="field"><label for="batch-rl-summary">简介（可选）</label><textarea id="batch-rl-summary" rows="2"></textarea></div>
+        </section>`,
+      footHTML: '<button type="button" class="btn btn-primary" id="batch-rl-save" disabled>加入阅读列表</button>',
+      onMount: (body) => {
+        const boxes = Array.from(body.querySelectorAll('input[data-batch-readlist]'));
+        const nameInput = document.getElementById('batch-rl-name');
+        const summaryInput = document.getElementById('batch-rl-summary');
+        const save = document.getElementById('batch-rl-save');
+        let busy = false;
+        let added = 0;
+        let skipped = 0;
+        const active = () => save.isConnected && isCurrent();
+        const syncSave = () => {
+          save.disabled = busy || !(nameInput.value.trim() || boxes.some((box) => box.checked));
+        };
+        boxes.forEach((box) => { box.onchange = syncSave; });
+        nameInput.oninput = syncSave;
+        save.onclick = async () => {
+          if (save.disabled || !active()) return;
+          const selected = boxes.filter((box) => box.checked);
+          if (selected.length > 100) {
+            toast('每次最多追加到 100 个阅读列表，请减少选择。', 'error');
+            return;
+          }
+          const name = nameInput.value.trim();
+          const summary = summaryInput.value.trim();
+          const inputs = [...boxes, nameInput, summaryInput];
+          busy = true;
+          inputs.forEach((input) => { input.disabled = true; });
+          syncSave();
+          try {
+            if (selected.length) {
+              const readlistIds = selected.map((box) => box.getAttribute('data-batch-readlist'));
+              const result = await api('/api/v1/readlists/batch-append', {
+                method: 'POST', headers, body: { readlistIds, bookIds },
+              });
+              for (const list of result.updated || []) {
+                added += list.addedCount;
+                skipped += list.skippedCount;
+              }
+              selected.forEach((box) => { box.checked = false; });
+            }
+            if (!active()) return;
+            if (name) {
+              const created = await api('/api/v1/readlists', {
+                method: 'POST', headers, body: { name, summary, ordered: true, bookIds },
+              });
+              added += created.bookIds.length;
+            }
+            if (!active()) return;
+            toast(`已新增 ${added} 册，去重跳过 ${skipped} 册`);
+            closeModal();
+          } catch (err) {
+            if (active()) toast(added || skipped ? `已新增 ${added} 册，去重跳过 ${skipped} 册。${err.message}` : err.message, 'error');
+          } finally {
+            busy = false;
+            inputs.forEach((input) => { input.disabled = false; });
+            syncSave();
+          }
+        };
+      },
+    });
+  }
+
   const SERIES_BOOKS_BATCH_SIZE = 60;
 
   function currentUserId() {
@@ -2479,13 +2573,12 @@
     `;
 
     const booksBody = document.getElementById('series-books-body');
-    const volumeActions = (book, bookTitle) => {
+    const volumeActions = (book) => {
       const progress = book.readProgress;
       const resume = progress && !progress.completed && progress.page > 0;
       const id = esc(book.id);
       return `
         <a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(book.id)}?page=${resume ? progress.page : 1}" class="btn btn-primary btn-sm">${resume ? '继续读' : '阅读'}</a>
-        <button type="button" class="btn btn-sm" data-book-readlist="${id}" data-book-name="${esc(bookTitle)}">+ 列表</button>
         ${progress?.completed
           ? `<button type="button" class="btn btn-sm" data-book-unread="${id}">标未读</button>`
           : `<button type="button" class="btn btn-sm" data-book-read="${id}">标已读</button>`}`;
@@ -2499,6 +2592,8 @@
       if (readBtn) readBtn.disabled = seriesBooks.batchBusy || selectedBookIds.size === 0;
       const unreadBtn = document.getElementById('btn-books-batch-unread');
       if (unreadBtn) unreadBtn.disabled = seriesBooks.batchBusy || selectedBookIds.size === 0;
+      const appendBtn = document.getElementById('btn-books-batch-readlist');
+      if (appendBtn) appendBtn.disabled = seriesBooks.batchBusy || selectedBookIds.size === 0;
       const selAllBtn = document.getElementById('btn-books-select-all');
       if (selAllBtn) selAllBtn.disabled = seriesBooks.batchBusy || visibleBooks.length === 0;
     };
@@ -2525,6 +2620,7 @@
             <button type="button" class="btn btn-sm" id="btn-books-select-clear" ${batchBusy || selectedBookIds.size === 0 ? 'disabled' : ''}>清空选择</button>
             <button type="button" class="btn btn-sm btn-primary" id="btn-books-batch-read" ${batchBusy || selectedBookIds.size === 0 ? 'disabled' : ''}>批量标为已读</button>
             <button type="button" class="btn btn-sm" id="btn-books-batch-unread" ${batchBusy || selectedBookIds.size === 0 ? 'disabled' : ''}>批量标为未读</button>
+            <button type="button" class="btn btn-sm" id="btn-books-batch-readlist" ${batchBusy || selectedBookIds.size === 0 ? 'disabled' : ''}>加入阅读列表</button>
           </div>
         </div>` : '';
 
@@ -2560,7 +2656,7 @@
                   <div class="poster-body">
                     <a href="/book/${encodeURIComponent(b.id)}" data-nav class="poster-title" title="${esc(bookTitle)}">${esc(bookTitle)}</a>
                     <div class="poster-sub" title="${esc(b.name)}">${esc(b.size)}${pgCount > 0 ? ` · ${pgCount} 页` : ''}${ex.comicInfoStatus === 'parsed' ? ' · ComicInfo' : ''}</div>
-                    <div class="book-poster-actions">${volumeActions(b, bookTitle)}</div>
+                    <div class="book-poster-actions">${volumeActions(b)}</div>
                   </div>
                 </div>`;
             }).join('')}
@@ -2601,7 +2697,7 @@
                       ${ex.inferredProgress ? `<span>${esc(ex.inferredProgress)}</span>` : ''}
                     </div>
                   </div>
-                  <div class="volume-actions">${volumeActions(b, bookTitle)}</div>
+                  <div class="volume-actions">${volumeActions(b)}</div>
                 </div>`;
             }).join('')}
           </div>`;
@@ -2691,6 +2787,23 @@
       const batchUnreadBtn = document.getElementById('btn-books-batch-unread');
       if (batchUnreadBtn) batchUnreadBtn.onclick = () => runBatchProgress(false);
 
+      const batchReadlistBtn = document.getElementById('btn-books-batch-readlist');
+      if (batchReadlistBtn) {
+        batchReadlistBtn.onclick = async () => {
+          if (!userId || !onCurrentSeries() || batchReadlistBtn.disabled) return;
+          const bookIds = visibleBooks.filter((book) => selectedBookIds.has(book.id)).map((book) => book.id);
+          if (!bookIds.length) return;
+          seriesBooks.batchBusy = true;
+          syncBatchStatusUI(visibleBooks);
+          try {
+            await openBatchAppendReadlistsModal(bookIds, userId, () => onCurrentSeries() && batchReadlistBtn.isConnected);
+          } finally {
+            seriesBooks.batchBusy = false;
+            if (onCurrentSeries()) syncBatchStatusUI(books.slice(0, seriesBooks.seriesBooksBatchLimit));
+          }
+        };
+      }
+
       const loadMoreBtn = document.getElementById('btn-books-load-more');
       if (loadMoreBtn) {
         loadMoreBtn.onclick = () => {
@@ -2722,14 +2835,6 @@
             await api(`/api/v1/books/${encodeURIComponent(bid)}/read-progress`, { method: 'DELETE' });
             renderSeriesDetail(seriesID);
           } catch (err) { toast(err.message, 'error'); }
-        };
-      });
-      booksBody.querySelectorAll('button[data-book-readlist]').forEach((btn) => {
-        btn.onclick = () => {
-          openAddBookToReadListModal(
-            btn.getAttribute('data-book-readlist'),
-            btn.getAttribute('data-book-name') || '单册',
-          );
         };
       });
     };
@@ -3543,37 +3648,72 @@
     return /^https?:\/\/\S+$/i.test(val) ? val : '';
   }
 
-  function openBookCoverModal(bookID, bookTitle, rawBookMeta, onUpdated) {
+  function openBookCoverModal(bookID, bookTitle, rawBookMeta, coverImage, manageButton) {
+    const coverURL = `/admin/api/books/${encodeURIComponent(bookID)}/cover`;
+    const userId = currentUserId();
+    const headers = { 'X-FK115-User-Id': userId };
+    const sources = [
+      ['auto', '自动', '按顺延链候选优先级自动选取，最后回退已缓存首页。'],
+      ['ext', '优先离线库封面', '优先使用 Komga DB 等离线扩展源封面。'],
+      ['bangumi', '优先 Bangumi 单卷封面', '优先使用绑定的 Bangumi 单行本封面。'],
+      ['book', '仅用归档首页（已缓存）', '跳过元数据封面，使用已缓存的第 1 页缩略图。'],
+    ];
+    const sourceLabels = {
+      custom: '自定义封面',
+      ext: '离线库封面',
+      bangumi: 'Bangumi 单卷封面',
+      book: '归档首页（已缓存）',
+      placeholder: '默认占位图',
+    };
     let mode = 'file';
     openModal({
-      title: `上传 / 指定单卷封面 · ${bookTitle}`,
+      title: `管理单卷封面 · ${bookTitle}`,
       maxWidth: '520px',
       bodyHTML: `
-        <div class="segmented extmeta-modal-tabs" role="tablist">
-          <button type="button" data-bkc-tab="file" class="active">上传本地图片</button>
-          <button type="button" data-bkc-tab="url">指定图片 URL</button>
+        <div class="book-cover-status" aria-live="polite">
+          <strong>当前实际显示：</strong><span id="bkc-effective"></span>
+          <div class="field-hint" id="bkc-custom-note" hidden>当前已设置自定义封面，自定义封面始终优先显示；清除后按下方自动策略生效。</div>
         </div>
-        <div id="bkc-pane-file">
-          <div class="field">
-            <label for="bkc-file">选择封面图片文件（JPG / PNG / WebP / GIF）</label>
-            <input type="file" id="bkc-file" accept="image/*">
-            <div class="extmeta-file-meta" id="bkc-file-meta">保存后立即使用新封面。</div>
+        <section class="modal-form-section">
+          <h4>自定义封面</h4>
+          <div class="segmented extmeta-modal-tabs" role="tablist">
+            <button type="button" data-bkc-tab="file" class="active">上传本地图片</button>
+            <button type="button" data-bkc-tab="url">指定图片 URL</button>
           </div>
-          <div class="extmeta-upload-progress" id="bkc-upload-progress-wrap" style="display:none">
-            <div style="font-size:12px;color:var(--accent);margin-bottom:5px" id="bkc-upload-status">正在上传…</div>
-            <div class="progress-track"><span id="bkc-upload-bar" style="width:0%"></span></div>
+          <div id="bkc-pane-file">
+            <div class="field">
+              <label for="bkc-file">选择封面图片文件（JPG / PNG / WebP / GIF）</label>
+              <input type="file" id="bkc-file" accept="image/*">
+              <div class="extmeta-file-meta" id="bkc-file-meta">保存后立即使用新封面。</div>
+            </div>
+            <div class="extmeta-upload-progress" id="bkc-upload-progress-wrap" style="display:none">
+              <div style="font-size:12px;color:var(--accent);margin-bottom:5px" id="bkc-upload-status">正在上传…</div>
+              <div class="progress-track"><span id="bkc-upload-bar" style="width:0%"></span></div>
+            </div>
           </div>
-        </div>
-        <div id="bkc-pane-url" style="display:none">
-          <div class="field" style="margin-bottom:0">
-            <label for="bkc-url">远程封面图片 URL（仅支持 http / https）</label>
-            <input type="url" id="bkc-url" value="${esc((rawBookMeta && rawBookMeta.customCoverUrl) || '')}" placeholder="https://example.com/cover.jpg">
-            <div class="field-hint">保存后，服务端将校验并抓取图片作为新封面。</div>
+          <div id="bkc-pane-url" style="display:none">
+            <div class="field" style="margin-bottom:0">
+              <label for="bkc-url">远程封面图片 URL（仅支持 http / https）</label>
+              <input type="url" id="bkc-url" value="${esc(rawBookMeta.customCoverUrl || '')}" placeholder="https://example.com/cover.jpg">
+              <div class="field-hint">保存后，服务端将校验并抓取图片作为新封面。</div>
+            </div>
           </div>
-        </div>
+          <div class="book-cover-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="bkc-submit">保存封面</button>
+            <button type="button" class="btn btn-danger btn-sm" id="bkc-clear" hidden>清除自定义封面</button>
+          </div>
+        </section>
+        <section class="modal-form-section">
+          <h4 id="bkc-strategy-label">自动封面来源策略</h4>
+          <div class="book-cover-strategies" role="group" aria-labelledby="bkc-strategy-label">
+            ${sources.map(([id, label, hint]) => `
+              <button type="button" class="btn" data-book-cover-src="${id}" aria-pressed="false">
+                <strong>${label}</strong><span>${hint}</span>
+              </button>`).join('')}
+          </div>
+        </section>
       `,
-      footHTML: `<button type="button" class="btn btn-primary" id="bkc-submit">保存封面</button>`,
-      onMount: () => {
+      onMount: (body) => {
         const paneFile = document.getElementById('bkc-pane-file');
         const paneUrl = document.getElementById('bkc-pane-url');
         const fileInput = document.getElementById('bkc-file');
@@ -3583,87 +3723,109 @@
         const progBar = document.getElementById('bkc-upload-bar');
         const progStatus = document.getElementById('bkc-upload-status');
         const submitBtn = document.getElementById('bkc-submit');
+        const clearBtn = document.getElementById('bkc-clear');
+        const status = document.getElementById('bkc-effective');
+        const customNote = document.getElementById('bkc-custom-note');
+        const tabs = Array.from(body.querySelectorAll('button[data-bkc-tab]'));
+        const strategies = Array.from(body.querySelectorAll('button[data-book-cover-src]'));
+        const active = () => submitBtn.isConnected && currentUserId() === userId;
+        const setBusy = (busy) => {
+          [submitBtn, clearBtn, fileInput, urlInput, ...tabs, ...strategies].forEach((el) => { el.disabled = busy; });
+        };
+        const paint = () => {
+          const { coverSource, effectiveCoverSource, effectiveCoverLabel, hasCustomCover } = rawBookMeta;
+          const effective = effectiveCoverSource || (hasCustomCover ? 'custom' : '');
+          status.textContent = effectiveCoverLabel || sourceLabels[effective] || '暂未提供';
+          customNote.hidden = clearBtn.hidden = !hasCustomCover;
+          const strategy = { external: 'ext', archive: 'book' }[coverSource] || coverSource;
+          const selected = sources.some(([id]) => id === strategy) ? strategy : 'auto';
+          strategies.forEach((btn) => {
+            btn.setAttribute('aria-pressed', String(btn.getAttribute('data-book-cover-src') === selected));
+          });
+        };
+        const updateCover = async (request, message) => {
+          if (!active() || submitBtn.disabled) return;
+          setBusy(true);
+          manageButton.disabled = true;
+          try {
+            const res = await request();
+            if (currentUserId() !== userId) return;
+            Object.assign(rawBookMeta, res);
+            state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+            if (coverImage.isConnected) coverImage.src = `/api/v1/books/${encodeURIComponent(bookID)}/thumbnail?v=${state.coverVer}`;
+            if (!active()) return;
+            if (Object.hasOwn(res, 'customCoverUrl')) urlInput.value = rawBookMeta.customCoverUrl || '';
+            paint();
+            toast(message);
+          } catch (err) {
+            if (active()) toast(err.message, 'error');
+          } finally {
+            progWrap.style.display = 'none';
+            manageButton.disabled = false;
+            if (active()) setBusy(false);
+          }
+        };
 
-        document.querySelectorAll('button[data-bkc-tab]').forEach((tabBtn) => {
+        tabs.forEach((tabBtn) => {
           tabBtn.onclick = () => {
-            mode = tabBtn.getAttribute('data-bkc-tab') === 'url' ? 'url' : 'file';
-            document.querySelectorAll('button[data-bkc-tab]').forEach((other) => {
-              if (other.classList) other.classList.toggle('active', other === tabBtn);
-            });
-            if (paneFile) paneFile.style.display = mode === 'file' ? '' : 'none';
-            if (paneUrl) paneUrl.style.display = mode === 'url' ? '' : 'none';
+            mode = tabBtn.getAttribute('data-bkc-tab');
+            tabs.forEach((other) => other.classList.toggle('active', other === tabBtn));
+            paneFile.style.display = mode === 'file' ? '' : 'none';
+            paneUrl.style.display = mode === 'url' ? '' : 'none';
           };
         });
 
-        if (fileInput) {
-          fileInput.onchange = () => {
-            const file = fileInput.files && fileInput.files[0];
-            if (fileMeta) {
-              fileMeta.textContent = file
-                ? `已选择：${file.name}（${fmtBytes(file.size || 0)}）`
-                : '保存后立即使用新封面。';
-            }
-          };
-        }
-
-        if (submitBtn) {
-          submitBtn.onclick = async () => {
-            if (submitBtn.disabled) return;
-            if (mode === 'file') {
-              const file = fileInput && fileInput.files && fileInput.files[0];
-              if (!file) {
-                toast('请先选择要上传的封面图片', 'error');
-                return;
-              }
-              const fd = new FormData();
-              fd.append('file', file);
-              submitBtn.disabled = true;
-              if (progWrap) progWrap.style.display = '';
-              if (progBar) progBar.style.width = '0%';
-              if (progStatus) progStatus.textContent = `准备上传 ${file.name}…`;
-              try {
-                await xhrUploadFormData(`/admin/api/books/${encodeURIComponent(bookID)}/cover`, fd, {
-                  onProgress: ({ loaded, total, computable, pct }) => {
-                    if (progBar) progBar.style.width = `${computable ? pct : 35}%`;
-                    if (progStatus) {
-                      progStatus.textContent = computable
-                        ? `正在上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）`
-                        : `正在上传：${fmtBytes(loaded)}…`;
-                    }
-                  },
-                });
-                if (!submitBtn.isConnected) return;
-                toast('单卷自定义封面已上传');
-                closeModal();
-                if (onUpdated) onUpdated();
-              } catch (err) {
-                if (submitBtn.isConnected) submitBtn.disabled = false;
-                toast(err.message, 'error');
-              }
+        fileInput.onchange = () => {
+          const file = fileInput.files?.[0];
+          fileMeta.textContent = file
+            ? `已选择：${file.name}（${fmtBytes(file.size || 0)}）`
+            : '保存后立即使用新封面。';
+        };
+        submitBtn.onclick = async () => {
+          if (!active() || submitBtn.disabled) return;
+          if (mode === 'file') {
+            const file = fileInput.files?.[0];
+            if (!file) {
+              toast('请先选择要上传的封面图片', 'error');
               return;
             }
-
-            const url = (urlInput ? urlInput.value : '').trim();
-            if (!bookSafeHttpURL(url)) {
-              toast('请输入有效的 http / https 图片地址', 'error');
-              return;
-            }
-            submitBtn.disabled = true;
-            try {
-              await api(`/admin/api/books/${encodeURIComponent(bookID)}/cover`, {
-                method: 'POST',
-                body: { url },
-              });
-              if (!submitBtn.isConnected) return;
-              toast('单卷自定义封面已保存');
-              closeModal();
-              if (onUpdated) onUpdated();
-            } catch (err) {
-              if (submitBtn.isConnected) submitBtn.disabled = false;
-              toast(err.message, 'error');
-            }
+            const fd = new FormData();
+            fd.append('file', file);
+            progWrap.style.display = '';
+            progBar.style.width = '0%';
+            progStatus.textContent = `准备上传 ${file.name}…`;
+            return updateCover(() => xhrUploadFormData(coverURL, fd, {
+              onProgress: ({ loaded, total, computable, pct }) => {
+                progBar.style.width = `${computable ? pct : 35}%`;
+                progStatus.textContent = computable
+                  ? `正在上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）`
+                  : `正在上传：${fmtBytes(loaded)}…`;
+              },
+            }), '单卷自定义封面已上传');
+          }
+          const url = urlInput.value.trim();
+          if (!bookSafeHttpURL(url)) {
+            toast('请输入有效的 http / https 图片地址', 'error');
+            return;
+          }
+          return updateCover(() => api(coverURL, { method: 'POST', headers, body: { url } }), '单卷自定义封面已保存');
+        };
+        clearBtn.onclick = async () => {
+          if (!active() || clearBtn.disabled || clearBtn.hidden) return;
+          const confirmed = await confirmModal('确认清除此卷的自定义封面并恢复自动策略？', {
+            title: '清除自定义封面', confirmText: '确认清除',
+          });
+          if (!confirmed) return;
+          return updateCover(() => api(coverURL, { method: 'DELETE', headers }), '已清除自定义封面');
+        };
+        strategies.forEach((btn) => {
+          btn.onclick = () => {
+            const coverSource = btn.getAttribute('data-book-cover-src');
+            return updateCover(() => api(`${coverURL}-source`, { method: 'PATCH', headers, body: { coverSource } }),
+              '单卷封面来源已切换');
           };
-        }
+        });
+        paint();
       },
     });
   }
@@ -3995,7 +4157,7 @@
     closeActionMenu();
     const b = detail.book || {};
     const meta = b.metadata || {};
-    const rawBookMeta = detail.rawBookMeta || {};
+    const rawBookMeta = detail.rawBookMeta ||= {};
     const rp = b.readProgress;
     const pgCount = (b.media && b.media.pagesCount) || 0;
     const inProgress = rp && !rp.completed && rp.page > 0;
@@ -4003,7 +4165,6 @@
     const resetAction = inProgress ? actionMenuItem('重置未读', 'id="bk-mark-unread"') : '';
     const admin = isAdminUser();
     const bookTitle = (meta.title || '').trim() || b.name || '单册详情';
-    const coverSrc = rawBookMeta.coverSource || 'auto';
     const ciMeta = comicInfoStatusMeta(rawBookMeta.comicInfoStatus);
     const authors = Array.isArray(meta.authors) ? meta.authors : [];
     const tags = Array.isArray(meta.tags) ? meta.tags : [];
@@ -4025,18 +4186,7 @@
           <div class="detail-cover-frame">
             <img id="book-cover-img" src="/api/v1/books/${encodeURIComponent(bookID)}/thumbnail?v=${state.coverVer}" alt="${esc(bookTitle)}">
           </div>
-          ${admin ? `
-            <div class="segmented book-cover-segmented" title="切换单卷封面来源">
-              <button type="button" data-book-cover-src="auto" class="${coverSrc === 'auto' ? 'active' : ''}">自动</button>
-              <button type="button" data-book-cover-src="custom" class="${coverSrc === 'custom' ? 'active' : ''}">自定义</button>
-              <button type="button" data-book-cover-src="ext" class="${coverSrc === 'ext' ? 'active' : ''}">离线源</button>
-              <button type="button" data-book-cover-src="bangumi" class="${coverSrc === 'bangumi' ? 'active' : ''}">BGM</button>
-              <button type="button" data-book-cover-src="book" class="${coverSrc === 'book' ? 'active' : ''}">首页</button>
-            </div>
-            <div class="book-cover-actions">
-              <button type="button" class="btn btn-sm" id="bk-upload-cover">上传/指定封面</button>
-              ${rawBookMeta.hasCustomCover ? `<button type="button" class="btn btn-sm btn-danger" id="bk-clear-cover">清除自定义封面</button>` : ''}
-            </div>` : ''}
+          ${admin ? '<button type="button" class="btn btn-sm" id="bk-manage-cover">管理封面</button>' : ''}
         </div>
 
         <div class="detail-main">
@@ -4171,44 +4321,11 @@
       } catch (err) { toast(err.message, 'error'); }
     };
     if (admin) {
-      content.querySelectorAll('button[data-book-cover-src]').forEach((btn) => {
-        btn.onclick = async () => {
-          const src = btn.getAttribute('data-book-cover-src');
-          try {
-            await api(`/admin/api/books/${encodeURIComponent(bookID)}/cover-source`, {
-              method: 'PATCH',
-              body: { coverSource: src },
-            });
-            state.coverVer = Date.now();
-            toast('单卷封面来源已切换');
-            renderBookDetail(bookID);
-          } catch (err) { toast(err.message, 'error'); }
-        };
-      });
-      const uploadCoverBtn = document.getElementById('bk-upload-cover');
-      if (uploadCoverBtn) {
-        uploadCoverBtn.onclick = () => openBookCoverModal(bookID, bookTitle, rawBookMeta, () => {
-          state.coverVer = Date.now();
-          renderBookDetail(bookID);
-        });
-      }
-      const clearCoverBtn = document.getElementById('bk-clear-cover');
-      if (clearCoverBtn) {
-        clearCoverBtn.onclick = async () => {
-          if (!(await confirmModal('确认清除此卷的自定义封面并回退默认封面策略？', { title: '清除自定义封面', confirmText: '确认清除' }))) return;
-          if (!clearCoverBtn.isConnected) return;
-          clearCoverBtn.disabled = true;
-          try {
-            await api(`/admin/api/books/${encodeURIComponent(bookID)}/cover`, { method: 'DELETE' });
-            state.coverVer = Date.now();
-            toast('已清除自定义封面');
-            renderBookDetail(bookID);
-          } catch (err) {
-            if (clearCoverBtn.isConnected) clearCoverBtn.disabled = false;
-            toast(err.message, 'error');
-          }
-        };
-      }
+      const coverImg = document.getElementById('book-cover-img');
+      const manageCover = document.getElementById('bk-manage-cover');
+      manageCover.onclick = () => {
+        if (!manageCover.disabled) openBookCoverModal(bookID, bookTitle, rawBookMeta, coverImg, manageCover);
+      };
       const editBookMetaBtn = document.getElementById('bk-edit-meta');
       if (editBookMetaBtn) {
         editBookMetaBtn.onclick = () => openBookMetadataEditModal(bookID, detail);
@@ -4467,7 +4584,7 @@
         <div class="stat-box"><div class="k">漫画系列总数</div><div class="v">${Number(st.series || 0).toLocaleString()}${(!st.showNsfw && st.nsfwSeries > 0) ? `<span class="stat-note">已隐藏 NSFW ${Number(st.nsfwSeries).toLocaleString()} 部</span>` : ''}</div></div>
         <div class="stat-box"><div class="k">漫画文件总数</div><div class="v">${Number(st.books || 0).toLocaleString()}</div></div>
         <div class="stat-box"><div class="k">漫画总容量</div><div class="v">${fmtBytes(st.comicBytes)}</div></div>
-        <div class="stat-box"><div class="k">元数据已匹配</div><div class="v" style="color:var(--bgm)">${Number(st.bgmMatched || 0).toLocaleString()}</div></div>
+        <div class="stat-box"><div class="k">元数据已匹配</div><div class="v">${Number(st.bgmMatched || 0).toLocaleString()}</div></div>
         <div class="stat-box"><div class="k">115 / WebDAV 状态</div><div class="v" style="font-size:15px">${st.configured115 ? '115 已连接' : '115 未配'} · WebDAV ${st.webdavAccounts || 0} 个</div></div>
       </div>
 
@@ -4772,6 +4889,75 @@
     });
     const topLibs = allLibs.filter((l) => !l.unionParentId || !unionIDs.has(l.unionParentId));
 
+    const selectedLibIds = new Set();
+    const oneshotRule = (lib) => ({
+      oneShot: Boolean(lib.oneShot),
+      oneshotsDirectory: (lib.oneshotsDirectory || '').replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ''),
+    });
+    const sameOneshotRule = (a, b) => {
+      if (a.oneShot !== b.oneShot) return false;
+      if (a.oneShot) return true;
+      const literal = b.oneshotsDirectory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`^${literal}$`, 'iu').test(a.oneshotsDirectory);
+    };
+    const sameOneshotFields = (a, b) => a.oneShot === b.oneShot && a.oneshotsDirectory === b.oneshotsDirectory;
+    const oneshotBadges = (lib, showStandard = false) => {
+      const { oneShot, oneshotsDirectory } = oneshotRule(lib);
+      return `${oneShot ? '<span class="badge badge-accent">全库单篇</span>' : ''}
+        ${oneshotsDirectory ? `<span class="badge badge-accent">单篇目录：${esc(oneshotsDirectory)}</span>` : ''}
+        ${showStandard && !oneShot && !oneshotsDirectory ? '<span class="badge">标准连载</span>' : ''}`;
+    };
+    const oneshotFields = (prefix, lib) => {
+      const disabled = lib.unionParentId ? 'disabled' : '';
+      return `
+        <div class="field"><label class="check-row">
+          <input type="checkbox" id="${prefix}-oneshot" ${lib.oneShot ? 'checked' : ''} ${disabled}>
+          <span>One-Shots 单本漫画库模式</span>
+        </label></div>
+        <div class="field">
+          <div class="field-label-row">
+            <label for="${prefix}-oneshots-dir">单篇目录名 (oneshotsDirectory，可选)</label>
+            <button type="button" class="btn btn-sm" id="${prefix}-oneshots-fill" ${disabled}>填入 _oneshots</button>
+          </div>
+          <input type="text" id="${prefix}-oneshots-dir" value="${esc(lib.oneshotsDirectory || '')}" placeholder="留空表示不启用；例如：_oneshots" ${disabled}>
+          <div class="field-hint" id="${prefix}-oneshots-dir-hint"></div>
+        </div>`;
+    };
+    const bindOneshotFields = (prefix, lib, save, defaultLabel) => {
+      const checkbox = document.getElementById(`${prefix}-oneshot`);
+      const directory = document.getElementById(`${prefix}-oneshots-dir`);
+      const hint = document.getElementById(`${prefix}-oneshots-dir-hint`);
+      const original = oneshotRule(lib);
+      const getRule = () => oneshotRule({ oneShot: checkbox.checked, oneshotsDirectory: directory.value });
+      const sync = () => {
+        if (!save.disabled) save.textContent = sameOneshotFields(original, getRule()) ? defaultLabel : '保存并重新分组…';
+        const ruleHint = checkbox.checked
+          ? '全库所有压缩包已作为单篇处理，单篇目录名可留空。'
+          : '该子目录下的漫画文件将独立识别为单篇。';
+        hint.textContent = lib.unionParentId
+          ? '由所属联合库统一管理，请在联合库编辑中修改'
+          : `${ruleHint}修改后将自动在本地重新分组（无需重扫存储源）。`;
+      };
+      document.getElementById(`${prefix}-oneshots-fill`).onclick = () => {
+        if (directory.disabled) return;
+        directory.value = '_oneshots';
+        sync();
+      };
+      checkbox.onchange = directory.oninput = sync;
+      sync();
+      return getRule;
+    };
+    const reportLibraryUpdate = (res, label, defaultMessage) => {
+      if (res?.regroupNeedsRescan) {
+        toast(`${label}已更新，历史数据需要手动扫描一次以完成重新分组`);
+      } else if (res?.regrouped) {
+        const moved = Number(res.regroupMovedBooks || 0);
+        toast(`${label}已更新并在本地完成重新分组${moved > 0 ? `（移动 ${moved} 册）` : ''}，无需重扫存储源`);
+      } else {
+        toast(defaultMessage);
+      }
+    };
+
     const renderLibCardHTML = (l, nested = false, layerRank = 0) => {
       const isUnion = l.providerType === 'union';
       const isSub = Boolean(l.unionParentId);
@@ -4793,11 +4979,11 @@
         <div class="lib-card-row">
           <div class="lib-card-info">
             <div class="lib-card-title-row">
+              <label class="lib-select-label"><input type="checkbox" data-lib-select="${id}" aria-label="选择书库 ${name}" ${l.enabled ? '' : 'disabled'}></label>
               ${nested ? `<span class="badge badge-accent">#${layerRank + 1}</span>` : ''}
               <strong style="font-size:${nested ? '14.5px' : '15.5px'};overflow-wrap:anywhere">${esc(l.name)}</strong>
               <span class="badge ${isUnion ? 'badge-accent' : ''}">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
-              ${l.oneShot ? `<span class="badge badge-accent">单本 One-Shots</span>` : ''}
-              ${l.oneshotsDirectory ? `<span class="badge badge-accent" title="单篇子目录：${esc(l.oneshotsDirectory)}">单篇目录：${esc(l.oneshotsDirectory)}</span>` : ''}
+              ${oneshotBadges(l)}
               ${isSub && !nested ? `<span class="badge">子库 · 归属：${esc(l.unionParentName)} (#${Number(l.unionPriority || 0) + 1})</span>` : ''}
               ${!isSub && l.metadataChainNeedsRematch ? `<span class="badge badge-warn">顺延链已变更</span>` : ''}
               ${!l.enabled ? `<span class="badge badge-warn">已隐藏</span>` : ''}
@@ -4851,6 +5037,7 @@
             <button type="button" class="lib-union-toggle-btn" data-union-toggle="${esc(l.id)}" data-sub-count="${subChildren.length}" aria-expanded="false">
               ▸ 展开物理子库（${subChildren.length}）
             </button>
+            <span class="badge" data-union-selected="${id}" hidden></span>
           </div>` : ''}
       </div>`;
     };
@@ -4907,12 +5094,13 @@
         <div id="nl-union-box" style="display:none;margin-bottom:12px">
           <div class="field" style="margin-bottom:6px">
             <label>选择要纳入的物理书库并调整层优先级（#1 优先级最高，同名文件上层覆盖下层，读取失败自动回退下层）</label>
-            <p style="margin:4px 0 8px;font-size:12px;color:var(--text-muted)">
-              物理库纳入联合库后自动成为子库（对前台书架与 Komga 隐藏，保留后台独立扫描）；所选子库的 One-Shots 模式必须一致。
+            <p style="margin:4px 0 8px;font-size:12px;color:var(--text-secondary)">
+              物理库纳入联合库后自动成为子库（对前台书架与 Komga 隐藏，保留后台独立扫描）。所选物理子库的 One-Shots 模式与单篇目录名必须一致。
             </p>
             ${eligibleForNewUnion.length === 0
               ? `<div class="empty-box" style="padding:12px">暂无可纳入联合库的空闲物理书库，请先添加物理书库。</div>`
-              : `<div id="nl-union-picker" class="union-layer-list"></div>`}
+              : `<div id="nl-union-picker" class="union-layer-list"></div>
+                 <p id="nl-union-rule-warning" class="union-rule-warning" role="alert" hidden></p>`}
           </div>
         </div>
 
@@ -4941,6 +5129,16 @@
           <h3>已配置书库（${topLibs.length}${subLibCount > 0 ? ` · 含 ${subLibCount} 个联合子库` : ''}${hiddenLibCount > 0 ? ` · 已隐藏 ${hiddenLibCount}` : ''}）</h3>
           <button type="button" class="btn btn-sm" id="lib-scan-all" ${scannableLibCount === 0 ? 'disabled' : ''}>扫描全部物理书库</button>
         </div>
+        ${topLibs.length ? `
+          <div class="lib-batch-bar" role="group" aria-label="批量操作已选书库">
+            <div class="series-books-batch-actions">
+              <span id="lib-batch-count" role="status">已选 0 个</span>
+              <button type="button" class="btn btn-sm" id="lib-batch-clear" disabled>清空选择</button>
+              <button type="button" class="btn btn-sm btn-primary" id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled>批量扫描 (0)</button>
+              <button type="button" class="btn btn-sm btn-bgm" id="lib-batch-scrape" aria-describedby="lib-batch-hint" disabled>批量刮削元数据 (0)</button>
+            </div>
+            <div class="field-hint" id="lib-batch-hint">勾选书库后可批量扫描或刮削元数据。</div>
+          </div>` : ''}
         ${topLibs.length === 0
           ? `<div class="empty-box">暂无书库。</div>`
           : `<div style="display:grid;gap:12px">
@@ -4980,7 +5178,7 @@
               <input type="checkbox" data-upick-id="${esc(lib.id)}" ${checked ? 'checked' : ''}>
               <span>${checked ? `<strong>#${idx + 1}</strong> ` : ''}${esc(lib.name)}</span>
               <span class="badge">${esc(providerLabel(lib.providerType, lib.webdavAccountName))}</span>
-              ${lib.oneShot ? `<span class="badge badge-accent">单本</span>` : ''}
+              ${oneshotBadges(lib, true)}
             </label>
             ${checked ? `
               <div style="display:flex;gap:4px">
@@ -5015,11 +5213,23 @@
       });
     };
 
+    const checkNewUnionRules = () => {
+      const warning = document.getElementById('nl-union-rule-warning');
+      const rules = newUnionSelected.map((id) => oneshotRule(libByID.get(id)));
+      const mismatch = rules.some((rule) => !sameOneshotRule(rule, rules[0]));
+      if (warning) {
+        warning.textContent = mismatch ? '所选物理子库的 One-Shots 模式与单篇目录名必须一致，请调整成员选择。' : '';
+        warning.hidden = !mismatch;
+      }
+      return !mismatch;
+    };
+
     const refreshNewUnionPicker = () => {
       renderUnionPicker(document.getElementById('nl-union-picker'), eligibleForNewUnion, newUnionSelected, (next) => {
         newUnionSelected = next;
         refreshNewUnionPicker();
       });
+      checkNewUnionRules();
     };
     refreshNewUnionPicker();
 
@@ -5096,6 +5306,8 @@
         payload.rootPath = document.getElementById('nl-wd-path').value.trim() || '/';
       } else if (providerType === 'union') {
         if (newUnionSelected.length === 0) { toast('请至少选择一个物理书库加入联合库', 'error'); return; }
+        if (!checkNewUnionRules()) return;
+        Object.assign(payload, oneshotRule(libByID.get(newUnionSelected[0])));
         payload.memberLibraryIds = newUnionSelected;
       }
       const origText = btn.textContent;
@@ -5291,12 +5503,17 @@
         if (!lib) return;
         const candidates = allLibs.filter((x) => x.providerType !== 'union' && (!x.unionParentId || x.unionParentId === libID));
         let selected = (lib.unionLayers || []).map((ly) => ly.memberLibraryId);
+        const originalRule = oneshotRule(lib);
+        const rules = selected.map((id) => oneshotRule(libByID.get(id)));
+        const mixedRules = rules.some((rule) => !sameOneshotRule(rule, rules[0]));
         openModal({
           title: `编辑联合库 · ${lib.name}`,
           maxWidth: '520px',
           bodyHTML: `
             <div class="field"><label>联合库名称</label><input type="text" id="eu-name" value="${esc(lib.name)}"></div>
             <div class="field"><label class="check-row"><input type="checkbox" id="eu-hidden" ${!lib.enabled ? 'checked' : ''}><span>隐藏此联合库</span></label></div>
+            ${oneshotFields('eu', lib)}
+            ${mixedRules ? '<div class="field"><label class="check-row"><input type="checkbox" id="eu-unify-rule">将以上 One-shot 规则应用到全部成员</label></div>' : ''}
             <div class="field">
               <label>成员物理库与层优先级（#1 最高；移出后原物理库自动恢复独立显示）</label>
               <div id="eu-picker" class="union-layer-list"></div>
@@ -5309,23 +5526,29 @@
               paint();
             });
             paint();
-            document.getElementById('eu-save').onclick = async (ev) => {
+            const saveBtn = document.getElementById('eu-save');
+            const defaultLabel = '保存并重新合并';
+            const getRule = bindOneshotFields('eu', lib, saveBtn, defaultLabel);
+            saveBtn.onclick = async () => {
+              if (saveBtn.disabled) return;
               if (selected.length === 0) { toast('联合库至少需要保留一个物理子库', 'error'); return; }
-              const saveBtn = ev.currentTarget;
               const origText = saveBtn.textContent;
               saveBtn.disabled = true;
-              saveBtn.textContent = '保存并合并中…';
+              saveBtn.textContent = origText === defaultLabel ? '保存并合并中…' : '正在重新分组…';
               try {
-                await api(`/admin/api/libraries/${encodeURIComponent(libID)}`, {
+                const rule = getRule();
+                const applyRule = !sameOneshotFields(originalRule, rule) || document.getElementById('eu-unify-rule')?.checked;
+                const res = await api(`/admin/api/libraries/${encodeURIComponent(libID)}`, {
                   method: 'PUT',
                   body: {
                     name: document.getElementById('eu-name').value.trim(),
                     enabled: !document.getElementById('eu-hidden').checked,
                     memberLibraryIds: selected,
+                    ...(applyRule ? rule : {}),
                   },
                 });
                 state.libraries = [];
-                toast('联合库已更新并完成重新合并');
+                reportLibraryUpdate(res, '联合库', '联合库已更新并完成重新合并');
                 closeModal();
                 renderAdminLibraries(body);
               } catch (err) {
@@ -5371,38 +5594,136 @@
         } catch (err) { toast(err.message, 'error'); }
       };
     });
-    const syncLibScrapeButtons = () => {
-      const busy = Boolean(typeof state === 'object' && state && state.extMetaBatchSubmitting);
-      body.querySelectorAll('button[data-lib-bgm], button[data-lib-rematch]').forEach((b) => {
-        b.disabled = busy;
+    const batchScan = document.getElementById('lib-batch-scan');
+    const batchScrape = document.getElementById('lib-batch-scrape');
+    const batchClear = document.getElementById('lib-batch-clear');
+    const batchCount = document.getElementById('lib-batch-count');
+    const batchHint = document.getElementById('lib-batch-hint');
+    const libraryBoxes = Array.from(body.querySelectorAll('input[data-lib-select]'));
+    const memberBadges = Array.from(body.querySelectorAll('[data-union-selected]'));
+    let scanning = false;
+    const selectedLibraries = () => Array.from(selectedLibIds, (id) => libByID.get(id)).filter((lib) => lib.enabled);
+    const scannable = (lib) => lib.providerType !== 'union';
+    const scrapable = (lib) => !lib.unionParentId;
+    const syncLibBatch = () => {
+      if (!batchScan) return;
+      const selected = selectedLibraries();
+      const scanCount = selected.filter(scannable).length;
+      const scrapeCount = selected.filter(scrapable).length;
+      batchCount.textContent = `已选 ${selected.length} 个`;
+      batchScan.textContent = `批量扫描 (${scanCount})`;
+      batchScrape.textContent = `批量刮削元数据 (${scrapeCount})`;
+      const busy = scanning || Boolean(state.extMetaBatchSubmitting);
+      batchScan.disabled = busy || scanCount === 0;
+      batchScrape.disabled = busy || scrapeCount === 0;
+      batchClear.disabled = busy || selected.length === 0;
+      libraryBoxes.forEach((box) => {
+        box.disabled = busy || !libByID.get(box.getAttribute('data-lib-select')).enabled;
+      });
+      if (!selected.length) batchHint.textContent = '勾选书库后可批量扫描或刮削元数据。';
+      else if (!scanCount) batchHint.textContent = '展开联合库并勾选物理子库以扫描。';
+      else if (!scrapeCount) batchHint.textContent = '请选择联合库或独立物理库以刮削。';
+      else batchHint.textContent = selected.some((lib) => lib.unionParentId)
+        ? '刮削仅提交已选的顶层书库，物理子库可单独扫描。'
+        : '';
+
+      memberBadges.forEach((badge) => {
+        const children = subsByUnion.get(badge.getAttribute('data-union-selected'));
+        const count = children.filter((lib) => selectedLibIds.has(lib.id)).length;
+        badge.hidden = count === 0;
+        badge.textContent = count ? `已选 ${count} 个子库` : '';
       });
     };
-    const triggerLibScrape = async (btn, libID, mode, okMsg) => {
-      if (!libID || btn.disabled || (typeof state === 'object' && state && state.extMetaBatchSubmitting)) return;
-      if (typeof state === 'object' && state) state.extMetaBatchSubmitting = true;
+    libraryBoxes.forEach((box) => {
+      box.onchange = () => {
+        if (box.disabled) return;
+        const id = box.getAttribute('data-lib-select');
+        if (box.checked) selectedLibIds.add(id);
+        else selectedLibIds.delete(id);
+        syncLibBatch();
+      };
+    });
+    if (batchClear) batchClear.onclick = () => {
+      if (batchClear.disabled) return;
+      selectedLibIds.clear();
+      libraryBoxes.forEach((box) => { box.checked = false; });
+      syncLibBatch();
+    };
+    if (batchScan) batchScan.onclick = async () => {
+      const userId = state.auth?.userId;
+      if (batchScan.disabled || !userId) return;
+      const libraries = selectedLibraries().filter(scannable);
+      const headers = { 'X-FK115-User-Id': userId };
+      const active = () => batchScan.isConnected && state.auth?.userId === userId;
+      let succeeded = 0;
+      let queued = 0;
+      let failed = 0;
+      scanning = true;
+      syncLibBatch();
+      try {
+        for (const lib of libraries) {
+          if (!active()) return;
+          try {
+            await api('/admin/api/scans', { method: 'POST', headers, body: { libraryId: lib.id } });
+            succeeded++;
+          } catch (err) {
+            if (err.code === 'USER_CONTEXT_MISMATCH') return;
+            if (err.code === 'SCAN_START_FAILED' && err.message === 'library scan is already queued or running') queued++;
+            else failed++;
+          }
+        }
+        if (active()) toast(`批量扫描提交完成：成功 ${succeeded} 个，已在队列或运行 ${queued} 个，失败 ${failed} 个`, failed ? 'error' : 'ok');
+      } finally {
+        scanning = false;
+        syncLibBatch();
+      }
+    };
+
+    const syncLibScrapeButtons = () => {
+      const busy = Boolean(state.extMetaBatchSubmitting);
+      body.querySelectorAll('button[data-lib-bgm], button[data-lib-rematch]').forEach((btn) => {
+        btn.disabled = busy;
+      });
+      body.syncLibraryBatch();
+    };
+    const triggerLibScrape = async (btn, libraryIds, mode, okMsg, libraryId) => {
+      const userId = state.auth?.userId;
+      if (!userId || !libraryIds.length || btn.disabled || state.extMetaBatchSubmitting) return;
+      const active = () => btn.isConnected && state.auth?.userId === userId;
+      state.extMetaBatchSubmitting = true;
       syncLibScrapeButtons();
-      let started = false;
       try {
         await api('/admin/api/metadata/scrape', {
           method: 'POST',
-          body: { libraryIds: [libID], libraryId: libID, mode, allowOnline: false },
+          headers: { 'X-FK115-User-Id': userId },
+          body: { libraryIds, ...(libraryId ? { libraryId } : {}), mode, allowOnline: false },
         });
-        toast(okMsg);
-        started = true;
       } catch (err) {
-        toast(err.message, 'error');
+        if (active()) toast(err.message, 'error');
+        return;
       } finally {
-        if (typeof state === 'object' && state) state.extMetaBatchSubmitting = false;
+        state.extMetaBatchSubmitting = false;
         syncLibScrapeButtons();
       }
-      if (started) navigate('/admin?tab=bangumi');
+      if (active()) {
+        toast(okMsg);
+        navigate('/admin?tab=bangumi');
+      }
+    };
+    if (batchScrape) batchScrape.onclick = () => {
+      const ids = selectedLibraries().filter(scrapable).map((lib) => lib.id);
+      return triggerLibScrape(batchScrape, ids, 'retry_unmatched', `已启动 ${ids.length} 个书库的元数据刮削`);
     };
     body.querySelectorAll('button[data-lib-bgm]').forEach((btn) => {
-      btn.onclick = () => triggerLibScrape(btn, btn.getAttribute('data-lib-bgm'), 'retry_unmatched', '已启动本库元数据刮削');
+      const id = btn.getAttribute('data-lib-bgm');
+      btn.onclick = () => triggerLibScrape(btn, [id], 'retry_unmatched', '已启动本库元数据刮削', id);
     });
     body.querySelectorAll('button[data-lib-rematch]').forEach((btn) => {
-      btn.onclick = () => triggerLibScrape(btn, btn.getAttribute('data-lib-rematch'), 'force', '已启动按新链重匹配');
+      const id = btn.getAttribute('data-lib-rematch');
+      btn.onclick = () => triggerLibScrape(btn, [id], 'force', '已启动按新链重匹配', id);
     });
+    body.syncLibraryBatch = syncLibBatch;
+    syncLibBatch();
     body.querySelectorAll('button[data-lib-cover]').forEach((btn) => {
       btn.onclick = () => {
         const local = btn.dataset.provider === 'local';
@@ -5477,50 +5798,35 @@
           bodyHTML: `
             <div class="field"><label>书库名称</label><input type="text" id="el-name" value="${esc(l.name)}"></div>
             <div class="field"><label class="check-row"><input type="checkbox" id="el-hidden" ${!l.enabled ? 'checked' : ''}><span>隐藏此书库（保留全部数据，不参与展示、客户端、扫描与刮削等其余操作）</span></label></div>
-            <div class="field"><label class="check-row"><input type="checkbox" id="el-oneshot" ${l.oneShot ? 'checked' : ''} ${l.unionParentId ? 'disabled' : ''}><span>One-Shots 单本漫画库模式（修改后需重扫${l.unionParentId ? '；联合子库需先移出联合库再改' : ''}）</span></label></div>
-            <div class="field" style="margin-bottom:0">
-              <div class="field-label-row">
-                <label for="el-oneshots-dir">单篇目录名 (oneshotsDirectory，可选)</label>
-                <button type="button" class="btn btn-sm" id="el-oneshots-fill" ${l.unionParentId ? 'disabled' : ''}>填入 _oneshots</button>
-              </div>
-              <input type="text" id="el-oneshots-dir" value="${esc(l.oneshotsDirectory || '')}" placeholder="留空表示不启用；例如：_oneshots" ${l.unionParentId ? 'disabled' : ''}>
-              <div class="field-hint" id="el-oneshots-dir-hint">${l.oneShot ? '当前已勾选全库单篇（One-Shots）模式：全库所有压缩包已作为单篇处理，此处可留空；修改后需重扫。' : '普通连载库中位于该子目录下的漫画文件将独立识别为单篇 (One-shot)，修改后需重扫。'}</div>
-            </div>
+            ${oneshotFields('el', l)}
           `,
           footHTML: `<button type="button" class="btn btn-primary" id="el-save">保存</button>`,
           onMount: () => {
-            const fillBtn = document.getElementById('el-oneshots-fill');
-            const dirInput = document.getElementById('el-oneshots-dir');
-            const oneshotCb = document.getElementById('el-oneshot');
-            const dirHint = document.getElementById('el-oneshots-dir-hint');
-            if (fillBtn && dirInput) {
-              fillBtn.onclick = () => {
-                if (!dirInput.disabled) dirInput.value = '_oneshots';
-              };
-            }
-            if (oneshotCb && dirHint) {
-              oneshotCb.onchange = () => {
-                dirHint.textContent = oneshotCb.checked
-                  ? '当前已勾选全库单篇（One-Shots）模式：全库所有压缩包已作为单篇处理，此处可留空；修改后需重扫。'
-                  : '普通连载库中位于该子目录下的漫画文件将独立识别为单篇 (One-shot)，修改后需重扫。';
-              };
-            }
-            document.getElementById('el-save').onclick = async () => {
+            const save = document.getElementById('el-save');
+            const getRule = bindOneshotFields('el', l, save, '保存');
+            save.onclick = async () => {
+              if (save.disabled) return;
+              const origText = save.textContent;
+              save.disabled = true;
+              save.textContent = origText === '保存' ? '保存中…' : '正在重新分组…';
               try {
-                await api(`/admin/api/libraries/${encodeURIComponent(l.id)}`, {
+                const res = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}`, {
                   method: 'PUT',
                   body: {
                     name: document.getElementById('el-name').value.trim(),
                     enabled: !document.getElementById('el-hidden').checked,
-                    oneShot: document.getElementById('el-oneshot').checked,
-                    oneshotsDirectory: (document.getElementById('el-oneshots-dir')?.value || '').trim(),
+                    ...(!l.unionParentId ? getRule() : {}),
                   },
                 });
                 state.libraries = [];
-                toast('书库配置已更新');
+                reportLibraryUpdate(res, '书库', '书库配置已更新');
                 closeModal();
                 renderAdminLibraries(body);
-              } catch (err) { toast(err.message, 'error'); }
+              } catch (err) {
+                save.disabled = false;
+                save.textContent = origText;
+                toast(err.message, 'error');
+              }
             };
           },
         });
@@ -9734,7 +10040,7 @@
                 `;
               }).join('')}
             </div>
-          ` : `<div class="empty-box">该阅读列表暂无可见单册。请前往漫画详情页或单册页点击「+ 列表 / + 阅读列表」添加。</div>`}
+          ` : `<div class="empty-box">该阅读列表暂无可见单册。可在系列页开启「批量选择」后点「加入阅读列表」，或在单卷详情页点击「+ 阅读列表」。</div>`}
         </section>
       `;
 
@@ -10066,41 +10372,24 @@
 
   // --- Personal Account Settings Page (/account) ---
 
-  const READER_GLOBAL_META_SETTING = 'webui.reader.globalMeta';
-  const READER_OFFSET_SETTING = 'webUI_shouldOffsetDoubleSpreads';
-
-  function parseReaderGlobalMeta(value) {
-    const meta = JSON.parse(value || '{}');
-    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('阅读器偏好格式无效');
-    return meta;
-  }
-
   async function renderAccountPage() {
     const seq = routeSeq;
     const uid = state.auth?.userId || '';
-    const headers = { 'X-FK115-User-Id': uid };
-    const loadReaderMeta = async () => {
-      const settings = await api('/api/v1/client-settings/user/list', { headers });
-      return parseReaderGlobalMeta(settings?.[READER_GLOBAL_META_SETTING]?.value);
-    };
     document.title = '账号设置 · MangaAlpha';
     renderShell('account', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载账号设置…</p></div>`);
 
     try {
-      const [me, keys, sessions, tracker, readerMeta] = await Promise.all([
+      const [me, keys, sessions, tracker] = await Promise.all([
         api('/admin/api/me'),
         api('/admin/api/auth/api-keys'),
         api('/admin/api/auth/sessions'),
         api('/admin/api/bangumi/tracker?limit=20').catch(() => null),
-        loadReaderMeta().catch(() => null),
       ]);
       if (seq !== routeSeq || (state.auth?.userId || '') !== uid) return;
       const content = document.getElementById('page-content');
       if (!content) return;
 
       const user = (me && me.user) || {};
-      const userId = user.id || uid;
-      const readerOffsetEnabled = readerMeta?.[READER_OFFSET_SETTING] === 'true';
       const visibleLibs = (me && Array.isArray(me.visibleLibraries)) ? me.visibleLibraries : [];
       const authorizedLibs = (me && Array.isArray(me.authorizedLibraries))
         ? me.authorizedLibraries
@@ -10205,11 +10494,8 @@
 
         <section class="card">
           <h3>内置阅读器偏好</h3>
-          <label class="check-row">
-            <input type="checkbox" id="acc-reader-offset" ${readerOffsetEnabled ? 'checked' : ''} aria-describedby="acc-reader-offset-hint">
-            <span>默认调整双页错位</span>
-          </label>
-          <div class="field-hint" id="acc-reader-offset-hint">开启后，双页阅读模式下未单独设置过的漫画将默认调整双页错位。单部漫画仍可在阅读器内单独覆盖，登录同账号跨设备同步。</div>
+          <p>所有阅读模式、双页错位、翻页方向、滤镜与快捷键默认值均按账号云端同步。</p>
+          <a href="/reader/settings/reader?from=account" class="btn btn-sm">打开全局阅读器设置</a>
         </section>
 
         <div class="grid-2">
@@ -10397,49 +10683,6 @@
           </table></div>
         </div>
       `;
-
-      const readerOffset = document.getElementById('acc-reader-offset');
-      readerOffset.disabled = !uid || userId !== uid;
-      let savedReaderOffset = readerOffsetEnabled;
-      const readerOffsetIsCurrent = () => seq === routeSeq && state.auth?.userId === userId && readerOffset.isConnected;
-      readerOffset.onchange = async () => {
-        if (readerOffset.disabled || !readerOffsetIsCurrent()) return;
-        const enabled = readerOffset.checked;
-        const value = String(enabled);
-        readerOffset.disabled = true;
-        try {
-          const latest = await loadReaderMeta();
-          if (!readerOffsetIsCurrent()) return;
-          savedReaderOffset = latest[READER_OFFSET_SETTING] === 'true';
-          latest[READER_OFFSET_SETTING] = value;
-          await api('/api/v1/client-settings/user', {
-            method: 'PATCH', headers,
-            body: { [READER_GLOBAL_META_SETTING]: { value: JSON.stringify(latest), allowUnauthenticated: false } },
-          });
-          if (state.auth?.userId !== userId) return;
-          savedReaderOffset = enabled;
-          // Keep existing caches in sync for both reader storage key versions.
-          for (const prefix of ['fk115_suwayomi_global_meta', 'fk115_reader_global_meta_v2']) {
-            const key = `${prefix}:u:${userId}`;
-            try {
-              const cached = localStorage.getItem(key);
-              if (cached !== null) {
-                const meta = parseReaderGlobalMeta(cached);
-                meta[READER_OFFSET_SETTING] = value;
-                localStorage.setItem(key, JSON.stringify(meta));
-              }
-            } catch (_) {}
-          }
-          if (readerOffsetIsCurrent()) toast('阅读器偏好已保存');
-        } catch (err) {
-          if (readerOffsetIsCurrent()) toast(err.message, 'error');
-        } finally {
-          if (readerOffsetIsCurrent()) {
-            readerOffset.checked = savedReaderOffset;
-            readerOffset.disabled = false;
-          }
-        }
-      };
 
       const nsfwToggle = document.getElementById('acc-show-nsfw');
       if (nsfwToggle) {

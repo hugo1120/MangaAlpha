@@ -1212,7 +1212,7 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
   assert.doesNotMatch(html, /<div class="k">自动未命中<\/div>/);
   assert.match(appSource, /<option value="matched"[^>]*>已匹配<\/option>/);
   assert.match(appSource, /<option value="unmatched"[^>]*>未匹配<\/option>/);
-  assert.match(appSource, /<div class="k">元数据已匹配<\/div>/);
+  assert.match(appSource, /<div class="k">元数据已匹配<\/div><div class="v">/);
 
   // Docs retain Mihon client links while removing Mihon-style market phrasing
   for (const docPath of ['README.md', 'docs/ARCHITECTURE.md', 'docs/METADATA_SOURCES.md']) {

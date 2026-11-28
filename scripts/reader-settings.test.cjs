@@ -12,6 +12,178 @@ const bridgeScript = new vm.Script(stripTypeScriptTypes(source) + '\nglobalThis.
 const globalSetting = 'webui.reader.globalMeta';
 const seriesSetting = 'webui.reader.series.example';
 const pendingKey = 'fk115_reader_pending_meta_v1:u:reader';
+const repo = path.join(__dirname, '..');
+const readerApp = fs.readFileSync(path.join(repo, 'web/reader/host/KomgaReaderApp.tsx'), 'utf8');
+const themeBootstrap = fs.readFileSync(path.join(repo, 'web/reader/host/reader-theme.js'), 'utf8');
+const readerDist = path.join(repo, 'internal/httpserver/static/reader_dist');
+const buildScript = fs.readFileSync(path.join(repo, 'scripts/build-reader.sh'), 'utf8');
+const upstreamCommit = buildScript.match(/^UPSTREAM_COMMIT="([a-f0-9]+)"$/m)[1];
+const readerBuild = path.join(
+  process.env.FK115_READER_CACHE_DIR || path.join(repo, '.cache/suwayomi-webui'),
+  `work-${upstreamCommit}`,
+);
+
+test('reader theme follows the bookshelf preference and responds to system and storage changes', () => {
+  const script = new vm.Script(themeBootstrap);
+
+  function openPage(pathname, preference, prefersDark) {
+    const window = new EventTarget();
+    window.location = { pathname };
+    const media = Object.assign(new EventTarget(), { matches: prefersDark });
+    window.matchMedia = (query) => {
+      assert.equal(query, '(prefers-color-scheme: dark)');
+      return media;
+    };
+    const dataset = {};
+    const favicon = {};
+    const document = {
+      documentElement: { dataset },
+      getElementById: (id) => {
+        assert.equal(id, 'app-favicon');
+        return favicon;
+      },
+    };
+    const localStorage = {
+      getItem: (key) => {
+        assert.equal(key, 'fk115_theme_mode');
+        return preference;
+      },
+    };
+    const modeChanges = [];
+    window.addEventListener('reader-theme-change', () => modeChanges.push(dataset.readerThemeMode));
+    script.runInNewContext({ window, document, localStorage, Event });
+
+    return {
+      dataset,
+      favicon,
+      modeChanges,
+      setColorScheme(dark) {
+        media.matches = dark;
+        media.dispatchEvent(new Event('change'));
+      },
+      setPreference(value, key = 'fk115_theme_mode') {
+        preference = value;
+        window.dispatchEvent(Object.assign(new Event('storage'), { key }));
+      },
+    };
+  }
+
+  const settingsPath = '/reader/settings/reader';
+  const page = openPage(settingsPath, 'light', true);
+  assert.deepEqual(page.dataset, { readerThemeMode: 'light', readerTheme: 'light' });
+  assert.equal(page.favicon.href, '/reader/mangaalpha-icon.png');
+  page.setPreference('dark', 'unrelated');
+  assert.equal(page.dataset.readerThemeMode, 'light');
+  page.setPreference('dark');
+  page.setColorScheme(false);
+  assert.deepEqual(page.dataset, { readerThemeMode: 'dark', readerTheme: 'dark' });
+  assert.equal(page.favicon.href, '/reader/mangaalpha-icon-dark.png');
+  page.setPreference('auto');
+  assert.deepEqual(page.dataset, { readerThemeMode: 'system', readerTheme: 'light' });
+  page.setColorScheme(true);
+  assert.deepEqual(page.dataset, { readerThemeMode: 'system', readerTheme: 'dark' });
+  page.setPreference(null, null);
+  assert.deepEqual(page.modeChanges, ['light', 'dark', 'system']);
+  assert.deepEqual(openPage(settingsPath, null, false).dataset, { readerThemeMode: 'system', readerTheme: 'light' });
+  assert.equal(openPage('/reader/series/example/book/volume', 'light', false).dataset.readerCanvas, '');
+  assert.equal(openPage('/reader/manga/1/chapter/1', 'light', false).dataset.readerCanvas, '');
+});
+
+test('global reader settings use themed surfaces and return to the originating page', () => {
+  const page = readerApp.slice(
+    readerApp.indexOf('const GlobalReaderSettingsPage'),
+    readerApp.indexOf('const KomgaEntryRedirect'),
+  );
+  assert.match(readerApp, /path=\{AppRoutes\.settings\.children\.reader\.path\} element=\{<GlobalReaderSettingsPage \/>\}/);
+  assert.match(readerApp, /bgcolor: isSettingsPage \? 'background\.default' : '#000'/);
+  assert.match(page, /<Box component="main"[^>]*minHeight: '100dvh'[^>]*width: '100%'[^>]*bgcolor: 'background\.default', color: 'text\.primary'/);
+  assert.match(page, /bgcolor: 'background\.paper', color: 'text\.primary'/);
+  assert.equal((page.match(/<Button color="inherit"/g) || []).length, 2);
+  assert.match(page, /const fromReader = state\?\.fromReader === true/);
+  assert.match(page, /const fromAccount = searchParams\.get\('from'\) === 'account'/);
+  assert.match(page, /\{fromReader \? \([\s\S]+?onClick=\{\(\) => navigate\(-1\)\}[\s\S]+?返回阅读[\s\S]+?\) : \([\s\S]+?href=\{fromAccount \? '\/account' : '\/'\}/);
+  assert.match(page, /\{fromAccount \? '返回账号设置' : '返回书架'\}/);
+});
+
+const builtReaderOnly = fs.existsSync(path.join(readerDist, 'index.html'))
+  ? false
+  : 'requires bash scripts/build-reader.sh';
+
+test('built settings share the reader theme and reserve fullscreen for the reading dialog', { skip: builtReaderOnly }, () => {
+  const read = (file) => fs.readFileSync(path.join(readerBuild, 'src/features', file), 'utf8');
+  const settings = (file) => read(`reader/settings/${file}`);
+  const theme = read('theme/AppThemeContext.tsx');
+  assert.match(theme, /const themeMode = useSyncExternalStore\(subscribeToShelfTheme, getShelfThemeMode\)/);
+  assert.match(theme, /createAndSetTheme\(\s+themeMode,/);
+  assert.match(theme, /MediaQuery\.listenToSystemThemeChange\(setSystemThemeMode\)/);
+  const themeCreator = read('theme/services/ThemeCreator.ts');
+  assert.match(themeCreator, /const \{ colorSchemes, \.\.\.baseTheme \} = createAppColorTheme/);
+  assert.match(themeCreator, /const palette = \{ .* mode \}/);
+  assert.match(themeCreator, /deepmerge\(themeOptions, \{/);
+  const tabs = settings('components/ReaderSettingsTabs.tsx');
+  assert.match(tabs, /resolveOverlayMode\(settings\.overlayMode, isTouchDevice\)/);
+  assert.match(tabs, /<ReaderGeneralSettings\s+overlayMode=\{overlayMode\}/);
+  assert.match(tabs, /isGlobalPage=\{!!areDefaultSettings\}/);
+  assert.match(tabs, /bgcolor: 'background\.paper',\s+color: 'text\.primary'/);
+  assert.match(tabs, /bgcolor: 'background\.default', color: 'text\.primary'/);
+  assert.match(settings('screens/GlobalReaderSettings.tsx'), /<ReaderSettingsTabs[\s\S]+?areDefaultSettings/);
+
+  const behavior = settings('behaviour/ReaderBehaviourSettings.tsx');
+  assert.doesNotMatch(behavior, /ReaderSettingExitMode|settings\.(?:exitMode|shouldInformAboutScanlatorChange|shouldSkipDupChapters|shouldSkipFilteredChapters|shouldInformAboutMissingChapter)\b/);
+  assert.match(behavior, /Show a preview when switching reading modes/);
+  assert.match(behavior, /Show a preview when switching tap zone layouts/);
+  assert.match(behavior, /Works only over HTTPS or when accessing locally/);
+  const general = settings('general/ReaderGeneralSettings.tsx');
+  assert.match(general, /\{!isGlobalPage && <ReaderFullscreenSetting \/>\}/);
+  assert.match(general, /fullscreenchange/);
+  assert.match(general, /typeof document\.documentElement\.requestFullscreen === 'function'/);
+  assert.doesNotMatch(general, /updateSetting\('shouldEnterFullscreen'/);
+  assert.doesNotMatch(read('reader/services/ReaderService.ts'), /shouldEnterFullscreen/);
+  assert.match(read('reader/screens/Reader.tsx'), /useEffect\(\(\) => \(\) => ReaderService\.exitFullscreen\(\), \[\]\)/);
+});
+
+test('built reader toolbars retain one share action and the works-page link on each layout', { skip: builtReaderOnly }, () => {
+  const overlay = path.join(readerBuild, 'src/features/reader/overlay');
+  const desktop = fs.readFileSync(path.join(overlay, 'navigation/desktop/components/ReaderNavBarDesktopActions.tsx'), 'utf8');
+  const mobile = fs.readFileSync(path.join(overlay, 'mobile/ReaderOverlayHeaderMobile.tsx'), 'utf8');
+  for (const toolbar of [desktop, mobile]) {
+    assert.doesNotMatch(toolbar, /DownloadButton|DeleteIcon|ReaderLibraryButton|ReaderBookmarkButton|Open in WebView|getWebviewUrl/);
+    assert.equal(toolbar.match(/t`Share`/g)?.length, 1);
+    assert.equal(toolbar.match(/t`Open in browser`/g)?.length, 1);
+    assert.match(toolbar, /href=\{realUrl \?\? ''\}/);
+    assert.match(toolbar, /new URL\(realUrl, window\.location\.origin\)\.href/);
+  }
+  assert.match(desktop, /Retry errored pages/);
+});
+
+test('reader bundle boots with the correct canvas and ships without external font or CDN assets', { skip: builtReaderOnly }, () => {
+  const index = fs.readFileSync(path.join(readerDist, 'index.html'), 'utf8');
+  assert.ok(index.includes(themeBootstrap.trim()));
+  assert.match(index, /html\[data-reader-theme="dark"\]\s*\{ color-scheme: dark; \}/);
+  assert.match(index, /html:has\(#root:empty\)\s*\{ background: Canvas; color: CanvasText; \}/);
+  assert.match(index, /html\[data-reader-canvas\]:has\(#root:empty\)\s*\{ background: #000; \}/);
+  assert.doesNotMatch(index, /theme_background|<(?:link|script)\b[^>]*(?:href|src)=["'](?:https?:)?\/\//i);
+
+  const assets = path.join(readerDist, 'assets');
+  const files = fs.readdirSync(assets);
+  assert.ok(files.some((file) => file.endsWith('.js')));
+  const chineseCatalog = files.find((file) => /^zh-Hans-.*\.js$/.test(file));
+  assert.ok(chineseCatalog);
+  const translations = fs.readFileSync(path.join(assets, chineseCatalog), 'utf8');
+  for (const text of [
+    '切换阅读模式时显示预览',
+    '切换触控区域时显示预览',
+    '仅在 HTTPS 或本地访问环境下生效',
+    '全屏阅读',
+  ]) {
+    assert.ok(translations.includes(text), text);
+  }
+  for (const file of files.filter((name) => /\.(?:css|js)$/.test(name))) {
+    const content = fs.readFileSync(path.join(assets, file), 'utf8');
+    assert.doesNotMatch(content, /fonts\.(?:googleapis|gstatic)\.com|(?:cdn\.jsdelivr\.net|cdnjs\.cloudflare\.com|unpkg\.com)\//i, file);
+    if (file.endsWith('.css')) assert.doesNotMatch(content, /url\(\s*(['"]?)(?:https?:)?\/\//i, file);
+  }
+});
 
 function readerBrowser() {
   const storage = new Map();

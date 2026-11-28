@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path"
 	"strings"
 )
 
@@ -15,15 +16,24 @@ func (s *Store) CommitLibraryScan(ctx context.Context, libraryID, runID string) 
 	}
 	defer tx.Rollback()
 
-	var active int
+	var launched, oneShot bool
+	var oneshotsDirectory string
 	if err := tx.QueryRowContext(ctx, `
-SELECT 1 FROM scan_runs r JOIN libraries l ON l.id=r.library_id
+SELECT r.started_at IS NOT NULL,l.one_shot,l.oneshots_directory FROM scan_runs r JOIN libraries l ON l.id=r.library_id
 WHERE r.id=? AND l.id=? AND r.status='running' AND r.cancel_requested=0 AND l.enabled=1`,
-		runID, libraryID).Scan(&active); err != nil {
+		runID, libraryID).Scan(&launched, &oneShot, &oneshotsDirectory); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return context.Canceled
 		}
 		return err
+	}
+
+	// The scanner may snapshot its settings immediately before its queued
+	// row gets inserted. Verify the shape of runs launched by the scanner.
+	if launched {
+		if err := validateStagedOneShotRule(ctx, tx, runID, oneShot, oneshotsDirectory); err != nil {
+			return err
+		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
@@ -128,15 +138,44 @@ UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+? WHER
 	return nil
 }
 
+func validateStagedOneShotRule(ctx context.Context, tx *sql.Tx, runID string, oneShot bool, directory string) error {
+	const staleRule = "One-Shot rule changed while the scan was being queued"
+	if oneShot || strings.TrimSpace(directory) == "" {
+		var mismatch bool
+		err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM scan_series_staging WHERE run_id=? AND one_shot<>?)`, runID, oneShot).Scan(&mismatch)
+		if err != nil {
+			return err
+		}
+		if mismatch {
+			return errors.New(staleRule)
+		}
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT relative_path,one_shot FROM scan_series_staging WHERE run_id=?`, runID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dirPath string
+		var stagedOneShot bool
+		if err := rows.Scan(&dirPath, &stagedOneShot); err != nil {
+			return err
+		}
+		if stagedOneShot {
+			dirPath = path.Dir(dirPath)
+		}
+		_, relDir, _ := strings.Cut(dirPath, "/")
+		if stagedOneShot != matchesOneshotsDirectory(relDir, directory) {
+			return errors.New(staleRule)
+		}
+	}
+	return rows.Err()
+}
+
 func preserveReassignedBookState(ctx context.Context, tx *sql.Tx, runID string) (bool, error) {
-	// Keep the old and new memberships available before upserting the books.
-	if _, err := tx.ExecContext(ctx, `
-CREATE TEMP TABLE scan_reassigned_books(
- book_id TEXT PRIMARY KEY,
- old_series_id TEXT NOT NULL,
- new_series_id TEXT NOT NULL,
- new_parent_cid TEXT NOT NULL
-) WITHOUT ROWID`); err != nil {
+	if err := createReassignedBooksTable(ctx, tx); err != nil {
 		return false, err
 	}
 	result, err := tx.ExecContext(ctx, `
@@ -152,37 +191,58 @@ WHERE t.run_id=? AND b.series_id<>t.series_id`, runID)
 		return false, err
 	}
 	if moves > 0 {
-		for _, table := range []string{"book_read_progress", "book_read_progress_tombstones", "book_page_progress", "book_download_stats"} {
-			if _, err := tx.ExecContext(ctx, `
-UPDATE `+table+` AS p SET series_id=m.new_series_id FROM scan_reassigned_books m
-WHERE p.book_id=m.book_id AND p.series_id=m.old_series_id`); err != nil {
-				return false, err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE archive_password_bindings AS p
-SET series_id=m.new_series_id,parent_cid=m.new_parent_cid
-FROM scan_reassigned_books m
-WHERE p.book_id=m.book_id`); err != nil {
-			return false, err
-		}
 		if err := carrySeriesScanState(ctx, tx, runID); err != nil {
 			return false, err
 		}
-		// A split or merge can carry the old classification without inheriting
-		// an ambiguous title, binding, or collection membership.
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO series_metadata(series_id,is_nsfw,updated_at)
-SELECT DISTINCT m.new_series_id,1,?
-FROM scan_reassigned_books m JOIN series_metadata old ON old.series_id=m.old_series_id
-WHERE old.is_nsfw=1
-ON CONFLICT(series_id) DO UPDATE SET is_nsfw=1,updated_at=excluded.updated_at
-WHERE series_metadata.nsfw_lock=0 AND series_metadata.is_nsfw=0`, nowText()); err != nil {
+		if err := moveReassignedBookState(ctx, tx); err != nil {
 			return false, err
 		}
 	}
 	_, err = tx.ExecContext(ctx, `DROP TABLE temp.scan_reassigned_books`)
 	return moves > 0, err
+}
+
+func createReassignedBooksTable(ctx context.Context, tx *sql.Tx) error {
+	// Keep the old and new memberships available before upserting the books.
+	_, err := tx.ExecContext(ctx, `
+CREATE TEMP TABLE scan_reassigned_books(
+ book_id TEXT PRIMARY KEY,
+ old_series_id TEXT NOT NULL,
+ new_series_id TEXT NOT NULL,
+ new_parent_cid TEXT NOT NULL
+) WITHOUT ROWID`)
+	return err
+}
+
+func moveReassignedBookState(ctx context.Context, tx *sql.Tx) error {
+	for _, table := range []string{"book_read_progress", "book_read_progress_tombstones", "book_page_progress", "book_download_stats"} {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE `+table+` AS p SET series_id=m.new_series_id FROM scan_reassigned_books m
+WHERE p.book_id=m.book_id`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE archive_password_bindings AS p
+SET series_id=m.new_series_id,parent_cid=m.new_parent_cid
+FROM scan_reassigned_books m
+WHERE p.book_id=m.book_id`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE maintenance_runs AS run SET series_id=m.new_series_id
+FROM scan_reassigned_books m WHERE run.book_id=m.book_id`); err != nil {
+		return err
+	}
+	// Even ambiguous splits or merges must carry the old NSFW classification.
+	_, err := tx.ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,is_nsfw,updated_at)
+SELECT DISTINCT m.new_series_id,1,?
+FROM scan_reassigned_books m JOIN series_metadata old ON old.series_id=m.old_series_id
+WHERE old.is_nsfw=1
+ON CONFLICT(series_id) DO UPDATE SET is_nsfw=1,updated_at=excluded.updated_at
+WHERE series_metadata.nsfw_lock=0 AND series_metadata.is_nsfw=0`, nowText())
+	return err
 }
 
 func carrySeriesScanState(ctx context.Context, tx *sql.Tx, runID string) error {
@@ -213,6 +273,29 @@ WITH ambiguous AS MATERIALIZED (
 DELETE FROM scan_series_successors WHERE new_id IN (SELECT series_id FROM ambiguous)`, runID); err != nil {
 		return err
 	}
+	if err := copySeriesState(ctx, tx); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DROP TABLE temp.scan_series_successors`)
+	return err
+}
+
+// copySeriesState carries the state of unambiguous successors listed in
+// the transaction's scan_series_successors table.
+func copySeriesState(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `
+UPDATE series AS target SET one_shot_override=1
+FROM scan_series_successors m JOIN series old ON old.id=m.old_id
+WHERE target.id=m.new_id AND old.one_shot_override=1 AND target.one_shot_override=0;
+
+UPDATE bangumi_tracker_records AS tracker SET series_id=m.new_id
+FROM scan_series_successors m WHERE tracker.series_id=m.old_id;
+
+UPDATE maintenance_runs AS run
+SET series_id=m.new_id,target_id=CASE WHEN run.target_type='series' THEN m.new_id ELSE run.target_id END
+FROM scan_series_successors m WHERE run.series_id=m.old_id AND run.book_id IS NULL;`); err != nil {
+		return err
+	}
 	for _, pair := range []struct{ table, fields string }{
 		{"series_genres", "genre"}, {"series_tags", "tag"}, {"series_authors", "name,role"},
 	} {
@@ -232,6 +315,17 @@ FROM scan_series_successors next JOIN series_metadata sm ON sm.series_id=next.ol
 WHERE true ON CONFLICT(series_id) DO NOTHING`); err != nil {
 		return err
 	}
+	for _, pair := range []struct{ table, fields string }{
+		{"series_source_bindings", "source_id,entry_id,match_origin,confidence,source_generation,updated_at"},
+		{"series_cover_candidates", "source_id,entry_id,cover_kind,cover_ref,is_nsfw,nsfw_known,rank_order,source_generation,updated_at"},
+	} {
+		if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO `+pair.table+`(series_id,`+pair.fields+`)
+SELECT next.new_id,`+pair.fields+`
+FROM scan_series_successors next JOIN `+pair.table+` old ON old.series_id=next.old_id`); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO collection_series(collection_id,series_id,position)
 SELECT cs.collection_id,next.new_id,cs.position
@@ -247,6 +341,5 @@ SELECT next.new_id,st.source_book_id,st.source_version,st.path,st.media_type,st.
 FROM scan_series_successors next JOIN series_thumbnails st ON st.series_id=next.old_id`); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DROP TABLE temp.scan_series_successors`)
-	return err
+	return nil
 }

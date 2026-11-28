@@ -193,7 +193,7 @@ func (s *Server) agentListLibraries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) agentPatchLibrary(w http.ResponseWriter, r *http.Request) {
-	item, err := s.store.Library(r.Context(), chi.URLParam(r, "libraryID"))
+	item, err := s.store.LibraryBasic(r.Context(), chi.URLParam(r, "libraryID"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
@@ -202,7 +202,6 @@ func (s *Server) agentPatchLibrary(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	wasEnabled := item.Enabled
 	var req struct {
 		Name              *string `json:"name"`
 		Enabled           *bool   `json:"enabled"`
@@ -213,49 +212,11 @@ func (s *Server) agentPatchLibrary(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.Name != nil {
-		clean := strings.TrimSpace(*req.Name)
-		if clean == "" {
-			writeError(w, http.StatusBadRequest, "INVALID_LIBRARY", "name cannot be empty")
-			return
-		}
-		item.Name = clean
+	if req.Enabled == nil && req.Hidden != nil {
+		enabled := !*req.Hidden
+		req.Enabled = &enabled
 	}
-	if req.Hidden != nil {
-		item.Enabled = !*req.Hidden
-	}
-	if req.Enabled != nil {
-		item.Enabled = *req.Enabled
-	}
-	if (req.OneShot != nil && *req.OneShot != item.OneShot) ||
-		(req.OneshotsDirectory != nil && strings.TrimSpace(*req.OneshotsDirectory) != item.OneshotsDirectory) {
-		var active int
-		if err := s.store.DB().QueryRowContext(r.Context(),
-			`SELECT count(*) FROM scan_runs WHERE library_id=? AND status IN ('queued','running')`,
-			item.ID).Scan(&active); err != nil {
-			s.writeDBError(w, r, err)
-			return
-		}
-		if active > 0 {
-			writeError(w, http.StatusConflict, "SCAN_ACTIVE", "Cancel the active scan before changing oneShot mode.")
-			return
-		}
-		if req.OneShot != nil {
-			item.OneShot = *req.OneShot
-		}
-		if req.OneshotsDirectory != nil {
-			item.OneshotsDirectory = strings.TrimSpace(*req.OneshotsDirectory)
-		}
-	}
-	if err := s.store.UpsertLibrary(r.Context(), item); err != nil {
-		s.writeDBError(w, r, err)
-		return
-	}
-	if wasEnabled && !item.Enabled {
-		s.cancelLibraryJobs(r.Context(), item.ID)
-	}
-	updated, _ := s.store.Library(r.Context(), item.ID)
-	writeJSON(w, http.StatusOK, updated)
+	s.saveLibraryUpdate(w, r, item, req.Name, req.Enabled, req.OneShot, req.OneshotsDirectory, nil)
 }
 
 func (s *Server) agentScanLibrary(w http.ResponseWriter, r *http.Request) {

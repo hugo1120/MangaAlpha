@@ -51,7 +51,7 @@ func newAdminV34Fixture(t *testing.T) adminV34Fixture {
 	}
 	tasks := maintenance.New(f.store, archives, thumbs, logger)
 	t.Cleanup(tasks.Close)
-	f.handler = New(f.store, client, nil, cacheMgr, archives, thumbs, nil, tasks, RuntimeInfo{}, logger).Handler()
+	f.handler = New(f.store, client, nil, cacheMgr, archives, thumbs, nil, tasks, RuntimeInfo{DataDir: f.dir}, logger).Handler()
 	return adminV34Fixture{f, archives, thumbs, tasks}
 }
 
@@ -249,6 +249,7 @@ func TestAdminV34BookCustomCover(t *testing.T) {
 	f.assertCoverPathsPrivate(t, rec, uploadedMeta.CustomCoverPath)
 	assertAdminV34Fields(t, decodeV33[map[string]any](t, rec), map[string]any{
 		"bookId": "book", "coverSource": "auto", "hasCustomCover": true, "customCoverUrl": "",
+		"effectiveCoverSource": "custom", "effectiveCoverLabel": "自定义封面",
 	})
 	f.assertCoverPathsPrivate(t, f.request(t, "owner", http.MethodGet, detail, "", http.StatusOK), uploadedMeta.CustomCoverPath)
 	thumb := f.request(t, "reader", http.MethodGet, thumbnailPath, "", http.StatusOK)
@@ -269,12 +270,16 @@ func TestAdminV34BookCustomCover(t *testing.T) {
 	f.request(t, "reader", http.MethodDelete, cover, "", http.StatusForbidden)
 	f.request(t, "owner", http.MethodDelete, "/admin/api/books/missing/cover", "", http.StatusNotFound)
 
-	f.jsonRequest(t, "owner", http.MethodPatch, cover+"-source", `{"coverSource":"custom"}`, http.StatusOK)
+	patch := f.jsonRequest(t, "owner", http.MethodPatch, cover+"-source", `{"coverSource":"custom"}`, http.StatusOK)
+	assertAdminV34Fields(t, decodeV33[map[string]any](t, patch), map[string]any{
+		"coverSource": "custom", "effectiveCoverSource": "custom", "effectiveCoverLabel": "自定义封面",
+	})
 	assertRestored := func() {
 		t.Helper()
-		if rec := f.request(t, "owner", http.MethodDelete, cover, "", http.StatusNoContent); rec.Body.Len() != 0 {
-			t.Fatal("cover deletion returned a response body")
-		}
+		rec := f.request(t, "owner", http.MethodDelete, cover, "", http.StatusOK)
+		assertAdminV34Fields(t, decodeV33[map[string]any](t, rec), map[string]any{
+			"hasCustomCover": false, "coverSource": "auto", "effectiveCoverSource": "book", "effectiveCoverLabel": "归档首页（已缓存）",
+		})
 		if thumb := f.request(t, "reader", http.MethodGet, thumbnailPath, "", http.StatusOK); !bytes.Equal(fallback, thumb.Body.Bytes()) {
 			t.Fatal("deleting the custom cover did not restore the cached page fallback")
 		}
@@ -284,6 +289,7 @@ func TestAdminV34BookCustomCover(t *testing.T) {
 	f.assertCoverPathsPrivate(t, rec)
 	assertAdminV34Fields(t, decodeV33[map[string]any](t, rec), map[string]any{
 		"bookId": "book", "coverSource": "auto", "hasCustomCover": true, "customCoverUrl": coverURL,
+		"effectiveCoverSource": "custom", "effectiveCoverLabel": "自定义封面",
 	})
 	extPath := filepath.Join(f.dir, "external-cover.jpg")
 	bgmPath := filepath.Join(f.dir, "bangumi-cover.jpg")
@@ -301,6 +307,7 @@ func TestAdminV34BookCustomCover(t *testing.T) {
 		}](t, rec).RawBookMeta
 		assertAdminV34Fields(t, rawMeta, map[string]any{
 			"coverSource": "auto", "hasCustomCover": true, "hasExtCover": true, "bgmSubjectId": float64(42),
+			"effectiveCoverSource": "custom", "effectiveCoverLabel": "自定义封面",
 		})
 		if user == "owner" {
 			assertAdminV34Fields(t, rawMeta, map[string]any{"customCoverUrl": coverURL, "extSourceId": "fixture-source", "extEntryId": "fixture-entry", "matchOrigin": "manual"})
@@ -647,4 +654,159 @@ func TestAdminV34MaintenanceDuplicateAndLegacy(t *testing.T) {
 			t.Fatalf("legacy maintenance request queued unexpected job: %+v", run)
 		}
 	}
+}
+
+func TestAdminEffectiveBookCoverUsesExistingCaches(t *testing.T) {
+	f := newAdminV34Fixture(t)
+	ctx := t.Context()
+	f.library(t, "catalog", "Catalog", true)
+	f.book(t, "catalog", "series", "book", false)
+	const (
+		detail     = "/admin/api/books/book/detail"
+		cover      = "/admin/api/books/book/cover"
+		custom     = "https://covers.example.invalid/custom.png"
+		external   = "https://upstream.example.test/good.png"
+		restricted = "https://upstream.example.test/restricted.png"
+	)
+	assertDetail := func(source, label string) {
+		t.Helper()
+		rec := f.request(t, "owner", http.MethodGet, detail, "", http.StatusOK)
+		raw := decodeV33[struct{ RawBookMeta map[string]any }](t, rec).RawBookMeta
+		assertAdminV34Fields(t, raw, map[string]any{"effectiveCoverSource": source, "effectiveCoverLabel": label})
+	}
+	assertDetail("placeholder", "默认占位图")
+	book, err := f.store.BookByID(ctx, "book")
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageBytes := makeTestPNGBytes(t, 100, 75, 200)
+	if err := f.thumbs.GenerateBookThumbnail(ctx, book, imageBytes); err != nil {
+		t.Fatal(err)
+	}
+	assertDetail("book", "归档首页（已缓存）")
+	f.exec(t, `UPDATE books SET size=size+1 WHERE id='book'`)
+	assertDetail("placeholder", "默认占位图")
+	f.exec(t, `UPDATE books SET size=size-1 WHERE id='book'`)
+
+	upstream, sidecar := filepath.Join(f.dir, "metadata.db"), filepath.Join(f.dir, "sidecar.db")
+	createMetadataAPIFixture(t, upstream)
+	if err := extmeta.BuildSidecarIndex(ctx, upstream, sidecar, extmeta.SchemaMangaAlphaMetaV1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.UpsertMetadataSource(ctx, database.MetadataSource{
+		ID: "offline", Name: "离线测试源", Kind: extmeta.KindOfflineSQLite, SchemaType: extmeta.SchemaMangaAlphaMetaV1,
+		LocalPath: upstream, SidecarPath: sidecar, Enabled: true, Ready: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var fetches int
+	coverCache, err := extmeta.NewCoverService(extmeta.CoverConfig{
+		DataDir: f.dir,
+		Burst:   10,
+		Client: &http.Client{Transport: bangumiTestTransport(func(r *http.Request) (*http.Response, error) {
+			fetches++
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(imageBytes)), Header: http.Header{}}, nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.thumbs.SetBookExternalCoverFetcher(func(context.Context, string, string, string, string) ([]byte, string, error) {
+		t.Error("effective cover invoked the live external cover fetcher")
+		return nil, "", os.ErrNotExist
+	})
+	f.thumbs.SetBangumiCoverFetcher(func(context.Context, string, int64) ([]byte, error) {
+		t.Error("effective cover invoked the live Bangumi cover fetcher")
+		return nil, os.ErrNotExist
+	})
+	if err := f.store.UpsertBookScrapedMetadata(ctx, "book", database.BookScrapedMetadata{BgmSubjectID: 42}); err != nil {
+		t.Fatal(err)
+	}
+	assertDetail("book", "归档首页（已缓存）")
+	bgm := filepath.Join(f.dir, "bangumi", "bgm_42.jpg")
+	if err := os.WriteFile(bgm, imageBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertDetail("book", "归档首页（已缓存）")
+	if err := os.WriteFile(bgm+".public", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertDetail("bangumi", "Bangumi 单卷封面")
+
+	setExternalCover := func(entryID, url string) {
+		t.Helper()
+		if err := f.store.UpsertBookCoverCandidates(ctx, []database.BookCoverCandidate{{
+			BookID: "book", SourceID: "offline", SeriesEntryID: entryID, EntryID: "volume",
+			CoverKind: database.CoverKindHTTPURL, CoverRef: url, NSFWKnown: true,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setExternalCover("101", external)
+	assertDetail("book", "归档首页（已缓存）")
+	if _, err := coverCache.GetOrFetch(ctx, "offline", "101", external); err != nil {
+		t.Fatal(err)
+	}
+	assertDetail("ext", "离线库封面（离线测试源）")
+	if _, err := coverCache.GetOrFetch(ctx, "offline", "104", restricted); err != nil {
+		t.Fatal(err)
+	}
+	setExternalCover("104", restricted)
+	assertDetail("book", "归档首页（已缓存）")
+	setExternalCover("101", external)
+
+	const urlBody = `{"url":"` + custom + `"}`
+	rec := f.jsonRequest(t, "owner", http.MethodPost, cover, urlBody, http.StatusOK)
+	assertAdminV34Fields(t, decodeV33[map[string]any](t, rec), map[string]any{
+		"effectiveCoverSource": "custom", "effectiveCoverLabel": "自定义封面",
+	})
+	if _, err := coverCache.GetOrFetch(ctx, "book-custom", "book", custom); err != nil {
+		t.Fatal(err)
+	}
+	assertDetail("custom", "自定义封面")
+	rec = f.request(t, "owner", http.MethodDelete, cover, "", http.StatusOK)
+	assertAdminV34Fields(t, decodeV33[map[string]any](t, rec), map[string]any{
+		"effectiveCoverSource": "ext", "effectiveCoverLabel": "离线库封面（离线测试源）",
+	})
+	var archiveIndexes int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM zip_indexes`).Scan(&archiveIndexes); err != nil ||
+		fetches != 3 || archiveIndexes != 0 {
+		t.Fatalf("effective lookup triggered I/O: cover fetches=%d, archive indexes=%d, error=%v", fetches, archiveIndexes, err)
+	}
+}
+
+func TestBookCoverUnreadableCacheDoesNotFailDetailOrMutations(t *testing.T) {
+	f := newAdminV34Fixture(t)
+	f.library(t, "local", "Local", true)
+	f.book(t, "local", "series", "book", false)
+	book, err := f.store.BookByID(t.Context(), "book")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.thumbs.GenerateBookThumbnail(t.Context(), book, makeTestPNGBytes(t, 30, 60, 90)); err != nil {
+		t.Fatal(err)
+	}
+	var cached string
+	if err := f.store.DB().QueryRow(`SELECT path FROM book_thumbnails WHERE book_id='book'`).Scan(&cached); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(f.dir, "book-thumbnails", cached)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const cover = "/admin/api/books/book/cover"
+	rec := f.jsonRequest(t, "owner", http.MethodPatch, cover+"-source", `{"coverSource":"archive"}`, http.StatusOK)
+	assertAdminV34Fields(t, decodeV33[map[string]any](t, rec), map[string]any{
+		"coverSource": "book", "effectiveCoverSource": "placeholder",
+	})
+	rec = f.request(t, "owner", http.MethodGet, "/admin/api/books/book/detail", "", http.StatusOK)
+	detail := decodeV33[struct{ RawBookMeta map[string]any }](t, rec)
+	assertAdminV34Fields(t, detail.RawBookMeta, map[string]any{"coverSource": "book", "effectiveCoverSource": "placeholder"})
+	rec = f.request(t, "owner", http.MethodDelete, cover, "", http.StatusOK)
+	assertAdminV34Fields(t, decodeV33[map[string]any](t, rec), map[string]any{
+		"coverSource": "book", "hasCustomCover": false, "effectiveCoverSource": "placeholder",
+	})
 }

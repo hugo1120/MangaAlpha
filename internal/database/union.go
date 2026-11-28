@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	ErrInvalidUnionMembers = errors.New("union library requires at least one physical member library")
-	ErrUnionNestedMember   = errors.New("a union library cannot include another union library")
-	ErrUnionMemberOwned    = errors.New("a member library is already enrolled in another union library")
+	ErrInvalidUnionMembers  = errors.New("union library requires at least one physical member library")
+	ErrUnionNestedMember    = errors.New("a union library cannot include another union library")
+	ErrUnionMemberOwned     = errors.New("a member library is already enrolled in another union library")
+	ErrUnionOneShotMismatch = errors.New("all member libraries of a union library must have the same One-Shot mode and oneshots directory")
 )
 
 // NormalizeUnionSeriesPath strips the library's own root folder name (the first path segment
@@ -44,31 +45,55 @@ func NormalizeUnionSeriesPath(relPath string) string {
 	return rest
 }
 
-func (s *Store) validateUnionMembers(ctx context.Context, unionID string, memberIDs []string) ([]Library, bool, error) {
+func sameOneShotRule(a, b Library) bool {
+	if a.OneShot != b.OneShot {
+		return false
+	}
+	return a.OneShot || strings.EqualFold(strings.TrimSpace(a.OneshotsDirectory), strings.TrimSpace(b.OneshotsDirectory))
+}
+
+func loadUnionMembers(ctx context.Context, q catalogQuerier, unionID string, memberIDs []string) ([]Library, error) {
 	cleanIDs := cleanStringSliceCaseSensitive(memberIDs)
 	if len(cleanIDs) == 0 {
-		return nil, false, ErrInvalidUnionMembers
+		return nil, ErrInvalidUnionMembers
 	}
 	members := make([]Library, 0, len(cleanIDs))
-	oneShot := true
 	for _, mid := range cleanIDs {
-		lib, err := s.LibraryBasic(ctx, mid)
+		var lib Library
+		err := q.QueryRowContext(ctx, `
+SELECT l.id,l.name,l.provider_type,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,'')
+FROM libraries l
+LEFT JOIN union_layers ul ON ul.member_library_id=l.id
+LEFT JOIN libraries up ON up.id=ul.union_library_id
+WHERE l.id=?`, mid).Scan(&lib.ID, &lib.Name, &lib.ProviderType, &lib.OneShot, &lib.OneshotsDirectory, &lib.UnionParentID, &lib.UnionParentName)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: member library %s not found", ErrInvalidUnionMembers, mid)
+		}
 		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, false, fmt.Errorf("member library %s not found", mid)
-			}
-			return nil, false, err
+			return nil, err
 		}
 		if lib.EffectiveProvider() == ProviderUnion {
-			return nil, false, ErrUnionNestedMember
+			return nil, ErrUnionNestedMember
 		}
 		if lib.UnionParentID != "" && lib.UnionParentID != unionID {
-			return nil, false, fmt.Errorf("%w: %s (already in %s)", ErrUnionMemberOwned, lib.Name, lib.UnionParentName)
+			return nil, fmt.Errorf("%w: %s (already in %s)", ErrUnionMemberOwned, lib.Name, lib.UnionParentName)
 		}
-		oneShot = oneShot && lib.OneShot
 		members = append(members, lib)
 	}
-	return members, oneShot, nil
+	return members, nil
+}
+
+func validateUnionMembers(ctx context.Context, q catalogQuerier, unionID string, memberIDs []string) ([]Library, bool, string, error) {
+	members, err := loadUnionMembers(ctx, q, unionID, memberIDs)
+	if err != nil {
+		return nil, false, "", err
+	}
+	for _, member := range members[1:] {
+		if !sameOneShotRule(members[0], member) {
+			return nil, false, "", ErrUnionOneShotMismatch
+		}
+	}
+	return members, members[0].OneShot, strings.TrimSpace(members[0].OneshotsDirectory), nil
 }
 
 func (s *Store) CreateUnionLibrary(
@@ -81,10 +106,6 @@ func (s *Store) CreateUnionLibrary(
 	if name == "" {
 		return Library{}, UnionRefreshStats{}, errors.New("union library name is required")
 	}
-	members, oneShot, err := s.validateUnionMembers(ctx, "", memberLibraryIDs)
-	if err != nil {
-		return Library{}, UnionRefreshStats{}, err
-	}
 	hexPart, err := randomHexID(8)
 	if err != nil {
 		return Library{}, UnionRefreshStats{}, err
@@ -93,31 +114,30 @@ func (s *Store) CreateUnionLibrary(
 	unionID := id.Library(locator)
 	now := nowText()
 
+	s.unionMu.Lock()
+	defer s.unionMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Library{}, UnionRefreshStats{}, err
 	}
 	defer tx.Rollback()
+	members, oneShot, oneshotsDir, err := validateUnionMembers(ctx, tx, "", memberLibraryIDs)
+	if err != nil {
+		return Library{}, UnionRefreshStats{}, err
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO libraries(
- id,name,provider_type,root_cid,webdav_account_id,root_path,enabled,one_shot,created_at,updated_at,union_book_metadata_initialized
-) VALUES(?,?,?,?,?,?,?,?,?,?,1)`,
-		unionID, name, ProviderUnion, locator, "", "", enabled, oneShot, now, now); err != nil {
+ id,name,provider_type,root_cid,webdav_account_id,root_path,enabled,one_shot,oneshots_directory,created_at,updated_at,union_book_metadata_initialized
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)`,
+		unionID, name, ProviderUnion, locator, "", "", enabled, oneShot, oneshotsDir, now, now); err != nil {
 		return Library{}, UnionRefreshStats{}, err
 	}
-	for prio, m := range members {
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at)
-VALUES(?,?,?,?)`, unionID, m.ID, prio, now); err != nil {
-			return Library{}, UnionRefreshStats{}, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
+	if err := replaceUnionMembers(ctx, tx, unionID, members, now); err != nil {
 		return Library{}, UnionRefreshStats{}, err
 	}
 
-	stats, err := s.RefreshUnionLibrary(ctx, unionID)
+	stats, err := s.refreshUnionLibrary(ctx, unionID, tx)
 	if err != nil {
 		return Library{}, UnionRefreshStats{}, err
 	}
@@ -132,73 +152,139 @@ func (s *Store) UpdateUnionLibrary(
 	enabled *bool,
 	memberLibraryIDs []string,
 ) (Library, UnionRefreshStats, error) {
-	existing, err := s.LibraryBasic(ctx, unionID)
+	lib, stats, _, err := s.UpdateUnionLibraryWithOneShot(ctx, unionID, name, enabled, memberLibraryIDs, nil, nil)
+	return lib, stats, err
+}
+
+// UpdateUnionLibraryWithOneShot publishes the member rules and the materialized
+// union together when the administrator changes the One-Shot configuration.
+func (s *Store) UpdateUnionLibraryWithOneShot(ctx context.Context, unionID string, name *string, enabled *bool, memberIDs []string,
+	oneShot *bool, directory *string) (Library, UnionRefreshStats, RegroupResult, error) {
+	s.unionMu.Lock()
+	defer s.unionMu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return Library{}, UnionRefreshStats{}, err
+		return Library{}, UnionRefreshStats{}, RegroupResult{}, err
 	}
-	if existing.EffectiveProvider() != ProviderUnion {
-		return Library{}, UnionRefreshStats{}, errors.New("target library is not a union library")
+	defer tx.Rollback()
+	lib, err := s.libraryBasic(ctx, tx, unionID)
+	if err != nil {
+		return Library{}, UnionRefreshStats{}, RegroupResult{}, err
 	}
-	newName := existing.Name
+	if lib.EffectiveProvider() != ProviderUnion {
+		return Library{}, UnionRefreshStats{}, RegroupResult{}, errors.New("target library is not a union library")
+	}
+	oldName := lib.Name
 	if name != nil {
-		trimmed := strings.TrimSpace(*name)
-		if trimmed == "" {
-			return Library{}, UnionRefreshStats{}, errors.New("union library name is required")
+		lib.Name = strings.TrimSpace(*name)
+		if lib.Name == "" {
+			return Library{}, UnionRefreshStats{}, RegroupResult{}, errors.New("union library name is required")
 		}
-		newName = trimmed
 	}
-	newEnabled := existing.Enabled
 	if enabled != nil {
-		newEnabled = *enabled
+		lib.Enabled = *enabled
 	}
 
-	membersChanged := memberLibraryIDs != nil
+	oldIDs := make([]string, 0, len(lib.UnionLayers))
+	for _, layer := range lib.UnionLayers {
+		oldIDs = append(oldIDs, layer.MemberLibraryID)
+	}
+	if memberIDs == nil {
+		memberIDs = oldIDs
+	} else {
+		memberIDs = cleanStringSliceCaseSensitive(memberIDs)
+	}
+	membersChanged := !slices.Equal(memberIDs, oldIDs)
+	explicitRule := oneShot != nil || directory != nil
+	ruleChanged := updateOneShotRule(&lib, oneShot, directory)
 	var members []Library
-	newOneShot := existing.OneShot
-	if membersChanged {
-		members, newOneShot, err = s.validateUnionMembers(ctx, unionID, memberLibraryIDs)
+	switch {
+	case explicitRule:
+		members, err = loadUnionMembers(ctx, tx, unionID, memberIDs)
+		for _, member := range members {
+			ruleChanged = ruleChanged || !sameOneShotRule(lib, member)
+		}
+	case membersChanged:
+		members, lib.OneShot, lib.OneshotsDirectory, err = validateUnionMembers(ctx, tx, unionID, memberIDs)
+	}
+	if err != nil {
+		return Library{}, UnionRefreshStats{}, RegroupResult{}, err
+	}
+	var result RegroupResult
+	if ruleChanged {
+		checkIDs := append(oldIDs, unionID)
+		regroupIDs := make([]string, 0, len(members))
+		for _, member := range members {
+			checkIDs = append(checkIDs, member.ID)
+			regroupIDs = append(regroupIDs, member.ID)
+		}
+		if err := checkRegroupScans(ctx, tx, checkIDs); err != nil {
+			return Library{}, UnionRefreshStats{}, RegroupResult{}, err
+		}
+		result.NeedsRescan, err = regroupMissingParents(ctx, tx, regroupIDs)
 		if err != nil {
-			return Library{}, UnionRefreshStats{}, err
+			return Library{}, UnionRefreshStats{}, RegroupResult{}, err
 		}
 	}
 
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Library{}, UnionRefreshStats{}, err
-	}
-	defer tx.Rollback()
-
 	if _, err := tx.ExecContext(ctx, `
-UPDATE libraries SET name=?,enabled=?,one_shot=?,updated_at=? WHERE id=?`,
-		newName, newEnabled, newOneShot, now, unionID); err != nil {
-		return Library{}, UnionRefreshStats{}, err
+UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,updated_at=? WHERE id=?`,
+		lib.Name, lib.Enabled, lib.OneShot, lib.OneshotsDirectory, now, unionID); err != nil {
+		return Library{}, UnionRefreshStats{}, RegroupResult{}, err
 	}
 	if membersChanged {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM union_layers WHERE union_library_id=?`, unionID); err != nil {
-			return Library{}, UnionRefreshStats{}, err
-		}
-		for prio, m := range members {
-			if _, err := tx.ExecContext(ctx, `
-INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at)
-VALUES(?,?,?,?)`, unionID, m.ID, prio, now); err != nil {
-				return Library{}, UnionRefreshStats{}, err
-			}
+		if err := replaceUnionMembers(ctx, tx, unionID, members, now); err != nil {
+			return Library{}, UnionRefreshStats{}, RegroupResult{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return Library{}, UnionRefreshStats{}, err
+	if ruleChanged {
+		for _, member := range members {
+			member.OneShot, member.OneshotsDirectory = lib.OneShot, lib.OneshotsDirectory
+			if _, err := tx.ExecContext(ctx, `UPDATE libraries SET one_shot=?,oneshots_directory=?,updated_at=? WHERE id=?`,
+				member.OneShot, member.OneshotsDirectory, now, member.ID); err != nil {
+				return Library{}, UnionRefreshStats{}, RegroupResult{}, err
+			}
+			if result.NeedsRescan {
+				continue
+			}
+			regroup, err := regroupLibraryOneShotTx(ctx, tx, member)
+			if err != nil {
+				return Library{}, UnionRefreshStats{}, RegroupResult{}, err
+			}
+			result.Regrouped = result.Regrouped || regroup.Regrouped
+			result.MovedBooks += regroup.MovedBooks
+		}
 	}
 
 	var stats UnionRefreshStats
-	if membersChanged || newName != existing.Name {
-		stats, err = s.RefreshUnionLibrary(ctx, unionID)
-		if err != nil {
-			return Library{}, UnionRefreshStats{}, err
+	if result.Regrouped || membersChanged || lib.Name != oldName {
+		stats, err = s.refreshUnionLibrary(ctx, unionID, tx)
+	} else {
+		err = tx.Commit()
+	}
+	if err != nil {
+		return Library{}, UnionRefreshStats{}, RegroupResult{}, err
+	}
+	if result.Regrouped {
+		s.wakeSearchFTSWorker()
+	}
+	lib, err = s.Library(ctx, unionID)
+	return lib, stats, result, err
+}
+
+func replaceUnionMembers(ctx context.Context, tx *sql.Tx, unionID string, members []Library, now string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM union_layers WHERE union_library_id=?`, unionID); err != nil {
+		return err
+	}
+	for priority, member := range members {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at)
+VALUES(?,?,?,?)`, unionID, member.ID, priority, now); err != nil {
+			return err
 		}
 	}
-	lib, err := s.Library(ctx, unionID)
-	return lib, stats, err
+	return nil
 }
 
 func (s *Store) UnionParentLibraryID(ctx context.Context, memberLibraryID string) (string, bool, error) {
@@ -434,8 +520,40 @@ func execChunkedDelete(ctx context.Context, tx *sql.Tx, queryPrefix string, ids 
 func (s *Store) RefreshUnionLibrary(ctx context.Context, unionLibraryID string) (UnionRefreshStats, error) {
 	s.unionMu.Lock()
 	defer s.unionMu.Unlock()
+	return s.refreshUnionLibrary(ctx, unionLibraryID, nil)
+}
 
-	unionLib, err := s.LibraryBasic(ctx, unionLibraryID)
+// A directory named "file:..." and a One-Shot can share a legacy CID.
+// Keep each persisted identity, including previously disambiguated IDs.
+func disambiguateUnionSeriesIDs(libraryID string, desired map[string]*unionMergedSeries, existing map[string]existingUnionSeries) {
+	for key, series := range desired {
+		if !series.OneShot && !strings.HasPrefix(key, "file:") {
+			continue
+		}
+		alternateCID := "\x00" + series.CID
+		if series.OneShot {
+			alternateCID = "\x00file\x00" + key
+		}
+		alternateID := id.Series(libraryID, alternateCID)
+		old, occupied := existing[series.ID]
+		_, hadAlternate := existing[alternateID]
+		fileKey := strings.TrimPrefix(key, "file:")
+		file := desired[fileKey]
+		_, fileHadAlternate := existing[id.Series(libraryID, "\x00file\x00"+fileKey)]
+		bothNew := !occupied && !series.OneShot && file != nil && file.OneShot && !fileHadAlternate
+		if hadAlternate || bothNew || (occupied && old.OneShot != series.OneShot) {
+			series.CID, series.ID = alternateCID, alternateID
+		}
+	}
+}
+
+// An existing transaction includes the caller's configuration edits in this publication.
+func (s *Store) refreshUnionLibrary(ctx context.Context, unionLibraryID string, tx *sql.Tx) (UnionRefreshStats, error) {
+	var q catalogQuerier = s.db
+	if tx != nil {
+		q = tx
+	}
+	unionLib, err := s.libraryBasic(ctx, q, unionLibraryID)
 	if err != nil {
 		return UnionRefreshStats{}, err
 	}
@@ -451,19 +569,16 @@ func (s *Store) RefreshUnionLibrary(ctx context.Context, unionLibraryID string) 
 	// 1. Load all physical member series and existing union series outside any write lock.
 	seriesMap := make(map[string]*unionMergedSeries)
 	physSeriesKey := make(map[string]string) // physical series ID -> normalized series key
-	memberPrio := make(map[string]int, len(unionLib.UnionLayers))
 	scanLibIDs := make([]string, 0, len(unionLib.UnionLayers)+1)
-	for _, layer := range unionLib.UnionLayers {
-		memberPrio[layer.MemberLibraryID] = layer.Priority
-		scanLibIDs = append(scanLibIDs, layer.MemberLibraryID)
-	}
 	scanLibIDs = append(scanLibIDs, unionLibraryID)
+	physicalPriorities := make(map[string]int, len(unionLib.UnionLayers))
 
 	if len(unionLib.UnionLayers) > 0 {
-		sRows, err := s.db.QueryContext(ctx, `
+		sRows, err := q.QueryContext(ctx, `
 SELECT s.id,s.library_id,ul.priority,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.books_count,s.file_modified_at
 FROM series s
 JOIN union_layers ul ON ul.member_library_id=s.library_id
+JOIN libraries l ON l.id=s.library_id AND l.enabled=1
 WHERE ul.union_library_id=?
 ORDER BY ul.priority ASC,s.id ASC`, unionLibraryID)
 		if err != nil {
@@ -477,6 +592,10 @@ ORDER BY ul.priority ASC,s.id ASC`, unionLibraryID)
 			); err != nil {
 				sRows.Close()
 				return UnionRefreshStats{}, err
+			}
+			if _, seen := physicalPriorities[ps.LibraryID]; !seen {
+				physicalPriorities[ps.LibraryID] = ps.Priority
+				scanLibIDs = append(scanLibIDs, ps.LibraryID)
 			}
 			sKey := NormalizeUnionSeriesPath(ps.RelativePath)
 			ms, exists := seriesMap[sKey]
@@ -530,20 +649,9 @@ ORDER BY ul.priority ASC,s.id ASC`, unionLibraryID)
 		}
 		sRows.Close()
 	}
-	for key, ms := range seriesMap {
-		if !ms.OneShot && strings.HasPrefix(key, "file:") {
-			if other := seriesMap[strings.TrimPrefix(key, "file:")]; other != nil && other.OneShot {
-				// A directory named "file:..." can coincide with a file CID.
-				// NUL cannot be part of a filesystem path.
-				ms.CID = "\x00" + key
-				ms.ID = id.Series(unionLibraryID, ms.CID)
-			}
-		}
-	}
-
 	// Load existing union series before scanning books.
 	existingSeries := make(map[string]existingUnionSeries)
-	esRows, err := s.db.QueryContext(ctx, `
+	esRows, err := q.QueryContext(ctx, `
 SELECT id,cid,name,relative_path,one_shot,one_shot_override,file_modified_at,
  books_count,latest_book_modified_at,latest_book_created_at,sort_modified_at,sort_created_at,
  created_at,updated_at
@@ -569,6 +677,8 @@ FROM series WHERE library_id=?`, unionLibraryID)
 	}
 	esRows.Close()
 
+	disambiguateUnionSeriesIDs(unionLibraryID, seriesMap, existingSeries)
+
 	// 2. Load physical member books AND existing union books in a single scan (no ORDER BY temp sort).
 	// Use a sequential table scan when scanning a large catalog to avoid hundreds of thousands of random index lookups.
 	existingBooks := make(map[string]existingUnionBook)
@@ -578,7 +688,7 @@ FROM series WHERE library_id=?`, unionLibraryID)
 			libArgs[i] = lid
 		}
 		var targetBookCount int64
-		_ = s.db.QueryRowContext(ctx,
+		_ = q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM books WHERE library_id IN `+Placeholders(len(libArgs)),
 			libArgs...,
 		).Scan(&targetBookCount)
@@ -587,7 +697,7 @@ FROM series WHERE library_id=?`, unionLibraryID)
 		if targetBookCount > 15000 {
 			whereCol = "+b.library_id"
 		}
-		bRows, err := s.db.QueryContext(ctx, `
+		bRows, err := q.QueryContext(ctx, `
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.number_sort
 FROM books b
@@ -613,18 +723,12 @@ WHERE `+whereCol+` IN `+Placeholders(len(libArgs)), libArgs...)
 				}
 				continue
 			}
-			prio, isMember := memberPrio[lid]
-			if !isMember {
-				continue
-			}
 			sKey, ok := physSeriesKey[sid]
 			if !ok {
 				continue
 			}
 			ms := seriesMap[sKey]
-			if ms == nil {
-				continue
-			}
+			prio := physicalPriorities[lid]
 			bKey := sKey + "\x00" + name
 			if ms.OneShot {
 				bKey = sKey
@@ -644,6 +748,7 @@ WHERE `+whereCol+` IN `+Placeholders(len(libArgs)), libArgs...)
 				}
 				ms.BooksByKey[bKey] = mb
 			} else if prio < mb.WinPriority {
+				mb.Name = name
 				mb.Size = size
 				mb.PickCode = pick
 				mb.SHA1 = sha1
@@ -720,11 +825,11 @@ WHERE `+whereCol+` IN `+Placeholders(len(libArgs)), libArgs...)
 	if len(existingSeries) > 0 {
 		var ssRows *sql.Rows
 		if len(existingSeries) > 2000 {
-			ssRows, err = s.db.QueryContext(ctx, `
+			ssRows, err = q.QueryContext(ctx, `
 SELECT union_series_id,priority,source_series_id,source_library_id
 FROM union_series_sources`)
 		} else {
-			ssRows, err = s.db.QueryContext(ctx, `
+			ssRows, err = q.QueryContext(ctx, `
 SELECT uss.union_series_id,uss.priority,uss.source_series_id,uss.source_library_id
 FROM series us
 JOIN union_series_sources uss ON uss.union_series_id=us.id
@@ -752,11 +857,11 @@ WHERE us.library_id=?`, unionLibraryID)
 
 		var bsRows *sql.Rows
 		if len(existingBooks) > 10000 {
-			bsRows, err = s.db.QueryContext(ctx, `
+			bsRows, err = q.QueryContext(ctx, `
 SELECT union_book_id,priority,source_book_id,source_library_id,source_size
 FROM union_book_sources`)
 		} else {
-			bsRows, err = s.db.QueryContext(ctx, `
+			bsRows, err = q.QueryContext(ctx, `
 SELECT ubs.union_book_id,ubs.priority,ubs.source_book_id,ubs.source_library_id,ubs.source_size
 FROM books ub
 JOIN union_book_sources ubs ON ubs.union_book_id=ub.id
@@ -781,6 +886,9 @@ WHERE ub.library_id=?`, unionLibraryID)
 			return UnionRefreshStats{}, err
 		}
 		bsRows.Close()
+		for _, sources := range existingBookSrc {
+			slices.SortFunc(sources, func(a, b unionBookSrcRef) int { return a.Priority - b.Priority })
+		}
 	}
 
 	// 3. Diff desired vs existing state in memory.
@@ -863,10 +971,9 @@ WHERE ub.library_id=?`, unionLibraryID)
 				for _, src := range mb.Sources {
 					bookSrcInsert = append(bookSrcInsert, unionBookSrcRow{UnionBookID: mb.ID, Src: src})
 				}
-				if len(oldBSrc) > 0 && len(mb.Sources) > 0 &&
-					(oldBSrc[0].BookID != mb.Sources[0].BookID || oldBSrc[0].Size != mb.Sources[0].Size) {
-					winningSrcChangedIDs = append(winningSrcChangedIDs, mb.ID)
-				}
+			}
+			if len(oldBSrc) > 0 && !sameUnionArchive(oldB, oldBSrc, mb) {
+				winningSrcChangedIDs = append(winningSrcChangedIDs, mb.ID)
 			}
 		}
 
@@ -877,6 +984,7 @@ WHERE ub.library_id=?`, unionLibraryID)
 			continue
 		}
 
+		ms.OneShotOverride = ms.OneShotOverride || oldS.OneShotOverride
 		computeUnionSeriesRollup(ms, oldS.CreatedAt, oldS.UpdatedAt)
 		seriesChanged := oldS.CID != ms.CID || oldS.Name != ms.Name || oldS.RelativePath != ms.RelativePath ||
 			oldS.OneShot != ms.OneShot || oldS.OneShotOverride != ms.OneShotOverride || !nullStrEqual(oldS.FileModifiedAt, ms.FileModifiedAt) ||
@@ -899,6 +1007,12 @@ WHERE ub.library_id=?`, unionLibraryID)
 		}
 	}
 
+	var bookMoves []unionBookMove
+	var seriesMoves []unionSeriesMove
+	var regroupLineage map[unionSeriesMove]struct{}
+	if len(bookIDsToDelete) > 0 || len(seriesIDsToDelete) > 0 {
+		bookMoves, seriesMoves, regroupLineage = findUnionRegroupMoves(mergedList, existingBooks, existingBookSrc, desiredBookIDs, desiredSeriesIDs)
+	}
 	// Free large existing maps before entering write phase.
 	existingSeries = nil
 	existingBooks = nil
@@ -910,15 +1024,17 @@ WHERE ub.library_id=?`, unionLibraryID)
 		len(seriesSrcDeleteIDs) + len(seriesSrcInsert) + len(bookSrcDeleteIDs) + len(bookSrcInsert)
 
 	// 4. Execute minimal writes using a dedicated connection (with temporary cache boost for large writes).
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return UnionRefreshStats{}, err
-	}
-	defer conn.Close()
-
-	if totalCatalogOps > unionBulkCacheBoostOps {
-		_, _ = conn.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size = %d", unionBulkCacheSizePragmas))
-		defer conn.ExecContext(context.Background(), "PRAGMA cache_size = -16384")
+	var conn *sql.Conn
+	if tx == nil {
+		conn, err = s.db.Conn(ctx)
+		if err != nil {
+			return UnionRefreshStats{}, err
+		}
+		defer conn.Close()
+		if totalCatalogOps > unionBulkCacheBoostOps {
+			_, _ = conn.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size = %d", unionBulkCacheSizePragmas))
+			defer conn.ExecContext(context.Background(), "PRAGMA cache_size = -16384")
+		}
 	}
 
 	const insertSeriesPrefix = `INSERT INTO series(
@@ -1098,7 +1214,7 @@ WHERE ub.library_id=?`, unionLibraryID)
 	// For large cold/bulk inserts, delete stale rows first and write new series in bounded chunks
 	// so each write transaction holds the lock briefly and WAL stays compact.
 	wroteBundlesInChunks := false
-	if len(newSeriesBundles) > unionBulkChunkSeries {
+	if tx == nil && len(newSeriesBundles) > unionBulkChunkSeries && len(bookMoves) == 0 && len(regroupLineage) == 0 {
 		if len(bookIDsToDelete) > 0 || len(seriesIDsToDelete) > 0 {
 			delTx, err := conn.BeginTx(ctx, nil)
 			if err != nil {
@@ -1160,9 +1276,11 @@ WHERE ub.library_id=?`, unionLibraryID)
 	}
 
 	// Final transaction: remaining catalog diffs + metadata/progress/zip/collection inheritance + library status.
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return UnionRefreshStats{}, err
+	if tx == nil {
+		tx, err = conn.BeginTx(ctx, nil)
+		if err != nil {
+			return UnionRefreshStats{}, err
+		}
 	}
 	defer tx.Rollback()
 
@@ -1185,6 +1303,7 @@ WHERE ub.library_id=?`, unionLibraryID)
 
 	catalogMutated := false
 	progressMutated := false
+	inheritedMeta := 0
 	var coverRefs []string
 
 	if hasPendingCatalogWrites {
@@ -1197,10 +1316,6 @@ WHERE ub.library_id=?`, unionLibraryID)
 			return UnionRefreshStats{}, err
 		}
 		if err := execChunkedDelete(ctx, tx, `DELETE FROM union_series_sources WHERE union_series_id IN `, seriesSrcDeleteIDs); err != nil {
-			return UnionRefreshStats{}, err
-		}
-		coverRefs, err = s.deleteUnionCatalogRows(ctx, tx, bookIDsToDelete, seriesIDsToDelete)
-		if err != nil {
 			return UnionRefreshStats{}, err
 		}
 		if err := writeNewBundlesTx(tx, newSeriesBundles); err != nil {
@@ -1308,22 +1423,40 @@ WHERE id=?`)
 			}
 			stmtBS.Close()
 		}
-	}
-
-	if len(winningSrcChangedIDs) > 0 {
-		if err := enableBulk(); err != nil {
+		if len(winningSrcChangedIDs) > 0 {
+			if err := execChunkedDelete(ctx, tx, `DELETE FROM zip_indexes WHERE book_id IN `, winningSrcChangedIDs); err != nil {
+				return UnionRefreshStats{}, err
+			}
+			progressMutated = true
+		}
+		if len(bookMoves) > 0 {
+			if err := moveUnionRegroupState(ctx, tx, bookMoves, seriesMoves); err != nil {
+				return UnionRefreshStats{}, err
+			}
+			progressMutated = true
+		}
+		if len(regroupLineage) > 0 {
+			// Fill missing metadata first so the NSFW flag can supplement it.
+			inheritedMeta, err = inheritUnionMetadataTx(ctx, tx, unionLibraryID, now, enableBulk)
+			if err != nil {
+				return UnionRefreshStats{}, err
+			}
+			if err := propagateUnionRegroupNSFW(ctx, tx, regroupLineage); err != nil {
+				return UnionRefreshStats{}, err
+			}
+		}
+		coverRefs, err = s.deleteUnionCatalogRows(ctx, tx, bookIDsToDelete, seriesIDsToDelete)
+		if err != nil {
 			return UnionRefreshStats{}, err
 		}
-		if err := execChunkedDelete(ctx, tx, `DELETE FROM zip_indexes WHERE book_id IN `, winningSrcChangedIDs); err != nil {
-			return UnionRefreshStats{}, err
-		}
-		progressMutated = true
 	}
 
 	// 5. Inherit series_metadata (and genres/tags/authors) for union series lacking metadata yet.
-	inheritedMeta, err := inheritUnionMetadataTx(ctx, tx, unionLibraryID, now, enableBulk)
-	if err != nil {
-		return UnionRefreshStats{}, err
+	if len(regroupLineage) == 0 {
+		inheritedMeta, err = inheritUnionMetadataTx(ctx, tx, unionLibraryID, now, enableBulk)
+		if err != nil {
+			return UnionRefreshStats{}, err
+		}
 	}
 	stats.InheritedMetadata = inheritedMeta
 	if inheritedMeta > 0 {
@@ -1373,23 +1506,11 @@ SET last_scan_status='success',last_scan_completed_at=?,last_scan_error='',updat
 WHERE id=?`, now, now, unionLibraryID); err != nil {
 		return UnionRefreshStats{}, err
 	}
-	changedMode, err := tx.ExecContext(ctx, `
-UPDATE libraries SET one_shot=layers.one_shot
-FROM (
- SELECT count(*)>0 AND min(m.one_shot)=1 AS one_shot
- FROM union_layers ul JOIN libraries m ON m.id=ul.member_library_id
- WHERE ul.union_library_id=?
-) layers
-WHERE libraries.id=? AND libraries.one_shot<>layers.one_shot`, unionLibraryID, unionLibraryID)
+	modeChanged, err := syncUnionOneShotRule(ctx, tx, unionLib)
 	if err != nil {
 		return UnionRefreshStats{}, err
 	}
-
-	modeRows, err := changedMode.RowsAffected()
-	if err != nil {
-		return UnionRefreshStats{}, err
-	}
-	catalogMutated = catalogMutated || modeRows != 0
+	catalogMutated = catalogMutated || modeChanged
 
 	if bulkEnabled {
 		catBump, progBump := 0, 0
@@ -1413,10 +1534,47 @@ WHERE id=1`, catBump, progBump); err != nil {
 	if cleanup := s.importedCoverCleanup(); cleanup != nil && len(coverRefs) > 0 {
 		cleanup(ctx, coverRefs)
 	}
-	if inheritedBookMeta > 0 {
+	if inheritedBookMeta > 0 || catalogMutated {
 		s.NotifyBookSearchDirty()
 	}
 	return stats, nil
+}
+
+func syncUnionOneShotRule(ctx context.Context, tx *sql.Tx, union Library) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT m.one_shot,m.oneshots_directory
+FROM union_layers ul JOIN libraries m ON m.id=ul.member_library_id
+WHERE ul.union_library_id=? ORDER BY ul.priority`, union.ID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var first Library
+	haveRule, mixedRule := false, false
+	for rows.Next() {
+		var member Library
+		if err := rows.Scan(&member.OneShot, &member.OneshotsDirectory); err != nil {
+			return false, err
+		}
+		if !haveRule {
+			first, haveRule = member, true
+		} else {
+			mixedRule = mixedRule || !sameOneShotRule(first, member)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	dir := strings.TrimSpace(first.OneshotsDirectory)
+	if mixedRule {
+		// Historical mixed unions have no library-wide One-Shot rule.
+		first.OneShot, dir = false, ""
+	}
+	if !haveRule || (first.OneShot == union.OneShot && dir == union.OneshotsDirectory) {
+		return false, nil
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE libraries SET one_shot=?,oneshots_directory=? WHERE id=?`, first.OneShot, dir, union.ID)
+	return err == nil, err
 }
 
 func inheritUnionMetadataTx(
@@ -2121,6 +2279,7 @@ JOIN libraries l ON l.id=ubs.source_library_id
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
 LEFT JOIN zip_indexes z ON z.book_id=b.id
 WHERE ubs.union_book_id=?
+  AND l.enabled=1
 ORDER BY ubs.priority ASC`, unionBookID)
 	if err != nil {
 		return nil, nil, err
@@ -2160,7 +2319,9 @@ ORDER BY ubs.priority ASC`, unionBookID)
 // UnionBookSourceIDs returns all physical source book IDs backing a union book (empty for non-union books).
 func (s *Store) UnionBookSourceIDs(ctx context.Context, unionBookID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT source_book_id FROM union_book_sources WHERE union_book_id=? ORDER BY priority ASC`, unionBookID)
+SELECT ubs.source_book_id FROM union_book_sources ubs
+JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
+WHERE ubs.union_book_id=? ORDER BY ubs.priority ASC`, unionBookID)
 	if err != nil {
 		return nil, err
 	}
@@ -2186,7 +2347,7 @@ func (s *Store) UnionSeriesSourceDetails(
 SELECT uss.union_series_id,uss.priority,uss.source_series_id,uss.source_library_id,
  l.name,l.provider_type,coalesce(w.name,'')
 FROM union_series_sources uss
-JOIN libraries l ON l.id=uss.source_library_id
+JOIN libraries l ON l.id=uss.source_library_id AND l.enabled=1
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
 WHERE uss.union_series_id=?
 ORDER BY uss.priority ASC`, unionSeriesID)
@@ -2220,7 +2381,7 @@ SELECT ubs.union_book_id,ubs.priority,ubs.source_book_id,ubs.source_library_id,
  l.name,l.provider_type,coalesce(w.name,''),ubs.source_size
 FROM union_book_sources ubs
 JOIN books ub ON ub.id=ubs.union_book_id
-JOIN libraries l ON l.id=ubs.source_library_id
+JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
 WHERE ub.series_id=?
 ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, unionSeriesID)
@@ -2253,7 +2414,9 @@ ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, unionSeriesID)
 // so thumbnail.Service can reuse an already-extracted physical cover read-only without copying files.
 func (s *Store) UnionSeriesCoverFallback(ctx context.Context, unionSeriesID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT source_series_id FROM union_series_sources WHERE union_series_id=? ORDER BY priority ASC`, unionSeriesID)
+SELECT uss.source_series_id FROM union_series_sources uss
+JOIN libraries l ON l.id=uss.source_library_id AND l.enabled=1
+WHERE uss.union_series_id=? ORDER BY uss.priority ASC`, unionSeriesID)
 	if err != nil {
 		return nil, err
 	}

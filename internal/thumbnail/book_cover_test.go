@@ -221,11 +221,21 @@ VALUES ('union-book','first','lib',1);
 	unionOnly := database.WithUserScope(ctx, database.UserScope{
 		UserID: "reader", AllowedLibraryIDs: []string{"union"},
 	})
+	assertEffective := func(ctx context.Context, source string) {
+		t.Helper()
+		got, err := s.ResolveEffectiveBookCover(ctx, "union-book", nil)
+		if err != nil || got.Source != source {
+			t.Fatalf("effective union cover = %+v, %v, want %q", got, err, source)
+		}
+	}
+	assertEffective(allowed, "ext")
+	assertEffective(unionOnly, "placeholder")
 	assertCover(allowed, imported)
 	if bgmFetches != 0 {
 		t.Fatal("Bangumi cover was fetched before the higher-priority member cover")
 	}
 	assertCover(unionOnly, bgm)
+	assertEffective(unionOnly, "bangumi")
 	if err := store.SetBookCoverSource(ctx, "union-book", database.CoverSourceBangumi); err != nil {
 		t.Fatal(err)
 	}
@@ -238,6 +248,7 @@ VALUES ('union-book','first','lib',1);
 		t.Fatal(err)
 	}
 	assertCover(allowed, bgm)
+	assertEffective(allowed, "bangumi")
 
 	// The union's chain also identifies a higher-priority source when the
 	// member's recorded rank is stale.
@@ -269,6 +280,20 @@ DELETE FROM book_cover_candidates WHERE book_id=? AND source_id=?`, member.ID, m
 		t.Fatal(err)
 	}
 	assertCover(allowed, custom)
+	assertEffective(allowed, "custom")
+	// Replicas contribute custom covers only to callers authorized for the layer.
+	if err := os.WriteFile(filepath.Join(s.bookCoverDir, "replica.jpg"), custom, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetBookCustomCover(ctx, member.ID, "replica.jpg", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteBookCustomCover(ctx, "union-book"); err != nil {
+		t.Fatal(err)
+	}
+	assertCover(allowed, custom)
+	assertEffective(allowed, "custom")
+	assertEffective(unionOnly, "bangumi")
 }
 
 func TestReadingSecondVolumeCachesThumbnailBelowCustom(t *testing.T) {
@@ -405,5 +430,42 @@ func TestUnknownTankobonCoverRequiresPublicVerification(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.bookBgmDir, "bgm_42_unverified.jpg.public")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unverified cover marked public: %v", err)
+	}
+}
+
+func TestEffectiveBookCoverReadsCachedOfflineMatchWithoutBinding(t *testing.T) {
+	store, book, _ := thumbnailTestStore(t)
+	ctx := t.Context()
+	s, err := New(store, filepath.Join(t.TempDir(), "series"), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,updated_at) VALUES(?,12,'time')`, book.SeriesID); err != nil {
+		t.Fatal(err)
+	}
+	s.SetTankobonMatcher(func(_ context.Context, _ database.Series, _ database.SeriesMetadata, _ []VolumeMatchBook, allowLive bool) ([]VolumeMatchResult, error) {
+		if allowLive {
+			t.Fatal("effective cover resolution enabled live matching")
+		}
+		return []VolumeMatchResult{{BookID: book.ID, SubjectID: 13, ParentSubjectID: 12, NSFWKnown: true}}, nil
+	})
+	s.SetBangumiCoverFetcher(func(context.Context, string, int64) ([]byte, error) {
+		t.Error("effective cover fetched a Bangumi image")
+		return nil, os.ErrNotExist
+	})
+	image := testPNG(t, 40, 50)
+	if err := os.WriteFile(s.bookBangumiPath(13), image, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.bookBangumiPath(13)+".public", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ResolveEffectiveBookCover(ctx, book.ID, nil)
+	if err != nil || got.Source != "bangumi" {
+		t.Fatalf("cached offline match = %+v, %v", got, err)
+	}
+	if _, found, err := store.BookMetadataByID(ctx, book.ID); err != nil || found {
+		t.Fatalf("source lookup modified the binding: found=%v, err=%v", found, err)
 	}
 }

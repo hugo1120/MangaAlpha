@@ -24,7 +24,7 @@ import VisibilityIcon from '@mui/icons-material/Visibility';
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff';
 import type { PropsWithChildren } from 'react';
 import React, { useEffect, useRef, useState } from 'react';
-import { Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Route, Routes, useLocation, useMatch, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { AwaitableComponent } from 'awaitable-component';
 import { loadable } from 'react-lazily/loadable';
 import { AppRoutes } from '@/base/AppRoute.constants.ts';
@@ -62,6 +62,7 @@ const ReactRouterSetter = () => {
 
 const InitializeGuard = ({ children }: PropsWithChildren) => {
     const [ready, setReady] = useState(false);
+    const isSettingsPage = useMatch(AppRoutes.settings.children.reader.path) !== null;
 
     useEffect(() => {
         Promise.allSettled([
@@ -72,7 +73,14 @@ const InitializeGuard = ({ children }: PropsWithChildren) => {
 
     if (!ready) {
         return (
-            <Box sx={{ height: '100vh', width: '100vw', display: 'grid', placeItems: 'center', bgcolor: '#000' }}>
+            <Box sx={{
+                minHeight: '100dvh',
+                width: '100%',
+                display: 'grid',
+                placeItems: 'center',
+                bgcolor: isSettingsPage ? 'background.default' : '#000',
+                color: 'text.primary',
+            }}>
                 <LoadingPlaceholder />
             </Box>
         );
@@ -89,31 +97,35 @@ const ReaderOverlayHost = () => {
 const GlobalReaderSettingsPage = () => {
     const { state } = useLocation();
     const navigate = useNavigate();
+    const [searchParams] = useSearchParams();
     const fromReader = state?.fromReader === true;
+    const fromAccount = searchParams.get('from') === 'account';
 
     return (
-        <Box component="main" sx={{ width: '100%', minWidth: 0, maxWidth: 900, mx: 'auto' }}>
-            <OffsetComponentWithContainer
-                sx={{ zIndex: 3, bgcolor: 'background.paper', borderBottom: 1, borderColor: 'divider' }}
-                component={
-                    <Stack component="header" direction="row" spacing={1} sx={{ alignItems: 'center', px: 1, py: 0.5 }}>
-                        {fromReader ? (
-                            <Button startIcon={<ArrowBackIcon />} onClick={() => navigate(-1)}>
-                                返回阅读
-                            </Button>
-                        ) : (
-                            <Button href="/" startIcon={<ArrowBackIcon />}>
-                                返回书架
-                            </Button>
-                        )}
-                        <Typography component="h1" variant="h6">
-                            全局阅读器设置
-                        </Typography>
-                    </Stack>
-                }
-            >
-                <GlobalReaderSettings />
-            </OffsetComponentWithContainer>
+        <Box component="main" sx={{ minHeight: '100dvh', width: '100%', minWidth: 0, bgcolor: 'background.default', color: 'text.primary' }}>
+            <Box sx={{ maxWidth: 900, mx: 'auto' }}>
+                <OffsetComponentWithContainer
+                    sx={{ zIndex: 3, bgcolor: 'background.paper', color: 'text.primary', borderBottom: 1, borderColor: 'divider' }}
+                    component={
+                        <Stack component="header" direction="row" sx={{ flexWrap: 'wrap', gap: 1, alignItems: 'center', px: 1, py: 0.5 }}>
+                            {fromReader ? (
+                                <Button color="inherit" startIcon={<ArrowBackIcon />} onClick={() => navigate(-1)}>
+                                    返回阅读
+                                </Button>
+                            ) : (
+                                <Button color="inherit" href={fromAccount ? '/account' : '/'} startIcon={<ArrowBackIcon />}>
+                                    {fromAccount ? '返回账号设置' : '返回书架'}
+                                </Button>
+                            )}
+                            <Typography component="h1" variant="h6">
+                                全局阅读器设置
+                            </Typography>
+                        </Stack>
+                    }
+                >
+                    <GlobalReaderSettings />
+                </OffsetComponentWithContainer>
+            </Box>
         </Box>
     );
 };
@@ -343,7 +355,7 @@ export const App: React.FC = () => (
         <CssBaseline enableColorScheme />
         <InitializeGuard>
             <Box sx={{ display: 'flex' }}>
-                <Box sx={{ flexShrink: 0, position: 'relative', height: '100vh' }}>
+                <Box sx={{ flexShrink: 0, position: 'relative', height: '100dvh' }}>
                     <ReaderOverlayHost />
                 </Box>
                 <ErrorBoundary>

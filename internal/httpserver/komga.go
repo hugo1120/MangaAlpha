@@ -72,6 +72,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 
 	r.Get("/readlists", s.komgaReadLists)
 	r.Post("/readlists", s.komgaCreateReadList)
+	r.Post("/readlists/batch-append", s.komgaAppendReadLists)
 	r.Get("/readlists/{id}", s.komgaReadListByID)
 	r.Patch("/readlists/{id}", s.komgaUpdateReadList)
 	r.Delete("/readlists/{id}", s.komgaDeleteReadList)

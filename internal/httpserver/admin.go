@@ -729,8 +729,16 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, item)
 }
 
+type libraryUpdateResponse struct {
+	database.Library
+	Regrouped          bool `json:"regrouped,omitempty"`
+	RegroupMovedBooks  int  `json:"regroupMovedBooks,omitempty"`
+	RegroupNeedsRescan bool `json:"regroupNeedsRescan,omitempty"`
+}
+
 func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
-	item, err := s.store.Library(r.Context(), chi.URLParam(r, "libraryID"))
+	ctx := r.Context()
+	item, err := s.store.LibraryBasic(ctx, chi.URLParam(r, "libraryID"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, 404, "NOT_FOUND", "Library not found.")
@@ -739,7 +747,6 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	wasEnabled := item.Enabled
 	var request struct {
 		Name              *string   `json:"name"`
 		Enabled           *bool     `json:"enabled"`
@@ -750,63 +757,54 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	if item.EffectiveProvider() == database.ProviderUnion {
-		var memberIDs []string
-		if request.MemberLibraryIDs != nil {
-			memberIDs = *request.MemberLibraryIDs
-		}
-		updated, _, err := s.store.UpdateUnionLibrary(r.Context(), item.ID, request.Name, request.Enabled, memberIDs)
-		if err != nil {
-			writeError(w, 400, "INVALID_UNION_LIBRARY", err.Error())
-			return
-		}
-		if wasEnabled && !updated.Enabled {
-			s.cancelLibraryJobs(r.Context(), updated.ID)
-		}
-		writeJSON(w, 200, updated)
+	var memberIDs []string
+	if request.MemberLibraryIDs != nil {
+		memberIDs = *request.MemberLibraryIDs
+	}
+	s.saveLibraryUpdate(w, r, item, request.Name, request.Enabled, request.OneShot, request.OneshotsDirectory, memberIDs)
+}
+
+func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item database.Library,
+	name *string, enabled, oneShot *bool, directory *string, memberIDs []string) {
+	ctx := r.Context()
+	isUnion := item.EffectiveProvider() == database.ProviderUnion
+	invalidCode := "INVALID_LIBRARY"
+	if isUnion {
+		invalidCode = "INVALID_UNION_LIBRARY"
+	}
+	if name != nil && strings.TrimSpace(*name) == "" {
+		writeError(w, 400, invalidCode, "name is required")
 		return
 	}
-	if request.Name != nil {
-		cleanName := strings.TrimSpace(*request.Name)
-		if cleanName == "" {
-			writeError(w, 400, "INVALID_LIBRARY", "name is required")
-			return
-		}
-		item.Name = cleanName
+
+	var updated database.Library
+	var regroup database.RegroupResult
+	var err error
+	if isUnion {
+		updated, _, regroup, err = s.store.UpdateUnionLibraryWithOneShot(ctx, item.ID, name, enabled,
+			memberIDs, oneShot, directory)
+	} else {
+		updated, regroup, err = s.store.UpdatePhysicalLibrary(ctx, item.ID, name, enabled, oneShot, directory)
 	}
-	if request.Enabled != nil {
-		item.Enabled = *request.Enabled
-	}
-	if (request.OneShot != nil && *request.OneShot != item.OneShot) ||
-		(request.OneshotsDirectory != nil && strings.TrimSpace(*request.OneshotsDirectory) != item.OneshotsDirectory) {
-		var active int
-		if err := s.store.DB().QueryRowContext(r.Context(), `
-SELECT count(*) FROM scan_runs WHERE library_id=? AND status IN ('queued','running')`,
-			item.ID).Scan(&active); err != nil {
-			s.writeDBError(w, r, err)
-			return
-		}
-		if active > 0 {
-			writeError(w, 409, "SCAN_ACTIVE",
-				"Cancel the active or queued scan before changing One-Shots mode.")
-			return
-		}
-		if request.OneShot != nil {
-			item.OneShot = *request.OneShot
-		}
-		if request.OneshotsDirectory != nil {
-			item.OneshotsDirectory = strings.TrimSpace(*request.OneshotsDirectory)
-		}
-	}
-	if err := s.store.UpsertLibrary(r.Context(), item); err != nil {
+	switch {
+	case errors.Is(err, database.ErrLibraryScanActive):
+		writeError(w, 409, "SCAN_ACTIVE", err.Error())
+	case errors.Is(err, sql.ErrNoRows):
+		writeError(w, 404, "NOT_FOUND", "Library not found.")
+	case errors.Is(err, database.ErrUnionMemberOneShot), errors.Is(err, database.ErrInvalidUnionMembers),
+		errors.Is(err, database.ErrUnionNestedMember), errors.Is(err, database.ErrUnionMemberOwned),
+		errors.Is(err, database.ErrUnionOneShotMismatch):
+		writeError(w, 400, invalidCode, err.Error())
+	case err != nil:
 		s.writeDBError(w, r, err)
-		return
+	default:
+		if item.Enabled && !updated.Enabled {
+			s.cancelLibraryJobs(ctx, updated.ID)
+		}
+		writeJSON(w, 200, libraryUpdateResponse{
+			Library: updated, Regrouped: regroup.Regrouped, RegroupMovedBooks: regroup.MovedBooks, RegroupNeedsRescan: regroup.NeedsRescan,
+		})
 	}
-	if wasEnabled && !item.Enabled {
-		s.cancelLibraryJobs(r.Context(), item.ID)
-	}
-	item, _ = s.store.Library(r.Context(), item.ID)
-	writeJSON(w, 200, item)
 }
 
 func (s *Server) cancelLibraryJobs(ctx context.Context, libraryID string) {
@@ -1567,6 +1565,7 @@ func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
 	rawBookMeta["storyArc"] = bookMeta.StoryArc
 	rawBookMeta["storyArcNumber"] = bookMeta.StoryArcNumber
 	rawBookMeta["updatedAt"] = webTime(bookMeta.UpdatedAt)
+	s.addEffectiveBookCover(r, book.ID, rawBookMeta)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"book":               bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, hasProgress, bookMeta),

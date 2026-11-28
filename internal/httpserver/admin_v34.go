@@ -1,12 +1,17 @@
 package httpserver
 
 import (
+	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -118,7 +123,7 @@ func (s *Server) putBookCustomCover(w http.ResponseWriter, r *http.Request) {
 		}
 		bm.CoverSource = "custom"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	s.writeBookCoverUpdate(w, r, book.ID, map[string]any{
 		"bookId":         book.ID,
 		"coverSource":    bookCoverSource(bm),
 		"hasCustomCover": bm.CustomCoverPath != "" || bm.CustomCoverURL != "",
@@ -188,7 +193,14 @@ func (s *Server) deleteBookCustomCover(w http.ResponseWriter, r *http.Request) {
 		writeBookCoverError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	meta, _, err := s.store.BookMetadataByID(r.Context(), book.ID)
+	if err != nil {
+		writeBookCoverError(w, err)
+		return
+	}
+	s.writeBookCoverUpdate(w, r, book.ID, map[string]any{
+		"bookId": book.ID, "hasCustomCover": false, "customCoverUrl": "", "coverSource": bookCoverSource(meta),
+	})
 }
 
 func (s *Server) patchBookCoverSource(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +224,81 @@ func (s *Server) patchBookCoverSource(w http.ResponseWriter, r *http.Request) {
 		writeBookCoverError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"bookId": book.ID, "coverSource": req.CoverSource})
+	s.writeBookCoverUpdate(w, r, book.ID, map[string]any{
+		"bookId": book.ID, "coverSource": bookCoverSource(database.BookMetadata{CoverSource: req.CoverSource}),
+	})
+}
+
+func (s *Server) writeBookCoverUpdate(w http.ResponseWriter, r *http.Request, bookID string, response map[string]any) {
+	s.addEffectiveBookCover(r, bookID, response)
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) addEffectiveBookCover(r *http.Request, bookID string, response map[string]any) {
+	response["effectiveCoverSource"] = "placeholder"
+	response["effectiveCoverLabel"] = "默认占位图"
+	if s.thumbs != nil {
+		if cover, err := s.thumbs.ResolveEffectiveBookCover(r.Context(), bookID, s.readCachedExternalBookCover); err == nil {
+			response["effectiveCoverSource"] = cover.Source
+			response["effectiveCoverLabel"] = cover.Label
+			return
+		}
+	}
+	if response["hasCustomCover"] == true {
+		response["effectiveCoverSource"] = "custom"
+		response["effectiveCoverLabel"] = "自定义封面"
+	}
+}
+
+func (s *Server) readCachedExternalBookCover(ctx context.Context, sourceID, entryID, parentEntryID, coverURL string) ([]byte, string, error) {
+	if s.runtime.DataDir == "" || extmeta.ValidateExternalURL(coverURL) != nil {
+		return nil, "", nil
+	}
+	var source database.MetadataSource
+	cacheSourceID := sourceID
+	if sourceID == "" {
+		cacheSourceID = "book-custom"
+	} else {
+		var err error
+		source, err = s.store.GetMetadataSource(ctx, sourceID)
+		if err != nil || !source.Enabled || !source.Ready || source.Kind != extmeta.KindOfflineSQLite {
+			return nil, "", nil
+		}
+		if strings.TrimSpace(parentEntryID) != "" {
+			entryID = parentEntryID
+		} else if strings.TrimSpace(entryID) == "" {
+			entryID = ""
+		}
+	}
+
+	// Use the extmeta cover cache's URL-versioned disk key without invoking its fetcher.
+	sum := sha256.Sum256([]byte(strings.TrimSpace(coverURL)))
+	key := fmt.Sprintf("%s_%x", extmeta.SafePathSegment(entryID), sum[:6])
+	dir := filepath.Join(s.runtime.DataDir, "thumbnails", "extmeta", extmeta.SafePathSegment(cacheSourceID))
+	for _, suffix := range []string{".jpg", ".webp", ".png", ".gif"} {
+		raw, err := os.ReadFile(filepath.Join(dir, key+suffix))
+		if err != nil {
+			continue
+		}
+		_, mediaType, valid := extmeta.DetectImageFormat(raw)
+		if !valid {
+			continue
+		}
+		if sourceID != "" && !s.store.ShowNSFW(ctx) {
+			// The external renderer also requires a public upstream entry for these cached bytes.
+			sidecar, err := extmeta.OpenSidecarStore(source.ID, source.LocalPath, source.SidecarPath, source.SchemaType)
+			if err != nil {
+				return nil, "", nil
+			}
+			entry, err := sidecar.GetEntry(ctx, entryID)
+			sidecar.Close()
+			if err != nil || entry == nil || entry.IsNSFW {
+				return nil, "", nil
+			}
+		}
+		return raw, mediaType, nil
+	}
+	return nil, "", nil
 }
 
 func (s *Server) refreshBookComicInfo(w http.ResponseWriter, r *http.Request) {
@@ -260,10 +346,16 @@ func writeBookCoverError(w http.ResponseWriter, err error) {
 }
 
 func bookCoverSource(bm database.BookMetadata) string {
-	if bm.CoverSource == "" {
+	switch bm.CoverSource {
+	case "archive":
+		return database.CoverSourceBook
+	case "external":
+		return "ext"
+	case "":
 		return database.CoverSourceAuto
+	default:
+		return bm.CoverSource
 	}
-	return bm.CoverSource
 }
 
 func bookMetadataSummary(bm database.BookMetadata, candidates []database.BookCoverCandidate, showNSFW bool) map[string]any {

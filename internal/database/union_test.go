@@ -582,7 +582,18 @@ func TestUnionMaterializesMixedOneShotShapesByPriority(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	lib, stats, err := store.CreateUnionLibrary(ctx, "Mixed", true, []string{"upper", "lower"})
+	members := []string{"upper", "lower"}
+	if _, _, err := store.CreateUnionLibrary(ctx, "Mixed", true, members); !errors.Is(err, ErrUnionOneShotMismatch) {
+		t.Fatalf("creating a mixed union returned %v", err)
+	}
+	// Recreate the stored member shape and settings of an existing mixed library.
+	r1aExec(t, store, `UPDATE libraries SET one_shot=0,oneshots_directory='_oneshots' WHERE id='lower'`)
+	lib, _, err := store.CreateUnionLibrary(ctx, "Mixed", true, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1aExec(t, store, `UPDATE libraries SET one_shot=1,oneshots_directory='' WHERE id='lower'`)
+	stats, err := store.RefreshUnionLibrary(ctx, lib.ID)
 	if err != nil || lib.OneShot || stats.SeriesCount != 4 || stats.BooksCount != 5 {
 		t.Fatalf("mixed union = %+v, %+v, %v", lib, stats, err)
 	}
@@ -606,10 +617,55 @@ func TestUnionMaterializesMixedOneShotShapesByPriority(t *testing.T) {
 		}
 	}
 	check(id.OneShotSeries(lib.ID, "Collision.cbz"), "Collision.cbz", true)
-	if _, _, err := store.UpdateUnionLibrary(ctx, lib.ID, nil, nil, []string{"lower", "upper"}); err != nil {
+	if _, _, err := store.UpdateUnionLibrary(ctx, lib.ID, nil, nil, []string{"lower", "upper"}); !errors.Is(err, ErrUnionOneShotMismatch) {
+		t.Fatalf("editing a mixed union returned %v", err)
+	}
+	r1aExec(t, store, `UPDATE union_layers SET priority=1-priority WHERE union_library_id=?`, lib.ID)
+	if _, err := store.RefreshUnionLibrary(ctx, lib.ID); err != nil {
 		t.Fatal(err)
 	}
 	check(id.Series(lib.ID, "Collision.cbz"), "Different.cbz", false)
+}
+
+func TestHiddenUnionLayerIsExcludedAndCanBeRestored(t *testing.T) {
+	store := openR1AStore(t)
+	ctx := t.Context()
+	for _, name := range []string{"Upper", "Lower"} {
+		if err := store.UpsertLibrary(ctx, Library{ID: name, Name: name, RootCID: name, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sid, upper := seedRegroupSeries(t, store, "Upper", "work", "Upper/Work", "Shared.cbz", "Exclusive.cbz")
+	_, lower := seedRegroupSeries(t, store, "Lower", "work", "Lower/Work", "Shared.cbz")
+	lib, _, err := store.CreateUnionLibrary(ctx, "Union", true, []string{"Upper", "Lower"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedRegroupState(t, store, upper[1], sid, "index")
+	shared, exclusive := id.Book(lib.ID, "Work\x00Shared.cbz"), id.Book(lib.ID, "Work\x00Exclusive.cbz")
+	disabled := false
+	if _, _, err := store.UpdatePhysicalLibrary(ctx, "Upper", nil, &disabled, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	sources, _, err := store.UnionBookSourceBooks(ctx, shared)
+	if err != nil || len(sources) != 1 || sources[0].ID != lower[0] {
+		t.Fatalf("source books after hiding upper = %+v, %v", sources, err)
+	}
+	if _, err := store.BookByID(ctx, exclusive); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("exclusive volume on hidden layer = %v", err)
+	}
+	assertRegroupState(t, store, upper[1], sid, "work", "index")
+	enabled := true
+	if _, _, err := store.UpdatePhysicalLibrary(ctx, "Upper", nil, &enabled, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	sources, _, err = store.UnionBookSourceBooks(ctx, shared)
+	if err != nil || len(sources) != 2 || sources[0].ID != upper[0] {
+		t.Fatalf("source books after enabling upper = %+v, %v", sources, err)
+	}
+	if book, err := store.BookByID(ctx, exclusive); err != nil || book.PageCount != 9 {
+		t.Fatalf("restored exclusive volume = %+v, %v", book, err)
+	}
 }
 
 func TestUnionRefreshInheritsBookMetadataIncrementally(t *testing.T) {

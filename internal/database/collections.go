@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -12,8 +13,10 @@ import (
 )
 
 var (
-	ErrDuplicateName = errors.New("name already exists")
-	ErrEmptyName     = errors.New("name cannot be empty")
+	ErrDuplicateName           = errors.New("name already exists")
+	ErrEmptyName               = errors.New("name cannot be empty")
+	ErrInvalidReadListAppend   = errors.New("provide 1–100 readlist IDs and 1–500 book IDs")
+	ErrReadListBookUnavailable = errors.New("a requested book is missing or unavailable")
 )
 
 func newOrganizationID(prefix string) string {
@@ -783,6 +786,143 @@ func (s *Store) DeleteReadList(ctx context.Context, id string) error {
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+type ReadListAppendResult struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	AddedCount   int    `json:"addedCount"`
+	SkippedCount int    `json:"skippedCount"`
+	TotalBooks   int    `json:"totalBooks"`
+}
+
+// AppendBooksToReadLists adds visible books to lists owned by the current user.
+func (s *Store) AppendBooksToReadLists(ctx context.Context, readlistIDs, bookIDs []string) ([]ReadListAppendResult, error) {
+	if len(readlistIDs) == 0 || len(readlistIDs) > 100 || len(bookIDs) == 0 || len(bookIDs) > 500 {
+		return nil, ErrInvalidReadListAppend
+	}
+	for _, ids := range [][]string{readlistIDs, bookIDs} {
+		for _, id := range ids {
+			if strings.TrimSpace(id) == "" {
+				return nil, ErrInvalidReadListAppend
+			}
+		}
+	}
+	readlistIDs = cleanStringSliceCaseSensitive(readlistIDs)
+	bookIDs = cleanStringSliceCaseSensitive(bookIDs)
+	readlistJSON, err := json.Marshal(readlistIDs)
+	if err != nil {
+		return nil, err
+	}
+	bookJSON, err := json.Marshal(bookIDs)
+	if err != nil {
+		return nil, err
+	}
+	userID := UserIDFromContext(ctx)
+	scope, scoped := UserScopeFromContext(ctx)
+	showNSFW := s.ShowNSFW(ctx)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	updated := make([]ReadListAppendResult, len(readlistIDs))
+	for i, id := range readlistIDs {
+		updated[i].ID = id
+		if err := tx.QueryRowContext(ctx, `SELECT name FROM readlists WHERE id=? AND user_id=?`,
+			id, userID).Scan(&updated[i].Name); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `
+SELECT b.library_id
+FROM json_each(?) requested
+JOIN books b ON b.id=requested.value
+JOIN libraries l ON l.id=b.library_id AND l.enabled=1
+WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+  AND (? OR NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1))`,
+		string(bookJSON), showNSFW)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	visible := 0
+	for rows.Next() {
+		var libraryID string
+		if err := rows.Scan(&libraryID); err != nil {
+			return nil, err
+		}
+		if !scoped || scope.DisplaysLibrary(libraryID) {
+			visible++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if visible != len(bookIDs) {
+		return nil, ErrReadListBookUnavailable
+	}
+
+	now := nowText()
+	for i := range updated {
+		item := &updated[i]
+		var position int64
+		if err := tx.QueryRowContext(ctx, `
+SELECT coalesce(max(position),-1) FROM readlist_books WHERE readlist_id=?`,
+			item.ID).Scan(&position); err != nil {
+			return nil, err
+		}
+		result, err := tx.ExecContext(ctx, `
+INSERT INTO readlist_books(readlist_id,book_id,position)
+SELECT ?,requested.value,?+row_number() OVER (ORDER BY requested.key)
+FROM json_each(?) requested
+WHERE NOT EXISTS (SELECT 1 FROM readlist_books rb WHERE rb.readlist_id=? AND rb.book_id=requested.value)`,
+			item.ID, position, string(bookJSON), item.ID)
+		if err != nil {
+			return nil, err
+		}
+		added, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		item.AddedCount = int(added)
+		item.SkippedCount = len(bookIDs) - item.AddedCount
+		if _, err := tx.ExecContext(ctx, `UPDATE readlists SET updated_at=? WHERE id=? AND user_id=?`,
+			now, item.ID, userID); err != nil {
+			return nil, err
+		}
+	}
+	totals, err := tx.QueryContext(ctx, `
+SELECT requested.key,b.library_id,count(*)
+FROM json_each(?) requested
+JOIN readlist_books rb ON rb.readlist_id=requested.value
+JOIN books b ON b.id=rb.book_id
+JOIN libraries l ON l.id=b.library_id AND l.enabled=1
+WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+  AND (? OR NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1))
+GROUP BY requested.key,b.library_id`, string(readlistJSON), showNSFW)
+	if err != nil {
+		return nil, err
+	}
+	defer totals.Close()
+	for totals.Next() {
+		var index, count int
+		var libraryID string
+		if err := totals.Scan(&index, &libraryID, &count); err != nil {
+			return nil, err
+		}
+		if !scoped || scope.DisplaysLibrary(libraryID) {
+			updated[index].TotalBooks += count
+		}
+	}
+	if err := totals.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 func (s *Store) replaceReadListBooksTx(ctx context.Context, tx *sql.Tx, readListID string, bookIDs []string) error {

@@ -19,6 +19,13 @@ def replace_exact(path: Path, old: str, new: str) -> None:
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
+def replace_section(path: Path, start: str, end: str, replacement: str = "") -> None:
+    text = path.read_text(encoding="utf-8")
+    first = text.index(start)
+    last = text.index(end, first + len(start))
+    path.write_text(text[:first] + replacement + text[last:], encoding="utf-8")
+
+
 def main() -> None:
     if len(sys.argv) != 3:
         raise SystemExit("Usage: apply-host.py <host_dir> <suwayomi_src_root>")
@@ -37,7 +44,7 @@ def main() -> None:
     pkg_path = root / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
     pkg.pop("engines", None)
-    pkg["scripts"]["build"] = "tsx tools/scripts/setupEnvFiles.ts && tsc --noEmit && vite build"
+    pkg["scripts"]["build"] = "node --import tsx tools/scripts/setupEnvFiles.ts && tsc --noEmit && vite build"
     pkg["scripts"]["prepare"] = "node -e ''"
     pkg_path.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
 
@@ -86,10 +93,10 @@ export default defineConfig(() => ({
         encoding="utf-8",
     )
 
-    # 4. Clean index.html title, lang="zh-CN", & dark background
+    # 4. Set the first-paint theme before the reader bundle loads.
     idx_html = root / "index.html"
     html_text = idx_html.read_text(encoding="utf-8")
-    html_text = html_text.replace('<html lang="en">', '<html lang="zh-CN">')
+    html_text = html_text.replace('<html>', '<html lang="zh-CN">')
     html_text = html_text.replace("<title>Suwayomi</title>", "<title>阅读器 · MangaAlpha</title>")
     ui_dir = host_dir.parent.parent / "internal" / "httpserver" / "static" / "ui"
     shutil.copyfile(ui_dir / "mangaalpha-icon.png", root / "public" / "mangaalpha-icon.png")
@@ -101,22 +108,24 @@ export default defineConfig(() => ({
     )
     if upstream_tab_icons not in html_text:
         raise RuntimeError(f"Expected tab icons not found in {idx_html}")
-    favicon_snippet = (
-        '<link id="app-favicon" rel="icon" type="image/png" href="/mangaalpha-icon.png" />\n'
-        '        <script>(function(){var mq=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)");'
-        'function sync(){try{var m=localStorage.getItem("fk115_theme_mode")||"auto";'
-        'var dark=(m==="dark")||(m!=="light"&&mq&&mq.matches);'
-        'var l=document.getElementById("app-favicon");'
-        'if(l)l.href=dark?"/reader/mangaalpha-icon-dark.png":"/reader/mangaalpha-icon.png";}catch(e){}}'
-        'sync();if(mq&&mq.addEventListener)mq.addEventListener("change",sync);'
-        'window.addEventListener("storage",function(ev){if(!ev.key||ev.key==="fk115_theme_mode")sync();});})();</script>'
+    theme_script = (host_dir / "host" / "reader-theme.js").read_text(encoding="utf-8")
+    html_text = html_text.replace(
+        upstream_tab_icons,
+        f"""<link id="app-favicon" rel="icon" type="image/png" href="/mangaalpha-icon.png" />
+        <style>
+            html {{ color-scheme: light; }}
+            html[data-reader-theme="dark"] {{ color-scheme: dark; }}
+            html:has(#root:empty) {{ background: Canvas; color: CanvasText; }}
+            html[data-reader-canvas]:has(#root:empty) {{ background: #000; }}
+            body {{ margin: 0; }}
+        </style>
+        <script>
+{theme_script}        </script>""",
+        1,
     )
-    html_text = html_text.replace(upstream_tab_icons, favicon_snippet, 1)
-    if "<style>" not in html_text:
-        html_text = html_text.replace(
-            "</head>",
-            "<style>html,body,#root{background:#000;margin:0;padding:0;}</style></head>",
-        )
+    background_script_start = html_text.index("        <script>\n            const backgroundColor =")
+    background_script_end = html_text.index("        </script>\n", background_script_start) + len("        </script>\n")
+    html_text = html_text[:background_script_start] + html_text[background_script_end:]
     idx_html.write_text(html_text, encoding="utf-8")
 
     # 4b. Default localization to Simplified Chinese (zh-Hans) and await catalog before initial render
@@ -201,6 +210,123 @@ initializeLocalization()
         "    ThemeFontLoader.load(theme).catch(defaultPromiseErrorHandler('theme::createAndSetTheme'));",
     ):
         replace_exact(theme_creator, line + "\n", "")
+    replace_exact(
+        theme_creator,
+        """    const appColorTheme = createAppColorTheme(appTheme.muiTheme, dynamicColor, setPureBlackMode, mode);
+
+    const themeForColors = createMuiTheme({ ...appColorTheme, defaultColorScheme: mode });""",
+        """    // Pass one resolved palette to MUI so its own stored color scheme cannot override the bookshelf.
+    const { colorSchemes, ...baseTheme } = createAppColorTheme(
+        appTheme.muiTheme, dynamicColor, setPureBlackMode, mode,
+    );
+    const colorScheme = colorSchemes?.[mode];
+    const palette = { ...(typeof colorScheme === 'object' ? colorScheme.palette : undefined), mode };
+    const themeOptions = { ...baseTheme, cssVariables: false as const, palette };
+    const themeForColors = createMuiTheme(themeOptions);""",
+    )
+    replace_exact(
+        theme_creator,
+        "        deepmerge(appColorTheme, {\n            defaultColorScheme: mode,\n            direction,",
+        "        deepmerge(themeOptions, {\n            direction,",
+    )
+
+    theme_context = root / "src" / "features" / "theme" / "AppThemeContext.tsx"
+    replace_exact(
+        theme_context,
+        "useLayoutEffect, useMemo, useRef, useState } from 'react';",
+        "useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';",
+    )
+    for line in (
+        "import { MUI_THEME_MODE_KEY } from '@/lib/mui/MUI.constants.ts';",
+        "import { AppStorage } from '@/lib/storage/AppStorage.ts';",
+        "    const actualThemeMode = areMetadataServerSettingsReady ? themeMode : localThemeMode;",
+    ):
+        replace_exact(theme_context, line + "\n", "")
+    replace_exact(
+        theme_context,
+        "export const AppThemeContextProvider =",
+        """const subscribeToShelfTheme = (onChange: () => void) => {
+    window.addEventListener('reader-theme-change', onChange);
+    return () => window.removeEventListener('reader-theme-change', onChange);
+};
+
+const getShelfThemeMode = () => {
+    const { readerThemeMode } = document.documentElement.dataset;
+    return readerThemeMode === ThemeMode.LIGHT || readerThemeMode === ThemeMode.DARK
+        ? readerThemeMode
+        : ThemeMode.SYSTEM;
+};
+
+export const AppThemeContextProvider =""",
+    )
+    replace_exact(
+        theme_context,
+        "settings: { appTheme: serverAppTheme, themeMode, shouldUsePureBlackMode, customThemes, locale },",
+        "settings: { appTheme: serverAppTheme, shouldUsePureBlackMode, customThemes, locale },",
+    )
+    replace_exact(
+        theme_context,
+        "    const [localThemeMode, setLocalThemeMode] = useLocalStorage(MUI_THEME_MODE_KEY, themeMode);",
+        "    const themeMode = useSyncExternalStore(subscribeToShelfTheme, getShelfThemeMode);",
+    )
+    replace_exact(
+        theme_context,
+        "createUpdateMetadataServerSettings<'appTheme' | 'themeMode' | 'shouldUsePureBlackMode'>",
+        "createUpdateMetadataServerSettings<'appTheme' | 'shouldUsePureBlackMode'>",
+    )
+    replace_exact(
+        theme_context,
+        "                setThemeMode: (value) => updateSetting('themeMode', value),",
+        "                setThemeMode: () => {},",
+    )
+    replace_exact(theme_context, "                actualThemeMode as ThemeMode,", "                themeMode,")
+    replace_exact(theme_context, "            actualThemeMode,", "            themeMode,")
+    replace_exact(
+        theme_context,
+        """
+        if (themeMode !== localThemeMode) {
+            setLocalThemeMode(themeMode);
+        }
+    }, [serverAppTheme, localAppTheme, themeMode, localThemeMode]);""",
+        """    }, [serverAppTheme, localAppTheme]);""",
+    )
+    replace_exact(
+        theme_context,
+        """        // The set background color is not necessary anymore, since the theme has been loaded
+        document.documentElement.style.backgroundColor = '';
+        const themeBackgroundColor = theme.palette.background.default;
+
+        AppStorage.local.setItem('theme_background', themeBackgroundColor);""",
+        "        const themeBackgroundColor = theme.palette.background.default;",
+    )
+
+    progress_bar_theme = (
+        root / "src/features/reader/overlay/progress-bar/components/ReaderProgressBarDirectionWrapper.tsx"
+    )
+    replace_exact(
+        progress_bar_theme,
+        "import { ThemeProvider } from '@mui/material/styles';",
+        "import { ThemeProvider, useTheme } from '@mui/material/styles';",
+    )
+    for line in (
+        "import { useMetadataServerSettings } from '@/features/settings/services/ServerSettingsMetadata.ts';",
+        "import { getTheme } from '@/features/theme/services/AppThemes.ts';",
+        "import { createTheme } from '@/features/theme/services/ThemeCreator.ts';",
+    ):
+        replace_exact(progress_bar_theme, line + "\n", "")
+    replace_exact(
+        progress_bar_theme,
+        """    const {
+        settings: { customThemes, appTheme, themeMode, shouldUsePureBlackMode },
+    } = useMetadataServerSettings();
+
+    const readerTheme = useMemo(
+        () => createTheme(themeMode, getTheme(appTheme, customThemes), shouldUsePureBlackMode, direction),
+        [themeMode, appTheme, customThemes, shouldUsePureBlackMode, direction],
+    );""",
+        """    const theme = useTheme();
+    const readerTheme = useMemo(() => ({ ...theme, direction }), [theme, direction]);""",
+    )
 
     # 5. SubpathUtil: Router basename = '/reader', API base URL = root origin (no '/reader' suffix)
     subpath_ts = root / "src" / "lib" / "utils" / "SubpathUtil.ts"
@@ -663,6 +789,56 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
 import Button from '@mui/material/Button';""")
     replace_exact(
         behaviour_settings,
+        "import { ReaderSettingExitMode } from '@/features/reader/settings/behaviour/components/ReaderSettingExitMode.tsx';\n",
+        "",
+    )
+    replace_section(behaviour_settings, "            <ReaderSettingExitMode\n", "            <ReaderSettingScrollAmount\n")
+    replace_section(
+        behaviour_settings,
+        "            <CheckboxInput\n                label={t`Skip duplicate chapters`}",
+        "            {(isOffsetDoubleSpreadPagesEditable",
+    )
+    replace_section(
+        behaviour_settings,
+        "            <CheckboxInput\n                label={t`Inform about missing chapters on chapter transition`}",
+        "            <CheckboxInput\n                label={t`Keep screen on`}",
+    )
+    replace_exact(
+        behaviour_settings,
+        "                label={t`Keep screen on`}",
+        """                primaryText={t`Keep screen on`}
+                secondaryText={t`Works only over HTTPS or when accessing locally.`}""",
+    )
+    for old, new, translation in (
+        (
+            "Briefly show current mode when reader is opened or mode got changed",
+            "Show a preview when switching reading modes",
+            "切换阅读模式时显示预览",
+        ),
+        (
+            "Briefly show tap zone layout preview when reader is opened or layout got changed",
+            "Show a preview when switching tap zone layouts",
+            "切换触控区域时显示预览",
+        ),
+    ):
+        replace_exact(behaviour_settings, f't`{old}`', f't`{new}`')
+        zh_content = zh_po.read_text(encoding="utf-8")
+        old_entry = zh_content.index(f'msgid "{old}"\n')
+        old_entry_end = zh_content.index("\n\n", old_entry)
+        replace_exact(
+            zh_po,
+            zh_content[old_entry:old_entry_end],
+            f'msgid "{new}"\nmsgstr "{translation}"',
+        )
+    with zh_po.open("a", encoding="utf-8") as messages:
+        messages.write(
+            '\nmsgid "Works only over HTTPS or when accessing locally."\n'
+            'msgstr "仅在 HTTPS 或本地访问环境下生效"\n'
+            '\nmsgid "Read in fullscreen"\n'
+            'msgstr "全屏阅读"\n'
+        )
+    replace_exact(
+        behaviour_settings,
         """            {(isOffsetDoubleSpreadPagesEditable(settings.readingMode.value) || !isDefaultable) && (
                 <CheckboxInput
                     label={t`Offset double spreads`}
@@ -687,6 +863,249 @@ import Button from '@mui/material/Button';""")
                 )}
             </Stack>""",
     )
+
+    reader_settings_tabs = root / "src/features/reader/settings/components/ReaderSettingsTabs.tsx"
+    replace_exact(reader_settings_tabs, "import { withPropsFrom } from '@/base/hoc/withPropsFrom.tsx';\n", "")
+    replace_exact(reader_settings_tabs, "const BaseReaderSettingsTabs = (", "export const ReaderSettingsTabs = (")
+    replace_exact(reader_settings_tabs, "    mode: overlayMode,\n", "")
+    replace_exact(
+        reader_settings_tabs,
+        "}: Pick<ReturnType<typeof ReaderService.useOverlayMode>, 'mode'> & {",
+        "}: {",
+    )
+    replace_exact(
+        reader_settings_tabs,
+        "    const isTouchDevice = MediaQuery.useIsTouchDevice();",
+        """    const isTouchDevice = MediaQuery.useIsTouchDevice();
+    const { mode: overlayMode } = ReaderService.resolveOverlayMode(settings.overlayMode, isTouchDevice);""",
+    )
+    replace_exact(
+        reader_settings_tabs,
+        "                        ...applyStyles(!!areDefaultSettings, { zIndex: 2 }),",
+        """                        ...applyStyles(!!areDefaultSettings, {
+                            zIndex: 2,
+                            bgcolor: 'background.paper',
+                            color: 'text.primary',
+                        }),""",
+    )
+    replace_exact(
+        reader_settings_tabs,
+        "            <Box sx={{ p: areDefaultSettings ? undefined : 2 }}>",
+        """            <Box sx={areDefaultSettings ? { bgcolor: 'background.default', color: 'text.primary' } : { p: 2 }}>""",
+    )
+    replace_exact(
+        reader_settings_tabs,
+        """                                    <ReaderGeneralSettings
+                                        overlayMode={overlayMode}
+                                        settings={settings}
+                                        updateSetting={(...args) => updateSetting(...args)}
+                                        // @ts-expect-error - TS2322: Type boolean is not assignable to type true
+                                        isDefaultable={!areDefaultSettings}""",
+        """                                    <ReaderGeneralSettings
+                                        overlayMode={overlayMode}
+                                        settings={settings}
+                                        updateSetting={(...args) => updateSetting(...args)}
+                                        isGlobalPage={!!areDefaultSettings}""",
+    )
+    replace_exact(
+        reader_settings_tabs,
+        "\nexport const ReaderSettingsTabs = withPropsFrom(BaseReaderSettingsTabs, [ReaderService.useOverlayMode], ['mode']);\n",
+        "",
+    )
+
+    # Fullscreen follows the browser state and ends when the reading route unmounts.
+    general_settings = root / "src/features/reader/settings/general/ReaderGeneralSettings.tsx"
+    replace_exact(general_settings, "import Stack", "import { useSyncExternalStore } from 'react';\nimport Stack")
+    replace_exact(
+        general_settings,
+        "export const ReaderGeneralSettings = (",
+        """const subscribeToFullscreen = (onChange: () => void) => {
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+};
+
+const isFullscreen = () => document.fullscreenElement === document.documentElement;
+
+const ReaderFullscreenSetting = () => {
+    const { t } = useLingui();
+    const checked = useSyncExternalStore(subscribeToFullscreen, isFullscreen);
+    const supported =
+        document.fullscreenEnabled &&
+        typeof document.documentElement.requestFullscreen === 'function' &&
+        typeof document.exitFullscreen === 'function';
+
+    return (
+        <CheckboxInput
+            label={t`Read in fullscreen`}
+            checked={checked}
+            disabled={!supported}
+            onChange={(_, enable) => {
+                if (enable) ReaderService.enterFullscreen();
+                else ReaderService.exitFullscreen();
+            }}
+        />
+    );
+};
+
+export const ReaderGeneralSettings = (""",
+    )
+    replace_exact(
+        general_settings,
+        "    onDefault,\n}: Pick<IReaderSettings, 'overlayMode'> & ReaderSettingsTypeProps)",
+        """    onDefault,
+    isGlobalPage,
+}: Pick<IReaderSettings, 'overlayMode'> &
+    Pick<ReaderSettingsTypeProps, 'settings' | 'updateSetting' | 'onDefault'> & { isGlobalPage: boolean })""",
+    )
+    replace_section(
+        general_settings,
+        "            <CheckboxInput\n                label={t`Fullscreen`}",
+        "            <ReaderSettingSafeAreaInset",
+        "            {!isGlobalPage && <ReaderFullscreenSetting />}\n",
+    )
+    for path, line in (
+        (root / "src/features/reader/Reader.types.ts", "    shouldEnterFullscreen: boolean;"),
+        (reader_consts, "    shouldEnterFullscreen: undefined,"),
+        (reader_consts, "    shouldEnterFullscreen: false,"),
+    ):
+        replace_exact(path, line + "\n", "")
+    replace_exact(
+        root / "src/features/metadata/Metadata.constants.ts",
+        "    shouldEnterFullscreen: {\n        convert: convertToBoolean,\n    },\n",
+        "",
+    )
+
+    reader_service = root / "src/features/reader/services/ReaderService.ts"
+    replace_exact(
+        reader_service,
+        """import {
+    DEFAULT_READER_SETTINGS,
+    GLOBAL_READER_SETTING_KEYS,
+} from '@/features/reader/settings/ReaderSettings.constants.tsx';""",
+        "import { GLOBAL_READER_SETTING_KEYS } from '@/features/reader/settings/ReaderSettings.constants.tsx';",
+    )
+    for line in (
+        "import { READER_REGEX, useBackButton } from '@/base/hooks/useBackButton.ts';",
+        "import { getReaderSettings } from '@/features/reader/settings/ReaderSettingsMetadata.ts';",
+    ):
+        replace_exact(reader_service, line + "\n", "")
+    replace_section(
+        reader_service,
+        "    static exitFullscreen(",
+        "    static async openReader(",
+        """    static exitFullscreen(): void {
+        if (document.fullscreenElement === document.documentElement && typeof document.exitFullscreen === 'function') {
+            document.exitFullscreen().catch(defaultPromiseErrorHandler('ReaderService::exitFullscreen'));
+        }
+    }
+
+    static enterFullscreen(): void {
+        const root = document.documentElement;
+        if (document.fullscreenEnabled && typeof root.requestFullscreen === 'function') {
+            root.requestFullscreen().catch(defaultPromiseErrorHandler('ReaderService::enterFullscreen'));
+        }
+    }
+
+""",
+    )
+    replace_section(
+        reader_service,
+        "\n\n        const shouldEnterFullscreen = await",
+        "\n    }\n\n    static downloadAhead(",
+    )
+    replace_exact(
+        reader_service,
+        """        const overlayMode = useReaderSettingsStore('overlayMode');
+
+        const isAutoModeSelected""",
+        """        const overlayMode = useReaderSettingsStore('overlayMode');
+        return ReaderService.resolveOverlayMode(overlayMode, isTouchDevice);
+    }
+
+    static resolveOverlayMode(overlayMode: ReaderOverlayMode, isTouchDevice: boolean) {
+        const isAutoModeSelected""",
+    )
+
+    reader_screen = root / "src" / "features" / "reader" / "screens" / "Reader.tsx"
+    replace_exact(
+        reader_screen,
+        "import { useReaderResetStates }",
+        "import { ReaderService } from '@/features/reader/services/ReaderService.ts';\nimport { useReaderResetStates }",
+    )
+    replace_exact(
+        reader_screen,
+        "    useReaderResetStates();",
+        "    useEffect(() => () => ReaderService.exitFullscreen(), []);\n    useReaderResetStates();",
+    )
+
+    # Keep only toolbar actions backed by the MangaAlpha host.
+    reader_overlay = root / "src/features/reader/overlay"
+    desktop_actions = reader_overlay / "navigation/desktop/components/ReaderNavBarDesktopActions.tsx"
+    mobile_header = reader_overlay / "mobile/ReaderOverlayHeaderMobile.tsx"
+    for toolbar in (desktop_actions, mobile_header):
+        for line in (
+            "import { ReaderLibraryButton } from '@/features/reader/overlay/navigation/components/ReaderLibraryButton.tsx';",
+            "import { ReaderBookmarkButton } from '@/features/reader/overlay/navigation/components/ReaderBookmarkButton.tsx';",
+            "import { requestManager } from '@/lib/requests/RequestManager.ts';",
+        ):
+            replace_exact(toolbar, line + "\n", "")
+
+    for line in (
+        "import DownloadIcon from '@mui/icons-material/Download';",
+        "import DeleteIcon from '@mui/icons-material/Delete';",
+        "import { Chapters } from '@/features/chapter/services/Chapters.ts';",
+        "import { DownloadStateIndicatorCircular } from '@/base/components/downloads/DownloadStateIndicatorCircular.tsx';",
+        "import type { ChapterDownloadInfo, ChapterIdInfo } from '@/features/chapter/Chapter.types.ts';",
+        "import { IconWebView } from '@/assets/icons/IconWebView.tsx';",
+        "            <ReaderLibraryButton />",
+        "            <ReaderBookmarkButton id={id} isBookmarked={isBookmarked} />",
+        "            <DownloadButton id={id} isDownloaded={isDownloaded} />",
+    ):
+        replace_exact(desktop_actions, line + "\n", "")
+    replace_exact(desktop_actions, "import { CHAPTER_ACTION_TO_TRANSLATION, FALLBACK_CHAPTER }", "import { FALLBACK_CHAPTER }")
+    replace_section(desktop_actions, "const DownloadButton = ", "export const ReaderNavBarDesktopActions =")
+    replace_section(
+        desktop_actions,
+        "    const { id, name, isDownloaded, isBookmarked, realUrl }",
+        "\n    const { t } = useLingui();",
+        "    const { name, realUrl } = useReaderChaptersStore('currentChapter') ?? FALLBACK_CHAPTER;\n",
+    )
+    replace_section(
+        desktop_actions,
+        "            <CustomTooltip title={t`Open in WebView`}",
+        "            <ShareGuard>",
+    )
+
+    replace_exact(
+        mobile_header,
+        "    const { id: chapterId, name, realUrl, isBookmarked }",
+        "    const { name, realUrl }",
+    )
+    replace_exact(
+        mobile_header,
+        "                <ReaderLibraryButton />\n"
+        "                <ReaderBookmarkButton id={chapterId} isBookmarked={isBookmarked} />\n",
+        "",
+    )
+    replace_section(
+        mobile_header,
+        """                    <MenuItem
+                        component={Link}
+                        disabled={!realUrl}
+                        href={realUrl ? requestManager.getWebviewUrl(realUrl) : ''}""",
+        "                    <ShareGuard>",
+    )
+    replace_section(
+        mobile_header,
+        "                    <ShareGuard>\n",
+        "                    <ShareGuard>\n",
+    )
+    for toolbar in (desktop_actions, mobile_header):
+        replace_exact(
+            toolbar,
+            "url: realUrl ?? undefined,",
+            "url: realUrl ? new URL(realUrl, window.location.origin).href : undefined,",
+        )
 
     # Returning from settings remounts the reader. Resume from the page shown before leaving.
     reader_viewer = root / "src" / "features" / "reader" / "viewer" / "ReaderViewer.tsx"
@@ -758,29 +1177,23 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     )
 
     # 9. ReaderService.useExit: return cleanly to /series/{seriesId} on fake-komga-115 Bookshelf
-    reader_svc = root / "src" / "features" / "reader" / "services" / "ReaderService.ts"
     replace_exact(
-        reader_svc,
+        reader_service,
         "import { useNavigate } from 'react-router-dom';\n",
         "",
     )
     replace_exact(
-        reader_svc,
+        reader_service,
         "import { ReaderExitMode, ReaderOverlayMode, ReadingDirection, ReadingMode } from '@/features/reader/Reader.types.ts';",
         "import { ReaderOverlayMode, ReadingDirection, ReadingMode } from '@/features/reader/Reader.types.ts';",
     )
     replace_exact(
-        reader_svc,
-        "import { READER_REGEX, useBackButton } from '@/base/hooks/useBackButton.ts';",
-        "import { READER_REGEX } from '@/base/hooks/useBackButton.ts';",
-    )
-    replace_exact(
-        reader_svc,
+        reader_service,
         "import { UrlUtil } from '@/lib/UrlUtil.ts';",
-        "import { UrlUtil } from '@/lib/UrlUtil.ts';\nimport { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';",
+        "import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';",
     )
     replace_exact(
-        reader_svc,
+        reader_service,
         """    static useExit(): () => void {
         const exitMode = useReaderSettingsStore('exitMode');
         const handleBack = useBackButton();

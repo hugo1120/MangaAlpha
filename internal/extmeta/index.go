@@ -21,6 +21,7 @@ import (
 )
 
 const sidecarBatchSize = 5000
+const komgaIndexVersion = "3"
 
 var thumbSHA1Re = regexp.MustCompile(`(?:^|[/=_-])([0-9a-fA-F]{40})(?:$|[._/?&=-])`)
 
@@ -124,7 +125,8 @@ CREATE TABLE ext_entries (
 );
 CREATE TABLE ext_entry_keys (
   entry_id TEXT NOT NULL,
-  norm_key TEXT NOT NULL
+  norm_key TEXT NOT NULL,
+  match_kind INTEGER NOT NULL DEFAULT 0
 );
 CREATE VIRTUAL TABLE ext_fts USING fts5(
   entry_id UNINDEXED,
@@ -186,6 +188,7 @@ type sidecarRow struct {
 	isNSFW    int
 	extraKeys []string
 	ftsExtra  []string
+	komga     *komgaIndexHints
 }
 
 func parseFlexibleAuthorNames(raw string) []string {
@@ -350,8 +353,32 @@ func buildSidecarFromKomgaSQLiteV1(
 	if err != nil {
 		return 0, err
 	}
-	seriesList, err := queryKomgaSeries(ctx, upDB, info, "", false, false)
+	tx, err := upDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	seriesList, err := queryKomgaSeries(ctx, tx, info, "", false, false)
+	if err != nil {
+		return 0, err
+	}
+	hints, err := loadKomgaIndexHints(ctx, tx, info, seriesList)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if _, err := sideDB.ExecContext(ctx, `
+CREATE TABLE ext_komga_entries (
+  entry_id TEXT PRIMARY KEY,
+  authors TEXT NOT NULL,
+  single_volume INTEGER NOT NULL,
+  default_title INTEGER NOT NULL,
+  has_cover INTEGER NOT NULL
+);
+INSERT INTO ext_meta(key, value) VALUES('komga_index_version', ?);
+`, komgaIndexVersion); err != nil {
 		return 0, err
 	}
 	var total int64
@@ -371,7 +398,7 @@ func buildSidecarFromKomgaSQLiteV1(
 		return nil
 	}
 
-	for _, ks := range seriesList {
+	for i, ks := range seriesList {
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
@@ -386,29 +413,33 @@ func buildSidecarFromKomgaSQLiteV1(
 			titleAlt = strings.TrimSpace(ks.AlternateTitles[0].Title)
 		}
 
-		extraKeys := make([]string, 0, len(ks.AlternateTitles)+3)
-		if name := strings.TrimSpace(ks.Name); name != "" {
-			extraKeys = append(extraKeys, name)
-		}
-		if ts := strings.TrimSpace(ks.TitleSort); ts != "" {
-			extraKeys = append(extraKeys, ts)
-		}
-		tail := komgaPathTail(ks.URL)
-		if tail != "" {
-			extraKeys = append(extraKeys, tail)
+		hint := hints[i]
+		hints[i] = komgaIndexHints{}
+		seriesList[i] = KomgaSeriesEntry{}
+		fileNames := append([]string{ks.Name, komgaPathTail(ks.URL)}, hint.fileNames...)
+		fileNames = slices.DeleteFunc(fileNames, func(name string) bool {
+			return len(komgaFilenameKeys(name)) == 0
+		})
+		titles := append([]string{ks.Title, ks.TitleSort}, hint.titles...)
+		if ks.DefaultTitle {
+			titles = slices.DeleteFunc(titles, func(title string) bool {
+				return komgaGenericFilename.MatchString(cjk.ExactTitleKey(title))
+			})
 		}
 		for _, at := range ks.AlternateTitles {
-			if t := strings.TrimSpace(at.Title); t != "" {
-				extraKeys = append(extraKeys, t)
-			}
+			titles = append(titles, at.Title)
 		}
-
-		ftsExtra := append([]string(nil), extraKeys...)
-		for _, a := range ks.Authors {
-			if name := strings.TrimSpace(a.Name); name != "" {
-				ftsExtra = append(ftsExtra, name)
-			}
+		var cores []string
+		for _, raw := range dedupeStrings(append(slices.Clone(titles), fileNames...)) {
+			cores = append(cores, komgaCleanTitleVariants(raw, hint.authors)...)
 		}
+		hint.titles = dedupeStrings(append(titles, cores...))
+		hint.fileNames = dedupeStrings(fileNames)
+		for _, raw := range hint.fileNames {
+			hint.fileNames = appendUniqueString(hint.fileNames, stripBookArchiveExt(raw))
+		}
+		ftsExtra := append(slices.Clone(hint.titles), hint.fileNames...)
+		ftsExtra = append(ftsExtra, hint.authors...)
 		if pub := strings.TrimSpace(ks.Publisher); pub != "" {
 			ftsExtra = append(ftsExtra, pub)
 		}
@@ -426,10 +457,10 @@ func buildSidecarFromKomgaSQLiteV1(
 			title:    primaryTitle,
 			titleAlt: titleAlt,
 
-			category:  cat,
-			isNSFW:    nsfwInt,
-			extraKeys: dedupeStrings(extraKeys),
-			ftsExtra:  dedupeStrings(ftsExtra),
+			category: cat,
+			isNSFW:   nsfwInt,
+			ftsExtra: dedupeStrings(ftsExtra),
+			komga:    &hint,
 		})
 		if len(batch) >= sidecarBatchSize {
 			if err := flush(); err != nil {
@@ -516,7 +547,7 @@ VALUES(?,?,?,?,?,?,?)`)
 	defer entryStmt.Close()
 
 	keyStmt, err := tx.PrepareContext(ctx, `
-INSERT INTO ext_entry_keys(entry_id, norm_key) VALUES(?,?)`)
+INSERT INTO ext_entry_keys(entry_id, norm_key, match_kind) VALUES(?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -529,6 +560,16 @@ INSERT INTO ext_fts(entry_id, text) VALUES(?, ?)`)
 	}
 	defer ftsStmt.Close()
 
+	var komgaStmt *sql.Stmt
+	if len(batch) > 0 && batch[0].komga != nil {
+		komgaStmt, err = tx.PrepareContext(ctx, `
+INSERT INTO ext_komga_entries(entry_id, authors, single_volume, default_title, has_cover)
+VALUES(?,?,?,?,?)`)
+		if err != nil {
+			return err
+		}
+		defer komgaStmt.Close()
+	}
 	for _, r := range batch {
 		rawTitle := strings.TrimSpace(r.title)
 		if rawTitle == "" {
@@ -551,7 +592,23 @@ INSERT INTO ext_fts(entry_id, text) VALUES(?, ?)`)
 			return err
 		}
 
-		if len(r.extraKeys) > 0 {
+		if r.komga != nil {
+			h := r.komga
+			authors, err := json.Marshal(titleKeys(h.authors))
+			if err != nil {
+				return err
+			}
+			if _, err := komgaStmt.ExecContext(ctx, r.entryID, string(authors), h.singleVolume, h.defaultTitle, h.hasCover); err != nil {
+				return err
+			}
+			for kind, keys := range [][]string{titleKeys(h.titles), komgaFilenameKeys(h.fileNames...)} {
+				for _, key := range keys {
+					if _, err := keyStmt.ExecContext(ctx, r.entryID, key, kind+komgaTitleKey); err != nil {
+						return err
+					}
+				}
+			}
+		} else if len(r.extraKeys) > 0 {
 			seenKeys := make(map[string]struct{}, len(r.extraKeys)+2)
 			if normTitle != "" {
 				seenKeys[normTitle] = struct{}{}
@@ -568,7 +625,7 @@ INSERT INTO ext_fts(entry_id, text) VALUES(?, ?)`)
 					continue
 				}
 				seenKeys[nk] = struct{}{}
-				if _, err := keyStmt.ExecContext(ctx, r.entryID, nk); err != nil {
+				if _, err := keyStmt.ExecContext(ctx, r.entryID, nk, 0); err != nil {
 					return err
 				}
 			}
@@ -597,6 +654,7 @@ type SidecarStore struct {
 	upstreamDB       *sql.DB
 	hasKeysTable     bool
 	checkpointedOnly bool
+	komgaVersion     string
 }
 
 // OpenSidecarStore opens the sidecar index and (optionally) the upstream database in strict read-only mode.
@@ -633,6 +691,10 @@ func OpenSidecarStore(sourceID, upstreamDBPath, sidecarPath, schema string) (*Si
 	}
 
 	tables, _ := listSQLiteTables(context.Background(), sideDB)
+	komgaVersion := "1"
+	if storedSchema == SchemaKomgaSQLiteV1 {
+		_ = sideDB.QueryRow(`SELECT value FROM ext_meta WHERE key='komga_index_version'`).Scan(&komgaVersion)
+	}
 
 	return &SidecarStore{
 		sourceID:     strings.TrimSpace(sourceID),
@@ -640,12 +702,18 @@ func OpenSidecarStore(sourceID, upstreamDBPath, sidecarPath, schema string) (*Si
 		sidecarDB:    sideDB,
 		upstreamDB:   upDB,
 		hasKeysTable: tables["ext_entry_keys"], checkpointedOnly: checkpointedOnly,
+		komgaVersion: komgaVersion,
 	}, nil
 }
 
 // Schema returns the resolved upstream database schema name.
 func (s *SidecarStore) Schema() string {
 	return s.schema
+}
+
+// KomgaIndexVersion returns the stored index version. Unversioned Komga indexes are v1.
+func (s *SidecarStore) KomgaIndexVersion() string {
+	return s.komgaVersion
 }
 
 // Close closes both the sidecar and upstream read-only SQLite handles.
@@ -1082,7 +1150,12 @@ func (s *SidecarStore) GetEntry(ctx context.Context, entryID string) (*Entry, er
 		if err != nil {
 			return nil, err
 		}
-		return komgaSeriesToEntry(s.sourceID, ks), nil
+		entry := komgaSeriesToEntry(s.sourceID, ks)
+		entry.HasCoverBlob, err = hasKomgaSeriesCover(ctx, s.upstreamDB, info, ks.KomgaSeriesID)
+		if err != nil {
+			return nil, err
+		}
+		return entry, nil
 	}
 	return getEntryFromUpstream(ctx, s.upstreamDB, s.sourceID, s.schema, entryID)
 }
@@ -1160,7 +1233,6 @@ func komgaSeriesToEntry(sourceID string, ks *KomgaSeriesEntry) *Entry {
 		ReadingDirection: strings.TrimSpace(ks.ReadingDirection),
 		Links:            links,
 		SharingLabels:    dedupeStrings(ks.SharingLabels),
-		HasCoverBlob:     ks.SelectedThumbnailID != "",
 		RawFields:        rawFields,
 	}
 }

@@ -21,10 +21,12 @@ func TestMatchBooksToTankobonsVolumePatternsAndMissingVolumes(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("expected 2 matches for missing volumes test, got %+v", got)
 	}
-	if got[0].BookID != "b3" || got[0].SubjectID != 1003 || got[0].MatchedBy != "volume_number" || got[0].ISBN != "978-4098502851" {
+	if got[0].BookID != "b3" || got[0].SubjectID != 1003 || got[0].MatchedBy != "volume_number" ||
+		got[0].Title != "" || got[0].ISBN != "978-4098502851" {
 		t.Fatalf("unexpected match for b3: %+v", got[0])
 	}
-	if got[1].BookID != "b4" || got[1].SubjectID != 1004 || got[1].MatchedBy != "volume_number" || got[1].Title != "葬送のフリーレン Vol.4" {
+	if got[1].BookID != "b4" || got[1].SubjectID != 1004 || got[1].MatchedBy != "volume_number" ||
+		got[1].Title != "" || got[1].Date != "2021-03-17" {
 		t.Fatalf("unexpected match for b4: %+v", got[1])
 	}
 
@@ -368,7 +370,10 @@ func TestMatchBooksToTankobonsCircledFullwidthChineseAndMarkers(t *testing.T) {
 
 func TestMatchBooksToSeriesRelations(t *testing.T) {
 	book := func(id int64, kind int, name string) TankobonSubject {
-		return TankobonSubject{SubjectID: id, RelationType: kind, Name: name, NSFWKnown: true}
+		return TankobonSubject{
+			SubjectID: id, RelationType: kind, Name: name, NameCN: name, NSFWKnown: true,
+			CoverURL: "https://covers.example/volume", Date: "2020-02-01", ISBN: "978-123", Summary: "Volume details",
+		}
 	}
 	colorWalk := book(30, relationTypeAlbum, "ONE PIECE COLOR WALK 画集")
 	colorWalk.IsSeries = true
@@ -429,6 +434,10 @@ func TestMatchBooksToSeriesRelations(t *testing.T) {
 			for i, result := range got {
 				if result.BookID != books[i].BookID || result.SubjectID != tc.want || result.MatchedBy != tc.by {
 					t.Fatalf("match = %+v, want book %s, subject %d via %s", result, books[i].BookID, tc.want, tc.by)
+				}
+				if result.Title != "" || result.CoverURL != "https://covers.example/volume" || !result.NSFWKnown ||
+					result.Date != "2020-02-01" || result.ISBN != "978-123" || result.Summary != "Volume details" {
+					t.Fatalf("volume metadata = %+v", result)
 				}
 			}
 		})

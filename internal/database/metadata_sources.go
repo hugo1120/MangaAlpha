@@ -34,40 +34,41 @@ type MetadataRepo struct {
 
 // MetadataSource describes an external metadata source, tag dictionary, or mapping pack in metadata_sources.
 type MetadataSource struct {
-	ID              string `json:"id"`
-	RepoID          string `json:"repoId"`
-	SourceKey       string `json:"sourceKey"`
-	Kind            string `json:"kind"`
-	SchemaType      string `json:"schemaType"`
-	Name            string `json:"name"`
-	Description     string `json:"description"`
-	DownloadURL     string `json:"downloadUrl"`
-	ManifestURL     string `json:"manifestUrl"`
-	ReleaseAPIURL   string `json:"releaseApiUrl"`
-	AssetName       string `json:"assetName"`
-	Compression     string `json:"compression"`
-	LocalPath       string `json:"localPath"`
-	SidecarPath     string `json:"sidecarPath"`
-	TagDictSourceID string `json:"tagDictSourceId"`
-	TagDisplayMode  string `json:"tagDisplayMode"`
-	NSFWRule        string `json:"nsfwRule"`
-	AutoUpdate      string `json:"autoUpdate"`
-	OnlineAPIURL    string `json:"onlineApiUrl"`
-	OnlineEnabled   bool   `json:"onlineEnabled"`
-	ImportCovers    bool   `json:"importCovers"`
-	Enabled         bool   `json:"enabled"`
-	Ready           bool   `json:"ready"`
-	EntryCount      int64  `json:"entryCount"`
-	FileSize        int64  `json:"fileSize"`
-	RemoteETag      string `json:"remoteEtag"`
-	RemoteLastMod   string `json:"remoteLastMod"`
-	RemoteUpdatedAt string `json:"remoteUpdatedAt"`
-	LocalSHA256     string `json:"localSha256"`
-	LastCheckedAt   string `json:"lastCheckedAt"`
-	LastUpdatedAt   string `json:"lastUpdatedAt"`
-	LastError       string `json:"lastError"`
-	CreatedAt       string `json:"createdAt"`
-	UpdatedAt       string `json:"updatedAt"`
+	ID               string `json:"id"`
+	RepoID           string `json:"repoId"`
+	SourceKey        string `json:"sourceKey"`
+	Kind             string `json:"kind"`
+	SchemaType       string `json:"schemaType"`
+	Name             string `json:"name"`
+	Description      string `json:"description"`
+	DownloadURL      string `json:"downloadUrl"`
+	ManifestURL      string `json:"manifestUrl"`
+	ReleaseAPIURL    string `json:"releaseApiUrl"`
+	AssetName        string `json:"assetName"`
+	Compression      string `json:"compression"`
+	LocalPath        string `json:"localPath"`
+	SidecarPath      string `json:"sidecarPath"`
+	TagDictSourceID  string `json:"tagDictSourceId"`
+	TagDisplayMode   string `json:"tagDisplayMode"`
+	NSFWRule         string `json:"nsfwRule"`
+	AutoUpdate       string `json:"autoUpdate"`
+	OnlineAPIURL     string `json:"onlineApiUrl"`
+	OnlineEnabled    bool   `json:"onlineEnabled"`
+	ImportCovers     bool   `json:"importCovers"`
+	ImportCoversAuto bool   `json:"-"`
+	Enabled          bool   `json:"enabled"`
+	Ready            bool   `json:"ready"`
+	EntryCount       int64  `json:"entryCount"`
+	FileSize         int64  `json:"fileSize"`
+	RemoteETag       string `json:"remoteEtag"`
+	RemoteLastMod    string `json:"remoteLastMod"`
+	RemoteUpdatedAt  string `json:"remoteUpdatedAt"`
+	LocalSHA256      string `json:"localSha256"`
+	LastCheckedAt    string `json:"lastCheckedAt"`
+	LastUpdatedAt    string `json:"lastUpdatedAt"`
+	LastError        string `json:"lastError"`
+	CreatedAt        string `json:"createdAt"`
+	UpdatedAt        string `json:"updatedAt"`
 }
 
 // MetadataSourceSyncState contains optional patch fields updated during metadata source sync/build.
@@ -131,7 +132,7 @@ download_url,manifest_url,release_api_url,asset_name,compression,
 local_path,sidecar_path,tag_dict_source_id,tag_display_mode,nsfw_rule,auto_update,
 online_api_url,online_enabled,enabled,ready,entry_count,file_size,
 remote_etag,remote_last_mod,remote_updated_at,local_sha256,
-last_checked_at,last_updated_at,last_error,created_at,updated_at,import_covers`
+last_checked_at,last_updated_at,last_error,created_at,updated_at,import_covers,import_covers_auto`
 
 func scanMetadataRepoRow(scanner interface{ Scan(...any) error }) (MetadataRepo, error) {
 	var (
@@ -162,7 +163,7 @@ func scanMetadataSourceRow(scanner interface{ Scan(...any) error }) (MetadataSou
 		&item.LocalPath, &item.SidecarPath, &item.TagDictSourceID, &item.TagDisplayMode, &item.NSFWRule, &item.AutoUpdate,
 		&item.OnlineAPIURL, &onlineEnabledInt, &enabledInt, &readyInt, &item.EntryCount, &item.FileSize,
 		&item.RemoteETag, &item.RemoteLastMod, &item.RemoteUpdatedAt, &item.LocalSHA256,
-		&item.LastCheckedAt, &item.LastUpdatedAt, &item.LastError, &item.CreatedAt, &item.UpdatedAt, &item.ImportCovers,
+		&item.LastCheckedAt, &item.LastUpdatedAt, &item.LastError, &item.CreatedAt, &item.UpdatedAt, &item.ImportCovers, &item.ImportCoversAuto,
 	); err != nil {
 		return MetadataSource{}, err
 	}
@@ -502,7 +503,7 @@ INSERT INTO metadata_sources(
  ?,?,?,?,?,?,
  ?,?,?,?,?,?,
  ?,?,?,?,
- ?,?,?,?,?,?
+ ?,?,?,?,?,?,?
 )
 ON CONFLICT(id) DO UPDATE SET
  repo_id=excluded.repo_id,
@@ -526,6 +527,7 @@ ON CONFLICT(id) DO UPDATE SET
  online_enabled=excluded.online_enabled,
  enabled=excluded.enabled,
  import_covers=excluded.import_covers,
+ import_covers_auto=excluded.import_covers_auto,
  ready=excluded.ready,
  entry_count=excluded.entry_count,
  file_size=excluded.file_size,
@@ -547,7 +549,7 @@ ON CONFLICT(id) DO UPDATE SET
 		strings.TrimSpace(src.RemoteETag), strings.TrimSpace(src.RemoteLastMod),
 		strings.TrimSpace(src.RemoteUpdatedAt), strings.TrimSpace(src.LocalSHA256),
 		strings.TrimSpace(src.LastCheckedAt), strings.TrimSpace(src.LastUpdatedAt),
-		strings.TrimSpace(src.LastError), createdAt, now, src.ImportCovers,
+		strings.TrimSpace(src.LastError), createdAt, now, src.ImportCovers, src.ImportCoversAuto,
 	); err != nil {
 		return MetadataSource{}, err
 	}

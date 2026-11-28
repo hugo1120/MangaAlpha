@@ -680,6 +680,7 @@ CREATE TABLE IF NOT EXISTS metadata_sources (
   online_api_url TEXT NOT NULL DEFAULT '',
   online_enabled INTEGER NOT NULL DEFAULT 0,
   import_covers INTEGER NOT NULL DEFAULT 0,
+  import_covers_auto INTEGER NOT NULL DEFAULT 0,
   enabled INTEGER NOT NULL DEFAULT 0,
   ready INTEGER NOT NULL DEFAULT 0,
   entry_count INTEGER NOT NULL DEFAULT 0,

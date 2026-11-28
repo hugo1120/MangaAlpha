@@ -1551,6 +1551,8 @@ func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawBookMeta := bookMetadataSummary(bookMeta, coverCandidates, s.store.ShowNSFW(r.Context()))
+	rawBookMeta["title"] = bookMeta.Title
+	rawBookMeta["hasTitle"] = bookMeta.HasTitle()
 	rawBookMeta["customCoverUrl"] = ""
 	rawBookMeta["extSourceId"] = ""
 	rawBookMeta["extEntryId"] = ""

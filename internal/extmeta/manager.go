@@ -86,23 +86,37 @@ func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverServic
 		sidecars: make(map[string]*SidecarStore), dictionaries: make(map[string]*TagDictionary),
 		mappings: make(map[string][]MappingRecord),
 	}
+	if err := m.recoverSourcePublications(ctx); err != nil {
+		cancel()
+		return nil, err
+	}
 	sources, err := store.ListMetadataSources(ctx, "")
 	if err != nil {
 		cancel()
 		return nil, err
 	}
+	var indexesToRebuild []string
 	for _, source := range sources {
 		if source.Ready {
 			if err := m.loadSource(source); err != nil {
+				if m.canRecoverMissingIndex(source) {
+					indexesToRebuild = append(indexesToRebuild, source.ID)
+					continue
+				}
 				ready := false
 				msg := "metadata artifacts need to be synchronized"
 				_, _ = store.UpdateMetadataSourceSyncState(ctx, source.ID, database.MetadataSourceSyncState{Ready: &ready, LastError: &msg})
+			} else if sidecar := m.sidecars[source.ID]; needsKomgaIndexUpgrade(sidecar) {
+				indexesToRebuild = append(indexesToRebuild, source.ID)
 			}
 		}
 	}
 	m.rebuildMappings(sources)
 	if bgm != nil {
 		bgm.SetMetadataArchiveClient(func(ctx context.Context) *http.Client { return m.client(ctx, 3*time.Hour) })
+	}
+	if len(indexesToRebuild) > 0 {
+		m.wg.Go(func() { m.rebuildSourceIndexes(indexesToRebuild) })
 	}
 	return m, nil
 }
@@ -327,6 +341,7 @@ const walWarningMessage = "检测到同目录存在非空 -wal 日志，可能�
 // and un-checkpointed WAL status for API responses.
 type SourceView struct {
 	database.MetadataSource
+	ImportCoversAuto  bool   `json:"importCoversAuto,omitempty"`
 	SchemaFormat      string `json:"schemaFormat,omitempty"`
 	WALWarning        bool   `json:"walWarning"`
 	WALWarningBytes   int64  `json:"walWarningBytes"`
@@ -335,8 +350,9 @@ type SourceView struct {
 
 func (m *Manager) SourceView(ctx context.Context, src database.MetadataSource) SourceView {
 	view := SourceView{
-		MetadataSource: src,
-		SchemaFormat:   strings.TrimSpace(src.SchemaType),
+		MetadataSource:   src,
+		ImportCoversAuto: src.ImportCoversAuto,
+		SchemaFormat:     strings.TrimSpace(src.SchemaType),
 	}
 	if strings.EqualFold(view.SchemaFormat, "auto") {
 		view.SchemaFormat = ""
@@ -412,14 +428,17 @@ func probeOfflineCatalogSQLite(ctx context.Context, path, requestedSchema string
 }
 
 func (m *Manager) AddCustomSource(ctx context.Context, src database.MetadataSource) (database.MetadataSource, error) {
+	return m.AddConfiguredSource(ctx, src, &src.ImportCovers)
+}
+
+func (m *Manager) AddConfiguredSource(ctx context.Context, src database.MetadataSource, importCovers *bool) (database.MetadataSource, error) {
 	// Only configuration fields may come from the request.
 	src = database.MetadataSource{
 		Kind: strings.TrimSpace(src.Kind), SchemaType: strings.TrimSpace(src.SchemaType), Name: src.Name, Description: src.Description,
 		DownloadURL: src.DownloadURL, ManifestURL: src.ManifestURL, ReleaseAPIURL: src.ReleaseAPIURL,
 		AssetName: src.AssetName, Compression: src.Compression, LocalPath: strings.TrimSpace(src.LocalPath),
 		TagDictSourceID: src.TagDictSourceID, TagDisplayMode: src.TagDisplayMode, NSFWRule: src.NSFWRule,
-		ImportCovers: strings.TrimSpace(src.Kind) == KindOfflineSQLite && src.ImportCovers,
-		AutoUpdate:   src.AutoUpdate, OnlineAPIURL: src.OnlineAPIURL, OnlineEnabled: src.OnlineEnabled, Enabled: src.Enabled,
+		AutoUpdate: src.AutoUpdate, OnlineAPIURL: src.OnlineAPIURL, OnlineEnabled: src.OnlineEnabled, Enabled: src.Enabled,
 	}
 	if err := validateSource(src, true); err != nil {
 		return database.MetadataSource{}, err
@@ -432,6 +451,14 @@ func (m *Manager) AddCustomSource(ctx context.Context, src database.MetadataSour
 		if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||
 			(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
 			src.SchemaType = resolvedSchema
+		}
+	}
+	if src.Kind == KindOfflineSQLite {
+		if importCovers != nil {
+			src.ImportCovers = *importCovers
+		} else {
+			src.ImportCovers = src.SchemaType == SchemaKomgaSQLiteV1
+			src.ImportCoversAuto = src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto")
 		}
 	}
 	m.mu.Lock()
@@ -502,8 +529,9 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 	setOption(&src.DownloadURL, cfg.DownloadURL)
 	setOption(&src.OnlineAPIURL, cfg.OnlineAPIURL)
 	setOption(&src.OnlineEnabled, cfg.OnlineEnabled)
-	if src.Kind == KindOfflineSQLite {
-		setOption(&src.ImportCovers, cfg.ImportCovers)
+	if src.Kind == KindOfflineSQLite && cfg.ImportCovers != nil {
+		src.ImportCovers = *cfg.ImportCovers
+		src.ImportCoversAuto = false
 	}
 	src.LocalPath = strings.TrimSpace(src.LocalPath)
 	src.SchemaType = strings.TrimSpace(src.SchemaType)
@@ -519,6 +547,10 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 			(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
 			src.SchemaType = resolvedSchema
 		}
+	}
+	if src.ImportCoversAuto && src.SchemaType != "" && !strings.EqualFold(src.SchemaType, "auto") {
+		src.ImportCovers = src.SchemaType == SchemaKomgaSQLiteV1
+		src.ImportCoversAuto = false
 	}
 	if src.LocalPath != before.LocalPath || src.DownloadURL != before.DownloadURL || src.ManifestURL != before.ManifestURL ||
 		src.ReleaseAPIURL != before.ReleaseAPIURL || src.AssetName != before.AssetName || src.Compression != before.Compression ||

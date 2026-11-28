@@ -232,6 +232,10 @@ VALUES(?,?,'lib1',?,'p',?,512,'pk',1,?,?,'scan')`, s.id+"-b1", s.id, "f-"+s.id+"
 	resp.Body.Close()
 	rlID := createdRL["id"].(string)
 
+	volumeTitle := "第一卷自定义标题"
+	if err := store.PatchBookMetadata(ctx, "s1-b1", database.BookMetadataPatch{Title: &volumeTitle}); err != nil {
+		t.Fatal(err)
+	}
 	resp = doReq(http.MethodGet, "/api/v1/readlists/"+rlID+"/books/s2-b1/next", nil)
 	var nextRLBook map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&nextRLBook); err != nil {
@@ -240,6 +244,9 @@ VALUES(?,?,'lib1',?,'p',?,512,'pk',1,?,?,'scan')`, s.id+"-b1", s.id, "f-"+s.id+"
 	resp.Body.Close()
 	if nextRLBook["id"] != "s1-b1" {
 		t.Fatalf("expected readlist next book s1-b1, got %#v", nextRLBook["id"])
+	}
+	if title := nextRLBook["metadata"].(map[string]any)["title"]; title != volumeTitle {
+		t.Fatalf("readlist next book title = %#v, want %q", title, volumeTitle)
 	}
 
 	resp = doReq(http.MethodGet, "/api/v1/books/s1-b1/readlists", nil)

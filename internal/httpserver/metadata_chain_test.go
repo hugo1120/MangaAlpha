@@ -94,9 +94,9 @@ INSERT INTO series_metadata(series_id,is_nsfw,nsfw_lock,updated_at) VALUES ('wor
 		t.Fatal(err)
 	}
 	source := decodeMetadataFixture[extmeta.SourceView](t, request(adminKey, http.MethodPost, "/admin/api/metadata/sources",
-		fmt.Sprintf(`{"kind":"offline_sqlite","name":"Fixture SQLite","localPath":%q}`, upstream), http.StatusCreated))
+		fmt.Sprintf(`{"kind":"offline_sqlite","name":"Fixture SQLite","localPath":%q,"importCovers":false}`, upstream), http.StatusCreated))
 	if source.ImportCovers {
-		t.Fatal("source default enables cover import")
+		t.Fatal("source ignored the explicit cover import opt-out")
 	}
 
 	request(adminKey, http.MethodPost, "/admin/api/metadata/sources/"+source.ID+"/sync", `{}`, http.StatusAccepted)

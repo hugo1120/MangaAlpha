@@ -18,6 +18,20 @@ var (
 	ErrBookBangumiNSFWConflict  = errors.New("所属系列已锁定为非 NSFW，无法绑定 NSFW 单卷")
 )
 
+// ClearStaleBangumiBookTitle clears the previous Bangumi projection inside the
+// transaction that replaces an adult volume binding during archive backfill.
+func ClearStaleBangumiBookTitle(ctx context.Context, tx *sql.Tx, bookID string) (bool, error) {
+	result, err := tx.ExecContext(ctx, `
+UPDATE book_metadata SET title=''
+WHERE book_id=? AND bgm_is_nsfw=1 AND title<>'' AND title_lock=0
+ AND coalesce(comicinfo_status,'')<>'parsed' AND (coalesce(explicit_empty,0) & ?)=0`, bookID, bookTitleOverride)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n != 0, err
+}
+
 // SetBookBangumiBinding commits an administrator-verified book subject. The
 // expected parent must still match after the candidate lookup and rating check.
 func (s *Store) SetBookBangumiBinding(ctx context.Context, book Book, expectedParent int64, incoming BookScrapedMetadata) error {
@@ -63,22 +77,25 @@ WHERE b.id=? AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers WHERE me
 	} else if err != nil {
 		return err
 	}
-	// Remove unlocked adult text when clearing its verified rating.
+	// Remove source-owned adult text when replacing the subject or clearing its rating.
+	if m.BgmIsNSFW && (m.BgmSubjectID != incoming.BgmSubjectID || !incoming.BgmIsNSFW) {
+		resetUnlocked(&m.Title, m.protectsTitleOverride())
+	}
 	if !bind && m.BgmIsNSFW {
-		resetUnlocked(&m.Title, m.TitleLock)
 		resetUnlocked(&m.Summary, m.SummaryLock)
+		resetUnlocked(&m.ReleaseDate, m.ReleaseDateLock)
+		resetUnlocked(&m.ISBN, m.ISBNLock)
 	}
 	// Clear the previous source projection before setting the new selection.
 	// External and custom cover projections are independent of this choice.
 	m.BgmSubjectID, m.BgmCoverURL, m.BgmCoverPath, m.BgmIsNSFW = 0, "", "", false
 	m.MatchOrigin = BookMatchManualUnmatched
 	if bind {
-		// These four fields are the selected volume's projection. A missing
-		// value must not retain the previous volume's date, ISBN, or text.
-		resetUnlocked(&m.Title, m.TitleLock)
+		// The selected volume supplies these details. Keep the existing title.
 		resetUnlocked(&m.Summary, m.SummaryLock)
 		resetUnlocked(&m.ReleaseDate, m.ReleaseDateLock)
 		resetUnlocked(&m.ISBN, m.ISBNLock)
+		incoming.Title = ""
 		applyBookScrapedFields(&m, incoming, false)
 	}
 

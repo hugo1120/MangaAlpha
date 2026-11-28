@@ -528,6 +528,13 @@ func TestV33BookshelfReadingActivityHTTP(t *testing.T) {
 	f.exec(t, `UPDATE series SET one_shot=1 WHERE id='oneshot'`)
 	f.exec(t, `INSERT INTO series_metadata(series_id,bgm_subject_id,title,updated_at)
 SELECT id,765,'Title for ' || id,'2026-01-01T00:00:00Z' FROM series`)
+	f.exec(t, `INSERT INTO book_metadata(book_id,title,title_lock,comicinfo_status,ext_entry_id) VALUES
+('second-volume','ComicInfo volume',0,'parsed',''), ('finished','Komga volume',0,'','komga-volume'),
+('oneshot-volume','Manual volume',1,'','')`)
+	empty := ""
+	if err := f.store.PatchBookMetadata(t.Context(), "yesterday", database.BookMetadataPatch{Title: &empty}); err != nil {
+		t.Fatal(err)
+	}
 	reader := f.user(t, "reader", false, "first", "second", "hidden")
 	other := f.user(t, "other", false, "first", "second", "hidden")
 	f.request(t, "reader", "PUT", "/admin/api/me/preferences", `{"hiddenLibraryIds":["hidden"]}`, 200)
@@ -548,6 +555,10 @@ SELECT id,765,'Title for ' || id,'2026-01-01T00:00:00Z' FROM series`)
 		ID           string
 		BgmSubjectID int64
 		SeriesTitle  string
+		Metadata     struct {
+			Title     *string
+			TitleLock bool
+		}
 		ReadProgress struct {
 			Page      int
 			Completed bool
@@ -568,6 +579,12 @@ SELECT id,765,'Title for ' || id,'2026-01-01T00:00:00Z' FROM series`)
 		t.Helper()
 		return decodeV33[activityPage](t, f.request(t, user, "GET", path, "", 200))
 	}
+	assertTitle := func(book book, want string, locked bool) {
+		t.Helper()
+		if book.Metadata.Title == nil || *book.Metadata.Title != want || book.Metadata.TitleLock != locked {
+			t.Errorf("book %s metadata = %+v, want title %q, locked=%v", book.ID, book.Metadata, want, locked)
+		}
+	}
 	continued := get("reader", continueURL+"?merge_bangumi=1&size=0")
 	if continued.TotalElements != 2 || len(continued.Content) != 1 {
 		t.Fatalf("continue-reading does not count groups or clamp size: %+v", continued)
@@ -577,6 +594,10 @@ SELECT id,765,'Title for ' || id,'2026-01-01T00:00:00Z' FROM series`)
 		g.Primary.ReadProgress.Completed || g.Primary.ReadProgress.Page != 1 ||
 		len(g.Others) != 2 || g.Others[0].ID != "first-volume" || g.Others[1].ID != "yesterday" {
 		t.Fatalf("continue-reading grouped DTO: %+v", g)
+	} else {
+		assertTitle(g.Primary, "ComicInfo volume", false)
+		assertTitle(g.Others[0], "first-volume.cbz", false)
+		assertTitle(g.Others[1], "", false)
 	}
 	bySeries := get("reader", continueURL)
 	if bySeries.TotalElements != 3 || bySeries.Content[0].GroupKey != "series:second-edition" ||
@@ -584,6 +605,7 @@ SELECT id,765,'Title for ' || id,'2026-01-01T00:00:00Z' FROM series`)
 		bySeries.Content[1].Others == nil || len(bySeries.Content[1].Others) != 0 {
 		t.Fatalf("continue-reading per-series DTO: %+v", bySeries)
 	}
+	assertTitle(bySeries.Content[1].Primary, "Manual volume", true)
 
 	historyQuery := historyURL + "?merge_bangumi=true&tz_offset=480&size=1"
 	history := get("reader", historyQuery)
@@ -596,11 +618,16 @@ SELECT id,765,'Title for ' || id,'2026-01-01T00:00:00Z' FROM series`)
 		g.Primary.ID != "finished" || !g.Primary.ReadProgress.Completed || len(g.Others) != 2 ||
 		g.Others[0].ID != "second-volume" || g.Others[1].ID != "first-volume" {
 		t.Fatalf("history grouped DTO: %+v", g)
+	} else {
+		assertTitle(g.Primary, "Komga volume", false)
+		assertTitle(g.Others[0], "ComicInfo volume", false)
+		assertTitle(g.Others[1], "first-volume.cbz", false)
 	}
 	p2 := get("reader", historyQuery+"&page=2")
 	if len(p2.Content) != 1 || p2.Content[0].DayKey != "2026-02-01" || p2.Content[0].Primary.ID != "yesterday" {
 		t.Fatalf("local midnight boundary: %+v", p2)
 	}
+	assertTitle(p2.Content[0].Primary, "", false)
 	beyond := get("reader", historyQuery+"&page=999")
 	if beyond.Content == nil || len(beyond.Content) != 0 || beyond.TotalElements != 3 || beyond.TotalBooks != 5 {
 		t.Fatalf("out-of-range history result: %+v", beyond)

@@ -111,6 +111,47 @@ interface SeriesBundle {
 const LEGACY_SERIES_MAP_KEY = 'fk115_reader_series_map_v2';
 const LEGACY_GLOBAL_META_KEY = 'fk115_reader_global_meta_v2';
 const LEGACY_SERIES_META_PREFIX = 'fk115_reader_series_meta_v2:';
+const PENDING_META_KEY = 'fk115_reader_pending_meta_v1';
+const GLOBAL_META_SETTING_KEY = 'webui.reader.globalMeta';
+const SERIES_META_SETTING_PREFIX = 'webui.reader.series.';
+
+type MetaChanges = Record<string, string | null>;
+type PendingMeta = Record<string, MetaChanges>;
+
+function parseClientMeta(value: string | undefined): Record<string, string> | undefined {
+    if (value === undefined) return undefined;
+    try {
+        const meta: unknown = JSON.parse(value);
+        if (
+            meta && typeof meta === 'object' && !Array.isArray(meta) &&
+            Object.values(meta).every((item) => typeof item === 'string')
+        ) {
+            return meta as Record<string, string>;
+        }
+    } catch {
+        // A malformed setting should not prevent applying the rest of the list.
+    }
+    return undefined;
+}
+
+function filterSeriesMeta<T>(meta: Record<string, T>, localOnly: boolean): Record<string, T> {
+    return Object.fromEntries(Object.entries(meta).filter(([key]) => key.startsWith('fk115_') === localOnly));
+}
+
+function deleteMetaEntries(meta: Record<string, string>, changes: MetaChanges, keys?: string[], prefixes?: string[]): void {
+    const matching = prefixes?.length ? Object.keys(meta).filter((key) => prefixes.some((prefix) => key.startsWith(prefix))) : [];
+    for (const key of [...(keys ?? []), ...matching]) {
+        delete meta[key];
+        changes[key] = null;
+    }
+}
+
+function applyMetaChanges(meta: Record<string, string>, changes: MetaChanges): void {
+    for (const [key, value] of Object.entries(changes)) {
+        if (value === null) delete meta[key];
+        else meta[key] = value;
+    }
+}
 
 function readJSONStorageWithLegacy<T>(key: string, legacyKey: string | null, fallback: T): T {
     try {
@@ -192,6 +233,8 @@ async function komgaFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 class KomgaBridgeImpl {
+    public settingsReturnPage: { pathname: string; chapterId: number; pageIndex: number } | undefined;
+
     private seriesToMangaId = new Map<string, number>();
 
     private mangaIdToSeries = new Map<number, string>();
@@ -212,7 +255,9 @@ class KomgaBridgeImpl {
 
     private clientSettingsLoaded = false;
 
-    private clientSettingsSyncPromise: Promise<void> | null = null;
+    private clientSettingsSyncPromise: Promise<boolean> | null = null;
+
+    public onReaderMetadataRefreshed?: () => void;
 
     private currentUserId: string | null = null;
 
@@ -365,14 +410,15 @@ class KomgaBridgeImpl {
         window.addEventListener('pagehide', () => this.flushAllProgress());
         window.addEventListener('pageshow', (e) => {
             if (e.persisted) {
-                void this.revalidateUserContext();
+                void this.refreshReaderMetadata();
             }
         });
+        window.addEventListener('online', () => void this.refreshReaderMetadata());
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) {
                 this.flushAllProgress();
             } else {
-                void this.revalidateUserContext();
+                void this.refreshReaderMetadata();
             }
         });
     }
@@ -440,69 +486,112 @@ class KomgaBridgeImpl {
         if (metaMap.fk115_autoWebtoonDetected === '1') return;
         metaMap.fk115_autoWebtoonDetected = '1';
         writeJSONStorage(storageKey, metaMap);
-        this.syncClientSetting(`webui.reader.series.${seriesId}`, metaMap);
     }
 
-    private async ensureClientSettingsSynced(): Promise<void> {
+    private pendingMetaKey(): string {
+        return `${PENDING_META_KEY}:u:${this.currentUserId}`;
+    }
+
+    private readPendingMeta(): PendingMeta {
+        return readJSONStorageWithLegacy<PendingMeta>(this.pendingMetaKey(), null, {});
+    }
+
+    private async refreshReaderMetadata(): Promise<void> {
+        await this.revalidateUserContext();
+        if (await this.ensureClientSettingsSynced(true)) this.onReaderMetadataRefreshed?.();
+    }
+
+    private async ensureClientSettingsSynced(refresh = false): Promise<boolean> {
         const uid = await this.ensureUserContext();
-        if (!uid) return;
-        if (this.clientSettingsLoaded) return;
-        if (!this.clientSettingsSyncPromise) {
-            this.clientSettingsSyncPromise = (async () => {
-                try {
-                    const remote = await komgaFetch<Record<string, { value?: string }>>('/api/v1/client-settings/user/list');
-                    const globalEntry = remote?.['webui.reader.globalMeta']?.value;
-                    const key = this.globalMetaKey();
-                    if (globalEntry && key) {
-                        const parsed = JSON.parse(globalEntry) as Record<string, string>;
-                        const local = readJSONStorageWithLegacy<Record<string, string>>(
-                            key,
-                            this.isPrimaryAdmin() ? LEGACY_GLOBAL_META_KEY : null,
-                            {},
-                        );
-                        writeJSONStorage(key, { ...parsed, ...local });
-                    }
-                    Object.entries(remote ?? {}).forEach(([settingKey, entry]) => {
-                        if (!settingKey.startsWith('webui.reader.series.') || !entry?.value) return;
-                        const sid = settingKey.slice('webui.reader.series.'.length);
-                        const sKey = sid ? this.seriesMetaKey(sid) : '';
-                        if (!sKey) return;
-                        try {
-                            const parsed = JSON.parse(entry.value) as Record<string, string>;
-                            const local = readJSONStorageWithLegacy<Record<string, string>>(
-                                sKey,
-                                this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${sid}` : null,
-                                {},
-                            );
-                            writeJSONStorage(sKey, { ...parsed, ...local });
-                        } catch {
-                            // Ignore malformed series meta entry
-                        }
-                    });
-                    this.clientSettingsLoaded = true;
-                } catch {
-                    // Non-fatal; allow future retry
-                    this.clientSettingsSyncPromise = null;
-                }
-            })();
+        if (!uid || this.identityMismatch) return false;
+        if (this.clientSettingsSyncPromise) return this.clientSettingsSyncPromise;
+        if (this.clientSettingsLoaded && !refresh) return false;
+        this.clientSettingsSyncPromise = this.loadAndFlushClientSettings();
+        try {
+            return await this.clientSettingsSyncPromise;
+        } finally {
+            this.clientSettingsSyncPromise = null;
         }
-        await this.clientSettingsSyncPromise;
     }
 
-    private syncClientSetting(key: string, metaMap: Record<string, string>): void {
-        if (!this.currentUserId || this.identityMismatch) return;
-        const serialized = JSON.stringify(metaMap);
-        if (serialized.length > 7800) return;
-        komgaFetch('/api/v1/client-settings/user', {
-            method: 'PATCH',
-            headers: this.userBoundHeaders(),
-            body: JSON.stringify({
-                [key]: {
-                    value: serialized,
-                    allowUnauthenticated: false,
-                },
-            }),
-        }).catch(() => {});
+    private async loadAndFlushClientSettings(): Promise<boolean> {
+        const headers = this.userBoundHeaders();
+        try {
+            const remote = await komgaFetch<Record<string, { value?: string }>>(
+                '/api/v1/client-settings/user/list',
+                { cache: 'no-store', headers },
+            );
+            if (this.identityMismatch) return false;
+
+            const pending = this.readPendingMeta();
+            const globalMeta = parseClientMeta(remote?.[GLOBAL_META_SETTING_KEY]?.value) ?? {};
+            applyMetaChanges(globalMeta, pending[GLOBAL_META_SETTING_KEY] ?? {});
+            writeJSONStorage(this.globalMetaKey(), globalMeta);
+
+            // Include cached series that were removed entirely on another device.
+            const prefix = this.seriesMetaKey('');
+            const seriesKeys = new Set([...Object.keys(remote ?? {}), ...Object.keys(pending)]);
+            for (let i = 0; i < localStorage.length; i += 1) {
+                const key = localStorage.key(i);
+                if (key?.startsWith(prefix)) seriesKeys.add(SERIES_META_SETTING_PREFIX + key.slice(prefix.length));
+            }
+            for (const key of seriesKeys) {
+                if (!key.startsWith(SERIES_META_SETTING_PREFIX)) continue;
+                const sid = key.slice(SERIES_META_SETTING_PREFIX.length);
+                if (!sid) continue;
+                const storageKey = this.seriesMetaKey(sid);
+                const local = readJSONStorageWithLegacy<Record<string, string>>(
+                    storageKey,
+                    this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${sid}` : null,
+                    {},
+                );
+                const meta = filterSeriesMeta(parseClientMeta(remote[key]?.value) ?? {}, false);
+                applyMetaChanges(meta, pending[key] ?? {});
+                writeJSONStorage(storageKey, { ...meta, ...filterSeriesMeta(local, true) });
+            }
+            this.clientSettingsLoaded = true;
+
+            await Promise.all(Object.entries(pending).map(async ([key, changes]) => {
+                try {
+                    await komgaFetch('/api/v1/client-settings/user', {
+                        method: 'PATCH',
+                        headers,
+                        keepalive: true,
+                        body: JSON.stringify({ [key]: { changes } }),
+                    });
+                    this.acknowledgeMetaChanges(key, changes);
+                } catch {
+                    // Keep the field changes for the next foreground sync or edit.
+                }
+            }));
+            return !this.identityMismatch;
+        } catch {
+            // The last local view and unsent edits stay usable offline.
+            return false;
+        }
+    }
+
+    private acknowledgeMetaChanges(key: string, sent: MetaChanges): void {
+        const pending = this.readPendingMeta();
+        const current = pending[key];
+        if (!current) return;
+        for (const [field, value] of Object.entries(sent)) {
+            if (current[field] === value) delete current[field];
+        }
+        if (Object.keys(current).length === 0) delete pending[key];
+        writeJSONStorage(this.pendingMetaKey(), pending);
+    }
+
+    private async syncClientSettings(edits: PendingMeta): Promise<void> {
+        if (!this.currentUserId || this.identityMismatch || Object.keys(edits).length === 0) return;
+        const pending = this.readPendingMeta();
+        for (const [key, changes] of Object.entries(edits)) {
+            pending[key] = { ...pending[key], ...changes };
+        }
+        writeJSONStorage(this.pendingMetaKey(), pending);
+        await this.clientSettingsSyncPromise;
+        // If an earlier request was in flight, it may already have sent these edits.
+        if (Object.keys(this.readPendingMeta()).length > 0) await this.ensureClientSettingsSynced(true);
     }
 
     public async prepareEntry(
@@ -773,6 +862,7 @@ class KomgaBridgeImpl {
             }
 
             case 'GET_GLOBAL_METADATA': {
+                await this.ensureClientSettingsSynced();
                 const gKey = this.globalMetaKey();
                 const globalMap = gKey
                     ? readJSONStorageWithLegacy<Record<string, string>>(
@@ -791,6 +881,7 @@ class KomgaBridgeImpl {
             }
 
             case 'UPDATE_GLOBAL_METADATA': {
+                await this.ensureClientSettingsSynced();
                 const gKey = this.globalMetaKey();
                 const globalMap = gKey
                     ? readJSONStorageWithLegacy<Record<string, string>>(
@@ -799,23 +890,25 @@ class KomgaBridgeImpl {
                           {},
                       )
                     : {};
-                const applyDeletes = (keys?: string[]) => {
-                    (keys ?? []).forEach((k) => {
-                        delete globalMap[k];
-                    });
+                const changes: MetaChanges = Object.create(null);
+                const applyDeletes = (input?: { keys?: string[]; prefixes?: string[] }) => {
+                    deleteMetaEntries(globalMap, changes, input?.keys, input?.prefixes);
                 };
                 const applySets = (metas?: { key: string; value: string }[]) => {
                     (metas ?? []).forEach((m) => {
                         globalMap[m.key] = m.value;
+                        changes[m.key] = m.value;
                     });
                 };
-                if (variables?.hasPreUpdateDeletions) applyDeletes(variables.preUpdateDeleteInput?.keys);
+                if (variables?.hasPreUpdateDeletions) applyDeletes(variables.preUpdateDeleteInput);
                 if (variables?.hasUpdates) applySets(variables.updateInput?.metas);
-                if (variables?.hasPostUpdateDeletions) applyDeletes(variables.postUpdateDeleteInput?.keys);
+                if (variables?.hasPostUpdateDeletions) applyDeletes(variables.postUpdateDeleteInput);
                 if (variables?.isMigration) applySets(variables.migrateInput?.metas);
                 if (gKey) {
                     writeJSONStorage(gKey, globalMap);
-                    this.syncClientSetting('webui.reader.globalMeta', globalMap);
+                    if (Object.keys(changes).length > 0) {
+                        await this.syncClientSettings({ [GLOBAL_META_SETTING_KEY]: changes });
+                    }
                 }
 
                 const nodes = Object.entries(globalMap).map(([key, value]) => ({
@@ -938,37 +1031,33 @@ class KomgaBridgeImpl {
             }
 
             case 'UPDATE_MANGA_METADATA': {
-                const updatedByManga = new Map<number, Record<string, string>>();
-                const getMap = (mangaId: number): Record<string, string> => {
-                    let map = updatedByManga.get(mangaId);
-                    if (map) return map;
+                await this.ensureClientSettingsSynced();
+                const updatedByManga = new Map<number, { meta: Record<string, string>; changes: MetaChanges }>();
+                const getUpdate = (mangaId: number) => {
+                    const existing = updatedByManga.get(mangaId);
+                    if (existing) return existing;
                     const seriesId = this.mangaIdToSeries.get(mangaId) ?? String(mangaId);
                     const storageKey = this.seriesMetaKey(seriesId);
-                    map = storageKey
+                    const meta = storageKey
                         ? readJSONStorageWithLegacy<Record<string, string>>(
                               storageKey,
                               this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${seriesId}` : null,
                               {},
                           )
                         : {};
-                    updatedByManga.set(mangaId, map);
-                    return map;
-                };
-                const applyDeletes = (mangaId: number, keys?: string[]) => {
-                    const map = getMap(mangaId);
-                    (keys ?? []).forEach((k) => {
-                        delete map[k];
-                    });
+                    const update = { meta, changes: Object.create(null) as MetaChanges };
+                    updatedByManga.set(mangaId, update);
+                    return update;
                 };
                 const applySets = (mangaId: number, metas?: { key: string; value: string }[]) => {
-                    const map = getMap(mangaId);
+                    const { meta, changes } = getUpdate(mangaId);
                     (metas ?? []).forEach((m) => {
-                        map[m.key] = m.value;
+                        meta[m.key] = m.value;
+                        changes[m.key] = m.value;
                     });
                 };
                 const collectNodes = (mangaId: number) => {
-                    const map = getMap(mangaId);
-                    return Object.entries(map).map(([key, value]) => ({
+                    return Object.entries(getUpdate(mangaId).meta).map(([key, value]) => ({
                         __typename: 'MangaMetaType',
                         mangaId,
                         key,
@@ -979,16 +1068,18 @@ class KomgaBridgeImpl {
                 const handleDeleteInput = (input: any): any[] => {
                     const nodes: any[] = [];
                     if (Array.isArray(input?.items)) {
-                        input.items.forEach((item: { mangaIds?: number[]; keys?: string[] }) => {
+                        input.items.forEach((item: { mangaIds?: number[]; keys?: string[]; prefixes?: string[] }) => {
                             (item.mangaIds ?? []).forEach((mid) => {
                                 const id = Number(mid);
-                                applyDeletes(id, item.keys);
+                                const { meta, changes } = getUpdate(id);
+                                deleteMetaEntries(meta, changes, item.keys, item.prefixes);
                                 nodes.push(...collectNodes(id));
                             });
                         });
                     } else if (input?.mangaId !== undefined) {
                         const id = Number(input.mangaId);
-                        applyDeletes(id, input.keys);
+                        const { meta, changes } = getUpdate(id);
+                        deleteMetaEntries(meta, changes, input.keys, input.prefixes);
                         nodes.push(...collectNodes(id));
                     }
                     return nodes;
@@ -1017,14 +1108,17 @@ class KomgaBridgeImpl {
                 const postDeletedNodes = variables?.hasPostUpdateDeletions ? handleDeleteInput(variables.postUpdateDeleteInput) : [];
                 const migrationNodes = variables?.isMigration ? handleSetInput(variables.migrateInput) : [];
 
-                updatedByManga.forEach((metaMap, mangaId) => {
+                const edits: PendingMeta = {};
+                for (const [mangaId, { meta, changes }] of updatedByManga) {
                     const seriesId = this.mangaIdToSeries.get(mangaId) ?? String(mangaId);
                     const storageKey = this.seriesMetaKey(seriesId);
                     if (storageKey) {
-                        writeJSONStorage(storageKey, metaMap);
-                        this.syncClientSetting(`webui.reader.series.${seriesId}`, metaMap);
+                        writeJSONStorage(storageKey, meta);
+                        const remoteChanges = filterSeriesMeta(changes, false);
+                        if (Object.keys(remoteChanges).length > 0) edits[SERIES_META_SETTING_PREFIX + seriesId] = remoteChanges;
                     }
-                });
+                }
+                await this.syncClientSettings(edits);
 
                 return {
                     ...(variables?.hasPreUpdateDeletions ? { preUpdateDeletedMeta: { __typename: 'DeleteMangaMetasPayload', metas: preDeletedNodes } } : {}),

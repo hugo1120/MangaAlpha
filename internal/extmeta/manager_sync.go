@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -172,6 +175,10 @@ func (m *Manager) ImportConfiguredSQLite(ctx context.Context, sourceID, filename
 	if err != nil {
 		return database.MetadataSource{}, err
 	}
+	if cfg.ImportCovers == nil && (create || src.ImportCoversAuto) {
+		src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1
+	}
+	src.ImportCoversAuto = false
 
 	var indexed int64
 	index := filepath.Join(staging, "index.db")
@@ -332,6 +339,121 @@ func (m *Manager) upstreamPath(src database.MetadataSource) string {
 	return m.sqlitePath(src.ID)
 }
 
+func needsKomgaIndexUpgrade(sidecar *SidecarStore) bool {
+	return sidecar != nil && sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != komgaIndexVersion
+}
+
+// Startup can rebuild an index from the last published upstream without network
+// access. Older publishers could leave the upstream in a staging backup.
+func (m *Manager) canRecoverMissingIndex(src database.MetadataSource) bool {
+	if src.Kind != KindOfflineSQLite || !isValidSourceID(src.ID) {
+		return false
+	}
+	upstream := m.upstreamPath(src)
+	info, err := os.Lstat(upstream)
+	if err == nil {
+		_, indexErr := os.Lstat(m.indexPath(src.ID))
+		return info.Mode().IsRegular() && errors.Is(indexErr, os.ErrNotExist)
+	}
+	if !errors.Is(err, os.ErrNotExist) || filepath.Clean(upstream) != m.sqlitePath(src.ID) {
+		return false
+	}
+	backups, _ := filepath.Glob(filepath.Join(m.root, ".*-*", filepath.Base(upstream)+".backup"))
+	for _, backup := range append([]string{upstream + ".bak"}, backups...) {
+		if info, err := os.Lstat(backup); err == nil && info.Mode().IsRegular() && os.Rename(backup, upstream) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) rebuildSourceIndexes(pending []string) {
+	for len(pending) > 0 && m.ctx.Err() == nil {
+		retry := pending[:0]
+		for _, id := range pending {
+			if m.ctx.Err() != nil {
+				return
+			}
+			err := m.rebuildSourceIndex(m.ctx, id)
+			if errors.Is(err, ErrBusy) {
+				retry = append(retry, id)
+			} else if err != nil && m.ctx.Err() == nil && m.logger != nil {
+				m.logger.Warn("metadata sidecar rebuild failed", "sourceId", id, "error", DescribeError(err))
+			}
+		}
+		pending = retry
+		if len(pending) > 0 {
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-m.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+func (m *Manager) rebuildSourceIndex(ctx context.Context, id string) error {
+	m.mu.Lock()
+	if m.closed || (m.sidecars[id] != nil && !needsKomgaIndexUpgrade(m.sidecars[id])) {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.activeSync[id] {
+		m.mu.Unlock()
+		return ErrBusy
+	}
+	src, err := m.store.GetMetadataSource(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (!src.Ready || src.Kind != KindOfflineSQLite) {
+		m.mu.Unlock()
+		return nil
+	}
+	if err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.activeSync[id] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.activeSync, id)
+		m.mu.Unlock()
+	}()
+
+	upstream := m.upstreamPath(src)
+	if filepath.Clean(upstream) != m.sqlitePath(id) {
+		if _, err := checkedLocalFile(upstream); err != nil {
+			return err
+		}
+	} else {
+		file, err := os.Lstat(upstream)
+		if err != nil {
+			return err
+		}
+		if !file.Mode().IsRegular() {
+			return ErrInvalidConfig
+		}
+	}
+	staging, err := os.MkdirTemp(m.root, ".index-rebuild-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	var count int64
+	index := filepath.Join(staging, "index.db")
+	if err := BuildSidecarIndex(ctx, upstream, index, src.SchemaType, func(n int64) { count = n }); err != nil {
+		return err
+	}
+	dest := m.indexPath(id)
+	return m.publishSource(ctx, src, src, staging, map[string]string{dest: index}, func() error {
+		_, err := m.store.UpdateMetadataSourceSyncState(ctx, id, database.MetadataSourceSyncState{
+			SidecarPath: &dest, EntryCount: &count,
+		})
+		return err
+	})
+}
+
 func (m *Manager) loadSource(src database.MetadataSource) error {
 	if !isValidSourceID(src.ID) {
 		return ErrInvalidConfig
@@ -442,6 +564,10 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 		if err != nil {
 			return false, err
 		}
+		if src.ImportCoversAuto {
+			src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1
+			src.ImportCoversAuto = false
+		}
 		if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||
 			(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
 			src.SchemaType = resolvedSchema
@@ -511,6 +637,7 @@ func (m *Manager) publishSync(ctx context.Context, src database.MetadataSource, 
 	if err != nil {
 		return err
 	}
+	setOption(&src.LastUpdatedAt, state.LastUpdatedAt)
 	return m.publishSource(ctx, src, previous, staging, files, func() error {
 		if src.Kind == KindOfflineSQLite {
 			setOption(&src.Enabled, state.Enabled)
@@ -522,7 +649,6 @@ func (m *Manager) publishSync(ctx context.Context, src database.MetadataSource, 
 			setOption(&src.RemoteETag, state.RemoteETag)
 			setOption(&src.RemoteLastMod, state.RemoteLastMod)
 			setOption(&src.RemoteUpdatedAt, state.RemoteUpdatedAt)
-			setOption(&src.LastUpdatedAt, state.LastUpdatedAt)
 			_, err := m.store.UpsertMetadataSource(ctx, src)
 			return err
 		}
@@ -566,6 +692,7 @@ func (m *Manager) publishSource(ctx context.Context, src, previous database.Meta
 		m.unloadSource(src.ID)
 	}
 	var undo []func() error
+	var publication string
 	defer func() {
 		if err == nil {
 			return
@@ -573,27 +700,51 @@ func (m *Manager) publishSource(ctx context.Context, src, previous database.Meta
 		if src.Kind == KindOfflineSQLite {
 			m.unloadSource(src.ID)
 		}
+		var rollbackErr error
 		for i := len(undo) - 1; i >= 0; i-- {
-			err = errors.Join(err, undo[i]())
+			rollbackErr = errors.Join(rollbackErr, undo[i]())
 		}
-		if previous.Kind == KindOfflineSQLite && previous.Ready {
+		err = errors.Join(err, rollbackErr)
+		if rollbackErr == nil && previous.Kind == KindOfflineSQLite && previous.Ready {
 			err = errors.Join(err, m.loadSource(previous))
 		}
 	}()
-	for dest, file := range files {
+	destinations := slices.Sorted(maps.Keys(files))
+	if files[m.sqlitePath(src.ID)] != "" && files[m.indexPath(src.ID)] != "" {
+		// Keep both backups until the main database has recorded the publication.
+		var err error
+		publication, err = m.prepareSourcePublication(src)
+		if err != nil {
+			return err
+		}
+		undo = append(undo, func() error { return m.rollbackSourcePublication(src.ID, publication) })
+		destinations = m.sourceArtifacts(src.ID)
+	}
+	for _, dest := range destinations {
+		file := files[dest]
 		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 			return err
 		}
+		if publication != "" {
+			if err := os.Rename(file, dest); err != nil {
+				return err
+			}
+			continue
+		}
 		backup := filepath.Join(staging, filepath.Base(dest)+".backup")
-		if err := os.Rename(dest, backup); err == nil {
-			undo = append(undo, func() error { return os.Rename(backup, dest) })
-		} else if !errors.Is(err, os.ErrNotExist) {
+		hasBackup, err := backUpArtifact(dest, backup)
+		if err != nil {
 			return err
 		}
 		if err := os.Rename(file, dest); err != nil {
 			return err
 		}
-		undo = append(undo, func() error { return os.Remove(dest) })
+		undo = append(undo, func() error {
+			if hasBackup {
+				return os.Rename(backup, dest)
+			}
+			return os.Remove(dest)
+		})
 	}
 	if src.Kind == KindOfflineSQLite {
 		if err := m.loadSource(src); err != nil {
@@ -603,8 +754,139 @@ func (m *Manager) publishSource(ctx context.Context, src, previous database.Meta
 	if err := commit(); err != nil {
 		return err
 	}
+	if publication != "" {
+		if err := clearSourcePublication(publication); err != nil && m.logger != nil {
+			m.logger.Warn("metadata publication cleanup failed", "sourceId", src.ID, "error", DescribeError(err))
+		}
+	}
 	m.invalidateFallbackCoverCacheLocked()
 	return nil
+}
+
+const sourcePublicationPrefix = ".publish-"
+const sourcePublicationMarker = "updated-at"
+
+func (m *Manager) sourceArtifacts(id string) []string {
+	return []string{m.sqlitePath(id), m.indexPath(id)}
+}
+
+func (m *Manager) prepareSourcePublication(src database.MetadataSource) (string, error) {
+	if src.LastUpdatedAt == "" {
+		return "", ErrInvalidConfig
+	}
+	dir := filepath.Join(m.root, sourcePublicationPrefix+src.ID)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return "", err
+	}
+	prepared := false
+	defer func() {
+		if !prepared {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	for _, dest := range m.sourceArtifacts(src.ID) {
+		if _, err := backUpArtifact(dest, filepath.Join(dir, filepath.Base(dest))); err != nil {
+			return "", err
+		}
+	}
+	marker := filepath.Join(dir, sourcePublicationMarker)
+	if err := os.WriteFile(marker+".tmp", []byte(src.LastUpdatedAt), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(marker+".tmp", marker); err != nil {
+		return "", err
+	}
+	prepared = true
+	return dir, nil
+}
+
+func (m *Manager) rollbackSourcePublication(id, dir string) error {
+	for _, dest := range m.sourceArtifacts(id) {
+		backup := filepath.Join(dir, filepath.Base(dest))
+		replacement := backup + ".restore"
+		if err := removeIfPresent(replacement); err != nil {
+			return err
+		}
+		// Keep the backup intact if recovery itself is interrupted.
+		var err error
+		if present, backupErr := backUpArtifact(backup, replacement); backupErr != nil {
+			err = backupErr
+		} else if present {
+			err = os.Rename(replacement, dest)
+		} else {
+			err = removeIfPresent(dest)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return clearSourcePublication(dir)
+}
+
+func (m *Manager) recoverSourcePublications(ctx context.Context) error {
+	entries, err := os.ReadDir(m.root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutPrefix(entry.Name(), sourcePublicationPrefix)
+		if !ok || !entry.IsDir() || !isValidSourceID(id) {
+			continue
+		}
+		dir := filepath.Join(m.root, entry.Name())
+		stamp, err := os.ReadFile(filepath.Join(dir, sourcePublicationMarker))
+		if errors.Is(err, os.ErrNotExist) {
+			if err := os.RemoveAll(dir); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		src, err := m.store.GetMetadataSource(ctx, id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && src.LastUpdatedAt == string(stamp) {
+			err = clearSourcePublication(dir)
+		} else {
+			err = m.rollbackSourcePublication(id, dir)
+		}
+		if err != nil {
+			return fmt.Errorf("recover metadata publication %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func clearSourcePublication(dir string) error {
+	// Remove the marker before deleting the backups so cleanup can be retried.
+	if err := removeIfPresent(filepath.Join(dir, sourcePublicationMarker)); err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
+}
+
+// Keep the currently published inode in place until the replacement is ready.
+func backUpArtifact(src, dest string) (bool, error) {
+	if err := os.Link(src, dest); err == nil {
+		return true, nil
+	}
+	in, err := os.Open(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return false, err
+	}
+	_, copyErr := io.Copy(out, in)
+	return true, errors.Join(copyErr, out.Close())
 }
 
 func (m *Manager) syncBangumi(ctx context.Context, client *http.Client, src database.MetadataSource, force, autoEnable bool, runID string) (bool, error) {

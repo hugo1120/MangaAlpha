@@ -151,7 +151,44 @@ func applyMigrations(db *sql.DB) error {
 	if err := ensureMetadataUnionSchema(db); err != nil {
 		return err
 	}
-	return createShelfRevisions(db)
+	if err := createShelfRevisions(db); err != nil {
+		return err
+	}
+	return clearLegacyBangumiBookTitles(db)
+}
+
+const clearBangumiBookTitlesMigrationKey = "migration_v35_clear_bgm_book_titles_done"
+
+func clearLegacyBangumiBookTitles(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var version string
+	if err := tx.QueryRow(`SELECT coalesce((SELECT value FROM settings WHERE key=?),'')`, clearBangumiBookTitlesMigrationKey).Scan(&version); err != nil || version == "2" {
+		return err
+	}
+	// The book metadata UPDATE trigger queues each changed book for FTS refresh.
+	// The title override flag also identifies unlocked manual edits.
+	if _, err := tx.Exec(`
+UPDATE book_metadata SET title=''
+WHERE bgm_subject_id>0
+  AND title_lock=0
+  AND TRIM(COALESCE(title,''))<>''
+  AND COALESCE(ext_entry_id,'')=''
+  AND COALESCE(comicinfo_status,'')<>'parsed'
+  AND COALESCE(match_origin,'') IN ('','auto','mapping')
+  AND (?<>'1' OR match_origin='mapping')
+  AND (COALESCE(explicit_empty,0) & ?)=0`, version, bookTitleOverride); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+INSERT INTO settings(key,value,updated_at) VALUES(?,'2',?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, clearBangumiBookTitlesMigrationKey, nowText()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func ensureAuthTables(db *sql.DB) error {
@@ -1440,6 +1477,7 @@ func ensureMetadataUnionSchema(db *sql.DB) error {
 		{"books", "number_sort_override", "REAL"},
 		{"books", "effective_number_sort", "REAL GENERATED ALWAYS AS (COALESCE(number_sort_override, number_sort)) VIRTUAL"},
 		{"metadata_sources", "import_covers", "INTEGER NOT NULL DEFAULT 0"},
+		{"metadata_sources", "import_covers_auto", "INTEGER NOT NULL DEFAULT 0"},
 		{"bangumi_scrape_runs", "library_ids_json", "TEXT NOT NULL DEFAULT ''"},
 		{"libraries", "union_book_metadata_initialized", "INTEGER NOT NULL DEFAULT 0"},
 	} {

@@ -52,7 +52,7 @@ INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at)
 	for _, item := range []struct{ id, library, origin string }{
 		{"new", "default", "manual"}, {"legacy", "default", ""}, {"locked", "default", "agent"},
 		{"manual", "default", "auto"}, {"agent", "default", "auto"}, {"manual-binding", "default", ""},
-		{"old-binding", "default", ""}, {"automatic", "default", "auto"},
+		{"old-binding", "default", ""}, {"automatic", "default", "auto"}, {"stale-nsfw", "default", "auto"},
 		{"priority-binding", "mixed", "auto"}, {"priority-field", "mixed", "auto"}, {"no-priority-binding", "mixed", "auto"},
 		{"custom-manual-binding", "mixed", "auto"}, {"custom-agent-binding", "mixed", "auto"},
 		{"excluded", "excluded", "auto"}, {"disabled", "disabled", "auto"},
@@ -68,12 +68,14 @@ INSERT INTO book_metadata(book_id,title,summary,release_date,isbn,ext_source_id,
  ('agent','Agent title','','','','','agent'),
  ('old-binding','Old binding','','','','',''),
  ('automatic','Old auto title','Old auto summary','','','','auto'),
+ ('stale-nsfw','Old adult title','','','','','auto'),
  ('priority-binding','Komga binding title','','2001-02-03','','','auto'),
  ('priority-field','Komga projection title','Komga summary','','','komga','auto'),
  ('no-priority-binding','Auto title','','','','','auto');
 UPDATE book_metadata SET title_lock=1,summary_lock=1,release_date_lock=1,isbn_lock=1,
  number='1',number_lock=1,authors_json='[{"name":"Fixture author","role":"writer"}]',authors_lock=1 WHERE book_id='locked';
 UPDATE book_metadata SET bgm_subject_id=909 WHERE book_id='old-binding';
+UPDATE book_metadata SET bgm_subject_id=909,bgm_is_nsfw=1 WHERE book_id IN ('locked','stale-nsfw');
 INSERT INTO book_source_bindings(book_id,source_id,series_entry_id,entry_id,match_origin,updated_at) VALUES
  ('priority-binding','komga','komga-parent','komga-vol','auto',''),
  ('manual-binding','bangumi','100','909','manual',''),
@@ -101,14 +103,15 @@ VALUES ('priority-binding','komga','komga-vol','http_url','https://covers.exampl
 		id, title, summary, date, isbn string
 		rank                           int
 	}{
-		{"new", "灌篮高手 (1)", "第一卷", "1991-02-08", "978-4088511283", 0},
+		{"new", "", "第一卷", "1991-02-08", "978-4088511283", 0},
 		{"legacy", "Legacy title", "Legacy summary", "1991-02-08", "978-4088511283", 0},
 		{"locked", "Locked title", "", "1980-01-01", "locked-isbn", 0},
-		{"automatic", "灌篮高手 (1)", "第一卷", "1991-02-08", "978-4088511283", 0},
+		{"automatic", "Old auto title", "第一卷", "1991-02-08", "978-4088511283", 0},
+		{"stale-nsfw", "", "第一卷", "1991-02-08", "978-4088511283", 0},
 		{"priority-binding", "Komga binding title", "第一卷", "2001-02-03", "978-4088511283", 1},
 		{"priority-field", "Komga projection title", "Komga summary", "1991-02-08", "978-4088511283", 1},
-		{"no-priority-binding", "灌篮高手 (1)", "第一卷", "1991-02-08", "978-4088511283", 1},
-		{"union", "灌篮高手 (1)", "第一卷", "1991-02-08", "978-4088511283", 0},
+		{"no-priority-binding", "Auto title", "第一卷", "1991-02-08", "978-4088511283", 1},
+		{"union", "", "第一卷", "1991-02-08", "978-4088511283", 0},
 	} {
 		meta, ok, err := store.BookMetadataByID(ctx, want.id)
 		if err != nil || !ok || meta.Title != want.title || meta.Summary != want.summary || meta.ReleaseDate != want.date || meta.ISBN != want.isbn ||

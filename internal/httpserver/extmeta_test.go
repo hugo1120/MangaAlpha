@@ -596,7 +596,7 @@ INSERT INTO entries VALUES ('oe1','Open Entry','','[]','','[]','Manga','',9,0,1,
 	}
 	// 3. Upload raw komga.sqlite with file part BEFORE config fields -> 201 Created.
 	upResp := makeUploadReq(adminKey, "komga.sqlite", komgaRaw, false, [][2]string{
-		{"name", "Uploaded Komga"}, {"tagDictSourceId", dict.ID}, {"importCovers", "true"},
+		{"name", "Uploaded Komga"}, {"tagDictSourceId", dict.ID},
 	})
 	if upResp.Code != http.StatusCreated {
 		t.Fatalf("komga upload status = %d, want 201: %s", upResp.Code, upResp.Body.String())
@@ -607,6 +607,32 @@ INSERT INTO entries VALUES ('oe1','Open Entry','','[]','','[]','Manga','',9,0,1,
 	}
 	if createdView.TagDictSourceID != dict.ID {
 		t.Fatalf("new upload dictionary = %q, want %q", createdView.TagDictSourceID, dict.ID)
+	}
+	optOut := makeUploadReq(adminKey, "komga.sqlite", komgaRaw, true, [][2]string{
+		{"name", "Komga without covers"}, {"importCovers", "false"},
+	})
+	if optOut.Code != http.StatusCreated || decodeMetadataFixture[extmeta.SourceView](t, optOut).ImportCovers {
+		t.Fatalf("explicit upload opt-out was ignored: %d %s", optOut.Code, optOut.Body.String())
+	}
+	for _, opt := range []struct {
+		value map[string]bool
+		want  bool
+	}{{want: true}, {value: map[string]bool{"importCovers": false}}} {
+		body := map[string]any{"kind": "offline_sqlite", "name": "Komga from local path", "localPath": komgaPath}
+		for key, value := range opt.value {
+			body[key] = value
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/metadata/sources", bytes.NewReader(raw))
+		req.Header.Set("X-API-Key", adminKey)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusCreated || decodeMetadataFixture[extmeta.SourceView](t, w).ImportCovers != opt.want {
+			t.Fatalf("local path import covers want %v, got %d %s", opt.want, w.Code, w.Body.String())
+		}
 	}
 
 	// 4. An administrator can preview a cover from an opted-in source.

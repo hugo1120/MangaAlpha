@@ -72,6 +72,10 @@ func (m BookMetadata) HasTitle() bool {
 	return m.Title != "" || m.explicitEmpty&bookTitleOverride != 0
 }
 
+func (m BookMetadata) protectsTitleOverride() bool {
+	return m.TitleLock || m.explicitEmpty&bookTitleOverride != 0 || m.ComicInfoStatus == "parsed"
+}
+
 func (m BookMetadata) HasNumber() bool {
 	return m.Number != "" || m.explicitEmpty&bookNumberOverride != 0
 }
@@ -283,6 +287,13 @@ func (s *Store) BackfillBookComicInfo(ctx context.Context, bookID string, meta B
 }
 
 func applyBookScrapedFields(m *BookMetadata, meta BookScrapedMetadata, onlyEmpty bool) {
+	if !onlyEmpty && m.BgmIsNSFW && meta.BgmSubjectID > 0 && (m.BgmSubjectID != meta.BgmSubjectID || !meta.BgmIsNSFW) {
+		if m.protectsTitleOverride() {
+			meta.Title = ""
+		} else {
+			m.Title = ""
+		}
+	}
 	for _, field := range []struct {
 		dst    *string
 		value  string

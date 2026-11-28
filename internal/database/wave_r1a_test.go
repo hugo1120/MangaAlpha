@@ -255,6 +255,7 @@ DROP INDEX idx_series_effective_oneshot;
 ALTER TABLE books DROP COLUMN effective_number_sort;
 ALTER TABLE books DROP COLUMN number_sort_override;
 ALTER TABLE metadata_sources DROP COLUMN import_covers;
+ALTER TABLE metadata_sources DROP COLUMN import_covers_auto;
 ALTER TABLE bangumi_scrape_runs DROP COLUMN library_ids_json;
 DROP TABLE series_source_bindings;
 DROP TABLE book_source_bindings;
@@ -275,8 +276,8 @@ DROP TABLE library_metadata_chain_state;`)
 			t.Fatalf("migrated books = %+v, %v", books, err)
 		}
 		src, err := store.GetMetadataSource(ctx, "legacy")
-		if err != nil || src.ImportCovers {
-			t.Fatalf("legacy import covers = %v, %v", src.ImportCovers, err)
+		if err != nil || src.ImportCovers || src.ImportCoversAuto {
+			t.Fatalf("legacy import covers = %v, auto = %v, %v", src.ImportCovers, src.ImportCoversAuto, err)
 		}
 		bindings, err := store.ListBookSourceBindings(ctx, "work-book-a")
 		if err != nil || len(bindings) != 0 {

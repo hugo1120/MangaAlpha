@@ -453,7 +453,8 @@ function createV33Harness(options = {}) {
   }
   if (options.includeRouter) {
     const routerSlice = extractSlice('  // --- Router ---', '  route();\n})();');
-    vm.runInContext(routerSlice, ctx);
+    const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+    vm.runInContext(actionMenuSlice + '\n' + routerSlice, ctx);
   }
 
   return {

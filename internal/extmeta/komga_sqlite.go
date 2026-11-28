@@ -1,10 +1,12 @@
 package extmeta
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
 	"slices"
@@ -68,6 +70,7 @@ type KomgaBookEntry struct {
 	Tags                []string      `json:"tags,omitempty"`
 	Links               []KomgaLink   `json:"links,omitempty"`
 	SelectedThumbnailID string        `json:"selectedThumbnailId,omitempty"`
+	ThumbnailIDs        []string      `json:"thumbnailIds,omitempty"`
 }
 
 // KomgaSeriesEntry holds complete series and book metadata extracted from a Komga database.sqlite.
@@ -95,6 +98,7 @@ type KomgaSeriesEntry struct {
 	Authors                     []KomgaAuthor         `json:"authors,omitempty"`
 	NSFW                        bool                  `json:"nsfw"`
 	SelectedThumbnailID         string                `json:"selectedThumbnailId,omitempty"`
+	ThumbnailIDs                []string              `json:"thumbnailIds,omitempty"`
 	Books                       []KomgaBookEntry      `json:"books,omitempty"`
 }
 
@@ -263,12 +267,6 @@ func queryKomgaSeries(ctx context.Context, db sqliteQueryer, info KomgaSchemaInf
 		return nil, err
 	}
 
-	colOrEmpty := func(cols map[string]bool, alias, col string) string {
-		if cols[strings.ToLower(col)] {
-			return fmt.Sprintf("COALESCE(%s.%s, '')", alias, col)
-		}
-		return "''"
-	}
 	colOrZero := func(cols map[string]bool, alias, col string) string {
 		if cols[strings.ToLower(col)] {
 			return fmt.Sprintf("COALESCE(%s.%s, 0)", alias, col)
@@ -288,19 +286,19 @@ SELECT s.ID, %s, %s, %s,
 FROM SERIES s
 LEFT JOIN SERIES_METADATA sm ON sm.SERIES_ID = s.ID
 WHERE 1=1`,
-		colOrEmpty(seriesCols, "s", "NAME"),
-		colOrEmpty(seriesCols, "s", "URL"),
+		komgaTextColumn(seriesCols, "s", "NAME"),
+		komgaTextColumn(seriesCols, "s", "URL"),
 		colOrZero(seriesCols, "s", "ONESHOT"),
-		colOrEmpty(metaCols, "sm", "STATUS"),
-		colOrEmpty(metaCols, "sm", "TITLE"),
-		colOrEmpty(metaCols, "sm", "TITLE_SORT"),
-		colOrEmpty(metaCols, "sm", "SUMMARY"),
-		colOrEmpty(metaCols, "sm", "READING_DIRECTION"),
-		colOrEmpty(metaCols, "sm", "PUBLISHER"),
+		komgaTextColumn(metaCols, "sm", "STATUS"),
+		komgaTextColumn(metaCols, "sm", "TITLE"),
+		komgaTextColumn(metaCols, "sm", "TITLE_SORT"),
+		komgaTextColumn(metaCols, "sm", "SUMMARY"),
+		komgaTextColumn(metaCols, "sm", "READING_DIRECTION"),
+		komgaTextColumn(metaCols, "sm", "PUBLISHER"),
 		colOrNullInt(metaCols, "sm", "AGE_RATING"),
-		colOrEmpty(metaCols, "sm", "LANGUAGE"),
+		komgaTextColumn(metaCols, "sm", "LANGUAGE"),
 		colOrNullInt(metaCols, "sm", "TOTAL_BOOK_COUNT"),
-		colOrEmpty(metaCols, "sm", "RELEASE_DATE"),
+		komgaTextColumn(metaCols, "sm", "RELEASE_DATE"),
 		colOrZero(metaCols, "sm", "TITLE_LOCK"), colOrZero(metaCols, "sm", "STATUS_LOCK"),
 	)
 	query += komgaActive("s", seriesCols)
@@ -521,10 +519,13 @@ func loadKomgaSeriesSubtables(
 		if thumbCols["selected"] {
 			orderExpr = "COALESCE(SELECTED, 0) DESC, " + orderExpr
 		}
-		q := "SELECT ID, SERIES_ID FROM THUMBNAIL_SERIES"
+		q := "SELECT ID, SERIES_ID FROM THUMBNAIL_SERIES WHERE 1=1"
+		if thumbCols["thumbnail"] {
+			q += " AND " + komgaNonemptyThumbnail
+		}
 		var args []any
 		if onlySeriesID != "" {
-			q += " WHERE SERIES_ID = ?"
+			q += " AND SERIES_ID = ?"
 			args = append(args, onlySeriesID)
 		}
 		q += " ORDER BY " + orderExpr
@@ -538,8 +539,10 @@ func loadKomgaSeriesSubtables(
 				rows.Close()
 				return err
 			}
-			if idx, ok := indexByID[strings.TrimSpace(sid)]; ok && seriesList[idx].SelectedThumbnailID == "" {
-				seriesList[idx].SelectedThumbnailID = strings.TrimSpace(tid)
+			if idx, ok := indexByID[strings.TrimSpace(sid)]; ok && strings.TrimSpace(tid) != "" {
+				entry := &seriesList[idx]
+				entry.ThumbnailIDs = append(entry.ThumbnailIDs, strings.TrimSpace(tid))
+				entry.SelectedThumbnailID = entry.ThumbnailIDs[0]
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -568,12 +571,6 @@ func loadKomgaBooks(
 		return err
 	}
 
-	colOrEmpty := func(cols map[string]bool, alias, col string) string {
-		if cols[strings.ToLower(col)] {
-			return fmt.Sprintf("COALESCE(%s.%s, '')", alias, col)
-		}
-		return "''"
-	}
 	titleLockExpr := "0"
 	if bmCols["title_lock"] {
 		titleLockExpr = "COALESCE(bm.TITLE_LOCK, 0)"
@@ -582,7 +579,7 @@ func loadKomgaBooks(
 	if bmCols["number_sort"] {
 		numSortExpr = "bm.NUMBER_SORT"
 	}
-	numberExpr := colOrEmpty(bmCols, "bm", "NUMBER")
+	numberExpr := komgaTextColumn(bmCols, "bm", "NUMBER")
 	bookNumber := "NULL"
 	if bookCols["number"] {
 		bookNumber = "NULLIF(CAST(b.NUMBER AS REAL), 0)"
@@ -595,14 +592,14 @@ SELECT b.ID, b.SERIES_ID, %s, %s,
 FROM BOOK b
 LEFT JOIN BOOK_METADATA bm ON bm.BOOK_ID = b.ID
 WHERE 1=1`,
-		colOrEmpty(bookCols, "b", "NAME"),
-		colOrEmpty(bookCols, "b", "URL"),
-		colOrEmpty(bmCols, "bm", "TITLE"),
-		colOrEmpty(bmCols, "bm", "SUMMARY"),
+		komgaTextColumn(bookCols, "b", "NAME"),
+		komgaTextColumn(bookCols, "b", "URL"),
+		komgaTextColumn(bmCols, "bm", "TITLE"),
+		komgaTextColumn(bmCols, "bm", "SUMMARY"),
 		numberExpr,
 		numSortExpr,
-		colOrEmpty(bmCols, "bm", "RELEASE_DATE"),
-		colOrEmpty(bmCols, "bm", "ISBN"), titleLockExpr,
+		komgaTextColumn(bmCols, "bm", "RELEASE_DATE"),
+		komgaTextColumn(bmCols, "bm", "ISBN"), titleLockExpr,
 	)
 	q += komgaActive("b", bookCols)
 	var args []any
@@ -611,7 +608,7 @@ WHERE 1=1`,
 		args = append(args, onlySeriesID)
 	}
 	q += " ORDER BY COALESCE(NULLIF(" + numSortExpr + ",0), " + bookNumber + ", 1e18), COALESCE(" + bookNumber + ", 1e18), "
-	q += colOrEmpty(bookCols, "b", "NAME") + " COLLATE NOCASE, b.ID"
+	q += komgaTextColumn(bookCols, "b", "NAME") + " COLLATE NOCASE, b.ID"
 
 	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -665,10 +662,10 @@ WHERE 1=1`,
 		return nil
 	}
 
-	whereClause := ""
+	whereClause := " WHERE 1=1"
 	var subArgs []any
 	if onlySeriesID != "" {
-		whereClause = " WHERE BOOK_ID IN (SELECT b.ID FROM BOOK b WHERE b.SERIES_ID = ?" + komgaActive("b", bookCols) + ")"
+		whereClause += " AND BOOK_ID IN (SELECT b.ID FROM BOOK b WHERE b.SERIES_ID = ?" + komgaActive("b", bookCols) + ")"
 		subArgs = append(subArgs, onlySeriesID)
 	}
 
@@ -761,7 +758,11 @@ WHERE 1=1`,
 		if thumbCols["selected"] {
 			orderExpr = "COALESCE(SELECTED, 0) DESC, " + orderExpr
 		}
-		trows, err := db.QueryContext(ctx, "SELECT ID, BOOK_ID FROM THUMBNAIL_BOOK"+whereClause+" ORDER BY "+orderExpr, subArgs...)
+		q := "SELECT ID, BOOK_ID FROM THUMBNAIL_BOOK" + whereClause
+		if thumbCols["thumbnail"] {
+			q += " AND " + komgaNonemptyThumbnail
+		}
+		trows, err := db.QueryContext(ctx, q+" ORDER BY "+orderExpr, subArgs...)
 		if err != nil {
 			return err
 		}
@@ -771,11 +772,10 @@ WHERE 1=1`,
 				trows.Close()
 				return err
 			}
-			if loc, ok := locByBookID[strings.TrimSpace(bid)]; ok {
+			if loc, ok := locByBookID[strings.TrimSpace(bid)]; ok && strings.TrimSpace(tid) != "" {
 				bk := &seriesList[loc.seriesIdx].Books[loc.bookIdx]
-				if bk.SelectedThumbnailID == "" {
-					bk.SelectedThumbnailID = strings.TrimSpace(tid)
-				}
+				bk.ThumbnailIDs = append(bk.ThumbnailIDs, strings.TrimSpace(tid))
+				bk.SelectedThumbnailID = bk.ThumbnailIDs[0]
 			}
 		}
 		if err := trows.Err(); err != nil {
@@ -902,11 +902,117 @@ func ReadKomgaThumbnailBLOB(ctx context.Context, dbPath, kind, thumbID string) (
 	return readKomgaThumbnailBLOB(ctx, tx, kind, thumbID)
 }
 
-// readKomgaSeriesThumbnail uses IDs selected from the same read transaction.
-func readKomgaSeriesThumbnail(ctx context.Context, db sqliteQueryer, series *KomgaSeriesEntry) ([]byte, string, error) {
-	raw, media, err := readKomgaThumbnailBLOB(ctx, db, SQLiteBlobKindKomgaSeries, series.SelectedThumbnailID)
-	if errors.Is(err, ErrEntryNotFound) && len(series.Books) > 0 {
-		return readKomgaThumbnailBLOB(ctx, db, SQLiteBlobKindKomgaBook, series.Books[0].SelectedThumbnailID)
+const komgaNonemptyThumbnail = "THUMBNAIL IS NOT NULL AND LENGTH(THUMBNAIL) > 0"
+
+func komgaTextColumn(cols map[string]bool, alias, col string) string {
+	if cols[strings.ToLower(col)] {
+		return fmt.Sprintf("COALESCE(%s.%s, '')", alias, col)
+	}
+	return "''"
+}
+
+type komgaCoverQuery struct {
+	seriesColumn string
+	from         string
+}
+
+// komgaCoverQueries finds series IDs with a nonempty thumbnail. SQLite evaluates
+// LENGTH on BLOBs without loading their payload.
+func komgaCoverQueries(ctx context.Context, db sqliteQueryer, info KomgaSchemaInfo, bookCols map[string]bool) ([]komgaCoverQuery, error) {
+	var queries []komgaCoverQuery
+	if info.HasThumbnailSeries {
+		cols, err := tableColumns(ctx, db, "THUMBNAIL_SERIES")
+		if err != nil {
+			return nil, err
+		}
+		if cols["thumbnail"] && cols["series_id"] && cols["id"] {
+			queries = append(queries, komgaCoverQuery{"ts.SERIES_ID", " FROM THUMBNAIL_SERIES ts WHERE " + komgaNonemptyThumbnail})
+		}
+	}
+	if info.HasThumbnailBook && bookCols["series_id"] {
+		cols, err := tableColumns(ctx, db, "THUMBNAIL_BOOK")
+		if err != nil {
+			return nil, err
+		}
+		if cols["thumbnail"] && cols["book_id"] && cols["id"] {
+			queries = append(queries, komgaCoverQuery{"b.SERIES_ID", " FROM BOOK b JOIN THUMBNAIL_BOOK tb ON tb.BOOK_ID=b.ID WHERE " +
+				komgaNonemptyThumbnail + komgaActive("b", bookCols)})
+		}
+	}
+	return queries, nil
+}
+
+func hasKomgaSeriesCover(ctx context.Context, db sqliteQueryer, info KomgaSchemaInfo, seriesID string) (bool, error) {
+	if !info.HasThumbnailBook && !info.HasThumbnailSeries {
+		return false, nil
+	}
+	var bookCols map[string]bool
+	if info.HasThumbnailBook {
+		var err error
+		bookCols, err = tableColumns(ctx, db, "BOOK")
+		if err != nil {
+			return false, err
+		}
+	}
+	queries, err := komgaCoverQueries(ctx, db, info, bookCols)
+	if err != nil || len(queries) == 0 {
+		return false, err
+	}
+	var clauses []string
+	var args []any
+	for _, query := range queries {
+		clauses = append(clauses, "EXISTS (SELECT 1"+query.from+" AND "+query.seriesColumn+" = ?)")
+		args = append(args, seriesID)
+	}
+	var found bool
+	err = db.QueryRowContext(ctx, "SELECT "+strings.Join(clauses, " OR "), args...).Scan(&found)
+	return found, err
+}
+
+func tryKomgaThumbnails(ids []string, try func(string) error) error {
+	err := ErrEntryNotFound
+	for _, id := range ids {
+		err = try(id)
+		if !errors.Is(err, ErrEntryNotFound) && !errors.Is(err, ErrInvalidImage) {
+			return err
+		}
+	}
+	return err
+}
+
+// A series thumbnail takes precedence over every book thumbnail. All IDs
+// come from the same read transaction used to fetch the BLOBs.
+func tryKomgaSeriesThumbnails(series *KomgaSeriesEntry, try func(kind, id string) error) error {
+	err := tryKomgaThumbnails(series.ThumbnailIDs, func(id string) error {
+		return try(SQLiteBlobKindKomgaSeries, id)
+	})
+	for _, book := range series.Books {
+		if !errors.Is(err, ErrEntryNotFound) && !errors.Is(err, ErrInvalidImage) {
+			break
+		}
+		err = tryKomgaThumbnails(book.ThumbnailIDs, func(id string) error {
+			return try(SQLiteBlobKindKomgaBook, id)
+		})
+	}
+	return err
+}
+
+func readKomgaSeriesThumbnail(ctx context.Context, db sqliteQueryer, series *KomgaSeriesEntry) (raw []byte, media string, err error) {
+	err = tryKomgaSeriesThumbnails(series, func(kind, id string) (readErr error) {
+		raw, media, readErr = readKomgaThumbnailBLOB(ctx, db, kind, id)
+		if readErr != nil {
+			return readErr
+		}
+		if _, err := importedCoverFormat(raw); err != nil {
+			return err
+		}
+		if _, _, err := image.Decode(bytes.NewReader(raw)); err != nil {
+			return ErrInvalidImage
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
 	}
 	return raw, media, err
 }
@@ -940,21 +1046,15 @@ func readKomgaThumbnailBLOB(ctx context.Context, db sqliteQueryer, kind, thumbID
 	if !cols["thumbnail"] || !cols["id"] {
 		return nil, "", ErrEntryNotFound
 	}
-	mediaExpr := "''"
-	if cols["media_type"] {
-		mediaExpr = "COALESCE(MEDIA_TYPE, '')"
-	}
-
 	var (
-		blobSize  sql.NullInt64
-		mediaType string
-		blob      []byte
+		blobSize sql.NullInt64
+		blob     []byte
 	)
 	query := fmt.Sprintf(`
-SELECT LENGTH(THUMBNAIL), %s,
+SELECT LENGTH(THUMBNAIL),
        CASE WHEN LENGTH(THUMBNAIL) <= ? THEN THUMBNAIL ELSE NULL END
-FROM %s WHERE ID = ? LIMIT 1`, mediaExpr, table)
-	if err := db.QueryRowContext(ctx, query, maxSQLiteBlobCoverBytes, thumbID).Scan(&blobSize, &mediaType, &blob); err != nil {
+FROM %s WHERE ID = ? LIMIT 1`, table)
+	if err := db.QueryRowContext(ctx, query, maxSQLiteBlobCoverBytes, thumbID).Scan(&blobSize, &blob); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, "", ErrEntryNotFound
 		}
@@ -968,10 +1068,6 @@ FROM %s WHERE ID = ? LIMIT 1`, mediaExpr, table)
 	}
 	if _, detMIME, ok := DetectImageFormat(blob); ok {
 		return blob, detMIME, nil
-	}
-	mediaType = strings.TrimSpace(mediaType)
-	if strings.HasPrefix(strings.ToLower(mediaType), "image/") {
-		return blob, mediaType, nil
 	}
 	return nil, "", fmt.Errorf("%w: unrecognized Komga thumbnail BLOB bytes", ErrInvalidImage)
 }

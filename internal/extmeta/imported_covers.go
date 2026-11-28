@@ -18,7 +18,7 @@ import (
 
 const maxImportedCoverPixels = 24_000_000
 
-func writeImportedCover(root string, raw []byte) (string, error) {
+func importedCoverFormat(raw []byte) (string, error) {
 	if len(raw) > maxSQLiteBlobCoverBytes {
 		return "", ErrInvalidImage
 	}
@@ -32,6 +32,14 @@ func writeImportedCover(root string, raw []byte) (string, error) {
 	case "png", "gif", "webp":
 	default:
 		return "", ErrInvalidImage
+	}
+	return format, nil
+}
+
+func writeImportedCover(root string, raw []byte) (string, error) {
+	format, err := importedCoverFormat(raw)
+	if err != nil {
+		return "", err
 	}
 	ref := fmt.Sprintf("%x.%s", sha256.Sum256(raw), format)
 	path, ok := importedcover.Path(root, ref)

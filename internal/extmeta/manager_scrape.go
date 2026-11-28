@@ -52,11 +52,12 @@ type ScrapeRun struct {
 }
 
 type scrapeSeries struct {
-	series    database.Series
-	coverSHA1 string
-	bound     bool
-	subjectID int64
-	origin    string
+	series         database.Series
+	singleBookName string
+	coverSHA1      string
+	bound          bool
+	subjectID      int64
+	origin         string
 }
 
 type scrapePlan struct {
@@ -64,7 +65,7 @@ type scrapePlan struct {
 	sources         map[string]database.MetadataSource
 	chains          map[string][]database.LibraryMetadataSource
 	mappings        *MappingIndex
-	readySidecars   map[string]bool
+	readySidecars   map[string]string
 	bySchema        map[string][]string
 	online          []database.MetadataSource
 }
@@ -81,7 +82,7 @@ func (p scrapePlan) hasReadyChain(libraryID string, bgmReady bool) bool {
 		if !link.Enabled {
 			continue
 		}
-		if p.readySidecars[link.SourceID] ||
+		if p.readySidecars[link.SourceID] != "" ||
 			(bgmReady && ((link.SourceID == TargetSourceBangumi && !p.bangumiDisabled) || (p.sources[link.SourceID].Kind == KindBangumiArchive && p.sources[link.SourceID].Ready))) {
 			return true
 		}
@@ -507,7 +508,7 @@ func (m *Manager) scrapePlan(ctx context.Context) (scrapePlan, error) {
 	}
 	plan := scrapePlan{
 		sources: make(map[string]database.MetadataSource, len(sources)),
-		chains:  chains, mappings: m.mappingIndex, readySidecars: make(map[string]bool),
+		chains:  chains, mappings: m.mappingIndex, readySidecars: make(map[string]string),
 		bySchema: make(map[string][]string),
 	}
 	for _, src := range sources {
@@ -519,8 +520,8 @@ func (m *Manager) scrapePlan(ctx context.Context) (scrapePlan, error) {
 		}
 		plan.sources[src.ID] = src
 		if sidecar := m.sidecars[src.ID]; src.Kind == KindOfflineSQLite && src.Ready && sidecar != nil {
-			plan.readySidecars[src.ID] = true
 			schema := sidecar.Schema()
+			plan.readySidecars[src.ID] = schema
 			plan.bySchema[schema] = append(plan.bySchema[schema], src.ID)
 		}
 		if src.OnlineEnabled && src.OnlineAPIURL != "" && src.Kind == KindOfflineSQLite {
@@ -530,9 +531,13 @@ func (m *Manager) scrapePlan(ctx context.Context) (scrapePlan, error) {
 	return plan, nil
 }
 
-func (m *Manager) scrapeTargets(ctx context.Context, ids []string, mode string) ([]scrapeSeries, error) {
+func (m *Manager) scrapeTargets(ctx context.Context, ids, komgaLibraries []string, mode string) ([]scrapeSeries, error) {
 	query := `
 SELECT s.id,s.library_id,s.name,s.relative_path,s.one_shot,
+       CASE WHEN s.library_id IN (SELECT value FROM json_each(?))
+              AND NOT EXISTS (SELECT 1 FROM books WHERE series_id=s.id LIMIT 1 OFFSET 1)
+            THEN coalesce((SELECT name FROM books WHERE series_id=s.id LIMIT 1),'')
+            ELSE '' END,
        coalesce(sm.ext_cover_url,''),
        (coalesce(sm.bgm_subject_id,0)>0 OR coalesce(sm.ext_entry_id,'')<>''),coalesce(sm.bgm_subject_id,0),coalesce(sm.match_origin,'')
 FROM series s JOIN libraries l ON l.id=s.library_id
@@ -544,6 +549,7 @@ WHERE ` + topLevelLibraryFilter + `
 		ids = []string{}
 	}
 	raw, _ := json.Marshal(ids)
+	komgaIDs, _ := json.Marshal(komgaLibraries)
 	query += " AND s.library_id IN (SELECT value FROM json_each(?))"
 	if mode != bangumi.ScrapeModeForce {
 		query += " AND NOT (coalesce(sm.match_origin,'')='' AND (coalesce(sm.bgm_subject_id,0)>0 OR coalesce(sm.ext_entry_id,'')<>''))"
@@ -554,7 +560,7 @@ WHERE ` + topLevelLibraryFilter + `
 	case bangumi.ScrapeModeRetryUnmatched:
 		query += " AND coalesce(sm.scrape_status,'none')<>'matched'"
 	}
-	rows, err := m.store.DB().QueryContext(ctx, query+" ORDER BY s.library_id,s.id", string(raw))
+	rows, err := m.store.DB().QueryContext(ctx, query+" ORDER BY s.library_id,s.id", string(komgaIDs), string(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -564,7 +570,7 @@ WHERE ` + topLevelLibraryFilter + `
 		var target scrapeSeries
 		var coverURL string
 		if err := rows.Scan(&target.series.ID, &target.series.LibraryID, &target.series.Name,
-			&target.series.RelativePath, &target.series.OneShot, &coverURL, &target.bound, &target.subjectID, &target.origin); err != nil {
+			&target.series.RelativePath, &target.series.OneShot, &target.singleBookName, &coverURL, &target.bound, &target.subjectID, &target.origin); err != nil {
 			return nil, err
 		}
 		target.coverSHA1 = ExtractThumbSHA1(coverURL)
@@ -599,13 +605,20 @@ func (m *Manager) multiScrape(ctx context.Context, run *ScrapeRun, selected []st
 	allowOnline := run.AllowOnline && len(plan.online) > 0
 	force := run.Mode == bangumi.ScrapeModeForce
 	readyOffline := make(map[string]bool, len(selected))
+	var komgaLibraries []string
 	for _, id := range selected {
 		readyOffline[id] = plan.hasReadyChain(id, bgmReady)
 		if !readyOffline[id] && !allowOnline {
 			skippedLibraries[id] = true
 		}
+		for _, link := range plan.chain(id) {
+			if link.Enabled && plan.readySidecars[link.SourceID] == SchemaKomgaSQLiteV1 {
+				komgaLibraries = append(komgaLibraries, id)
+				break
+			}
+		}
 	}
-	targets, err := m.scrapeTargets(ctx, selected, run.Mode)
+	targets, err := m.scrapeTargets(ctx, selected, komgaLibraries, run.Mode)
 	if err != nil {
 		return err
 	}
@@ -693,7 +706,7 @@ func (m *Manager) publishScrapeProgress(run *ScrapeRun) {
 	m.scrapes[i] = *run
 }
 
-func (m *Manager) matchSidecar(ctx context.Context, id string, titles, authors []string, sha1 string, embedded *EmbeddedMeta) (*Entry, float64, error) {
+func (m *Manager) matchSidecar(ctx context.Context, id string, titles, authors []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (*Entry, float64, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	sidecar := m.sidecars[id]
@@ -733,10 +746,20 @@ func (m *Manager) matchSidecar(ctx context.Context, id string, titles, authors [
 			}
 		}
 	}
+	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
+		return sidecar.matchKomgaTitle(ctx, titles, authors, komga)
+	}
 	return matchSidecarTitle(ctx, sidecar, titles, authors, false)
 }
 
 func matchSidecarTitle(ctx context.Context, sidecar *SidecarStore, titles, authors []string, requireCover bool) (*Entry, float64, error) {
+	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
+		entry, score, err := sidecar.matchKomgaTitle(ctx, titles, authors, nil)
+		if requireCover && entry != nil && entry.CoverURL == "" {
+			return nil, 0, nil
+		}
+		return entry, score, err
+	}
 	if sidecar.Schema() == SchemaGalleryV1 {
 		hits, err := sidecar.searchWithHints(ctx, titles, authors, 10)
 		if err != nil {
@@ -1172,7 +1195,7 @@ type remoteBookEntry struct {
 	Links        []database.Link
 	CoverURL     string
 	DefaultTitle bool
-	ThumbnailID  string
+	ThumbnailIDs []string
 	HasCoverBlob bool
 }
 

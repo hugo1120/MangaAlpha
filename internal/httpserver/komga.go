@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -1023,7 +1022,7 @@ func bookDTOWithProgressAndMeta(
 	if item.FileModifiedAt != nil {
 		fileModified = item.FileModifiedAt.UTC().Format(time.RFC3339)
 	}
-	title := strings.TrimSuffix(item.Name, filepath.Ext(item.Name))
+	title := item.Name
 	seriesTitle := strings.TrimSpace(seriesMeta.Title)
 	if seriesTitle == "" {
 		seriesTitle = series.Name

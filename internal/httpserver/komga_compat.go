@@ -107,8 +107,9 @@ func (s *Server) komgaClientSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request) {
 	var request map[string]struct {
-		Value                *string `json:"value"`
-		AllowUnauthenticated bool    `json:"allowUnauthenticated"`
+		Value                *string            `json:"value"`
+		AllowUnauthenticated bool               `json:"allowUnauthenticated"`
+		Changes              map[string]*string `json:"changes"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
@@ -117,6 +118,11 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	for key, update := range request {
+		if update.Changes != nil && (update.Value != nil || update.AllowUnauthenticated ||
+			(key != "webui.reader.globalMeta" && !strings.HasPrefix(key, "webui.reader.series."))) {
+			writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Field changes are only supported for private reader metadata.")
+			return
+		}
 		if err := validateClientSetting(key, update.Value); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", err.Error())
 			return
@@ -124,7 +130,9 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 	}
 	for key, update := range request {
 		var err error
-		if update.Value == nil {
+		if update.Changes != nil {
+			err = s.store.MergeReaderClientSetting(r.Context(), key, update.Changes, maxClientSettingValueLength)
+		} else if update.Value == nil {
 			err = s.store.DeleteClientSetting(r.Context(), key)
 		} else {
 			value := *update.Value
@@ -136,6 +144,10 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 			)
 		}
 		if err != nil {
+			if errors.Is(err, database.ErrClientSettingTooLarge) {
+				writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", err.Error())
+				return
+			}
 			s.writeDBError(w, r, err)
 			return
 		}

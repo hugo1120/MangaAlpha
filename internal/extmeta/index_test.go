@@ -78,7 +78,7 @@ INSERT INTO gallery(gid,title,title_jpn,category,expunged,removed,replaced,ratin
 			parsed := bangumi.ParseSeriesName(tc.folder)
 			titles := append(parsed.Candidates, tc.folder)
 			titles = append(titles, tc.aliases...)
-			entry, _, err := m.matchSidecar(ctx, src.ID, titles, parsed.Authors, "", nil)
+			entry, _, err := m.matchSidecar(ctx, src.ID, titles, parsed.Authors, "", nil, nil)
 			var id string
 			if entry != nil {
 				id = entry.EntryID

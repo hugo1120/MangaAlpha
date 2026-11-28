@@ -5,7 +5,132 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
+
+func TestOpenClearsLegacyBangumiBookTitlesOnce(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "legacy-book-titles.db")
+	openStore := func() *Store {
+		t.Helper()
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		s.ftsStopCancel()
+		s.ftsWG.Wait()
+		return s
+	}
+	s := openStore()
+	r1aLibrary(t, s, "catalog", true)
+	r1aExec(t, s, `DELETE FROM settings WHERE key=?`, clearBangumiBookTitlesMigrationKey)
+	const oldTitle = "廃止された巻名"
+	cases := []struct {
+		id, title, origin, extEntry, comicInfo string
+		subject                                int64
+		locked, manualEdit, clear              bool
+	}{
+		{id: "automatic", title: oldTitle, origin: "auto", subject: 101, clear: true},
+		{id: "legacy", title: oldTitle, subject: 102, clear: true},
+		{id: "mapping", title: oldTitle, origin: "mapping", subject: 103, clear: true},
+		{id: "locked", title: "Locked title", origin: "auto", subject: 101, locked: true},
+		{id: "external", title: "Komga volume title", origin: "auto", subject: 101, extEntry: "komga-1"},
+		{id: "comicinfo", title: "ComicInfo volume title", origin: "auto", subject: 101, comicInfo: "parsed"},
+		{id: "manual", title: "Manually bound title", origin: "manual", subject: 101},
+		{id: "agent", title: "Agent bound title", origin: "agent", subject: 101},
+		{id: "unlocked-manual", title: "Manually edited title", origin: "auto", subject: 101, manualEdit: true},
+		{id: "explicit-empty", origin: "auto", subject: 101, manualEdit: true},
+		{id: "unbound", title: "Standalone title", origin: "auto"},
+		{id: "blank", title: "   ", origin: "auto", subject: 101},
+	}
+	for _, tc := range cases {
+		seedV33Book(t, s, "catalog", "work", tc.id)
+		r1aExec(t, s, `
+INSERT INTO book_metadata(book_id,title,match_origin,ext_entry_id,comicinfo_status,bgm_subject_id,title_lock,summary,bgm_cover_url)
+VALUES(?,?,?,?,?,?,?,'Volume details','https://covers.example/volume')`,
+			tc.id, tc.title, tc.origin, tc.extEntry, tc.comicInfo, tc.subject, tc.locked)
+		if tc.manualEdit {
+			if err := s.PatchBookMetadata(ctx, tc.id, BookMetadataPatch{Title: &tc.title}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	assertIndexed := func(s *Store, title string, want int) {
+		t.Helper()
+		var count int
+		if err := s.db.QueryRow(`SELECT count(*) FROM books_search_fts WHERE books_search_fts MATCH ?`,
+			cjk.FTSQueryPhrase(title)).Scan(&count); err != nil || count != want {
+			t.Fatalf("indexed matches for %q = %d, want %d, err = %v", title, count, want, err)
+		}
+	}
+	if _, err := s.syncDirtySearchFTSKind(ctx, "b", 100); err != nil {
+		t.Fatal(err)
+	}
+	assertIndexed(s, oldTitle, 3)
+	assertDirty := func(s *Store, want int) {
+		t.Helper()
+		var count int
+		if err := s.db.QueryRow(`SELECT count(*) FROM search_fts_dirty WHERE kind='b'`).Scan(&count); err != nil || count != want {
+			t.Fatalf("dirty book count = %d, want %d, err = %v", count, want, err)
+		}
+	}
+	r1aExec(t, s, `
+CREATE TRIGGER fail_book_title_migration BEFORE INSERT ON settings
+WHEN NEW.key='migration_v35_clear_bgm_book_titles_done' BEGIN SELECT RAISE(ABORT,'fixture migration failure'); END`)
+	if err := clearLegacyBangumiBookTitles(s.db); err == nil {
+		t.Fatal("expected the migration to fail when writing its marker")
+	}
+	m, _, err := s.BookMetadataByID(ctx, "automatic")
+	if err != nil || m.Title != oldTitle {
+		t.Fatalf("title changed despite rollback = %+v, err = %v", m, err)
+	}
+	assertDirty(s, 0)
+	r1aExec(t, s, `DROP TRIGGER fail_book_title_migration`)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = openStore()
+	for _, tc := range cases {
+		want := tc.title
+		if tc.clear {
+			want = ""
+		}
+		m, found, err := s.BookMetadataByID(ctx, tc.id)
+		if err != nil || !found || m.Title != want || m.HasTitle() != (want != "" || tc.manualEdit) ||
+			m.TitleLock != tc.locked || m.MatchOrigin != tc.origin || m.ExtEntryID != tc.extEntry ||
+			m.ComicInfoStatus != tc.comicInfo || m.BgmSubjectID != tc.subject ||
+			m.Summary != "Volume details" || m.BgmCoverURL != "https://covers.example/volume" {
+			t.Errorf("%s after migration = %+v, want title %q, found = %t, err = %v", tc.id, m, want, found, err)
+		}
+	}
+	if marker, err := s.GetSetting(ctx, clearBangumiBookTitlesMigrationKey); err != nil || marker != "2" {
+		t.Fatalf("migration marker = %q, err = %v", marker, err)
+	}
+	if _, err := s.syncDirtySearchFTSKind(ctx, "b", 100); err != nil {
+		t.Fatal(err)
+	}
+	assertIndexed(s, oldTitle, 0)
+	assertIndexed(s, "Komga volume title", 1)
+	assertIndexed(s, "Manually edited title", 1)
+	r1aExec(t, s, `UPDATE book_metadata SET title='Later title' WHERE book_id='automatic'`)
+	r1aExec(t, s, `UPDATE book_metadata SET title='Old mapping title' WHERE book_id='mapping'`)
+	r1aExec(t, s, `UPDATE settings SET value='1' WHERE key=?`, clearBangumiBookTitlesMigrationKey)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = openStore()
+	m, _, err = s.BookMetadataByID(ctx, "automatic")
+	if err != nil || m.Title != "Later title" {
+		t.Fatalf("migration ran again = %+v, err = %v", m, err)
+	}
+	if m, _, err := s.BookMetadataByID(ctx, "mapping"); err != nil || m.Title != "" {
+		t.Fatalf("mapping title survived upgrade from the old migration marker = %+v, err = %v", m, err)
+	}
+}
 
 func TestOpenBackfillsLegacyMatchOrigin(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-origins.db")

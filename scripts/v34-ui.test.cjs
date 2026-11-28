@@ -448,7 +448,8 @@ function createV34Harness(options = {}) {
 
   const prefsSlice = extractSlice('  const DISPLAY_PREFS = {', '  async function copyTextSafeGlobal(');
   const recoverySlice = extractSlice('  function recoverUserContext()', '  let modalScroll = null;');
-  const xhrSlice = extractSlice('  function xhrUploadFormData(', '  function navigate(target, replace = false)');
+  const xhrSlice = extractSlice('  function xhrUploadFormData(', '  // --- Action Menus ---');
+  const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
   const homeHelperSlice = options.includeHome ? extractSlice('  const mergedWorks =', '  // --- Setup & Login Views ---') : '';
   const homeSlice = options.includeHome ? extractSlice('  function renderHome(', '  // --- Libraries Browse View ---') : '';
   const accountSlice = extractSlice('  // --- Personal Account Settings Page (/account) ---', '  // --- AI Agent One-Click Authorization Page (/agent-auth/:requestID) ---');
@@ -612,7 +613,7 @@ function createV34Harness(options = {}) {
   if (options.disableXHR) delete ctx.XMLHttpRequest;
 
   vm.createContext(ctx);
-  vm.runInContext(prefsSlice + '\n' + recoverySlice + '\n' + xhrSlice + '\nthis.state = state; this.DISPLAY_PREFS = DISPLAY_PREFS;', ctx);
+  vm.runInContext([prefsSlice, recoverySlice, xhrSlice, actionMenuSlice, 'this.state = state; this.DISPLAY_PREFS = DISPLAY_PREFS;'].join('\n'), ctx);
 
   if (options.auth) {
     Object.assign(ctx.state.auth, options.auth);
@@ -1154,9 +1155,9 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
 
   const toggle = h.doc.getElementById('series-oneshot-toggle');
   assert.ok(toggle);
-  assert.equal(toggle.checked, false);
-  toggle.checked = true;
-  await toggle.onchange();
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+  assert.match(toggle.textContent, /未开启/);
+  await toggle.onclick();
 
   const patchOneshot = h.apiCalls.find((c) => c.url === '/admin/api/series/s-one/oneshot' && c.method === 'PATCH');
   assert.ok(patchOneshot);
@@ -1552,7 +1553,7 @@ test('admin libraries supports oneshotsDirectory quick-fill, create/edit payload
   // Library-level batch cover job (explicit archive page-1 extraction)
   const libBatchCoverBtn = body.querySelector('button[data-lib-batch-covers="lib-1"]');
   assert.equal(libBatchCoverBtn.textContent, '提取归档卷封面');
-  assert.equal(body.querySelector('button[data-lib-bgm="lib-1"]').textContent, '匹配离线库');
+  assert.equal(body.querySelector('button[data-lib-bgm="lib-1"]').textContent, '刮削元数据');
   assert.equal(body.querySelector('button[data-lib-cover="lib-1"]').textContent, '提取首卷作为系列封面…');
   libBatchCoverBtn.onclick();
   assert.match(h.modalRoot.innerHTML, /离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配/);
@@ -1679,7 +1680,7 @@ test('metadata center renders schemaFormat badges, -wal warnings, and streams SQ
   assert.match(h.doc.getElementById('emas-pane-path').innerHTML, /请先停止 Komga 或执行 WAL Checkpoint，勿遗漏 -wal/);
   const emasImportCovers = h.doc.getElementById('emas-import-covers');
   assert.ok(emasImportCovers);
-  assert.equal(emasImportCovers.checked, false);
+  assert.equal(emasImportCovers.indeterminate, true);
   assert.doesNotMatch(h.modalRoot.innerHTML, /原图不压缩/);
   assert.doesNotMatch(h.modalRoot.innerHTML, /默认不选/);
 
@@ -1695,8 +1696,22 @@ test('metadata center renders schemaFormat badges, -wal warnings, and streams SQ
   uploadTabBtn.onclick();
   assert.match(h.doc.getElementById('emas-pane-upload').innerHTML, /client_max_body_size/);
 
+  const schema = h.doc.getElementById('emas-schema');
+  assert.equal(schema.disabled, false);
+  schema.value = 'komga_sqlite_v1';
+  schema.onchange();
+  assert.equal(emasImportCovers.checked, true);
+  schema.value = 'gallery_v1';
+  schema.onchange();
+  assert.equal(emasImportCovers.checked, false);
+  schema.value = 'komga_sqlite_v1';
+  schema.onchange();
+  assert.equal(emasImportCovers.checked, true);
+
+  schema.value = '';
+  schema.onchange();
+  assert.equal(emasImportCovers.indeterminate, true);
   h.doc.getElementById('emas-name').value = '我的 Komga DB';
-  emasImportCovers.checked = true;
   const fakeDbFile = { name: 'database.sqlite', size: 1024 * 1024 };
   h.doc.getElementById('emas-upload-file').files = [fakeDbFile];
   await h.doc.getElementById('emas-upload-btn').onclick();
@@ -1711,7 +1726,7 @@ test('metadata center renders schemaFormat badges, -wal warnings, and streams SQ
   assert.equal(addXhr.headers['X-FK115-UI'], '1');
   const addEntries = addXhr.body.entries();
   assert.equal(addEntries[0][0], 'name', 'metadata fields must precede file part for direct streaming');
-  assert.equal(addXhr.body.get('importCovers'), 'true');
+  assert.equal(addXhr.body.get('importCovers'), null);
   assert.equal(addEntries[addEntries.length - 1][0], 'file');
   assert.equal(addEntries[addEntries.length - 1][1], fakeDbFile);
   assert.match(progressSnapshots[0], /50%/);
@@ -2183,4 +2198,237 @@ test('book details let admins clear a residual Bangumi binding after the series 
   assert.ok(h.apiCalls.some(({ method, url }) => method === 'DELETE' && url.endsWith('/bangumi/binding')));
   assert.equal(byID('bk-bind-bangumi'), null);
   assert.equal(byID('page-content').querySelector('.badge-bgm'), null);
+});
+
+test('account reader offset merges current remote settings and updates only the signed-in user caches', async () => {
+  const setting = 'webui.reader.globalMeta';
+  const offset = 'webUI_shouldOffsetDoubleSpreads';
+  const readerCache = 'fk115_reader_global_meta_v2:u:u-admin';
+  const alternateCache = 'fk115_suwayomi_global_meta:u:u-admin';
+  const otherCache = 'fk115_suwayomi_global_meta:u:someone-else';
+  let remote = { [offset]: 'true' };
+  let saveFailed = false;
+  let holdRead;
+  const h = createV34Harness({
+    includeAccount: true,
+    pathname: '/account',
+    apiHandler: async (url, opts) => {
+      if (url === '/admin/api/me') return { user: { id: 'u-admin' }, isAdmin: true };
+      if (url === '/api/v1/client-settings/user/list') {
+        if (holdRead) await holdRead;
+        return { [setting]: { value: JSON.stringify(remote) } };
+      }
+      if (url === '/api/v1/client-settings/user') {
+        if (saveFailed) throw new Error('保存失败');
+        remote = JSON.parse(opts.body[setting].value);
+      }
+      return [];
+    },
+  });
+  for (const key of [readerCache, alternateCache, otherCache]) {
+    h.storage.setItem(key, JSON.stringify({ [offset]: 'true', localOnly: 'kept' }));
+  }
+  await h.ctx.renderAccountPage();
+  const toggle = h.doc.getElementById('acc-reader-offset');
+  assert.equal(toggle.checked, true);
+  assert.match(h.doc.getElementById('page-content').innerHTML, /默认调整双页错位/);
+
+  remote.webUI_cropBorders = 'true';
+  toggle.checked = false;
+  await toggle.onchange();
+  const saves = () => h.apiCalls.filter(({ method, url }) => method === 'PATCH' && url === '/api/v1/client-settings/user');
+  assert.equal(saves()[0].opts.headers['X-FK115-User-Id'], 'u-admin');
+  assert.equal(saves()[0].opts.body[setting].allowUnauthenticated, false);
+  assert.deepEqual(remote, { [offset]: 'false', webUI_cropBorders: 'true' });
+  for (const key of [readerCache, alternateCache]) {
+    assert.deepEqual(JSON.parse(h.storage.getItem(key)), { [offset]: 'false', localOnly: 'kept' });
+  }
+  assert.equal(JSON.parse(h.storage.getItem(otherCache))[offset], 'true');
+
+  saveFailed = true;
+  toggle.checked = true;
+  await toggle.onchange();
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  assert.equal(JSON.parse(h.storage.getItem(readerCache))[offset], 'false');
+
+  let unblockRead;
+  holdRead = new Promise((resolve) => { unblockRead = resolve; });
+  toggle.checked = true;
+  const pending = toggle.onchange();
+  h.state.auth.userId = 'someone-else';
+  unblockRead();
+  await pending;
+  assert.equal(saves().length, 2);
+});
+
+test('series and book actions follow reading state for readers and admins', async () => {
+  const h = createV34Harness({ includeSeriesDetail: true, includeBookDetail: true, pathname: '/series/title' });
+  h.state.auth.isAdmin = false;
+  const series = makeSeriesFixture('title', 2);
+  const [firstBook, secondBook] = series.books;
+  h.ctx.paintSeriesDetail('title', series, []);
+  const cta = () => h.doc.getElementById('page-content').querySelector('.detail-cta');
+  const actionLabels = (container) => Array.from(container.children, (button) => button.textContent);
+  assert.ok(cta().querySelector('#btn-mark-series-read'));
+  assert.equal(cta().querySelector('#btn-reset-series-read'), null);
+
+  secondBook.readProgress = { completed: false, page: 3 };
+  series.tracker = { status: 'failed' };
+  h.ctx.paintSeriesDetail('title', series, []);
+  assert.ok(cta().querySelector('.action-menu-panel').querySelector('#btn-reset-series-read'));
+  h.ctx.renderSeriesDetail = () => {};
+  await h.doc.getElementById('btn-retry-bgm-tracker').onclick();
+  assert.ok(h.apiCalls.some(({ url, method }) => url === '/admin/api/series/title/bangumi/tracker/retry' && method === 'POST'));
+
+  firstBook.readProgress = { completed: true };
+  h.ctx.paintSeriesDetail('title', series, []);
+  assert.equal(cta().querySelector('.action-menu-trigger').textContent, '⋯');
+  assert.ok(cta().querySelector('.action-menu-panel').querySelector('#btn-reset-series-read'));
+  h.ctx.renderSeriesDetail = () => {};
+  await h.doc.getElementById('btn-reset-series-read').onclick();
+  assert.ok(h.apiCalls.some(({ url, method }) => url === '/api/v1/series/title/read-progress' && method === 'DELETE'));
+
+  const readLabels = [['阅读', '+ 列表', '标未读'], ['继续读', '+ 列表', '标已读']];
+  const bookButtons = (className) => h.doc.getElementById('series-books-body').querySelectorAll(className);
+  assert.deepEqual(Array.from(bookButtons('.volume-actions'), actionLabels), readLabels);
+  h.doc.getElementById('page-content').querySelector('button[data-books-view="cover"]').onclick();
+  assert.deepEqual(Array.from(bookButtons('.book-poster-actions'), actionLabels), readLabels);
+
+  h.state.auth.isAdmin = true;
+  series.tracker = { status: 'failed' };
+  h.ctx.paintSeriesDetail('title', series, []);
+  assert.equal(cta().querySelector('.action-menu-trigger').textContent, '管理 ▾');
+  const adminActions = cta().querySelector('.action-menu-panel');
+  assert.ok(adminActions.querySelector('#btn-retry-bgm-tracker'));
+  assert.ok(adminActions.querySelector('#btn-reset-series-read'));
+  assert.equal(h.doc.getElementById('series-generate-cover'), null);
+  secondBook.readProgress.completed = true;
+  h.ctx.paintSeriesDetail('title', series, []);
+  assert.equal(h.doc.getElementById('btn-mark-series-read'), null);
+  assert.equal(h.doc.getElementById('btn-reset-series-read').textContent, '标为未读');
+
+  const bookDetail = { book: secondBook, seriesId: 'title' };
+  secondBook.readProgress.completed = false;
+  h.ctx.paintBookDetail(secondBook.id, bookDetail, []);
+  assert.equal(cta().querySelector('.action-menu-panel').querySelector('#bk-idx-force').textContent, '强制重建归档索引');
+  assert.ok(h.doc.getElementById('book-maint-jobs'));
+
+  h.state.auth.isAdmin = false;
+  h.ctx.paintBookDetail(secondBook.id, bookDetail, []);
+  assert.equal(h.doc.getElementById('bk-mark-read').textContent, '标为已读');
+  assert.equal(cta().querySelector('.action-menu-trigger').textContent, '⋯');
+  assert.equal(cta().querySelector('.action-menu-panel').querySelector('#bk-mark-unread').textContent, '重置未读');
+  h.ctx.renderBookDetail = () => {};
+  await h.doc.getElementById('bk-mark-unread').onclick();
+  assert.ok(h.apiCalls.some(({ url, method }) => url === `/api/v1/books/${secondBook.id}/read-progress` && method === 'DELETE'));
+
+  secondBook.readProgress.completed = true;
+  h.ctx.paintBookDetail(secondBook.id, bookDetail, []);
+  assert.equal(h.doc.getElementById('bk-mark-read'), null);
+  assert.equal(h.doc.getElementById('bk-mark-unread').textContent, '标为未读');
+  assert.equal(cta().querySelector('.action-menu-trigger'), null);
+});
+
+test('book metadata edits omit the fallback filename and submit explicit title changes', async () => {
+  const h = createV34Harness({ includeBookDetail: true });
+  h.ctx.renderBookDetail = () => {};
+  const book = { name: '图 & 卷 01.cbz', metadata: { title: '图 & 卷 01' } };
+  const detail = { book, rawBookMeta: {} };
+  const open = () => h.ctx.openBookMetadataEditModal('volume', detail);
+  const title = () => h.doc.getElementById('bm-edit-title');
+  const save = async () => {
+    await h.doc.getElementById('bm-edit-save').onclick();
+    const call = h.apiCalls.at(-1);
+    assert.equal(call.url, '/api/v1/books/volume/metadata');
+    return JSON.parse(JSON.stringify(call.opts.body));
+  };
+  open();
+  assert.equal(title().value, '');
+  assert.equal(title().getAttribute('placeholder'), '留空默认显示文件名：图 & 卷 01.cbz');
+  h.doc.getElementById('bm-edit-isbn').value = '9780000000000';
+  assert.deepEqual(await save(), { isbn: '9780000000000' });
+
+  detail.rawBookMeta.title = '';
+  book.metadata.title = '标题由服务端显示';
+  open();
+  assert.equal(title().value, '');
+  title().value = '新标题';
+  assert.deepEqual(await save(), { title: '新标题' });
+
+  detail.rawBookMeta.title = book.name;
+  open();
+  assert.equal(title().value, book.name);
+  title().value = '';
+  assert.deepEqual(await save(), { title: '' });
+});
+
+test('action menus are positioned within the viewport and close on toggle, outside click, selection, or Escape', () => {
+  const document = {
+    documentElement: { clientWidth: 360, clientHeight: 640 },
+    body: { appendChild(panel) { panel.parentElement = this; } },
+  };
+  const ctx = vm.createContext({ document });
+  vm.runInContext(extractSlice('  // --- Action Menus ---', '  // --- Navigation ---'), ctx);
+
+  function createMenu(rect) {
+    const menu = {
+      parentElement: { getBoundingClientRect: () => ({ right: 344 }) },
+      appendChild(panel) { panel.parentElement = this; },
+      querySelector: () => panel,
+    };
+    const trigger = {
+      isConnected: true,
+      getBoundingClientRect: () => rect,
+      closest: (selector) => selector === '.action-menu-trigger' ? trigger : menu,
+      setAttribute: (_name, value) => { trigger.expanded = value; },
+      focus: () => { document.activeElement = trigger; },
+    };
+    const item = {
+      closest: (selector) => selector === '.action-menu-item' ? item : null,
+      focus: () => { document.activeElement = item; },
+    };
+    const panel = {
+      hidden: true,
+      style: {},
+      offsetWidth: 180,
+      scrollHeight: 230,
+      contains: (element) => element === item,
+      querySelector: () => item,
+    };
+    return { menu, trigger, panel, item };
+  }
+
+  const first = createMenu({ left: 278, right: 338, top: 560, bottom: 590 });
+  const second = createMenu({ left: 24, right: 84, top: 110, bottom: 140 });
+  const click = (target) => ctx.handleActionMenuClick({ target });
+
+  click(first.trigger);
+  assert.equal(first.panel.parentElement, document.body);
+  assert.equal(first.panel.style.right, '22px');
+  assert.equal(first.panel.style.bottom, '86px');
+  assert.equal(first.trigger.expanded, 'true');
+  assert.equal(document.activeElement, first.item);
+
+  click(second.trigger);
+  assert.equal(first.panel.parentElement, first.menu);
+  assert.equal(first.panel.hidden, true);
+  assert.equal(second.panel.style.right, '172px');
+  assert.equal(second.panel.style.top, '146px');
+  click(second.trigger);
+  assert.equal(second.panel.hidden, true);
+
+  click(first.trigger);
+  ctx.handleActionMenuKeydown({ key: 'Escape', preventDefault() {} });
+  assert.equal(first.panel.hidden, true);
+  assert.equal(first.trigger.expanded, 'false');
+  assert.equal(document.activeElement, first.trigger);
+
+  click(first.trigger);
+  click({ closest: () => null });
+  assert.equal(first.panel.hidden, true);
+
+  click(first.trigger);
+  click(first.item);
+  assert.equal(first.panel.hidden, true);
 });

@@ -193,6 +193,15 @@ initializeLocalization()
     });""",
     )
 
+    # The embedded reader uses the browser's local font fallbacks.
+    theme_creator = root / "src" / "features" / "theme" / "services" / "ThemeCreator.ts"
+    for line in (
+        "import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';",
+        "import { ThemeFontLoader } from '@/features/theme/services/ThemeFontLoader.ts';",
+        "    ThemeFontLoader.load(theme).catch(defaultPromiseErrorHandler('theme::createAndSetTheme'));",
+    ):
+        replace_exact(theme_creator, line + "\n", "")
+
     # 5. SubpathUtil: Router basename = '/reader', API base URL = root origin (no '/reader' suffix)
     subpath_ts = root / "src" / "lib" / "utils" / "SubpathUtil.ts"
     subpath_ts.write_text(
@@ -277,6 +286,16 @@ export class SubpathUtil {
             devtools: { enabled: false },
             link: KomgaHostBridge.createApolloLink(),
         });
+        const client = this.client;
+        const metadataQueries = new Set([
+            'GET_GLOBAL_METADATAS', 'GET_GLOBAL_METADATA', 'GET_MANGA_READER', 'GET_MANGA_SCREEN', 'GET_MANGA_META',
+        ]);
+        KomgaHostBridge.onReaderMetadataRefreshed = () => {
+            void client.refetchQueries({
+                include: 'active',
+                onQueryUpdated: (query) => metadataQueries.has(query.queryName ?? '') ? query.refetch() : false,
+            }).catch(() => {});
+        };
     }""",
     )
 
@@ -578,6 +597,141 @@ export class SubpathUtil {
             + 'msgstr "自动裁切白边"\n',
             encoding="utf-8",
         )
+
+    # Open the upstream global settings on the Behaviour tab, and expose them from the reader dialog.
+    settings_screens = root / "src" / "features" / "reader" / "settings" / "screens"
+    global_settings = settings_screens / "GlobalReaderSettings.tsx"
+    replace_exact(
+        global_settings,
+        "import { useAppTitle } from '@/features/navigation-bar/hooks/useAppTitle.ts';",
+        """import { useAppTitle } from '@/features/navigation-bar/hooks/useAppTitle.ts';
+import { ReaderSettingTab } from '@/features/reader/settings/ReaderSettings.constants.tsx';""",
+    )
+    replace_exact(global_settings, "useState(0)", "useState<number>(ReaderSettingTab.BEHAVIOUR)")
+
+    manga_settings = settings_screens / "ReaderSettings.tsx"
+    replace_exact(
+        manga_settings,
+        "import Dialog from '@mui/material/Dialog';",
+        """import Button from '@mui/material/Button';
+import Dialog from '@mui/material/Dialog';
+import DialogActions from '@mui/material/DialogActions';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { AppRoutes } from '@/base/AppRoute.constants.ts';
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+    )
+    replace_exact(
+        manga_settings,
+        "import { useReaderSettingsStore } from '@/features/reader/stores/ReaderStore.ts';",
+        """import {
+    getReaderChaptersStore,
+    getReaderPagesStore,
+    useReaderSettingsStore,
+} from '@/features/reader/stores/ReaderStore.ts';""",
+    )
+    replace_exact(
+        manga_settings,
+        "    const settings = useReaderSettingsStore((state) => state);",
+        """    const settings = useReaderSettingsStore((state) => state);
+    const { pathname } = useLocation();
+    const navigate = useNavigate();
+
+    const openGlobalSettings = () => {
+        const { currentChapter } = getReaderChaptersStore();
+        if (currentChapter) {
+            KomgaHostBridge.settingsReturnPage = {
+                pathname,
+                chapterId: currentChapter.id,
+                pageIndex: getReaderPagesStore().currentPageIndex,
+            };
+        }
+        close();
+        navigate(AppRoutes.settings.children.reader.path, { state: { fromReader: true } });
+    };""",
+    )
+    replace_exact(
+        manga_settings,
+        "            </DialogContent>",
+        """            </DialogContent>
+            <DialogActions sx={{ borderTop: 1, borderColor: 'divider', px: 2 }}>
+                <Button variant="outlined" onClick={openGlobalSettings}>全局阅读器设置</Button>
+            </DialogActions>""",
+    )
+
+    behaviour_settings = root / "src" / "features" / "reader" / "settings" / "behaviour" / "ReaderBehaviourSettings.tsx"
+    replace_exact(behaviour_settings, "import Box from '@mui/material/Box';", """import Box from '@mui/material/Box';
+import Button from '@mui/material/Button';""")
+    replace_exact(
+        behaviour_settings,
+        """            {(isOffsetDoubleSpreadPagesEditable(settings.readingMode.value) || !isDefaultable) && (
+                <CheckboxInput
+                    label={t`Offset double spreads`}
+                    checked={settings.shouldOffsetDoubleSpreads.value}
+                    onChange={(_, checked) => updateSetting('shouldOffsetDoubleSpreads', checked)}
+                />
+            )}""",
+        """            <Stack direction="row" sx={{ flexWrap: 'wrap', alignItems: 'center', gap: 1 }}>
+                <CheckboxInput
+                    primaryText={isDefaultable ? t`Offset double spreads` : '默认调整双页错位'}
+                    secondaryText={isDefaultable
+                        ? (settings.shouldOffsetDoubleSpreads.isDefault ? '跟随全局' : '本漫画单独设置')
+                        : undefined}
+                    checked={settings.shouldOffsetDoubleSpreads.value}
+                    disabled={isDefaultable && !isOffsetDoubleSpreadPagesEditable(settings.readingMode.value)}
+                    onChange={(_, checked) => updateSetting('shouldOffsetDoubleSpreads', checked)}
+                />
+                {isDefaultable && !settings.shouldOffsetDoubleSpreads.isDefault && (
+                    <Button size="small" onClick={() => onDefault?.('shouldOffsetDoubleSpreads')}>
+                        恢复跟随全局
+                    </Button>
+                )}
+            </Stack>""",
+    )
+
+    # Returning from settings remounts the reader. Resume from the page shown before leaving.
+    reader_viewer = root / "src" / "features" / "reader" / "viewer" / "ReaderViewer.tsx"
+    replace_exact(
+        reader_viewer,
+        "import { useLocation } from 'react-router-dom';",
+        """import { useLocation } from 'react-router-dom';
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+    )
+    replace_exact(
+        reader_viewer,
+        "    const { resumeMode = ReaderResumeMode.START } = useLocation<RouteStateReader>().state ?? STABLE_EMPTY_OBJECT;",
+        """    const { pathname, state } = useLocation<RouteStateReader>();
+    const { resumeMode = ReaderResumeMode.START } = state ?? STABLE_EMPTY_OBJECT;
+    const [settingsReturnPage] = useState(() => {
+        const page = KomgaHostBridge.settingsReturnPage;
+        return page?.pathname === pathname ? page : undefined;
+    });
+
+    useEffect(() => {
+        if (settingsReturnPage && settingsReturnPage === KomgaHostBridge.settingsReturnPage) {
+            KomgaHostBridge.settingsReturnPage = undefined;
+        }
+    }, [settingsReturnPage]);""",
+    )
+    replace_exact(
+        reader_viewer,
+        "                return (\n                    <ReaderChapterViewer",
+        """                const returnPageIndex = isInitialChapter && settingsReturnPage?.chapterId === chapter.id
+                    ? settingsReturnPage.pageIndex
+                    : undefined;
+
+                return (
+                    <ReaderChapterViewer""",
+    )
+    replace_exact(
+        reader_viewer,
+        "lastPageRead={coerceIn(chapter.lastPageRead, 0, chapter.pageCount - 1)}",
+        "lastPageRead={coerceIn(returnPageIndex ?? chapter.lastPageRead, 0, chapter.pageCount - 1)}",
+    )
+    replace_exact(
+        reader_viewer,
+        "                        resumeMode={getReaderChapterViewResumeMode(",
+        "                        resumeMode={returnPageIndex !== undefined ? ReaderResumeMode.LAST_READ : getReaderChapterViewResumeMode(",
+    )
 
     # 8b. Never auto-pop tap-zone overlay or reading-mode toast on initial reader open
     preview_hook = root / "src" / "features" / "reader" / "hooks" / "useReaderShowSettingPreviewOnChange.ts"

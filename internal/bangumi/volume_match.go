@@ -1221,10 +1221,6 @@ func scoreTitleKeySets(bookKeys, tankobonKeys []string) float64 {
 }
 
 func toVolumeMatchResult(bookID string, t TankobonSubject, matchedBy string) VolumeMatchResult {
-	title := strings.TrimSpace(t.NameCN)
-	if title == "" {
-		title = strings.TrimSpace(t.Name)
-	}
 	coverURL := strings.TrimSpace(t.CoverURL)
 	if coverURL == "" && t.SubjectID > 0 {
 		coverURL = CoverEndpointURL(t.SubjectID)
@@ -1235,7 +1231,7 @@ func toVolumeMatchResult(bookID string, t TankobonSubject, matchedBy string) Vol
 		CoverURL:  coverURL,
 		NSFW:      t.NSFW,
 		NSFWKnown: t.NSFWKnown,
-		Title:     title,
+		Title:     "",
 		Date:      t.Date,
 		Summary:   t.Summary,
 		ISBN:      t.ISBN,

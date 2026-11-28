@@ -27,8 +27,8 @@ func writeBookRelationsZip(t *testing.T, path string) {
 		"subject.jsonlines": `
 {"id":100,"type":1,"platform":1001,"name":"Fixture Main","series":true}
 {"id":101,"type":1,"platform":1001,"name":"Fixture Main (1)"}
-{"id":102,"type":1,"platform":1001,"name":"Fixture Main 0卷"}
-{"id":103,"type":1,"platform":1001,"name":"Fixture Main 特別篇 夜色"}
+{"id":102,"type":1,"platform":1001,"name":"Fixture Main 0卷","date":"2019-04-01","infobox":"{{Infobox\n|ISBN= 978-100\n}}","summary":"Prequel details"}
+{"id":103,"type":1,"platform":1001,"name":"Fixture Main 特別篇 夜色","date":"2020-04-01","infobox":"{{Infobox\n|ISBN= 978-103\n}}","summary":"Side story details"}
 {"id":104,"type":1,"platform":1003,"name":"Art Collection","series":true}
 {"id":105,"type":1,"platform":1003,"name":"Art Collection (2)"}
 {"id":106,"type":1,"platform":1001,"name":"Fixture Main 公式书"}
@@ -198,7 +198,15 @@ func TestTankobonBackfillV3RelatedVolumes(t *testing.T) {
 	}
 	defer svc.Close()
 	waitTankobonCompletion(t, svc)
-	for id, want := range map[string]int64{"zero": 102, "side": 103, "album": 105, "manual": 0, "agent": 0, "cleared": 0} {
+	for id, fixture := range map[string]struct {
+		subject             int64
+		summary, date, isbn string
+	}{
+		"zero":  {102, "Prequel details", "2019-04-01", "978-100"},
+		"side":  {103, "Side story details", "2020-04-01", "978-103"},
+		"album": {subject: 105}, "manual": {}, "agent": {}, "cleared": {},
+	} {
+		want := fixture.subject
 		meta, found, err := store.BookMetadataByID(ctx, id)
 		if err != nil || !found || meta.BgmSubjectID != want {
 			t.Fatalf("book %s metadata = %+v, err = %v", id, meta, err)
@@ -211,8 +219,13 @@ func TestTankobonBackfillV3RelatedVolumes(t *testing.T) {
 		if err != nil || len(covers) != len(bindings) || (want > 0 && covers[0].EntryID != fmt.Sprint(want)) {
 			t.Fatalf("book %s covers = %+v, err = %v", id, covers, err)
 		}
-		if want == 0 && meta.Title != "Protected" {
-			t.Fatalf("book %s protected metadata changed: %+v", id, meta)
+		if want == 0 {
+			if meta.Title != "Protected" {
+				t.Fatalf("book %s protected metadata changed: %+v", id, meta)
+			}
+		} else if meta.HasTitle() || meta.BgmCoverURL != CoverEndpointURL(want) || meta.BgmIsNSFW ||
+			meta.Summary != fixture.summary || meta.ReleaseDate != fixture.date || meta.ISBN != fixture.isbn {
+			t.Fatalf("book %s backfilled metadata = %+v", id, meta)
 		}
 	}
 	if n, err := svc.syncOfflineTankobonBooks(context.Background(), false); err != nil || n != 0 {

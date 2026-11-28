@@ -162,9 +162,23 @@ VALUES ('book','fixture-other','other-entry','http_url','https://covers.example/
 	}
 	if !list.SeriesBound || len(list.Candidates) != 7 || candidates[101].Group != "tankobon" || candidates[101].ISBN != "978-1" ||
 		candidates[102].Group != "related" || candidates[102].RelationLabel != "番外篇" ||
+		candidates[101].Name != "Fixture Series (1)" || candidates[102].Name != "Fixture Side Story" || candidates[102].NameCN != "示例番外" ||
 		candidates[103].RelationLabel != "不同版本" || candidates[105].RelatedSeriesName != "Fixture Art" ||
 		candidates[100].Group != "parent" || !candidates[106].IsNSFW || !candidates[106].NSFWKnown {
 		t.Fatalf("candidates = %+v", list)
+	}
+	for _, tc := range []struct{ prefix, id, origin string }{
+		{"/admin/api", "manual-volume", "manual"},
+		{"/api/agent/v1", "agent-volume", "agent"},
+	} {
+		f.book(t, "catalog", "series", tc.id, false)
+		f.jsonRequest(t, "owner", http.MethodPut, tc.prefix+"/books/"+tc.id+"/bangumi/binding", `{"subjectId":101}`, http.StatusOK)
+		bm, found, err := f.store.BookMetadataByID(ctx, tc.id)
+		if err != nil || !found || bm.HasTitle() || bm.MatchOrigin != tc.origin || bm.BgmSubjectID != 101 ||
+			bm.BgmCoverURL != candidates[101].CoverURL || bm.BgmCoverURL == "" || bm.BgmIsNSFW ||
+			bm.Summary != "Main volume" || bm.ReleaseDate != "2020-01-01" || bm.ISBN != "978-1" {
+			t.Fatalf("%s title-free binding = %+v, found = %t, err = %v", tc.origin, bm, found, err)
+		}
 	}
 	f.jsonRequest(t, "owner", http.MethodPut, admin+"binding", `{"subjectId":109}`, http.StatusBadRequest)
 	conflict := decodeV33[map[string]any](t, f.jsonRequest(t, "owner", http.MethodPut, admin+"binding", `{"subjectId":106}`, http.StatusConflict))

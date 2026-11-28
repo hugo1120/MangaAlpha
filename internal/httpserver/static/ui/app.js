@@ -568,7 +568,7 @@
       return `<span class="badge" title="${esc(tr.lastError || '已按设置跳过')}">BGM 追踪：已跳过 (NSFW)</span>`;
     }
     if (tr.status === 'failed') {
-      return `<span class="badge badge-danger" title="${esc(tr.lastError || '同步失败')}">BGM 追踪失败</span><button type="button" class="btn btn-sm" id="btn-retry-bgm-tracker" style="padding:2px 8px;font-size:11.5px;min-height:24px">重试同步</button>`;
+      return `<span class="badge badge-danger" title="${esc(tr.lastError || '同步失败')}">BGM 追踪失败</span>`;
     }
     return '';
   }
@@ -957,6 +957,104 @@
       xhr.send(formData);
     });
   }
+
+  // --- Action Menus ---
+
+  let actionMenuId = 0;
+
+  function renderActionMenu(label, itemsHTML, accessibleLabel = label.replace(/ ▾$/, '')) {
+    const panelId = `action-menu-panel-${++actionMenuId}`;
+    return `<div class="action-menu">
+      <button type="button" class="btn btn-sm action-menu-trigger" aria-label="${esc(accessibleLabel)}" aria-expanded="false" aria-controls="${panelId}">${esc(label)}</button>
+      <div class="action-menu-panel" id="${panelId}" hidden>${itemsHTML}</div>
+    </div>`;
+  }
+
+  function actionMenuItem(label, attributes = '', danger = false) {
+    return `<button type="button" class="action-menu-item${danger ? ' action-menu-item-danger' : ''}" ${attributes}>${esc(label)}</button>`;
+  }
+
+  let activeActionMenu = null;
+
+  function closeActionMenu(restoreFocus = false) {
+    if (!activeActionMenu) return;
+    const { menu, trigger, panel } = activeActionMenu;
+    activeActionMenu = null;
+    panel.hidden = true;
+    menu.appendChild(panel);
+    trigger.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && trigger.isConnected) trigger.focus({ preventScroll: true });
+  }
+
+  function positionActionMenu() {
+    if (!activeActionMenu) return;
+    const { menu, trigger, panel } = activeActionMenu;
+    const rect = trigger.getBoundingClientRect();
+    const { clientWidth: width, clientHeight: height } = document.documentElement;
+    if (!trigger.isConnected || rect.bottom <= 0 || rect.top >= height) {
+      closeActionMenu();
+      return;
+    }
+
+    const margin = 8;
+    const gap = 6;
+    const panelWidth = panel.offsetWidth;
+    const rightEdge = menu.parentElement.getBoundingClientRect().right;
+    const alignRight = width < 600 || rect.left + panelWidth > Math.min(rightEdge, width - margin);
+    const left = Math.max(margin, Math.min(alignRight ? rect.right - panelWidth : rect.left, width - panelWidth - margin));
+    panel.style.left = alignRight ? '' : `${left}px`;
+    panel.style.right = alignRight ? `${width - left - panelWidth}px` : '';
+
+    const below = height - rect.bottom - gap - margin;
+    const above = rect.top - gap - margin;
+    const openAbove = panel.scrollHeight > below && above > below;
+    panel.style.maxHeight = `${Math.max(0, Math.min(320, openAbove ? above : below))}px`;
+    panel.style.top = openAbove ? '' : `${rect.bottom + gap}px`;
+    panel.style.bottom = openAbove ? `${height - rect.top + gap}px` : '';
+  }
+
+  function handleActionMenuClick(event) {
+    const trigger = event.target.closest('.action-menu-trigger');
+    if (trigger) {
+      if (activeActionMenu?.trigger === trigger) {
+        closeActionMenu();
+        return;
+      }
+      closeActionMenu();
+      const menu = trigger.closest('.action-menu');
+      const panel = menu.querySelector('.action-menu-panel');
+      activeActionMenu = { menu, trigger, panel };
+      // Keep the panel above neighboring cards and outside their overflow clips.
+      document.body.appendChild(panel);
+      panel.hidden = false;
+      panel.scrollTop = 0;
+      trigger.setAttribute('aria-expanded', 'true');
+      positionActionMenu();
+      if (activeActionMenu) panel.querySelector('.action-menu-item:not(:disabled)')?.focus({ preventScroll: true });
+      return;
+    }
+    if (!activeActionMenu) return;
+    const { panel } = activeActionMenu;
+    if (!panel.contains(event.target) || event.target.closest('.action-menu-item')) {
+      closeActionMenu(panel.contains(document.activeElement));
+    }
+  }
+
+  function handleActionMenuKeydown(event) {
+    if (event.key !== 'Escape' || !activeActionMenu) return;
+    event.preventDefault();
+    closeActionMenu(true);
+  }
+
+  // --- Navigation ---
+
+  document.addEventListener('click', handleActionMenuClick);
+  document.addEventListener('keydown', handleActionMenuKeydown);
+  document.addEventListener('focusin', ({ target }) => {
+    if (activeActionMenu && target !== activeActionMenu.trigger && !activeActionMenu.panel.contains(target)) closeActionMenu();
+  });
+  window.addEventListener('resize', positionActionMenu);
+  window.addEventListener('scroll', positionActionMenu, { capture: true, passive: true });
 
   function navigate(target, replace = false) {
     stopPolling();
@@ -2179,6 +2277,7 @@
   }
 
   function paintSeriesDetail(seriesID, detail, maintJobs) {
+    closeActionMenu();
     disconnectBookCoverObserver();
     const s = detail.series;
     const meta = s.metadata || {};
@@ -2194,7 +2293,6 @@
     const oneShotOverride = Boolean(detail.oneShotOverride);
     const canToggleOneShot = Boolean(detail.canToggleOneShot);
 
-    const startTarget = pickStartBook(books);
     const coverSrc = rawMeta.coverSource || 'auto';
     const bgmID = rawMeta.bgmSubjectId || 0;
     const extSourceID = rawMeta.extSourceId || '';
@@ -2229,6 +2327,35 @@
     const onSameSeries = () => state.seriesBooks === seriesBooks &&
       isSeriesPath(seriesID) && currentUserId() === userId;
     const onCurrentSeries = () => seq === routeSeq && onSameSeries();
+    let useSeriesProgressCounts = true;
+
+    const renderSeriesActions = () => {
+      const startTarget = pickStartBook(books);
+      const readCount = books.filter((book) => book.readProgress?.completed).length;
+      const allRead = books.length > 0 && readCount >= books.length;
+      const hasAnyProgress = (useSeriesProgressCounts && (s.booksReadCount > 0 || s.booksInProgressCount > 0)) ||
+        books.some((book) => book.readProgress && (book.readProgress.completed || book.readProgress.page > 0));
+      const resetAction = hasAnyProgress && !allRead ? actionMenuItem('重置未读', 'id="btn-reset-series-read"') : '';
+      const retryTrackerAction = detail.tracker?.status === 'failed' ? actionMenuItem('重试 Bangumi 追番同步', 'id="btn-retry-bgm-tracker"') : '';
+      return `
+        ${startTarget ? `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(startTarget.book.id)}?page=${startTarget.page}" class="btn btn-primary btn-lg btn-cta-read" title="${esc(startTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(startTarget.prefix)}</span>${startTarget.middle ? `<span class="btn-part-ellipsis">${esc(startTarget.middle)}</span>` : ''}${startTarget.suffix ? `<span class="btn-part-fixed">${esc(startTarget.suffix)}</span>` : ''}</a>` : ''}
+        <button type="button" class="btn btn-sm" id="btn-series-collections">+ 收藏夹</button>
+        ${allRead
+          ? '<button type="button" class="btn btn-sm" id="btn-reset-series-read">标为未读</button>'
+          : '<button type="button" class="btn btn-sm" id="btn-mark-series-read">全部标为已读</button>'}
+        ${admin ? renderActionMenu('管理 ▾', `
+          <div class="action-menu-group-label">元数据</div>
+          ${actionMenuItem('元数据匹配 / 绑定', 'id="btn-open-bgm"')}
+          ${actionMenuItem('编辑元数据', 'id="btn-edit-meta"')}
+          ${canToggleOneShot ? actionMenuItem(`标记为单篇 (One-shot) · ${oneShotOverride ? '已开启' : '未开启'}`, `id="series-oneshot-toggle" aria-pressed="${oneShotOverride}"`) : ''}
+          ${retryTrackerAction}
+          <div class="action-menu-divider"></div>
+          <div class="action-menu-group-label">归档与封面</div>
+          ${actionMenuItem('提取归档卷封面', `id="btn-series-batch-covers" ${books.length ? '' : 'disabled'}`)}
+          ${actionMenuItem('批量读取 ComicInfo', `id="btn-series-batch-comicinfo" ${books.length ? '' : 'disabled'}`)}
+          ${resetAction ? `<div class="action-menu-divider"></div>${resetAction}` : ''}
+        `) : resetAction || retryTrackerAction ? renderActionMenu('⋯', resetAction + retryTrackerAction, '作品操作') : ''}`;
+    };
 
     content.innerHTML = `
       <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted);overflow-wrap:anywhere;word-break:break-word">
@@ -2284,27 +2411,7 @@
           </div>
 
           <div id="series-versions"></div>
-          <div class="detail-cta">
-            ${startTarget ? `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(startTarget.book.id)}?page=${startTarget.page}" class="btn btn-primary btn-lg btn-cta-read" title="${esc(startTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(startTarget.prefix)}</span>${startTarget.middle ? `<span class="btn-part-ellipsis">${esc(startTarget.middle)}</span>` : ''}${startTarget.suffix ? `<span class="btn-part-fixed">${esc(startTarget.suffix)}</span>` : ''}</a>` : ''}
-            ${admin ? `<button type="button" class="btn" id="series-generate-cover" data-maint="series_thumbnail" data-force="false"
-              ${!books.length || maintJobs.some((j) => j.operation === 'series_thumbnail' && ['queued','running'].includes(j.status)) ? 'disabled' : ''}>生成首卷封面</button>
-            <button type="button" class="btn" id="btn-series-batch-covers" ${!books.length ? 'disabled' : ''}>提取归档卷封面</button>
-            <button type="button" class="btn" id="btn-series-batch-comicinfo" ${!books.length ? 'disabled' : ''}>批量读取 ComicInfo</button>
-            <button type="button" class="btn btn-bgm" id="btn-open-bgm">元数据匹配 / 绑定</button>
-            ${hasExtBind ? `<button type="button" class="btn btn-sm btn-danger" id="btn-clear-ext-meta">解除扩展源绑定</button>` : ''}
-            <button type="button" class="btn" id="btn-edit-meta">编辑元数据</button>
-            ${canToggleOneShot ? `
-              <label class="series-oneshot-toggle" for="series-oneshot-toggle" title="仅单卷普通系列可手工标记为单篇 (One-shot)">
-                <span>标记为单篇 (One-shot)</span>
-                <span class="switch">
-                  <input type="checkbox" id="series-oneshot-toggle" ${oneShotOverride ? 'checked' : ''}>
-                  <span class="switch-track" aria-hidden="true"></span>
-                </span>
-              </label>` : ''}` : ''}
-            <button type="button" class="btn btn-sm" id="btn-series-collections">+ 收藏夹</button>
-            <button type="button" class="btn btn-sm" id="btn-mark-series-read">全部标为已读</button>
-            <button type="button" class="btn btn-sm" id="btn-reset-series-read">重置未读</button>
-          </div>
+          <div class="detail-cta" id="series-actions">${renderSeriesActions()}</div>
 
           ${meta.summary ? `<p class="detail-summary">${esc(meta.summary)}</p>` : ''}
 
@@ -2372,6 +2479,17 @@
     `;
 
     const booksBody = document.getElementById('series-books-body');
+    const volumeActions = (book, bookTitle) => {
+      const progress = book.readProgress;
+      const resume = progress && !progress.completed && progress.page > 0;
+      const id = esc(book.id);
+      return `
+        <a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(book.id)}?page=${resume ? progress.page : 1}" class="btn btn-primary btn-sm">${resume ? '继续读' : '阅读'}</a>
+        <button type="button" class="btn btn-sm" data-book-readlist="${id}" data-book-name="${esc(bookTitle)}">+ 列表</button>
+        ${progress?.completed
+          ? `<button type="button" class="btn btn-sm" data-book-unread="${id}">标未读</button>`
+          : `<button type="button" class="btn btn-sm" data-book-read="${id}">标已读</button>`}`;
+    };
     const syncBatchStatusUI = (visibleBooks) => {
       const countEl = document.getElementById('series-books-selected-count');
       if (countEl) countEl.textContent = String(selectedBookIds.size);
@@ -2416,7 +2534,6 @@
               const ex = extras[b.id] || {};
               const rp = b.readProgress;
               const pgCount = (b.media && b.media.pagesCount) || 0;
-              const startPg = rp && !rp.completed && rp.page > 0 ? rp.page : 1;
               const bookTitle = (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
               const volNum = (b.metadata && b.metadata.number) ? String(b.metadata.number) : (b.number != null ? String(b.number) : '');
               const isSelected = selectedBookIds.has(b.id);
@@ -2443,13 +2560,7 @@
                   <div class="poster-body">
                     <a href="/book/${encodeURIComponent(b.id)}" data-nav class="poster-title" title="${esc(bookTitle)}">${esc(bookTitle)}</a>
                     <div class="poster-sub" title="${esc(b.name)}">${esc(b.size)}${pgCount > 0 ? ` · ${pgCount} 页` : ''}${ex.comicInfoStatus === 'parsed' ? ' · ComicInfo' : ''}</div>
-                    <div class="book-poster-actions">
-                      <a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(b.id)}?page=${startPg}" class="btn btn-primary btn-sm">${rp && !rp.completed && rp.page > 0 ? '继续读' : '阅读'}</a>
-                      <a href="/book/${encodeURIComponent(b.id)}" data-nav class="btn btn-sm">详情</a>
-                      ${rp && rp.completed
-                        ? `<button type="button" class="btn btn-sm" data-book-unread="${esc(b.id)}">未读</button>`
-                        : `<button type="button" class="btn btn-sm" data-book-read="${esc(b.id)}">已读</button>`}
-                    </div>
+                    <div class="book-poster-actions">${volumeActions(b, bookTitle)}</div>
                   </div>
                 </div>`;
             }).join('')}
@@ -2462,7 +2573,6 @@
               const backupSrcs = unionSrcs.slice(1);
               const rp = b.readProgress;
               const pgCount = (b.media && b.media.pagesCount) || 0;
-              const startPg = rp && !rp.completed && rp.page > 0 ? rp.page : 1;
               const bookTitle = (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
               const isSelected = selectedBookIds.has(b.id);
               let stateBadge = `<span class="badge">未读</span>`;
@@ -2491,14 +2601,7 @@
                       ${ex.inferredProgress ? `<span>${esc(ex.inferredProgress)}</span>` : ''}
                     </div>
                   </div>
-                  <div class="volume-actions">
-                    <a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(b.id)}?page=${startPg}" class="btn btn-primary btn-sm">${rp && !rp.completed && rp.page > 0 ? '继续读' : '阅读'}</a>
-                    <a href="/book/${encodeURIComponent(b.id)}" data-nav class="btn btn-sm">详情</a>
-                    <button type="button" class="btn btn-sm" data-book-readlist="${esc(b.id)}" data-book-name="${esc(bookTitle)}">+ 列表</button>
-                    ${rp && rp.completed
-                      ? `<button type="button" class="btn btn-sm" data-book-unread="${esc(b.id)}">标未读</button>`
-                      : `<button type="button" class="btn btn-sm" data-book-read="${esc(b.id)}">标已读</button>`}
-                  </div>
+                  <div class="volume-actions">${volumeActions(b, bookTitle)}</div>
                 </div>`;
             }).join('')}
           </div>`;
@@ -2634,13 +2737,21 @@
     seriesBooks.applyBatchProgress = (succeeded, completed) => {
       succeeded.forEach((bid) => selectedBookIds.delete(bid));
       if (succeeded.size > 0) {
+        useSeriesProgressCounts = false;
         for (const book of books) {
           if (!succeeded.has(book.id)) continue;
           const page = book.media?.pagesCount || book.readProgress?.page || 1;
           book.readProgress = completed ? { completed: true, page } : null;
         }
       }
-      if (booksBody?.isConnected && onCurrentSeries()) renderSeriesBooksBody();
+      if (booksBody?.isConnected && onCurrentSeries()) {
+        renderSeriesBooksBody();
+        if (succeeded.size > 0) {
+          closeActionMenu();
+          document.getElementById('series-actions').innerHTML = renderSeriesActions();
+          bindSeriesActions();
+        }
+      }
     };
     renderSeriesBooksBody();
 
@@ -2681,26 +2792,6 @@
       };
     });
 
-    const oneshotToggle = document.getElementById('series-oneshot-toggle');
-    if (oneshotToggle) {
-      oneshotToggle.onchange = async () => {
-        const nextVal = Boolean(oneshotToggle.checked);
-        oneshotToggle.disabled = true;
-        try {
-          await api(`/admin/api/series/${encodeURIComponent(seriesID)}/oneshot`, {
-            method: 'PATCH',
-            body: { oneShotOverride: nextVal },
-          });
-          toast(nextVal ? '已标记为单篇 (One-shot)' : '已取消单篇标记');
-          renderSeriesDetail(seriesID);
-        } catch (err) {
-          oneshotToggle.checked = !nextVal;
-          oneshotToggle.disabled = false;
-          toast(err.message, 'error');
-        }
-      };
-    }
-
     const startSeriesBatchMaint = (operation) => {
       openBatchMaintModal({
         operation,
@@ -2714,69 +2805,78 @@
         },
       });
     };
-    const batchCoversBtn = document.getElementById('btn-series-batch-covers');
-    if (batchCoversBtn) batchCoversBtn.onclick = () => startSeriesBatchMaint('batch_book_covers');
-    const batchComicInfoBtn = document.getElementById('btn-series-batch-comicinfo');
-    if (batchComicInfoBtn) batchComicInfoBtn.onclick = () => startSeriesBatchMaint('batch_comicinfo');
 
-    const btnOpenBgm = document.getElementById('btn-open-bgm');
-    if (btnOpenBgm) btnOpenBgm.onclick = () => openBangumiMatchModal(seriesID, detail);
-    const btnClearExtMeta = document.getElementById('btn-clear-ext-meta');
-    if (btnClearExtMeta) {
-      btnClearExtMeta.onclick = async () => {
-        if (!(await confirmModal('确认解除当前作品的扩展数据源绑定？', { title: '解除扩展源绑定', confirmText: '确认解除' }))) return;
-        if (!btnClearExtMeta.isConnected) return;
-        btnClearExtMeta.disabled = true;
-        try {
-          await api(`/admin/api/series/${encodeURIComponent(seriesID)}/metadata/bind`, { method: 'DELETE' });
-          state.coverVer = Date.now();
-          state.taxonomies.loaded = false;
-          toast('已解除扩展源绑定');
+    function bindSeriesActions() {
+      const oneshotToggle = document.getElementById('series-oneshot-toggle');
+      if (oneshotToggle) {
+        oneshotToggle.onclick = async () => {
+          const nextVal = !oneShotOverride;
+          oneshotToggle.disabled = true;
+          try {
+            await api(`/admin/api/series/${encodeURIComponent(seriesID)}/oneshot`, {
+              method: 'PATCH',
+              body: { oneShotOverride: nextVal },
+            });
+            toast(nextVal ? '已标记为单篇 (One-shot)' : '已取消单篇标记');
+            renderSeriesDetail(seriesID);
+          } catch (err) {
+            oneshotToggle.disabled = false;
+            toast(err.message, 'error');
+          }
+        };
+      }
+
+      const batchCoversBtn = document.getElementById('btn-series-batch-covers');
+      if (batchCoversBtn) batchCoversBtn.onclick = () => startSeriesBatchMaint('batch_book_covers');
+      const batchComicInfoBtn = document.getElementById('btn-series-batch-comicinfo');
+      if (batchComicInfoBtn) batchComicInfoBtn.onclick = () => startSeriesBatchMaint('batch_comicinfo');
+      const btnOpenBgm = document.getElementById('btn-open-bgm');
+      if (btnOpenBgm) btnOpenBgm.onclick = () => openBangumiMatchModal(seriesID, detail);
+      const btnEditMeta = document.getElementById('btn-edit-meta');
+      if (btnEditMeta) btnEditMeta.onclick = () => openMetadataEditModal(seriesID, detail);
+
+      const retryTrackerBtn = document.getElementById('btn-retry-bgm-tracker');
+      if (retryTrackerBtn) {
+        retryTrackerBtn.onclick = async () => {
+          retryTrackerBtn.disabled = true;
+          retryTrackerBtn.textContent = '同步中…';
+          try {
+            await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/tracker/retry`, { method: 'POST' });
+            toast('已同步至 Bangumi');
+          } catch (err) {
+            toast(err.message || 'Bangumi 同步失败', 'error');
+          }
           renderSeriesDetail(seriesID);
-        } catch (err) {
-          if (btnClearExtMeta.isConnected) btnClearExtMeta.disabled = false;
-          toast(err.message, 'error');
-        }
-      };
+        };
+      }
+
+      document.getElementById('btn-series-collections').onclick = () => openAddSeriesToCollectionModal(seriesID, title, () => loadSeriesCollectionsBar(seriesID));
+      const markSeriesReadBtn = document.getElementById('btn-mark-series-read');
+      if (markSeriesReadBtn) {
+        markSeriesReadBtn.onclick = async () => {
+          try {
+            await api(`/api/v1/series/${encodeURIComponent(seriesID)}/read-progress`, { method: 'POST' });
+            toast('已将整部作品标记为已读');
+            renderSeriesDetail(seriesID);
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      }
+      const resetSeriesReadBtn = document.getElementById('btn-reset-series-read');
+      if (resetSeriesReadBtn) {
+        resetSeriesReadBtn.onclick = async () => {
+          if (!(await confirmModal('确认清空整部作品的阅读进度？', { title: '清空阅读进度', confirmText: '确认清空' }))) return;
+          if (!resetSeriesReadBtn.isConnected) return;
+          try {
+            await api(`/api/v1/series/${encodeURIComponent(seriesID)}/read-progress`, { method: 'DELETE' });
+            toast('阅读进度已重置');
+            renderSeriesDetail(seriesID);
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      }
     }
-    const retryTrackerBtn = document.getElementById('btn-retry-bgm-tracker');
-    if (retryTrackerBtn) {
-      retryTrackerBtn.onclick = async () => {
-        retryTrackerBtn.disabled = true;
-        retryTrackerBtn.textContent = '同步中…';
-        try {
-          await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/tracker/retry`, { method: 'POST' });
-          toast('已同步至 Bangumi');
-          renderSeriesDetail(seriesID);
-        } catch (err) {
-          toast(err.message || 'Bangumi 同步失败', 'error');
-          renderSeriesDetail(seriesID);
-        }
-      };
-    }
+    bindSeriesActions();
     loadSeriesVersions(seriesID, bgmID);
     loadSeriesCollectionsBar(seriesID);
-    const btnEditMeta = document.getElementById('btn-edit-meta');
-    if (btnEditMeta) btnEditMeta.onclick = () => openMetadataEditModal(seriesID, detail);
-    document.getElementById('btn-series-collections').onclick = () => openAddSeriesToCollectionModal(seriesID, title, () => loadSeriesCollectionsBar(seriesID));
-
-    document.getElementById('btn-mark-series-read').onclick = async () => {
-      try {
-        await api(`/api/v1/series/${encodeURIComponent(seriesID)}/read-progress`, { method: 'POST' });
-        toast('已将整部作品标记为已读');
-        renderSeriesDetail(seriesID);
-      } catch (err) { toast(err.message, 'error'); }
-    };
-    const resetSeriesReadBtn = document.getElementById('btn-reset-series-read');
-    resetSeriesReadBtn.onclick = async () => {
-      if (!(await confirmModal('确认清空整部作品的阅读进度？', { title: '清空阅读进度', confirmText: '确认清空' }))) return;
-      if (!resetSeriesReadBtn.isConnected) return;
-      try {
-        await api(`/api/v1/series/${encodeURIComponent(seriesID)}/read-progress`, { method: 'DELETE' });
-        toast('阅读进度已重置');
-        renderSeriesDetail(seriesID);
-      } catch (err) { toast(err.message, 'error'); }
-    };
 
     content.querySelectorAll('button[data-maint]').forEach((btn) => {
       btn.onclick = async () => {
@@ -2876,8 +2976,6 @@
     try {
       const jobs = await api(`/admin/api/maintenance-jobs?targetType=series&targetId=${encodeURIComponent(seriesID)}&limit=6`, opts);
       if (!isCurrent()) return;
-      const coverButton = document.getElementById('series-generate-cover');
-      if (coverButton) coverButton.disabled = (jobs || []).some((j) => j.operation === 'series_thumbnail' && ['queued', 'running'].includes(j.status));
       const box = document.getElementById('series-maint-jobs');
       if (box) {
         box.innerHTML = renderMaintJobRows(jobs || []);
@@ -3574,6 +3672,12 @@
     const b = detail.book || {};
     const m = b.metadata || {};
     const raw = detail.rawBookMeta || {};
+    const fileName = b.name || '';
+    const fileTitle = fileName.replace(/\.[^.]*$/, '');
+    const displayTitle = (m.title || '').trim();
+    // Older detail responses use the filename without its extension as the display title.
+    const fallbackTitle = displayTitle === fileName || displayTitle === fileTitle ? '' : displayTitle;
+    const customTitle = raw.title == null ? fallbackTitle : String(raw.title).trim();
     const authorsText = (Array.isArray(m.authors) ? m.authors : [])
       .map((a) => (a && a.name ? (a.role && a.role !== 'writer' ? `${a.name} | ${a.role}` : a.name) : ''))
       .filter(Boolean)
@@ -3591,7 +3695,7 @@
         <div class="grid-2">
           <div class="field">
             <div class="field-label-row"><label for="bm-edit-title">卷标题</label><label class="check-row"><input type="checkbox" id="bm-edit-title-lock" ${m.titleLock ? 'checked' : ''}>锁定</label></div>
-            <input type="text" id="bm-edit-title" value="${esc(m.title || '')}">
+            <input type="text" id="bm-edit-title" value="${esc(customTitle)}"${customTitle ? '' : ` placeholder="留空默认显示文件名：${esc(fileName)}"`}>
           </div>
           <div class="field">
             <div class="field-label-row"><label for="bm-edit-number">卷号 (number)</label><label class="check-row"><input type="checkbox" id="bm-edit-number-lock" ${m.numberLock ? 'checked' : ''}>锁定</label></div>
@@ -3888,12 +3992,15 @@
   }
 
   function paintBookDetail(bookID, detail, jobs) {
+    closeActionMenu();
     const b = detail.book || {};
     const meta = b.metadata || {};
     const rawBookMeta = detail.rawBookMeta || {};
     const rp = b.readProgress;
     const pgCount = (b.media && b.media.pagesCount) || 0;
-    const startPg = rp && !rp.completed && rp.page > 0 ? rp.page : 1;
+    const inProgress = rp && !rp.completed && rp.page > 0;
+    const startPg = inProgress ? rp.page : 1;
+    const resetAction = inProgress ? actionMenuItem('重置未读', 'id="bk-mark-unread"') : '';
     const admin = isAdminUser();
     const bookTitle = (meta.title || '').trim() || b.name || '单册详情';
     const coverSrc = rawBookMeta.coverSource || 'auto';
@@ -3989,18 +4096,27 @@
 
           <div class="detail-cta" style="margin-top:16px">
             <a href="/reader/series/${encodeURIComponent(detail.seriesId)}/book/${encodeURIComponent(bookID)}?page=${startPg}" class="btn btn-primary btn-lg">
-              ▶ ${rp && !rp.completed && rp.page > 0 ? `继续阅读（第 ${rp.page} 页）` : '立即在线阅读'}
+              ▶ ${inProgress ? `继续阅读（第 ${rp.page} 页）` : '立即在线阅读'}
             </a>
             ${detail.previousBookId ? `<a href="/book/${encodeURIComponent(detail.previousBookId)}" data-nav class="btn">← 上一卷</a>` : ''}
             ${detail.nextBookId ? `<a href="/book/${encodeURIComponent(detail.nextBookId)}" data-nav class="btn">下一卷 →</a>` : ''}
-            ${admin ? `<button type="button" class="btn" id="bk-edit-meta">编辑卷元数据</button>
-            ${detail.seriesBangumiBound || Number(rawBookMeta.bgmSubjectId || 0) > 0
-              ? `<button type="button" class="btn" id="bk-bind-bangumi">${detail.seriesBangumiBound ? '选择 Bangumi 单卷' : '管理单卷 Bangumi 匹配'}</button>`
-              : ''}
-            <button type="button" class="btn" id="bk-refresh-comicinfo">读取 ComicInfo.xml</button>` : ''}
             <button type="button" class="btn btn-sm" id="bk-add-readlist">+ 阅读列表</button>
-            <button type="button" class="btn btn-sm" id="bk-mark-read">标记已读</button>
-            <button type="button" class="btn btn-sm" id="bk-mark-unread">重置未读</button>
+            ${rp?.completed
+              ? '<button type="button" class="btn btn-sm" id="bk-mark-unread">标为未读</button>'
+              : '<button type="button" class="btn btn-sm" id="bk-mark-read">标为已读</button>'}
+            ${admin ? renderActionMenu('管理 ▾', `
+              <div class="action-menu-group-label">元数据</div>
+              ${actionMenuItem('编辑卷元数据', 'id="bk-edit-meta"')}
+              ${detail.seriesBangumiBound || Number(rawBookMeta.bgmSubjectId || 0) > 0
+                ? actionMenuItem(detail.seriesBangumiBound ? '选择 Bangumi 单卷' : '管理单卷 Bangumi 匹配', 'id="bk-bind-bangumi"')
+                : ''}
+              ${actionMenuItem('读取 ComicInfo.xml', 'id="bk-refresh-comicinfo"')}
+              <div class="action-menu-divider"></div>
+              <div class="action-menu-group-label">归档索引</div>
+              ${actionMenuItem('生成归档索引', 'id="bk-idx-build"')}
+              ${actionMenuItem('强制重建归档索引', 'id="bk-idx-force"')}
+              ${resetAction ? `<div class="action-menu-divider"></div>${resetAction}` : ''}
+            `) : resetAction ? renderActionMenu('⋯', resetAction, '阅读状态操作') : ''}
           </div>
           <div id="book-readlists-bar" class="chip-group" style="display:none;margin-top:12px"></div>
 
@@ -4031,12 +4147,7 @@
             ${detail.inferred ? `<div class="stat-box"><div class="k">推断加载进度</div><div class="v" style="font-size:14px">最近 ${esc(detail.inferred.last)}<br>最大 ${esc(detail.inferred.max)}</div></div>` : ''}
           </div>
 
-          ${admin ? `
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
-            <button type="button" class="btn btn-sm" id="bk-idx-build">生成归档索引</button>
-            <button type="button" class="btn btn-sm" id="bk-idx-force">强制重建归档索引</button>
-          </div>
-          <div id="book-maint-jobs">${renderMaintJobRows(jobs)}</div>` : ''}
+          ${admin ? `<div id="book-maint-jobs">${renderMaintJobRows(jobs)}</div>` : ''}
         </div>
       </section>
     `;
@@ -4045,13 +4156,15 @@
       openAddBookToReadListModal(bookID, bookTitle, () => loadBookReadListsBar(bookID));
     };
     loadBookReadListsBar(bookID);
-    document.getElementById('bk-mark-read').onclick = async () => {
+    const markBookReadBtn = document.getElementById('bk-mark-read');
+    if (markBookReadBtn) markBookReadBtn.onclick = async () => {
       try {
         await api(`/api/v1/books/${encodeURIComponent(bookID)}/read-progress`, { method: 'PATCH', body: { completed: true } });
         renderBookDetail(bookID);
       } catch (err) { toast(err.message, 'error'); }
     };
-    document.getElementById('bk-mark-unread').onclick = async () => {
+    const markBookUnreadBtn = document.getElementById('bk-mark-unread');
+    if (markBookUnreadBtn) markBookUnreadBtn.onclick = async () => {
       try {
         await api(`/api/v1/books/${encodeURIComponent(bookID)}/read-progress`, { method: 'DELETE' });
         renderBookDetail(bookID);
@@ -4667,6 +4780,14 @@
       const schedText = formatScheduleSummary(sched);
       const subChildren = isUnion ? (subsByUnion.get(l.id) || []) : [];
       const cardClass = nested ? 'lib-card lib-sub-card' : `lib-card${!l.enabled ? ' lib-card-hidden' : ''}`;
+      const id = esc(l.id);
+      const name = esc(l.name);
+      const editLabel = isUnion ? '编辑层级' : '编辑';
+      const editAttrs = isUnion ? `data-lib-edit-union="${id}"` : `data-lib-edit='${esc(JSON.stringify(l))}'`;
+      const scheduleButton = `<button type="button" class="btn btn-sm" data-lib-schedule="${id}">定时任务</button>`;
+      const editButton = `<button type="button" class="btn btn-sm" ${editAttrs}>${editLabel}</button>`;
+      const hideAttrs = `data-lib-toggle-hide="${id}" data-lib-name="${name}"`;
+      const deleteAttrs = `data-lib-del="${id}"`;
       return `
       <div class="${cardClass}" style="${!l.enabled && nested ? 'opacity:0.72;' : ''}">
         <div class="lib-card-row">
@@ -4696,45 +4817,32 @@
             </div>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px">
-            ${isUnion ? `
-              ${l.enabled ? `
-                <button type="button" class="btn btn-primary btn-sm" data-lib-union-refresh="${esc(l.id)}">刷新合并</button>
-                <button type="button" class="btn btn-sm" data-lib-pipeline="${esc(l.id)}">跑流水线</button>
-                <button type="button" class="btn btn-sm" data-lib-schedule="${esc(l.id)}">定时…</button>
-                <button type="button" class="btn btn-bgm btn-sm" data-lib-bgm="${esc(l.id)}"${batchSubmitting ? ' disabled' : ''}>匹配离线库</button>
-                ${l.metadataChainNeedsRematch ? `<button type="button" class="btn btn-sm btn-primary" data-lib-rematch="${esc(l.id)}"${batchSubmitting ? ' disabled' : ''}>按新顺延链重匹配</button>` : ''}
-                <button type="button" class="btn btn-sm" data-lib-cover="${esc(l.id)}" data-provider="union">提取首卷作为系列封面…</button>
-                <button type="button" class="btn btn-sm" data-lib-batch-covers="${esc(l.id)}" data-lib-name="${esc(l.name)}">提取归档卷封面</button>
-                <button type="button" class="btn btn-sm" data-lib-batch-comicinfo="${esc(l.id)}" data-lib-name="${esc(l.name)}">批量读取 ComicInfo</button>
-                <button type="button" class="btn btn-sm" data-lib-toggle-hide="${esc(l.id)}" data-lib-name="${esc(l.name)}" data-lib-next-enabled="false">隐藏</button>
-              ` : `
-                <button type="button" class="btn btn-primary btn-sm" data-lib-toggle-hide="${esc(l.id)}" data-lib-name="${esc(l.name)}" data-lib-next-enabled="true">取消隐藏</button>
-              `}
-              <button type="button" class="btn btn-sm" data-lib-edit-union="${esc(l.id)}">编辑层级</button>
-              <button type="button" class="btn btn-sm btn-danger" data-lib-del="${esc(l.id)}">删除</button>
-            ` : isSub ? `
-              ${l.enabled ? `
-                <button type="button" class="btn btn-primary btn-sm" data-lib-scan="${esc(l.id)}">独立扫描</button>
-                <button type="button" class="btn btn-sm" data-lib-schedule="${esc(l.id)}">定时…</button>
-              ` : ''}
-              <button type="button" class="btn btn-sm" data-lib-edit='${esc(JSON.stringify(l))}'>编辑</button>
+            ${isSub ? `
+              <button type="button" class="btn btn-primary btn-sm" data-lib-scan="${id}" ${l.enabled ? '' : 'disabled'}>独立扫描</button>
+              ${scheduleButton}
+              ${editButton}
               <button type="button" class="btn btn-sm btn-danger" disabled title="请先从所属联合库中移出后再删除">删除</button>
+            ` : l.enabled ? `
+              ${!isUnion ? `<button type="button" class="btn btn-primary btn-sm" data-lib-scan="${id}">扫描</button>` : ''}
+              <button type="button" class="btn btn-bgm btn-sm" data-lib-bgm="${id}"${batchSubmitting ? ' disabled' : ''}>刮削元数据</button>
+              ${l.metadataChainNeedsRematch ? `<button type="button" class="btn btn-sm" data-lib-rematch="${id}"${batchSubmitting ? ' disabled' : ''}>按新链重匹配</button>` : ''}
+              ${scheduleButton}
+              ${renderActionMenu('更多 ▾', `
+                <div class="action-menu-group-label">批处理</div>
+                ${actionMenuItem('提取首卷作为系列封面…', `data-lib-cover="${id}" data-provider="${esc(l.providerType)}"`)}
+                ${actionMenuItem('提取归档卷封面', `data-lib-batch-covers="${id}" data-lib-name="${name}"`)}
+                ${actionMenuItem('批量读取 ComicInfo', `data-lib-batch-comicinfo="${id}" data-lib-name="${name}"`)}
+                <div class="action-menu-divider"></div>
+                <div class="action-menu-group-label">书库管理</div>
+                ${actionMenuItem(editLabel, editAttrs)}
+                ${actionMenuItem('隐藏', `${hideAttrs} data-lib-next-enabled="false"`)}
+                <div class="action-menu-divider"></div>
+                ${actionMenuItem('删除', deleteAttrs, true)}
+              `)}
             ` : `
-              ${l.enabled ? `
-                <button type="button" class="btn btn-primary btn-sm" data-lib-scan="${esc(l.id)}">扫描</button>
-                <button type="button" class="btn btn-sm" data-lib-pipeline="${esc(l.id)}">跑流水线</button>
-                <button type="button" class="btn btn-sm" data-lib-schedule="${esc(l.id)}">定时…</button>
-                <button type="button" class="btn btn-bgm btn-sm" data-lib-bgm="${esc(l.id)}"${batchSubmitting ? ' disabled' : ''}>匹配离线库</button>
-                ${l.metadataChainNeedsRematch ? `<button type="button" class="btn btn-sm btn-primary" data-lib-rematch="${esc(l.id)}"${batchSubmitting ? ' disabled' : ''}>按新顺延链重匹配</button>` : ''}
-                <button type="button" class="btn btn-sm" data-lib-cover="${esc(l.id)}" data-provider="${esc(l.providerType)}">提取首卷作为系列封面…</button>
-                <button type="button" class="btn btn-sm" data-lib-batch-covers="${esc(l.id)}" data-lib-name="${esc(l.name)}">提取归档卷封面</button>
-                <button type="button" class="btn btn-sm" data-lib-batch-comicinfo="${esc(l.id)}" data-lib-name="${esc(l.name)}">批量读取 ComicInfo</button>
-                <button type="button" class="btn btn-sm" data-lib-toggle-hide="${esc(l.id)}" data-lib-name="${esc(l.name)}" data-lib-next-enabled="false">隐藏</button>
-              ` : `
-                <button type="button" class="btn btn-primary btn-sm" data-lib-toggle-hide="${esc(l.id)}" data-lib-name="${esc(l.name)}" data-lib-next-enabled="true">取消隐藏</button>
-              `}
-              <button type="button" class="btn btn-sm" data-lib-edit='${esc(JSON.stringify(l))}'>编辑</button>
-              <button type="button" class="btn btn-sm btn-danger" data-lib-del="${esc(l.id)}">删除</button>
+              <button type="button" class="btn btn-primary btn-sm" ${hideAttrs} data-lib-next-enabled="true">取消隐藏</button>
+              ${editButton}
+              <button type="button" class="btn btn-sm btn-danger" ${deleteAttrs}>删除</button>
             `}
           </div>
         </div>
@@ -4747,6 +4855,7 @@
       </div>`;
     };
 
+    if (activeActionMenu && body.contains(activeActionMenu.trigger)) closeActionMenu();
     body.innerHTML = `
       <div class="card">
         <h3>新增书库</h3>
@@ -5033,36 +5142,6 @@
       };
     });
 
-    body.querySelectorAll('button[data-lib-union-refresh]').forEach((btn) => {
-      btn.onclick = async () => {
-        const libID = btn.getAttribute('data-lib-union-refresh');
-        const origText = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = '合并中…';
-        try {
-          const res = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/union-refresh`, { method: 'POST' });
-          state.libraries = [];
-          const st = (res && res.stats) || {};
-          toast(`联合库合并完成：${st.seriesCount || 0} 部 / ${st.booksCount || 0} 册`);
-          renderAdminLibraries(body);
-        } catch (err) {
-          btn.disabled = false;
-          btn.textContent = origText;
-          toast(err.message, 'error');
-        }
-      };
-    });
-
-    body.querySelectorAll('button[data-lib-pipeline]').forEach((btn) => {
-      btn.onclick = async () => {
-        try {
-          await api('/admin/api/pipelines', { method: 'POST', body: { libraryId: btn.getAttribute('data-lib-pipeline') } });
-          toast('自动化流水线已启动');
-          navigate('/admin?tab=jobs');
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-
     body.querySelectorAll('button[data-lib-schedule]').forEach((btn) => {
       btn.onclick = () => {
         const libID = btn.getAttribute('data-lib-schedule');
@@ -5074,9 +5153,7 @@
           frequency: 'daily',
           weekday: 0,
           timeOfDay: '03:00',
-          scanMemberLibraryIds: lib.providerType === 'union'
-            ? (lib.unionLayers || []).filter((ly) => ly.providerType === 'local').map((ly) => ly.memberLibraryId)
-            : [],
+          scanMemberLibraryIds: [],
           autoBangumi: true,
           autoCoverLimit: 0,
         };
@@ -5084,14 +5161,14 @@
         const isSub = Boolean(lib.unionParentId);
         const allowUnlimitedCover = lib.providerType === 'local' || isUnion;
         openModal({
-          title: `定时自动化流水线 · ${lib.name}`,
+          title: `定时任务 · ${lib.name}`,
           maxWidth: '520px',
           bodyHTML: `
             <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-muted)">
               按服务器本机时区（${esc(serverTZ || 'Local')}）触发。${isSub ? '该库为联合库子库：定时扫库成功后自动刷新所属联合库。' : '若未准备可用的离线元数据索引库，将自动跳过元数据刮削与补封面；任一扫库失败则中止后续步骤。'}
             </p>
             <div class="field">
-              <label class="check-row"><input type="checkbox" id="sch-enabled" ${existing.enabled ? 'checked' : ''}><span>启用定时自动化流水线</span></label>
+              <label class="check-row"><input type="checkbox" id="sch-enabled" ${existing.enabled ? 'checked' : ''}><span>启用定时任务</span></label>
             </div>
             <div class="grid-2">
               <div class="field">
@@ -5136,43 +5213,72 @@
                 </div>
               </div>` : ''}
           `,
-          footHTML: `<button type="button" class="btn btn-primary" id="sch-save">保存定时配置</button>`,
-          onMount: () => {
+          footHTML: `
+            ${!isSub ? '<button type="button" class="btn" id="sch-run">手动运行</button>' : ''}
+            <button type="button" class="btn btn-primary" id="sch-save">保存定时配置</button>`,
+          onMount: (modalBody) => {
             const freqSel = document.getElementById('sch-freq');
             const wdWrap = document.getElementById('sch-weekday-wrap');
+            const enabled = document.getElementById('sch-enabled');
+            const weekday = document.getElementById('sch-weekday');
+            const time = document.getElementById('sch-time');
             freqSel.onchange = () => { wdWrap.style.display = freqSel.value === 'weekly' ? '' : 'none'; };
             const unlim = document.getElementById('sch-cover-unlimited');
             const limInput = document.getElementById('sch-cover-limit');
-            if (unlim && limInput) {
-              unlim.onchange = () => { limInput.disabled = unlim.checked; };
-            }
-            document.getElementById('sch-save').onclick = async () => {
-              let coverLimit = 0;
-              if (!isSub) {
-                if (unlim && unlim.checked) coverLimit = -1;
-                else coverLimit = Math.max(0, Number(limInput ? limInput.value : 0) || 0);
-              }
-              const memberIDs = isUnion
-                ? Array.from(document.querySelectorAll('.sch-member-cb:checked')).map((el) => el.value)
-                : [];
+            const autoBangumi = document.getElementById('sch-bgm');
+            const members = Array.from(modalBody.querySelectorAll('.sch-member-cb'));
+            const saveBtn = document.getElementById('sch-save');
+            const runBtn = document.getElementById('sch-run');
+            const uid = state.auth?.userId;
+            const isCurrent = () => saveBtn.isConnected && state.auth?.userId === uid;
+            const headers = uid ? { 'X-FK115-User-Id': uid } : undefined;
+            if (unlim) unlim.onchange = () => { limInput.disabled = unlim.checked; };
+            const readSchedule = () => ({
+              enabled: enabled.checked,
+              frequency: freqSel.value,
+              weekday: Number(weekday.value || 0),
+              timeOfDay: time.value,
+              scanMemberLibraryIds: members.filter((el) => el.checked).map((el) => el.value),
+              autoBangumi: Boolean(autoBangumi?.checked),
+              autoCoverLimit: unlim?.checked ? -1 : Number(limInput?.value || 0),
+            });
+            let savedSchedule = JSON.stringify(readSchedule());
+            const submitSchedule = async (run) => {
+              if (saveBtn.disabled || !isCurrent()) return;
+              if (!time.reportValidity() || (limInput && !limInput.reportValidity())) return;
+              const schedule = readSchedule();
+              const snapshot = JSON.stringify(schedule);
+              saveBtn.disabled = true;
+              if (runBtn) runBtn.disabled = true;
               try {
-                await api(`/admin/api/libraries/${encodeURIComponent(libID)}/schedule`, {
-                  method: 'PUT',
-                  body: {
-                    enabled: document.getElementById('sch-enabled').checked,
-                    frequency: freqSel.value,
-                    weekday: Number(document.getElementById('sch-weekday').value || 0),
-                    timeOfDay: document.getElementById('sch-time').value || '03:00',
-                    scanMemberLibraryIds: memberIDs,
-                    autoBangumi: isSub ? false : document.getElementById('sch-bgm').checked,
-                    autoCoverLimit: coverLimit,
-                  },
-                });
-                toast('定时流水线配置已保存');
-                closeModal();
-                renderAdminLibraries(body);
-              } catch (err) { toast(err.message, 'error'); }
+                if (!run || snapshot !== savedSchedule) {
+                  const saved = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/schedule`, {
+                    method: 'PUT', body: schedule, headers,
+                  });
+                  if (!isCurrent()) return;
+                  schedulesMap[libID] = saved;
+                  savedSchedule = snapshot;
+                  toast('定时任务配置已保存');
+                }
+                if (run) {
+                  await api('/admin/api/pipelines', { method: 'POST', body: { libraryId: libID }, headers });
+                  if (!isCurrent()) return;
+                  toast('任务已启动');
+                  closeModal();
+                  navigate('/admin?tab=jobs');
+                } else {
+                  closeModal();
+                  renderAdminLibraries(body);
+                }
+              } catch (err) {
+                if (isCurrent()) toast(err.message, 'error');
+              } finally {
+                saveBtn.disabled = false;
+                if (runBtn) runBtn.disabled = false;
+              }
             };
+            saveBtn.onclick = () => submitSchedule(false);
+            if (runBtn) runBtn.onclick = () => submitSchedule(true);
           },
         });
       };
@@ -5292,10 +5398,10 @@
       if (started) navigate('/admin?tab=bangumi');
     };
     body.querySelectorAll('button[data-lib-bgm]').forEach((btn) => {
-      btn.onclick = () => triggerLibScrape(btn, btn.getAttribute('data-lib-bgm'), 'retry_unmatched', '已启动本库离线库匹配');
+      btn.onclick = () => triggerLibScrape(btn, btn.getAttribute('data-lib-bgm'), 'retry_unmatched', '已启动本库元数据刮削');
     });
     body.querySelectorAll('button[data-lib-rematch]').forEach((btn) => {
-      btn.onclick = () => triggerLibScrape(btn, btn.getAttribute('data-lib-rematch'), 'force', '已启动按新顺延链重匹配');
+      btn.onclick = () => triggerLibScrape(btn, btn.getAttribute('data-lib-rematch'), 'force', '已启动按新链重匹配');
     });
     body.querySelectorAll('button[data-lib-cover]').forEach((btn) => {
       btn.onclick = () => {
@@ -5918,10 +6024,11 @@
         ${isOfflineSQLite ? `
         <div class="field" id="ems-import-covers-wrap">
           <label class="check-row">
-            <input type="checkbox" id="ems-import-covers" ${src.importCovers ? 'checked' : ''}>
+            <input type="checkbox" id="ems-import-covers" ${src.importCovers || src.importCoversAuto ? 'checked' : ''}>
             <span>匹配时同时导入内嵌封面到本地</span>
           </label>
           <div class="field-hint">开启后将命中作品的内嵌封面复制到本地缓存，后续删除或替换源库不影响已导入封面。</div>
+          ${src.importCoversAuto ? '<div class="field-hint">自动探测时，Komga 数据库默认导入封面。</div>' : ''}
         </div>` : ''}
         <div id="ems-online-wrap">
           ${extOnlineApiDetailsHTML({
@@ -5939,6 +6046,12 @@
         ${isOfflineSQLite ? `<button type="button" class="btn btn-primary" id="ems-upload-btn" style="display:none">开始流式上传更新</button>` : ''}
       `,
       onMount: () => {
+        const importCovers = document.getElementById('ems-import-covers');
+        let importCoversAuto = Boolean(src.importCoversAuto);
+        if (importCovers) {
+          importCovers.indeterminate = importCoversAuto;
+          importCovers.onchange = () => { importCoversAuto = false; };
+        }
         if (isOfflineSQLite) {
           const panePath = document.getElementById('ems-pane-path');
           const paneUpload = document.getElementById('ems-pane-upload');
@@ -5971,7 +6084,7 @@
               ['tagDictSourceId', document.getElementById('ems-tag-dict')?.value || ''],
               ['tagDisplayMode', document.getElementById('ems-tag-mode')?.value || 'zh'],
               ['autoUpdate', document.getElementById('ems-auto-update')?.value || 'manual'],
-              ['importCovers', document.getElementById('ems-import-covers')?.checked ? 'true' : 'false'],
+              ['importCovers', importCoversAuto ? null : String(importCovers.checked)],
             ],
             onSuccess: () => { if (onSaved) onSaved(); },
           });
@@ -5991,7 +6104,7 @@
                 downloadUrl: document.getElementById('ems-download-url').value.trim(),
                 onlineApiUrl: document.getElementById('ems-online-url').value.trim(),
                 onlineEnabled: Boolean(document.getElementById('ems-online-enabled').checked),
-                importCovers: isOfflineSQLite ? Boolean(document.getElementById('ems-import-covers')?.checked) : false,
+                ...(!importCoversAuto && { importCovers: Boolean(importCovers?.checked) }),
               },
             });
             toast('数据源配置已更新');
@@ -6033,7 +6146,7 @@
         </div>
         <div class="grid-2">
           <div class="field" id="emas-schema-field">
-            <label for="emas-schema">数据结构规范 (schemaType)</label>
+            <label for="emas-schema" id="emas-schema-label">数据结构规范 (schemaType)</label>
             <select id="emas-schema">
               <option value="">自动探测（推荐）</option>
               <option value="komga_sqlite_v1">komga_sqlite_v1（Komga database.sqlite）</option>
@@ -6094,7 +6207,7 @@
             <input type="checkbox" id="emas-import-covers">
             <span>匹配时同时导入内嵌封面到本地</span>
           </label>
-          <div class="field-hint">开启后将命中作品的内嵌封面复制到本地缓存，后续删除或替换源库不影响已导入封面。</div>
+          <div class="field-hint">自动探测时，Komga 数据库默认导入封面。已导入的封面会保留在本地缓存。</div>
         </div>
         <div class="field" style="margin-bottom:0">
           <label class="check-row">
@@ -6114,16 +6227,25 @@
         const uploadBtn = document.getElementById('emas-upload-btn');
         const kindSel = document.getElementById('emas-kind');
         const schemaSel = document.getElementById('emas-schema');
+        const schemaLabel = document.getElementById('emas-schema-label');
         const nameInput = document.getElementById('emas-name');
         const importCoversWrap = document.getElementById('emas-import-covers-wrap');
+        const importCovers = document.getElementById('emas-import-covers');
         let activeTab = 'path';
         let prevKind = kindSel ? kindSel.value : 'offline_sqlite';
-        const syncImportCoversWrap = () => {
-          const curKind = kindSel ? kindSel.value : 'offline_sqlite';
-          if (importCoversWrap) importCoversWrap.style.display = curKind === 'offline_sqlite' ? '' : 'none';
+        let coversManuallySet = false;
+        const syncImportCovers = () => {
+          const isOfflineSQLite = kindSel.value === 'offline_sqlite';
+          importCoversWrap.style.display = isOfflineSQLite ? '' : 'none';
+          if (!coversManuallySet) {
+            importCovers.indeterminate = isOfflineSQLite && (schemaSel.value === '' || schemaSel.value === 'auto');
+            importCovers.checked = importCovers.indeterminate || (isOfflineSQLite && schemaSel.value === 'komga_sqlite_v1');
+          }
         };
-        if (kindSel) kindSel.onchange = syncImportCoversWrap;
-        syncImportCoversWrap();
+        importCovers.onchange = () => { coversManuallySet = true; };
+        kindSel.onchange = syncImportCovers;
+        schemaSel.onchange = syncImportCovers;
+        syncImportCovers();
 
         document.querySelectorAll('button[data-emas-tab]').forEach((tabBtn) => {
           tabBtn.onclick = () => {
@@ -6152,11 +6274,11 @@
                 }
               }
             }
-            if (schemaSel) schemaSel.disabled = isUpload;
+            schemaLabel.textContent = isUpload ? '参考格式（用于封面导入默认值）' : '数据结构规范 (schemaType)';
             if (nameInput) {
               nameInput.placeholder = isUpload ? '可选，留空则自动使用上传文件名' : '例如：本地社区离线图库';
             }
-            syncImportCoversWrap();
+            syncImportCovers();
           };
         });
 
@@ -6170,7 +6292,7 @@
             ['tagDictSourceId', document.getElementById('emas-tag-dict')?.value || ''],
             ['tagDisplayMode', document.getElementById('emas-tag-mode')?.value || 'zh'],
             ['autoUpdate', document.getElementById('emas-auto-update')?.value || 'manual'],
-            ['importCovers', document.getElementById('emas-import-covers')?.checked ? 'true' : 'false'],
+            ['importCovers', coversManuallySet ? String(importCovers.checked) : null],
           ],
           onSuccess: () => { if (onSaved) onSaved(); },
         });
@@ -6198,7 +6320,7 @@
                 tagDisplayMode: document.getElementById('emas-tag-mode').value,
                 autoUpdate: document.getElementById('emas-auto-update').value,
                 enabled: Boolean(document.getElementById('emas-enabled').checked),
-                importCovers: kind === 'offline_sqlite' ? Boolean(document.getElementById('emas-import-covers')?.checked) : false,
+                ...(kind === 'offline_sqlite' && coversManuallySet ? { importCovers: importCovers.checked } : {}),
               },
             });
             toast('自定义数据源已添加');
@@ -7264,7 +7386,7 @@
               downloadUrl: src.downloadUrl || '',
               onlineApiUrl: src.onlineApiUrl || '',
               onlineEnabled: Boolean(src.onlineEnabled),
-              importCovers: src.kind === 'offline_sqlite' ? Boolean(src.importCovers) : false,
+              ...(!src.importCoversAuto && { importCovers: src.kind === 'offline_sqlite' ? Boolean(src.importCovers) : false }),
             },
           });
           toast(nextEnabled ? `已启用数据源「${src.name}」` : `已停用数据源「${src.name}」`);
@@ -8343,7 +8465,7 @@
         <div style="display:flex;flex-wrap:wrap;gap:18px;margin:10px 0 16px">
           <label class="check-row"><input type="checkbox" name="volume_index_prefetch_enabled" ${settings.volume_index_prefetch_enabled === 'true' ? 'checked' : ''}><span>启用下一卷目录索引自动预热</span></label>
         </div>
-        <p style="margin:0 0 8px;font-size:12px;color:var(--text-muted)">定时扫库、元数据刮削与自动补封面已迁移至「书库管理」中的单库/联合库「定时…」流水线配置。</p>
+        <p style="margin:0 0 8px;font-size:12px;color:var(--text-muted)">请在「书库管理」的「定时任务」中配置定时扫库、元数据刮削与自动补封面。</p>
         <p style="margin:0 0 14px;font-size:12px;color:var(--text-muted)">NSFW 访问权限请在「<a href="/admin?tab=users" data-nav style="color:var(--accent)">用户管理</a>」授予，个人前台显示开关请在「<a href="/account" data-nav style="color:var(--accent)">账号设置</a>」调整。</p>
         <button type="submit" class="btn btn-primary">保存系统设置</button>
       </form>
@@ -9944,23 +10066,41 @@
 
   // --- Personal Account Settings Page (/account) ---
 
+  const READER_GLOBAL_META_SETTING = 'webui.reader.globalMeta';
+  const READER_OFFSET_SETTING = 'webUI_shouldOffsetDoubleSpreads';
+
+  function parseReaderGlobalMeta(value) {
+    const meta = JSON.parse(value || '{}');
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('阅读器偏好格式无效');
+    return meta;
+  }
+
   async function renderAccountPage() {
     const seq = routeSeq;
+    const uid = state.auth?.userId || '';
+    const headers = { 'X-FK115-User-Id': uid };
+    const loadReaderMeta = async () => {
+      const settings = await api('/api/v1/client-settings/user/list', { headers });
+      return parseReaderGlobalMeta(settings?.[READER_GLOBAL_META_SETTING]?.value);
+    };
     document.title = '账号设置 · MangaAlpha';
     renderShell('account', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载账号设置…</p></div>`);
 
     try {
-      const [me, keys, sessions, tracker] = await Promise.all([
+      const [me, keys, sessions, tracker, readerMeta] = await Promise.all([
         api('/admin/api/me'),
         api('/admin/api/auth/api-keys'),
         api('/admin/api/auth/sessions'),
         api('/admin/api/bangumi/tracker?limit=20').catch(() => null),
+        loadReaderMeta().catch(() => null),
       ]);
-      if (seq !== routeSeq) return;
+      if (seq !== routeSeq || (state.auth?.userId || '') !== uid) return;
       const content = document.getElementById('page-content');
       if (!content) return;
 
       const user = (me && me.user) || {};
+      const userId = user.id || uid;
+      const readerOffsetEnabled = readerMeta?.[READER_OFFSET_SETTING] === 'true';
       const visibleLibs = (me && Array.isArray(me.visibleLibraries)) ? me.visibleLibraries : [];
       const authorizedLibs = (me && Array.isArray(me.authorizedLibraries))
         ? me.authorizedLibraries
@@ -10062,6 +10202,15 @@
         </div>
 
         ${displayPrefCardHTML()}
+
+        <section class="card">
+          <h3>内置阅读器偏好</h3>
+          <label class="check-row">
+            <input type="checkbox" id="acc-reader-offset" ${readerOffsetEnabled ? 'checked' : ''} aria-describedby="acc-reader-offset-hint">
+            <span>默认调整双页错位</span>
+          </label>
+          <div class="field-hint" id="acc-reader-offset-hint">开启后，双页阅读模式下未单独设置过的漫画将默认调整双页错位。单部漫画仍可在阅读器内单独覆盖，登录同账号跨设备同步。</div>
+        </section>
 
         <div class="grid-2">
           <div class="card">
@@ -10248,6 +10397,49 @@
           </table></div>
         </div>
       `;
+
+      const readerOffset = document.getElementById('acc-reader-offset');
+      readerOffset.disabled = !uid || userId !== uid;
+      let savedReaderOffset = readerOffsetEnabled;
+      const readerOffsetIsCurrent = () => seq === routeSeq && state.auth?.userId === userId && readerOffset.isConnected;
+      readerOffset.onchange = async () => {
+        if (readerOffset.disabled || !readerOffsetIsCurrent()) return;
+        const enabled = readerOffset.checked;
+        const value = String(enabled);
+        readerOffset.disabled = true;
+        try {
+          const latest = await loadReaderMeta();
+          if (!readerOffsetIsCurrent()) return;
+          savedReaderOffset = latest[READER_OFFSET_SETTING] === 'true';
+          latest[READER_OFFSET_SETTING] = value;
+          await api('/api/v1/client-settings/user', {
+            method: 'PATCH', headers,
+            body: { [READER_GLOBAL_META_SETTING]: { value: JSON.stringify(latest), allowUnauthenticated: false } },
+          });
+          if (state.auth?.userId !== userId) return;
+          savedReaderOffset = enabled;
+          // Keep existing caches in sync for both reader storage key versions.
+          for (const prefix of ['fk115_suwayomi_global_meta', 'fk115_reader_global_meta_v2']) {
+            const key = `${prefix}:u:${userId}`;
+            try {
+              const cached = localStorage.getItem(key);
+              if (cached !== null) {
+                const meta = parseReaderGlobalMeta(cached);
+                meta[READER_OFFSET_SETTING] = value;
+                localStorage.setItem(key, JSON.stringify(meta));
+              }
+            } catch (_) {}
+          }
+          if (readerOffsetIsCurrent()) toast('阅读器偏好已保存');
+        } catch (err) {
+          if (readerOffsetIsCurrent()) toast(err.message, 'error');
+        } finally {
+          if (readerOffsetIsCurrent()) {
+            readerOffset.checked = savedReaderOffset;
+            readerOffset.disabled = false;
+          }
+        }
+      };
 
       const nsfwToggle = document.getElementById('acc-show-nsfw');
       if (nsfwToggle) {
@@ -10819,6 +11011,7 @@
   let routeSeq = 0;
   async function route() {
     const seq = ++routeSeq;
+    closeActionMenu();
     if (state.pollFn) stopPolling();
     teardownShelfObserver();
     closeConfirmModal(false);

@@ -46,3 +46,25 @@ func TestBookDTOFallsBackToDatabaseCreationTime(t *testing.T) {
 		t.Fatalf("created=%v", dto["created"])
 	}
 }
+
+func TestBookDTOTitle(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta database.BookMetadata
+		want string
+	}{
+		{name: "filename", want: "Vol.01.zip"},
+		{name: "binding without title", meta: database.BookMetadata{BgmSubjectID: 42}, want: "Vol.01.zip"},
+		{name: "manual", meta: database.BookMetadata{Title: "Manual title", TitleLock: true}, want: "Manual title"},
+		{name: "ComicInfo", meta: database.BookMetadata{Title: "ComicInfo title", ComicInfoStatus: "parsed"}, want: "ComicInfo title"},
+		{name: "Komga", meta: database.BookMetadata{Title: "Komga title", ExtEntryID: "imported"}, want: "Komga title"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := database.Book{Name: "Vol.01.zip"}
+			dto := bookDTOWithProgressAndMeta(item, database.Series{}, database.SeriesMetadata{}, database.BookReadProgress{}, false, tc.meta)
+			if got := dto["metadata"].(map[string]any)["title"]; got != tc.want || dto["name"] != item.Name {
+				t.Fatalf("metadata.title = %q, name = %q, want %q and %q", got, dto["name"], tc.want, item.Name)
+			}
+		})
+	}
+}

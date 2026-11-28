@@ -166,12 +166,8 @@ func (s *Server) putBookBangumiBinding(w http.ResponseWriter, r *http.Request, o
 	case err != nil || !item.NSFWKnown:
 		writeError(w, http.StatusBadGateway, "BANGUMI_SUBJECT_UNVERIFIED", "暂时无法核验该 Bangumi 书籍的关联或官方分级")
 	default:
-		title := item.NameCN
-		if title == "" {
-			title = item.Name
-		}
 		s.setBookBangumiBinding(w, r, book, parentID, database.BookScrapedMetadata{
-			Title: title, Summary: item.Summary, ReleaseDate: item.Date, ISBN: item.ISBN,
+			Title: "", Summary: item.Summary, ReleaseDate: item.Date, ISBN: item.ISBN,
 			BgmSubjectID: item.SubjectID, BgmIsNSFW: item.NSFW, BgmCoverURL: item.CoverURL, MatchOrigin: origin,
 		})
 	}

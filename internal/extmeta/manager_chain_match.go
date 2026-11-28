@@ -50,14 +50,30 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 			}
 			continue
 		}
-		if !plan.readySidecars[link.SourceID] {
+		schema := plan.readySidecars[link.SourceID]
+		if schema == "" {
 			continue
 		}
 		if !readCached {
 			embedded = m.cachedEmbeddedMetaFromDB(ctx, series.ID)
 			readCached = true
 		}
-		entry, confidence, err := m.matchSidecar(ctx, src.ID, titles, parsed.Authors, target.coverSHA1, embedded)
+		matchTitles, authors := titles, parsed.Authors
+		var komga *komgaMatchHints
+		if schema == SchemaKomgaSQLiteV1 {
+			komga = &komgaMatchHints{
+				fileNames:    []string{series.Name},
+				singleVolume: series.OneShot || target.singleBookName != "",
+			}
+			authors = komgaParsedAuthors(parsed)
+			if name := stripBookArchiveExt(target.singleBookName); name != "" {
+				komga.fileNames = append(komga.fileNames, name)
+				bookParsed := bangumi.ParseSeriesName(name)
+				matchTitles = append(slices.Clone(titles), name)
+				authors = append(slices.Clone(authors), komgaParsedAuthors(bookParsed)...)
+			}
+		}
+		entry, confidence, err := m.matchSidecar(ctx, src.ID, matchTitles, authors, target.coverSHA1, embedded, komga)
 		if err != nil {
 			return nil, err
 		}
@@ -332,25 +348,29 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 	entry := hit.entry
 	seriesID := entry.EntryID
 	var remotes []remoteBookEntry
-	capture := func(raw []byte, err error) (string, error) {
-		if errors.Is(err, ErrEntryNotFound) || errors.Is(err, ErrInvalidImage) {
-			return "", nil
-		}
-		if err != nil {
-			return "", err
-		}
+	saveCover := func(raw []byte) (string, error) {
 		ref, err := writeImportedCover(m.importedCovers, raw)
-		if errors.Is(err, ErrInvalidImage) {
-			return "", nil
-		}
 		if err == nil {
 			created = append(created, ref)
 		}
 		return ref, err
 	}
+	capture := func(raw []byte, err error) (string, error) {
+		var ref string
+		if err == nil {
+			ref, err = saveCover(raw)
+		}
+		if errors.Is(err, ErrEntryNotFound) || errors.Is(err, ErrInvalidImage) {
+			return "", nil
+		}
+		return ref, err
+	}
 	importKomga := func(kind, id string) (string, error) {
 		raw, _, err := readKomgaThumbnailBLOB(ctx, tx, kind, id)
-		return capture(raw, err)
+		if err != nil {
+			return "", err
+		}
+		return saveCover(raw)
 	}
 	importOpen := func(kind, bookKey string) (string, error) {
 		raw, _, err := readOpenCoverBLOB(ctx, tx, kind, seriesID, bookKey)
@@ -371,9 +391,12 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 		}
 		aligned.komga = ks
 		if src.ImportCovers {
-			raw, _, err := readKomgaSeriesThumbnail(ctx, tx, ks)
-			cover.CoverRef, err = capture(raw, err)
-			if err != nil {
+			err := tryKomgaSeriesThumbnails(ks, func(kind, id string) error {
+				var err error
+				cover.CoverRef, err = importKomga(kind, id)
+				return err
+			})
+			if err != nil && !errors.Is(err, ErrEntryNotFound) && !errors.Is(err, ErrInvalidImage) {
 				return cover, aligned, created, err
 			}
 		}
@@ -381,8 +404,8 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 			remotes = append(remotes, remoteBookEntry{EntryID: b.KomgaBookID, FileNames: []string{b.Name, komgaPathTail(b.URL)},
 				Title: b.Title, DefaultTitle: b.DefaultTitle, Summary: b.Summary, Number: b.Number, NumberSort: b.NumberSort,
 				ReleaseDate: b.ReleaseDate, ISBN: b.ISBN, Authors: komgaAuthors(b.Authors), Tags: b.Tags,
-				Links:       copyLinks(b.Links, func(l KomgaLink) database.Link { return database.Link{Label: l.Label, URL: l.URL} }),
-				ThumbnailID: b.SelectedThumbnailID})
+				Links:        copyLinks(b.Links, func(l KomgaLink) database.Link { return database.Link{Label: l.Label, URL: l.URL} }),
+				ThumbnailIDs: b.ThumbnailIDs})
 		}
 	case SchemaMangaAlphaMetaV1, SchemaMangaAlphaMetaV2:
 		snapshot, err := getMangaAlphaMetaV1Entry(ctx, tx, src.ID, seriesID)
@@ -421,8 +444,15 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 		var ref string
 		if src.ImportCovers {
 			switch {
-			case remote.ThumbnailID != "":
-				ref, err = importKomga(SQLiteBlobKindKomgaBook, remote.ThumbnailID)
+			case len(remote.ThumbnailIDs) > 0:
+				err = tryKomgaThumbnails(remote.ThumbnailIDs, func(id string) error {
+					var err error
+					ref, err = importKomga(SQLiteBlobKindKomgaBook, id)
+					return err
+				})
+				if errors.Is(err, ErrEntryNotFound) || errors.Is(err, ErrInvalidImage) {
+					err = nil
+				}
 			case remote.HasCoverBlob:
 				ref, err = importOpen(SQLiteBlobKindOpenBook, remote.EntryID)
 			}

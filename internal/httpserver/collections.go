@@ -429,7 +429,12 @@ func (s *Server) komgaReadListBookSibling(w http.ResponseWriter, r *http.Request
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, bookDTOWithProgressAndMeta(sibling, series, seriesMeta, progress, ok))
+	bookMeta, _, err := s.store.BookMetadataByID(r.Context(), sibling.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, bookDTOWithProgressAndMeta(sibling, series, seriesMeta, progress, ok, bookMeta))
 }
 
 func (s *Server) komgaReadListThumbnail(w http.ResponseWriter, r *http.Request) {

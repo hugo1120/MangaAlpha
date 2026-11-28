@@ -172,7 +172,7 @@ type bookshelfActivityGroup struct {
 
 func bookshelfActivityGroupDTO(group database.ReadingActivityGroup) bookshelfActivityGroup {
 	bookDTO := func(item database.ReadingActivityBook) map[string]any {
-		dto := bookDTOWithProgressAndMeta(item.Book, item.Series, item.Metadata, item.Progress, true)
+		dto := bookDTOWithProgressAndMeta(item.Book, item.Series, item.Metadata, item.Progress, true, item.BookMetadata)
 		if item.Metadata.BgmSubjectID != nil {
 			dto["bgmSubjectId"] = *item.Metadata.BgmSubjectID
 		}

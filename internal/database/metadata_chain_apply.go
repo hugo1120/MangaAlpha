@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"slices"
 )
 
 type ChainBookMatch struct {
@@ -145,10 +146,18 @@ func applyChainBooks(ctx context.Context, tx *sql.Tx, series SeriesMetadata, mat
 		}
 		delete(existing, book.BookID)
 		original := current
+		incoming := book.Metadata
 		if match.Replace && !legacy && ok {
 			resetBookMatchFields(&current)
+			if original.ExtEntryID == "" && !original.BgmIsNSFW && incoming.Title == "" && incoming.ExtEntryID == "" && (incoming.BgmSubjectID > 0 ||
+				slices.ContainsFunc(book.Covers, func(c BookCoverCandidate) bool { return c.CoverKind == CoverKindBangumi })) {
+				// A Bangumi-only rematch has no title to replace the current title.
+				current.Title = original.Title
+			}
+			if original.protectsTitleOverride() {
+				incoming.Title = ""
+			}
 		}
-		incoming := book.Metadata
 		if legacy {
 			incoming.MatchOrigin = ""
 		}
@@ -175,6 +184,7 @@ func applyChainBooks(ctx context.Context, tx *sql.Tx, series SeriesMetadata, mat
 				continue
 			}
 			if current.BgmSubjectID > 0 {
+				resetUnlocked(&current.Title, current.protectsTitleOverride())
 				current.ExtSourceID, current.ExtEntryID, current.ExtCoverURL, current.ExtCoverPath = "", "", "", ""
 			} else {
 				resetBookMatchFields(&current)
@@ -222,7 +232,7 @@ func resetSeriesMatchFields(m *SeriesMetadata) {
 }
 
 func resetBookMatchFields(m *BookMetadata) {
-	resetUnlocked(&m.Title, m.TitleLock)
+	resetUnlocked(&m.Title, m.protectsTitleOverride())
 	resetUnlocked(&m.Summary, m.SummaryLock)
 	resetUnlocked(&m.Number, m.NumberLock)
 	resetUnlocked(&m.NumberSort, m.NumberSortLock)

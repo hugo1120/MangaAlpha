@@ -122,3 +122,209 @@ func TestBookBangumiSourceRankSkipsDisabledBuiltin(t *testing.T) {
 		t.Fatalf("candidates = %+v, err = %v", candidates, err)
 	}
 }
+
+func TestSetBookBangumiBindingPreservesExistingTitle(t *testing.T) {
+	s := openR1AStore(t)
+	ctx := t.Context()
+	r1aLibrary(t, s, "catalog", true)
+	cases := []struct {
+		id, title, comicInfo, extEntry string
+		manual                         bool
+	}{
+		{id: "manual-title", title: "Manual title", manual: true},
+		{id: "empty-title", manual: true},
+		{id: "comicinfo-title", title: "ComicInfo title", comicInfo: "parsed"},
+		{id: "imported-title", title: "Imported title", extEntry: "external-entry"},
+	}
+	for _, tc := range cases {
+		seedV33Book(t, s, "catalog", "work", tc.id)
+	}
+	r1aExec(t, s, `INSERT INTO series_metadata(series_id,bgm_subject_id,updated_at) VALUES ('work',100,'')`)
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			r1aExec(t, s, `
+INSERT INTO book_metadata(book_id,title,comicinfo_status,ext_entry_id,summary,release_date,isbn,bgm_subject_id,bgm_cover_path)
+VALUES(?,?,?,?,'Old summary','1999-09-09','old-isbn',105,'old.jpg')`, tc.id, tc.title, tc.comicInfo, tc.extEntry)
+			if tc.manual {
+				if err := s.PatchBookMetadata(ctx, tc.id, BookMetadataPatch{Title: &tc.title}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			book, err := s.BookByID(ctx, tc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const coverURL = "https://covers.example/new"
+			if err := s.SetBookBangumiBinding(ctx, book, 100, BookScrapedMetadata{
+				Title: "Bangumi title", BgmSubjectID: 101, MatchOrigin: "manual", BgmCoverURL: coverURL,
+				Summary: "New summary", ReleaseDate: "2020-01-01", ISBN: "new-isbn",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			m, found, err := s.BookMetadataByID(ctx, book.ID)
+			if err != nil || !found || m.TitleLock || !m.HasTitle() || m.Title != tc.title ||
+				m.ComicInfoStatus != tc.comicInfo || m.ExtEntryID != tc.extEntry ||
+				m.Summary != "New summary" || m.ReleaseDate != "2020-01-01" || m.ISBN != "new-isbn" ||
+				m.BgmSubjectID != 101 || m.BgmCoverURL != coverURL || m.BgmCoverPath != "" {
+				t.Fatalf("binding metadata = %+v, found = %t, err = %v", m, found, err)
+			}
+		})
+	}
+}
+
+func TestUnsetNSFWBookBangumiBindingClearsUnlockedLegacyFields(t *testing.T) {
+	s := openR1AStore(t)
+	ctx := t.Context()
+	r1aLibrary(t, s, "catalog", true)
+	seedV33Book(t, s, "catalog", "work", "book")
+	r1aExec(t, s, `INSERT INTO series_metadata(series_id,bgm_subject_id,is_nsfw,updated_at) VALUES ('work',100,1,'')`)
+	r1aExec(t, s, `
+INSERT INTO book_metadata(book_id,title,summary,summary_lock,release_date,isbn,bgm_subject_id,bgm_is_nsfw,bgm_cover_url,match_origin)
+VALUES ('book','Legacy adult title','Locked summary',1,'2020-01-01','old-isbn',101,1,'https://covers.example/adult','agent')`)
+	book, err := s.BookByIDAny(ctx, "book")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBookBangumiBinding(ctx, book, 0, BookScrapedMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+	m, found, err := s.BookMetadataByID(ctx, book.ID)
+	if err != nil || !found || m.HasTitle() || m.Summary != "Locked summary" || !m.SummaryLock ||
+		m.ReleaseDate != "" || m.ISBN != "" || m.BgmSubjectID != 0 || m.BgmIsNSFW || m.BgmCoverURL != "" ||
+		m.MatchOrigin != BookMatchManualUnmatched {
+		t.Fatalf("metadata after unbind = %+v, found = %t, err = %v", m, found, err)
+	}
+}
+
+func TestBangumiBookRematchPreservesTitle(t *testing.T) {
+	s := openR1AStore(t)
+	ctx := t.Context()
+	r1aLibrary(t, s, "catalog", true)
+	seedV33Book(t, s, "catalog", "work", "book")
+	r1aExec(t, s, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,match_origin,updated_at) VALUES ('work',100,'auto','');
+INSERT INTO book_metadata(book_id,title,comicinfo_status,match_origin) VALUES ('book','ComicInfo title','parsed','auto');`)
+	series, err := s.SeriesByID(ctx, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ApplyMetadataChain(WithAutomaticMetadata(ctx), series, ChainSeriesMatch{
+		Metadata: ScrapedMetadata{SubjectID: 100, MatchOrigin: "auto"},
+		Replace:  true,
+		Books: []ChainBookMatch{{
+			BookID: "book", Metadata: BookScrapedMetadata{BgmSubjectID: 101, Summary: "New summary", MatchOrigin: "auto"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m, found, err := s.BookMetadataByID(ctx, "book")
+	if err != nil || !found || m.Title != "ComicInfo title" || m.Summary != "New summary" || m.BgmSubjectID != 101 {
+		t.Fatalf("rematched metadata = %+v, found = %t, err = %v", m, found, err)
+	}
+}
+
+func TestBookBangumiRebindClearsOnlySourceOwnedAdultTitle(t *testing.T) {
+	s := openR1AStore(t)
+	ctx := t.Context()
+	r1aLibrary(t, s, "catalog", true)
+	for _, tc := range []struct {
+		id, status      string
+		lock, manual    bool
+		replacementNSFW bool
+	}{
+		{id: "legacy"},
+		{id: "legacy-to-adult", replacementNSFW: true},
+		{id: "locked", lock: true},
+		{id: "manual", manual: true},
+		{id: "comicinfo", status: "parsed"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			seedV33Book(t, s, "catalog", tc.id, tc.id+"-book")
+			r1aExec(t, s, `INSERT INTO series_metadata(series_id,bgm_subject_id,is_nsfw,updated_at) VALUES (?,100,1,'')`, tc.id)
+			book, err := s.BookByIDAny(ctx, tc.id+"-book")
+			if err != nil {
+				t.Fatal(err)
+			}
+			title := "Existing volume title"
+			r1aExec(t, s, `
+INSERT INTO book_metadata(book_id,title,title_lock,comicinfo_status,bgm_subject_id,bgm_is_nsfw,match_origin)
+VALUES (?,?,?,?,101,1,'manual')`, book.ID, title, tc.lock, tc.status)
+			if tc.manual {
+				if err := s.PatchBookMetadata(ctx, book.ID, BookMetadataPatch{Title: &title}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.SetBookBangumiBinding(ctx, book, 100, BookScrapedMetadata{
+				BgmSubjectID: 102, BgmIsNSFW: tc.replacementNSFW, MatchOrigin: "manual",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			wantTitle := title
+			if !tc.lock && !tc.manual && tc.status == "" {
+				wantTitle = ""
+			}
+			m, found, err := s.BookMetadataByID(ctx, book.ID)
+			if err != nil || !found || m.Title != wantTitle || m.BgmIsNSFW != tc.replacementNSFW || m.BgmSubjectID != 102 {
+				t.Fatalf("metadata after rebind = %+v, found = %t, err = %v", m, found, err)
+			}
+		})
+	}
+}
+
+func TestForcedBookRematchClearsOldExternalTitlesAndProtectsOverrides(t *testing.T) {
+	s := openR1AStore(t)
+	ctx := t.Context()
+	r1aLibrary(t, s, "catalog", true)
+	const oldTitle = "Existing volume title"
+	for _, id := range []string{"bangumi", "removed", "replaced", "locked", "manual", "comicinfo", "manual-binding", "legacy-binding"} {
+		seedV33Book(t, s, "catalog", "work", id)
+		origin := "auto"
+		switch id {
+		case "legacy-binding":
+			origin = ""
+		case "manual-binding":
+			origin = "manual"
+		}
+		r1aExec(t, s, `
+INSERT INTO book_metadata(book_id,title,ext_source_id,ext_entry_id,match_origin,bgm_subject_id,title_lock,comicinfo_status)
+VALUES (?,?,'old','old-entry',?,?,?,?)`, id, oldTitle, origin,
+			map[string]int{"removed": 101}[id], id == "locked", map[string]string{"comicinfo": "parsed"}[id])
+	}
+	title := oldTitle
+	if err := s.PatchBookMetadata(ctx, "manual", BookMetadataPatch{Title: &title}); err != nil {
+		t.Fatal(err)
+	}
+	series, err := s.SeriesByID(ctx, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newSource := BookScrapedMetadata{Title: "New source title", ExtSourceID: "new", ExtEntryID: "new-entry", MatchOrigin: "auto"}
+	if _, _, err := s.ApplyMetadataChain(WithAutomaticMetadata(ctx), series, ChainSeriesMatch{
+		Metadata: ScrapedMetadata{SubjectID: 100, MatchOrigin: "auto"},
+		Replace:  true,
+		Books: []ChainBookMatch{
+			{BookID: "bangumi", Metadata: BookScrapedMetadata{BgmSubjectID: 102, MatchOrigin: "auto"}},
+			{BookID: "replaced", Metadata: BookScrapedMetadata{ExtSourceID: "new", ExtEntryID: "new-entry", MatchOrigin: "auto"}},
+			{BookID: "manual", Metadata: newSource},
+			{BookID: "comicinfo", Metadata: newSource},
+			{BookID: "manual-binding", Metadata: newSource},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ id, title, entry string }{
+		{"bangumi", "", ""},
+		{"removed", "", ""},
+		{"replaced", "", "new-entry"},
+		{"locked", oldTitle, ""},
+		{"manual", oldTitle, "new-entry"},
+		{"comicinfo", oldTitle, "new-entry"},
+		{"manual-binding", oldTitle, "old-entry"},
+		{"legacy-binding", oldTitle, "old-entry"},
+	} {
+		m, found, err := s.BookMetadataByID(ctx, tc.id)
+		if err != nil || !found || m.Title != tc.title || m.ExtEntryID != tc.entry {
+			t.Errorf("%s after rematch = %+v, found = %t, err = %v", tc.id, m, found, err)
+		}
+	}
+}

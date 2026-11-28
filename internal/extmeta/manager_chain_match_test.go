@@ -127,6 +127,8 @@ UPDATE BOOK SET DELETED_DATE='2025-01-01' WHERE ID='kb2';
 UPDATE BOOK_METADATA SET NUMBER_SORT=0 WHERE BOOK_ID='kb2';
 UPDATE SERIES_METADATA SET TITLE=' ARIA-FOLDER ',TITLE_SORT='aria-folder',STATUS='ONGOING',SUMMARY='',AGE_RATING=18 WHERE SERIES_ID='k-s1';
 UPDATE BOOK_METADATA SET TITLE='[GroupA] ARIA Vol.01',SUMMARY='' WHERE BOOK_ID='kb1';
+INSERT INTO THUMBNAIL_BOOK (ID,BOOK_ID,SELECTED,THUMBNAIL)
+VALUES ('00-first-corrupt','kb1',1,x'89504e470d0a1a0a');
 DELETE FROM THUMBNAIL_SERIES;`)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -175,7 +177,7 @@ VALUES ('auto',100,'auto','','',0,''),('legacy',100,'','Legacy title','Legacy su
 		}
 	}
 	book, _, err := store.BookMetadataByID(ctx, "auto-vol")
-	if err != nil || book.BgmSubjectID != 101 || book.ExtEntryID != "kb1" || book.Title != "Official Edition Volume One" ||
+	if err != nil || book.BgmSubjectID != 101 || book.ExtEntryID != "kb1" || book.Title != "" ||
 		book.Summary != "Bangumi volume description" || book.ISBN != "978-4901926126" {
 		t.Fatalf("merged book: %+v, %v", book, err)
 	}

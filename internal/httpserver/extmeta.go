@@ -181,9 +181,12 @@ func (s *Server) deleteMetadataRepo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) addMetadataSource(w http.ResponseWriter, r *http.Request) {
-	req := database.MetadataSource{Enabled: true}
+	req := struct {
+		database.MetadataSource
+		ImportCovers *bool `json:"importCovers"`
+	}{MetadataSource: database.MetadataSource{Enabled: true}}
 	if decodeJSON(w, r, &req) {
-		src, err := s.metadata.AddCustomSource(r.Context(), req)
+		src, err := s.metadata.AddConfiguredSource(r.Context(), req.MetadataSource, req.ImportCovers)
 		if err != nil {
 			s.metadataError(w, err)
 			return

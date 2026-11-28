@@ -19,16 +19,19 @@ import InputAdornment from '@mui/material/InputAdornment';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
+import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import VisibilityIcon from '@mui/icons-material/Visibility';
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff';
 import type { PropsWithChildren } from 'react';
 import React, { useEffect, useRef, useState } from 'react';
-import { Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { AwaitableComponent } from 'awaitable-component';
 import { loadable } from 'react-lazily/loadable';
+import { AppRoutes } from '@/base/AppRoute.constants.ts';
 import { AppContext } from '@/base/contexts/AppContext.tsx';
 import { ErrorBoundary } from '@/base/components/feedback/ErrorBoundary.tsx';
 import { LoadingPlaceholder } from '@/base/components/feedback/LoadingPlaceholder.tsx';
+import { OffsetComponentWithContainer } from '@/base/components/OffsetComponent.tsx';
 import { ReactRouter } from '@/lib/react-router/ReactRouter.ts';
 import { requestManager } from '@/lib/requests/RequestManager.ts';
 import { useNavBarContext } from '@/features/navigation-bar/NavbarContext.tsx';
@@ -44,6 +47,10 @@ const blackLoadingFallback = {
 };
 
 const { Reader } = loadable(() => import('@/features/reader/screens/Reader.tsx'), blackLoadingFallback);
+const { GlobalReaderSettings } = loadable(
+    () => import('@/features/reader/settings/screens/GlobalReaderSettings.tsx'),
+    { fallback: <LoadingPlaceholder /> },
+);
 
 const ReactRouterSetter = () => {
     const navigate = useNavigate();
@@ -77,6 +84,38 @@ const ReaderOverlayHost = () => {
     const { override } = useNavBarContext();
     if (!override.status) return null;
     return override.value;
+};
+
+const GlobalReaderSettingsPage = () => {
+    const { state } = useLocation();
+    const navigate = useNavigate();
+    const fromReader = state?.fromReader === true;
+
+    return (
+        <Box component="main" sx={{ width: '100%', minWidth: 0, maxWidth: 900, mx: 'auto' }}>
+            <OffsetComponentWithContainer
+                sx={{ zIndex: 3, bgcolor: 'background.paper', borderBottom: 1, borderColor: 'divider' }}
+                component={
+                    <Stack component="header" direction="row" spacing={1} sx={{ alignItems: 'center', px: 1, py: 0.5 }}>
+                        {fromReader ? (
+                            <Button startIcon={<ArrowBackIcon />} onClick={() => navigate(-1)}>
+                                返回阅读
+                            </Button>
+                        ) : (
+                            <Button href="/" startIcon={<ArrowBackIcon />}>
+                                返回书架
+                            </Button>
+                        )}
+                        <Typography component="h1" variant="h6">
+                            全局阅读器设置
+                        </Typography>
+                    </Stack>
+                }
+            >
+                <GlobalReaderSettings />
+            </OffsetComponentWithContainer>
+        </Box>
+    );
 };
 
 const KomgaEntryRedirect: React.FC = () => {
@@ -309,6 +348,7 @@ export const App: React.FC = () => (
                 </Box>
                 <ErrorBoundary>
                     <Routes>
+                        <Route path={AppRoutes.settings.children.reader.path} element={<GlobalReaderSettingsPage />} />
                         <Route path="/series/:seriesId/book/:bookId/*" element={<KomgaEntryRedirect />} />
                         <Route path="/manga/:mangaId/chapter/:chapterSourceOrder/*" element={<Reader />} />
                         <Route path="/manga/:id/*" element={<ExitToSeriesPage />} />

@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const appSource = readFileSync('internal/httpserver/static/ui/app.js', 'utf8');
 const cssSource = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
 const htmlSource = readFileSync('internal/httpserver/static/ui/app.html', 'utf8');
+const actionMenuSource = appSource.slice(appSource.indexOf('  // --- Action Menus ---'), appSource.indexOf('  // --- Navigation ---'));
 
 function decodeHTML(str) {
   return String(str)
@@ -97,6 +98,7 @@ function createFakeDOM() {
         open: attrs.has('open'),
         value: attrs.has('value') ? attrs.get('value') : (tag === 'input' && (attrs.get('type') || '').toLowerCase() === 'checkbox' ? 'on' : ''),
         textContent: '',
+        reportValidity() { return true; },
         _options: [],
         _hasSelectedOption: false,
         _listeners: new Map(),
@@ -148,6 +150,9 @@ function createFakeDOM() {
     if (!s) return false;
     if (s.startsWith('#')) {
       return el.id === s.slice(1);
+    }
+    if (s.startsWith('.')) {
+      return (el.getAttribute('class') || '').split(/\s+/).includes(s.slice(1));
     }
     const tagAttr = s.match(/^([a-zA-Z0-9-]+)?\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/);
     if (tagAttr) {
@@ -583,10 +588,24 @@ test('source config modal, custom source creation, and sync invoke exact API con
   h.doc.getElementById('extmeta-source-add-btn').onclick();
   const emasImportCovers = h.doc.getElementById('emas-import-covers');
   assert.ok(emasImportCovers, 'add source modal must show #emas-import-covers for offline_sqlite');
-  assert.equal(emasImportCovers.checked, false);
+  assert.equal(emasImportCovers.checked, true);
+  assert.equal(emasImportCovers.indeterminate, true, 'cover import is decided by the detected schema');
   assert.match(h.modalBody.innerHTML, /匹配时同时导入内嵌封面到本地/);
   assert.doesNotMatch(h.modalBody.innerHTML, /原图不压缩/);
   assert.doesNotMatch(h.modalBody.innerHTML, /默认不选/);
+
+  const schema = h.doc.getElementById('emas-schema');
+  schema.value = 'komga_sqlite_v1';
+  schema.onchange();
+  assert.equal(emasImportCovers.checked, true);
+  assert.equal(emasImportCovers.indeterminate, false);
+  emasImportCovers.checked = false;
+  emasImportCovers.onchange();
+  schema.value = 'gallery_v1';
+  schema.onchange();
+  schema.value = 'komga_sqlite_v1';
+  schema.onchange();
+  assert.equal(emasImportCovers.checked, false);
 
   h.doc.getElementById('emas-name').value = '本地单表源';
   h.doc.getElementById('emas-kind').value = 'offline_sqlite';
@@ -629,6 +648,34 @@ test('source config modal, custom source creation, and sync invoke exact API con
     'POST',
     { force: true },
   ]);
+
+  const autoOverview = sampleOverview();
+  const autoSource = autoOverview.sources.find((source) => source.id === 'src-sqlite-1');
+  Object.assign(autoSource, { schemaType: 'auto', importCoversAuto: true });
+  const paintAuto = () => h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, autoOverview, []);
+  const editAuto = () => h.body.querySelector('button[data-extmeta-src-edit="src-sqlite-1"]').onclick();
+  paintAuto();
+  editAuto();
+  assert.equal(h.doc.getElementById('ems-import-covers').indeterminate, true);
+  requests.length = 0;
+  await h.doc.getElementById('ems-save-btn').onclick();
+  assert.equal(Object.hasOwn(requests[0][2], 'importCovers'), false);
+
+  paintAuto();
+  editAuto();
+  const autoCovers = h.doc.getElementById('ems-import-covers');
+  autoCovers.checked = false;
+  autoCovers.onchange();
+  requests.length = 0;
+  await h.doc.getElementById('ems-save-btn').onclick();
+  assert.equal(requests[0][2].importCovers, false);
+
+  paintAuto();
+  const autoEnabled = h.body.querySelector('input[data-extmeta-src-toggle="src-sqlite-1"]');
+  autoEnabled.checked = false;
+  requests.length = 0;
+  await autoEnabled.onchange();
+  assert.equal(Object.hasOwn(requests[0][2], 'importCovers'), false);
 });
 
 test('library priority chain modal reorders sources and saves ordered sourceIds', async () => {
@@ -959,6 +1006,7 @@ test('series match modal switches to ready external source, queries candidates, 
     renderShell: () => { detailRenders += 1; },
     providerLabel: (p) => p || 'local',
     renderSeriesTrackerBadge: () => '',
+    renderMaintJobRows: () => '',
     loadSeriesVersions: () => {},
     loadSeriesCollectionsBar: () => {},
     bindMaintCancelButtons: () => {},
@@ -1027,7 +1075,7 @@ test('series match modal switches to ready external source, queries candidates, 
   });
 
   const { paintSeriesDetail, openBangumiMatchModal } = vm.runInContext(
-    appSource.slice(detailStart, modalEnd) + '\n({ paintSeriesDetail, openBangumiMatchModal });',
+    actionMenuSource + appSource.slice(detailStart, modalEnd) + '\n({ paintSeriesDetail, openBangumiMatchModal });',
     ctx,
   );
 
@@ -1042,13 +1090,10 @@ test('series match modal switches to ready external source, queries candidates, 
     bookExtras: {},
   };
 
-  // 1. Series detail shows external source badge & unbind button
+  // 1. Series detail shows the external source badge, and unbinding is available in the modal.
   paintSeriesDetail('ser-1', detail, []);
   assert.match(pageContent.innerHTML, /扩展源：/);
-  const clearDetailBtn = doc.getElementById('btn-clear-ext-meta');
-  assert.ok(clearDetailBtn);
-  await clearDetailBtn.onclick();
-  assert.deepEqual(requests[0], ['/admin/api/series/ser-1/metadata/bind', 'DELETE', null]);
+  assert.doesNotMatch(pageContent.innerHTML, /btn-clear-ext-meta/);
 
   // 2. Match modal opens on Bangumi default, discovers ready offline source, switches, queries & binds
   openBangumiMatchModal('ser-1', detail);
@@ -1095,7 +1140,7 @@ test('series match modal switches to ready external source, queries candidates, 
   assert.ok(clearModalBtn);
   await clearModalBtn.onclick();
   assert.deepEqual(requests[0], ['/admin/api/series/ser-1/metadata/bind', 'DELETE', null]);
-  assert.ok(detailRenders >= 3);
+  assert.ok(detailRenders >= 2);
 });
 
 test('app.css external metadata classes use theme variables without hardcoded colors', () => {
@@ -1394,7 +1439,7 @@ test('unified scrape runs table merges, deduplicates, sorts descending, and canc
   assert.deepEqual(requests[0], ['/admin/api/bangumi/runs/bgm-run-active/cancel', 'POST']);
 });
 
-test('library card scrape button renders as 匹配离线库, supports rematch shortcut, and decouples archive cover labels', async () => {
+test('library cards group batch actions, offer metadata scraping, and run from the schedule modal', async () => {
   const libStart = appSource.indexOf('  async function renderAdminLibraries(');
   const libEnd = appSource.indexOf('  async function browse115Drawer(', libStart);
   assert.ok(libStart >= 0 && libEnd > libStart, 'expected renderAdminLibraries boundaries');
@@ -1407,10 +1452,14 @@ test('library card scrape button renders as 匹配离线库, supports rematch sh
   const requests = [];
   const toasts = [];
   const navigated = [];
+  let scheduleError = false;
+  let modalTitle = '';
 
   const libsFixture = [
     { id: 'lib-normal', name: '普通本地库', providerType: 'local', rootPath: '/manga', enabled: true, seriesCount: 12, bookCount: 34, comicBytes: 1024, metadataChainNeedsRematch: true },
-    { id: 'lib-union', name: '漫画联合库', providerType: 'union', enabled: true, seriesCount: 20, bookCount: 50, comicBytes: 2048, unionLayers: [] },
+    { id: 'lib-union', name: '漫画联合库', providerType: 'union', enabled: true, seriesCount: 20, bookCount: 50, comicBytes: 2048, unionLayers: [{ memberLibraryId: 'lib-sub', memberLibraryName: '子库', providerType: 'local' }] },
+    { id: 'lib-sub', name: '子库', providerType: 'local', enabled: true, unionParentId: 'lib-union' },
+    { id: 'lib-hidden', name: '隐藏库', providerType: 'local', enabled: false },
   ];
 
   const ctx = vm.createContext({
@@ -1432,6 +1481,7 @@ test('library card scrape button renders as 匹配离线库, supports rematch sh
     toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
     confirmModal: async () => true,
     openModal: (opts) => {
+      modalTitle = opts.title;
       modalSubhead.innerHTML = opts.subheadHTML || '';
       modalBody.innerHTML = opts.bodyHTML || '';
       modalFoot.innerHTML = opts.footHTML || '';
@@ -1449,20 +1499,30 @@ test('library card scrape button renders as 匹配离线库, supports rematch sh
       if (url === '/admin/api/libraries') return libsFixture;
       if (url === '/admin/api/webdav-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'Asia/Shanghai', schedules: {} };
+      if (opts.method === 'PUT' && url.endsWith('/schedule')) {
+        if (scheduleError) throw new Error('保存失败');
+        return opts.body;
+      }
       return {};
     },
   });
 
   const renderAdminLibraries = vm.runInContext(
-    appSource.slice(libStart, libEnd) + '\nrenderAdminLibraries;',
+    actionMenuSource + appSource.slice(libStart, libEnd) + '\nrenderAdminLibraries;',
     ctx,
   );
   await renderAdminLibraries(body);
 
-  assert.match(body.innerHTML, /data-lib-bgm="lib-normal">匹配离线库<\/button>/);
-  assert.match(body.innerHTML, /data-lib-bgm="lib-union">匹配离线库<\/button>/);
+  assert.match(body.innerHTML, /data-lib-bgm="lib-normal">刮削元数据<\/button>/);
+  assert.match(body.innerHTML, /data-lib-bgm="lib-union">刮削元数据<\/button>/);
   assert.match(body.innerHTML, /顺延链已变更/);
-  assert.match(body.innerHTML, /data-lib-rematch="lib-normal">按新顺延链重匹配<\/button>/);
+  assert.match(body.innerHTML, /data-lib-rematch="lib-normal">按新链重匹配<\/button>/);
+  assert.match(body.innerHTML, /action-menu-panel"[^>]* hidden>[\s\S]*action-menu-group-label">批处理/);
+  assert.match(body.innerHTML, /action-menu-item-danger" data-lib-del="lib-union">删除/);
+  assert.doesNotMatch(body.innerHTML, /data-lib-union-refresh|data-lib-pipeline/);
+  assert.match(body.innerHTML, /data-lib-scan="lib-sub"\s*>独立扫描/);
+  assert.match(body.innerHTML, /data-lib-toggle-hide="lib-hidden"[^>]*>取消隐藏/);
+  assert.doesNotMatch(body.innerHTML, /data-lib-(bgm|schedule)="lib-hidden"|data-lib-bgm="lib-sub"/);
   assert.match(body.innerHTML, /data-lib-cover="lib-normal"[^>]*>提取首卷作为系列封面…<\/button>/);
   assert.match(body.innerHTML, /data-lib-cover="lib-union"[^>]*>提取首卷作为系列封面…<\/button>/);
   assert.match(body.innerHTML, /data-lib-batch-covers="lib-normal"[^>]*>提取归档卷封面<\/button>/);
@@ -1482,8 +1542,8 @@ test('library card scrape button renders as 匹配离线库, supports rematch sh
     ['/admin/api/metadata/scrape', 'POST', { libraryIds: ['lib-union'], libraryId: 'lib-union', mode: 'retry_unmatched', allowOnline: false }],
   ]);
   assert.deepEqual(toasts, [
-    { msg: '已启动本库离线库匹配', kind: 'ok' },
-    { msg: '已启动本库离线库匹配', kind: 'ok' },
+    { msg: '已启动本库元数据刮削', kind: 'ok' },
+    { msg: '已启动本库元数据刮削', kind: 'ok' },
   ]);
   assert.deepEqual(navigated, ['/admin?tab=bangumi', '/admin?tab=bangumi']);
 
@@ -1497,10 +1557,44 @@ test('library card scrape button renders as 匹配离线库, supports rematch sh
   ]);
 
   // Schedule & batch cover modals use neutral multi-source copy while preserving ids/payload keys
-  body.querySelector('button[data-lib-schedule="lib-normal"]').onclick();
+  const openSchedule = (id) => body.querySelector(`button[data-lib-schedule="${id}"]`).onclick();
+  openSchedule('lib-normal');
+  assert.equal(modalTitle, '定时任务 · 普通本地库');
   assert.match(modalBody.innerHTML, /若未准备可用的离线元数据索引库，将自动跳过元数据刮削与补封面；任一扫库失败则中止后续步骤。/);
   assert.match(modalBody.innerHTML, /扫库成功后自动执行元数据刮削（增量匹配新作品）/);
   assert.ok(doc.getElementById('sch-bgm'));
+  requests.length = 0;
+  await doc.getElementById('sch-run').onclick();
+  assert.deepEqual(requests, [['/admin/api/pipelines', 'POST', { libraryId: 'lib-normal' }]]);
+  assert.equal(navigated.at(-1), '/admin?tab=jobs');
+
+  openSchedule('lib-union');
+  const member = modalBody.querySelector('.sch-member-cb');
+  assert.equal(member.checked, false);
+  member.checked = true;
+  const run = doc.getElementById('sch-run');
+  scheduleError = true;
+  requests.length = 0;
+  await run.onclick();
+  assert.deepEqual(requests.map(([url, method]) => [url, method]), [['/admin/api/libraries/lib-union/schedule', 'PUT']]);
+  assert.equal(run.disabled, false);
+  assert.deepEqual(toasts.at(-1), { msg: '保存失败', kind: 'error' });
+
+  scheduleError = false;
+  requests.length = 0;
+  await run.onclick();
+  assert.deepEqual(requests, [
+    ['/admin/api/libraries/lib-union/schedule', 'PUT', {
+      enabled: false, frequency: 'daily', weekday: 0, timeOfDay: '03:00',
+      scanMemberLibraryIds: ['lib-sub'], autoBangumi: true, autoCoverLimit: 0,
+    }],
+    ['/admin/api/pipelines', 'POST', { libraryId: 'lib-union' }],
+  ]);
+  assert.deepEqual(toasts.at(-2), { msg: '定时任务配置已保存', kind: 'ok' });
+
+  openSchedule('lib-sub');
+  assert.equal(doc.getElementById('sch-run'), null);
+  assert.ok(doc.getElementById('sch-save'));
 
   const coverBtn = body.querySelector('button[data-lib-cover="lib-normal"]');
   coverBtn.dataset = { provider: coverBtn.getAttribute('data-provider'), libCover: 'lib-normal' };
@@ -1732,7 +1826,7 @@ test('legacy Bangumi scrape labels are unified to neutral metadata wording acros
   assert.doesNotMatch(appSource, /Bangumi 增量刮削/);
   assert.doesNotMatch(appSource, /不改变 Bangumi 绑定/);
   assert.doesNotMatch(appSource, /仅补未绑定 Bangumi/);
-  assert.match(appSource, /定时扫库、元数据刮削与自动补封面已迁移至「书库管理」中的单库\/联合库「定时…」流水线配置。/);
+  assert.match(appSource, /请在「书库管理」的「定时任务」中配置定时扫库、元数据刮削与自动补封面。/);
 
   const jumpSource = readFileSync('internal/httpserver/bangumi_jump.go', 'utf8');
   assert.match(jumpSource, /backLabel := "返回元数据刮削中心"/);
@@ -2094,7 +2188,7 @@ test('batch scrape submission keeps state.extMetaBatchSubmitting lock across rep
   assert.equal(h.ctx.state.extMetaBatchSubmitting, false);
   assert.equal(h.doc.getElementById('extmeta-batch-start-incremental').disabled, false);
 
-  // 3. Admin Libraries card entry points (匹配离线库 & 按新顺延链重匹配) share state.extMetaBatchSubmitting
+  // 3. Admin Libraries card entry points share state.extMetaBatchSubmitting.
   const libStart = appSource.indexOf('  async function renderAdminLibraries(');
   const libEnd = appSource.indexOf('  async function browse115Drawer(', libStart);
   const { doc: libDoc, makeContainer: makeLibContainer } = createFakeDOM();
@@ -2135,7 +2229,7 @@ test('batch scrape submission keeps state.extMetaBatchSubmitting lock across rep
       return {};
     },
   });
-  const renderAdminLibraries = vm.runInContext(appSource.slice(libStart, libEnd) + '\nrenderAdminLibraries;', libCtx);
+  const renderAdminLibraries = vm.runInContext(actionMenuSource + appSource.slice(libStart, libEnd) + '\nrenderAdminLibraries;', libCtx);
   await renderAdminLibraries(libBody);
 
   libScrapeDeferred = deferred();

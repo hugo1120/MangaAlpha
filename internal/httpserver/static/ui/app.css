@@ -475,6 +475,67 @@ button, input, select, textarea {
   padding: 0;
 }
 
+.action-menu {
+  display: inline-flex;
+  align-items: center;
+}
+
+.action-menu-panel {
+  position: fixed;
+  z-index: 80;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: min(150px, calc(100% - 16px));
+  max-width: min(280px, calc(100% - 16px));
+  padding: 5px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  box-shadow: var(--shadow);
+}
+
+.action-menu-item {
+  display: block;
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.action-menu-item:hover:not(:disabled),
+.action-menu-item:focus-visible {
+  background: var(--bg-hover);
+}
+
+.action-menu-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.action-menu-item-danger {
+  color: var(--danger);
+}
+
+.action-menu-divider {
+  height: 1px;
+  margin: 5px 0;
+  background: var(--border);
+}
+
+.action-menu-group-label {
+  padding: 5px 10px 3px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -3810,21 +3871,6 @@ table.data-table .btn {
 .volume-row.is-selected {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent-soft) 45%, var(--bg-elevated));
-}
-
-.series-oneshot-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--bg-input);
-  cursor: pointer;
-  user-select: none;
-  max-width: 100%;
-  font-size: 12.5px;
-  color: var(--text-secondary);
 }
 
 .book-cover-segmented {

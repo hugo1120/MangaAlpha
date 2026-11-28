@@ -125,10 +125,10 @@ ORDER BY sm.rowid LIMIT ?`, after, tankobonSeriesBatchSize)
 }
 
 type tankobonBookMetadata struct {
-	title, summary, releaseDate, isbn string
-	subjectID                         int64
-	coverURL, coverPath               string
-	nsfw                              bool
+	summary, releaseDate, isbn string
+	subjectID                  int64
+	coverURL, coverPath        string
+	nsfw                       bool
 }
 
 type tankobonBookBinding struct{ parent, entry, origin string }
@@ -146,8 +146,8 @@ type tankobonBookRow struct {
 	metadata                       tankobonBookMetadata
 	binding                        tankobonBookBinding
 	cover                          tankobonBookCover
-	titleLock, summaryLock         bool
-	releaseDateLock, isbnLock      bool
+	summaryLock, releaseDateLock   bool
+	isbnLock                       bool
 	exists, higherPriority         bool
 	seriesNSFW, seriesNSFWLock     bool
 }
@@ -166,8 +166,8 @@ func loadTankobonBookBatch(ctx context.Context, db tankobonBatchQueryer, targets
 WITH targets(series_id,source_id) AS (VALUES `+values+`)
 SELECT b.id,b.series_id,b.name,sm.bgm_subject_id,coalesce(cs.chain_version,''),
  coalesce(sm.is_nsfw,0),coalesce(sm.nsfw_lock,0),coalesce(m.number,''),m.book_id IS NOT NULL,coalesce(m.match_origin,''),coalesce(m.ext_source_id,''),
- coalesce(m.title,''),coalesce(m.summary,''),coalesce(m.release_date,''),coalesce(m.isbn,''),
- coalesce(m.title_lock,0),coalesce(m.summary_lock,0),coalesce(m.release_date_lock,0),coalesce(m.isbn_lock,0),
+ coalesce(m.summary,''),coalesce(m.release_date,''),coalesce(m.isbn,''),
+ coalesce(m.summary_lock,0),coalesce(m.release_date_lock,0),coalesce(m.isbn_lock,0),
  coalesce(m.bgm_subject_id,0),coalesce(m.bgm_cover_url,''),coalesce(m.bgm_cover_path,''),coalesce(m.bgm_is_nsfw,0),
  coalesce(sb.source_id,''),coalesce(sb.series_entry_id,''),coalesce(sb.entry_id,''),coalesce(sb.match_origin,''),
  coalesce(c.series_entry_id,''),coalesce(c.entry_id,''),coalesce(c.cover_kind,''),coalesce(c.cover_ref,''),
@@ -193,7 +193,7 @@ ORDER BY b.series_id,b.effective_number_sort,b.name COLLATE NOCASE,b.id,sb.sourc
 		m, c := &row.metadata, &row.cover
 		if err := rows.Scan(&row.BookID, &row.seriesID, &row.Name, &row.parentID, &row.chainVersion,
 			&row.seriesNSFW, &row.seriesNSFWLock, &row.Number, &row.exists, &row.origin, &extSource,
-			&m.title, &m.summary, &m.releaseDate, &m.isbn, &row.titleLock, &row.summaryLock, &row.releaseDateLock, &row.isbnLock,
+			&m.summary, &m.releaseDate, &m.isbn, &row.summaryLock, &row.releaseDateLock, &row.isbnLock,
 			&m.subjectID, &m.coverURL, &m.coverPath, &m.nsfw,
 			&source, &binding.parent, &binding.entry, &binding.origin,
 			&c.parent, &c.entry, &c.kind, &c.ref, &c.rank, &c.nsfw, &c.nsfwKnown); err != nil {
@@ -226,6 +226,7 @@ type tankobonBookUpdate struct {
 	writeBinding         bool
 	writeCover           bool
 	searchDirty          bool
+	clearTitle           bool
 }
 
 func diffTankobonBook(book tankobonBookRow, match VolumeMatchResult, chain tankobonChain) (tankobonBookUpdate, bool) {
@@ -244,7 +245,6 @@ func diffTankobonBook(book tankobonBookRow, match VolumeMatchResult, chain tanko
 		value  string
 		locked bool
 	}{
-		{&m.title, match.Title, book.titleLock},
 		{&m.summary, match.Summary, book.summaryLock},
 		{&m.releaseDate, match.Date, book.releaseDateLock},
 		{&m.isbn, match.ISBN, book.isbnLock},
@@ -267,7 +267,8 @@ func diffTankobonBook(book tankobonBookRow, match VolumeMatchResult, chain tanko
 	update := tankobonBookUpdate{
 		id: book.BookID, sourceID: chain.sourceID, origin: book.origin, metadata: m, binding: binding, cover: cover,
 		writeMetadata: m != book.metadata, writeBinding: binding != book.binding, writeCover: cover != book.cover,
-		searchDirty: m.title != book.metadata.title || m.summary != book.metadata.summary,
+		searchDirty: m.summary != book.metadata.summary,
+		clearTitle:  book.metadata.nsfw && (m.subjectID != book.metadata.subjectID || !m.nsfw),
 	}
 	if !book.exists {
 		update.origin = "auto"
@@ -521,9 +522,9 @@ func (s *Service) commitForArchive(tx *sql.Tx, archiveDB *sql.DB) error {
 
 func writeTankobonBookUpdates(ctx context.Context, tx *sql.Tx, updates []tankobonBookUpdate) (visible, searchDirty bool, err error) {
 	metadata, err := tx.PrepareContext(ctx, `
-INSERT INTO book_metadata(book_id,title,summary,release_date,isbn,bgm_subject_id,bgm_cover_url,bgm_cover_path,bgm_is_nsfw,match_origin,updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(book_id) DO UPDATE SET title=excluded.title,summary=excluded.summary,release_date=excluded.release_date,isbn=excluded.isbn,
+INSERT INTO book_metadata(book_id,summary,release_date,isbn,bgm_subject_id,bgm_cover_url,bgm_cover_path,bgm_is_nsfw,match_origin,updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(book_id) DO UPDATE SET summary=excluded.summary,release_date=excluded.release_date,isbn=excluded.isbn,
  bgm_subject_id=excluded.bgm_subject_id,bgm_cover_url=excluded.bgm_cover_url,bgm_cover_path=excluded.bgm_cover_path,
  bgm_is_nsfw=excluded.bgm_is_nsfw,updated_at=excluded.updated_at`)
 	if err != nil {
@@ -559,8 +560,15 @@ ON CONFLICT(book_id,source_id) DO UPDATE SET series_entry_id=excluded.series_ent
 	visible = bulk
 	for _, update := range updates {
 		if update.writeMetadata {
+			if update.clearTitle {
+				cleared, err := database.ClearStaleBangumiBookTitle(ctx, tx, update.id)
+				if err != nil {
+					return false, false, err
+				}
+				searchDirty = searchDirty || cleared
+			}
 			m := update.metadata
-			if _, err := metadata.ExecContext(ctx, update.id, m.title, m.summary, m.releaseDate, m.isbn, m.subjectID, m.coverURL, m.coverPath, m.nsfw, update.origin, now); err != nil {
+			if _, err := metadata.ExecContext(ctx, update.id, m.summary, m.releaseDate, m.isbn, m.subjectID, m.coverURL, m.coverPath, m.nsfw, update.origin, now); err != nil {
 				return false, false, err
 			}
 			searchDirty = searchDirty || update.searchDirty

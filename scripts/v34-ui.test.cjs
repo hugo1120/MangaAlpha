@@ -2346,8 +2346,12 @@ test('library batch selection separates scan and scrape targets and survives fol
   };
   const scan = byID('lib-batch-scan');
   const scrape = byID('lib-batch-scrape');
+  const selectAll = byID('lib-batch-select-all');
+  const clear = byID('lib-batch-clear');
   const hint = byID('lib-batch-hint');
-  assert.equal(byID('lib-scan-all').textContent, '扫描全部物理书库');
+  assert.equal(byID('lib-scan-all'), null);
+  assert.equal(selectAll.textContent, '全选');
+  assert.equal(selectAll.disabled, false);
   assert.equal(box('inactive').disabled, true);
   assert.equal(box('hidden-member').disabled, true);
   assert.ok(scan.disabled && scrape.disabled);
@@ -2370,31 +2374,57 @@ test('library batch selection separates scan and scrape targets and survives fol
   select('union', false);
   assert.ok(scrape.disabled);
   assert.match(hint.textContent, /请选择联合库或独立物理库/);
+  clear.onclick();
+  assert.ok(tree.hasAttribute('hidden'));
+  selectAll.onclick();
+  assert.ok(tree.hasAttribute('hidden'));
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, '已选 2 个子库');
+  for (const { id, enabled } of libraries) {
+    assert.equal(box(id).checked, enabled, id);
+  }
+  assert.equal(selectAll.disabled, true);
   toggle.onclick();
   assert.equal(box('member-a').checked, true);
-  select('union');
-  select('standalone');
   assert.equal(byID('lib-batch-count').textContent, '已选 4 个');
   assert.equal(scan.textContent, '批量扫描 (3)');
   assert.equal(scrape.textContent, '批量刮削元数据 (2)');
   assert.match(hint.textContent, /刮削仅提交已选的顶层书库/);
 
-  await scan.onclick();
+  select('union', false);
+  assert.equal(selectAll.disabled, false);
+  const scanSubmission = scan.onclick();
+  assert.equal(selectAll.disabled, true);
+  await scanSubmission;
+  assert.equal(selectAll.disabled, false);
   const scans = h.apiCalls.filter(({ url }) => url === '/admin/api/scans');
-  assert.deepEqual(scans.map(({ opts }) => opts.body.libraryId), ['member-a', 'member-b', 'standalone']);
+  assert.deepEqual(scans.map(({ opts }) => opts.body.libraryId), ['standalone', 'member-a', 'member-b']);
   assert.ok(scans.every(({ method, opts }) => method === 'POST' && opts.headers['X-FK115-User-Id'] === 'u-admin'));
   assert.match(h.toasts.at(-1).msg, /成功 1 个，已在队列或运行 1 个，失败 1 个/);
 
-  await scrape.onclick();
+  selectAll.onclick();
+  select('member-b', false);
+  assert.equal(selectAll.disabled, false);
+  const scrapeSubmission = scrape.onclick();
+  assert.equal(selectAll.disabled, true);
+  await scrapeSubmission;
+  assert.equal(selectAll.disabled, false);
   const batch = h.apiCalls.find(({ url }) => url === '/admin/api/metadata/scrape');
   assert.equal(batch.method, 'POST');
   assert.deepEqual(JSON.parse(JSON.stringify(batch.opts.body)), {
-    libraryIds: ['union', 'standalone'], mode: 'retry_unmatched', allowOnline: false,
+    libraryIds: ['standalone', 'union'], mode: 'retry_unmatched', allowOnline: false,
   });
-  byID('lib-batch-clear').onclick();
+  selectAll.onclick();
+  assert.equal(selectAll.disabled, true);
+  clear.onclick();
+  assert.equal(selectAll.disabled, false);
   assert.equal(badge.hidden, true);
   assert.ok(scan.disabled && scrape.disabled);
   assert.equal(box('member-b').checked, false);
+
+  for (const lib of libraries) lib.enabled = false;
+  await h.ctx.renderAdminLibraries(body);
+  assert.equal(byID('lib-batch-select-all').disabled, true);
 });
 
 test('union creation checks both One-Shots fields and editing submits the shared rule', async () => {

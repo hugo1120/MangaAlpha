@@ -4867,7 +4867,7 @@
     const serverTZ = (schedRes && schedRes.timezone) || '';
     const hiddenLibCount = allLibs.filter((l) => !l.enabled && !l.unionParentId).length;
     const subLibCount = allLibs.filter((l) => Boolean(l.unionParentId)).length;
-    const scannableLibCount = allLibs.filter((l) => l.enabled && l.providerType !== 'union').length;
+    const enabledLibs = allLibs.filter((l) => l.enabled);
     const eligibleForNewUnion = allLibs.filter((l) => l.providerType !== 'union' && !l.unionParentId);
 
     const libByID = new Map(allLibs.map((l) => [l.id, l]));
@@ -5127,12 +5127,12 @@
       <div class="card">
         <div class="section-head">
           <h3>已配置书库（${topLibs.length}${subLibCount > 0 ? ` · 含 ${subLibCount} 个联合子库` : ''}${hiddenLibCount > 0 ? ` · 已隐藏 ${hiddenLibCount}` : ''}）</h3>
-          <button type="button" class="btn btn-sm" id="lib-scan-all" ${scannableLibCount === 0 ? 'disabled' : ''}>扫描全部物理书库</button>
         </div>
         ${topLibs.length ? `
           <div class="lib-batch-bar" role="group" aria-label="批量操作已选书库">
             <div class="series-books-batch-actions">
               <span id="lib-batch-count" role="status">已选 0 个</span>
+              <button type="button" class="btn btn-sm" id="lib-batch-select-all">全选</button>
               <button type="button" class="btn btn-sm" id="lib-batch-clear" disabled>清空选择</button>
               <button type="button" class="btn btn-sm btn-primary" id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled>批量扫描 (0)</button>
               <button type="button" class="btn btn-sm btn-bgm" id="lib-batch-scrape" aria-describedby="lib-batch-hint" disabled>批量刮削元数据 (0)</button>
@@ -5327,14 +5327,6 @@
         btn.textContent = origText;
         toast(err.message, 'error');
       }
-    };
-
-    document.getElementById('lib-scan-all').onclick = async () => {
-      try {
-        await api('/admin/api/scans', { method: 'POST', body: {} });
-        toast('已启动全部物理书库扫描');
-        navigate('/admin?tab=jobs');
-      } catch (err) { toast(err.message, 'error'); }
     };
 
     body.querySelectorAll('button[data-union-toggle]').forEach((btn) => {
@@ -5596,6 +5588,7 @@
     });
     const batchScan = document.getElementById('lib-batch-scan');
     const batchScrape = document.getElementById('lib-batch-scrape');
+    const batchSelectAll = document.getElementById('lib-batch-select-all');
     const batchClear = document.getElementById('lib-batch-clear');
     const batchCount = document.getElementById('lib-batch-count');
     const batchHint = document.getElementById('lib-batch-hint');
@@ -5616,9 +5609,12 @@
       const busy = scanning || Boolean(state.extMetaBatchSubmitting);
       batchScan.disabled = busy || scanCount === 0;
       batchScrape.disabled = busy || scrapeCount === 0;
+      batchSelectAll.disabled = busy || selected.length === enabledLibs.length;
       batchClear.disabled = busy || selected.length === 0;
       libraryBoxes.forEach((box) => {
-        box.disabled = busy || !libByID.get(box.getAttribute('data-lib-select')).enabled;
+        const id = box.getAttribute('data-lib-select');
+        box.checked = selectedLibIds.has(id);
+        box.disabled = busy || !libByID.get(id).enabled;
       });
       if (!selected.length) batchHint.textContent = '勾选书库后可批量扫描或刮削元数据。';
       else if (!scanCount) batchHint.textContent = '展开联合库并勾选物理子库以扫描。';
@@ -5643,10 +5639,14 @@
         syncLibBatch();
       };
     });
+    if (batchSelectAll) batchSelectAll.onclick = () => {
+      if (batchSelectAll.disabled) return;
+      enabledLibs.forEach((lib) => selectedLibIds.add(lib.id));
+      syncLibBatch();
+    };
     if (batchClear) batchClear.onclick = () => {
       if (batchClear.disabled) return;
       selectedLibIds.clear();
-      libraryBoxes.forEach((box) => { box.checked = false; });
       syncLibBatch();
     };
     if (batchScan) batchScan.onclick = async () => {

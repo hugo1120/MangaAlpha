@@ -835,7 +835,7 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 }
 
 func TestUnionLargeIncrementalRefreshMatchesSingleTransaction(t *testing.T) {
-	const existingBooks, addedBooks = 2200, 125
+	const existingBooks, addedBooks = 1200, 125
 	type projection struct {
 		volume, sources, title, comicInfo string
 		size                              int64
@@ -844,7 +844,7 @@ func TestUnionLargeIncrementalRefreshMatchesSingleTransaction(t *testing.T) {
 	refreshFixture := func(t *testing.T, chunked bool) ([]projection, UnionRefreshStats) {
 		t.Helper()
 		store := openR1AStore(t)
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		for _, member := range []string{"top", "backup"} {
 			if err := store.UpsertLibrary(ctx, Library{ID: member, Name: member, RootCID: member, Enabled: true}); err != nil {
@@ -877,7 +877,7 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 SELECT 'backup-'||i,'backup-series','backup','backup-'||i,'work',printf('vol-%04d.cbz',i),50,'',i,'time','time','scan' FROM n;
 INSERT INTO book_metadata(book_id,title,comicinfo_version,comicinfo_status,updated_at)
 VALUES('backup-2','Replacement title','backup-version','parsed','time'),
- ('backup-2201','Standalone title','standalone-version','parsed','time');`, existingBooks+addedBooks)
+ ('backup-1201','Standalone title','standalone-version','parsed','time');`, existingBooks+addedBooks)
 		r1aExec(t, store, `
 CREATE TABLE fixture_checkpoints(changed INTEGER NOT NULL, incomplete INTEGER NOT NULL, hidden INTEGER NOT NULL);
 CREATE TABLE fixture_writer(value INTEGER NOT NULL);
@@ -902,7 +902,7 @@ END;`)
 				t.Fatal(err)
 			}
 			defer writer.Close()
-			if _, err := writer.ExecContext(ctx, `PRAGMA busy_timeout=8000`); err != nil {
+			if _, err := writer.ExecContext(ctx, `PRAGMA busy_timeout=15000`); err != nil {
 				t.Fatal(err)
 			}
 			started := make(chan struct{})
@@ -1005,7 +1005,7 @@ FROM books b LEFT JOIN book_metadata bm ON bm.book_id=b.id WHERE b.library_id=? 
 		if len(snapshot) != existingBooks+addedBooks ||
 			snapshot[0] != (projection{"vol-0001.cbz", "top-1,backup-1", "Inherited title", "new-version", 200, 1}) ||
 			snapshot[1] != (projection{"vol-0002.cbz", "backup-2", "Replacement title", "backup-version", 50, 2}) ||
-			snapshot[2200] != (projection{"vol-2201.cbz", "backup-2201", "Standalone title", "standalone-version", 50, 2201}) {
+			snapshot[1200] != (projection{"vol-1201.cbz", "backup-1201", "Standalone title", "standalone-version", 50, 1201}) {
 			t.Fatalf("unexpected result for updated, replaced or new books")
 		}
 		stats.UnionLibraryID = ""

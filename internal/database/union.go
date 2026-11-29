@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
@@ -423,7 +424,7 @@ type unionBookChange struct {
 
 const (
 	unionIncrementalThreshold = 1000
-	unionWriteChunkSize       = 2000
+	unionWriteChunkSize       = 500
 	unionBulkCacheBoostOps    = 5000
 	unionBulkCacheSizePragmas = -131072 // 128 MiB temporary page cache during large union writes
 	unionSeriesBatchRows      = 50
@@ -1262,6 +1263,17 @@ WHERE ub.library_id=?`, unionLibraryID)
 	inheritedMeta := 0
 	if tx == nil && len(bookMoves) == 0 && len(regroupLineage) == 0 && totalCatalogOps > unionIncrementalThreshold {
 		writeChunk := func(write func(*sql.Tx) (bool, error)) error {
+			if wroteIncrementalChunks {
+				// Yield slightly longer than SQLite's 100ms max busy-handler sleep so waiting
+				// short WAL writers wake up and acquire the lock instead of starving across chunks.
+				timer := time.NewTimer(110 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
 			err := RetryOnBusyDefault(ctx, func() error {
 				chunkTx, err := conn.BeginTx(ctx, nil)
 				if err != nil {

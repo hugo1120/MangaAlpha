@@ -608,3 +608,40 @@ func TestSearchFTSLiveCopyBenchmark(t *testing.T) {
 	}
 	t.Logf("AuthorsPage search=井上雄彦 -> total=%d len=%d in %v", aTotal, len(authors), time.Since(t0))
 }
+
+func TestDrainSearchFTSRetriesBusyWithoutAnotherWake(t *testing.T) {
+	store := openR1AStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := store.WaitSearchIndexReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Drive one drain directly so another worker wake cannot mask a premature exit.
+	store.ftsStopCancel()
+	store.ftsWG.Wait()
+	r1aExec(t, store, `
+INSERT INTO search_fts_dirty(kind,row_id,gen) VALUES('b',999,1);
+CREATE TRIGGER fixture_busy_search BEFORE DELETE ON search_fts_dirty
+BEGIN SELECT RAISE(ABORT,'SQLITE_BUSY'); END;`)
+	done := make(chan struct{})
+	go func() {
+		store.drainDirtyLoop(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("drain exited while the dirty row still had a busy error")
+	case <-time.After(250 * time.Millisecond):
+	}
+	r1aExec(t, store, `DROP TRIGGER fixture_busy_search`)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("drain did not resume after SQLite became writable")
+	}
+	var remaining int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM search_fts_dirty`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("dirty rows=%d, err=%v", remaining, err)
+	}
+}

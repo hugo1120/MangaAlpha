@@ -3,7 +3,11 @@ package scanner
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -311,5 +315,270 @@ func TestReadLocalScanFSReturnsOnCancelWhileReadIsBlocked(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("scanner waited for the blocked filesystem read")
+	}
+}
+
+func TestScannerCoalescesUnionMembersAndRunsRefreshBeforeUnrelatedScan(t *testing.T) {
+	for _, secondStatus := range []string{"success", "failed", "canceled"} {
+		t.Run(secondStatus, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			store, _, _ := scannerTestStore(t, false)
+			first := scannerLocalLibrary(t, store, "first", true)
+			second := scannerLocalLibrary(t, store, "second", true)
+			account, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+				WebDAVAccount: database.WebDAVAccount{Name: "Example DAV", BaseURL: "unsupported://example.invalid"},
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dav := database.Library{ID: "dav", Name: "Fixture library", ProviderType: database.ProviderWebDAV,
+				RootCID: "dav", RootPath: "/comics", WebDAVAccountID: account.ID, Enabled: true}
+			if err := store.UpsertLibrary(ctx, dav); err != nil {
+				t.Fatal(err)
+			}
+			unrelated := dav
+			if secondStatus == "failed" {
+				unrelated, second = second, dav
+			}
+			union, _, err := store.CreateUnionLibrary(ctx, "Union", true, []string{first.ID, second.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager := New(store, nil, nil)
+			defer manager.Close()
+			// Hold the first scan until the full batch (and any queued cancellation) is installed.
+			manager.localIOSlot <- struct{}{}
+			completed := make(chan string, 10)
+			manager.AddCompletionListener(func(_, runID, _, _ string) { completed <- runID })
+			runs, alreadyQueued, failed := manager.StartLibraries(ctx, []string{first.ID, second.ID, unrelated.ID}, "manual")
+			if len(runs) != 3 || alreadyQueued+failed != 0 {
+				t.Fatalf("submission returned %d runs, %d already queued, %d failed", len(runs), alreadyQueued, failed)
+			}
+			if secondStatus == "canceled" {
+				if err := manager.Cancel(ctx, runs[1].ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			<-manager.localIOSlot
+
+			var ordered []database.ScanRun
+			for len(ordered) < 4 {
+				select {
+				case runID := <-completed:
+					run, err := manager.Run(ctx, runID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ordered = append(ordered, run)
+				case <-ctx.Done():
+					t.Fatalf("only %d tasks completed", len(ordered))
+				}
+			}
+			refresh := ordered[2]
+			wantBooks := int64(1)
+			if secondStatus == "success" {
+				wantBooks = 2
+			}
+			if ordered[0].ID != runs[0].ID || ordered[0].Status != "success" ||
+				ordered[1].ID != runs[1].ID || ordered[1].Status != secondStatus ||
+				ordered[3].ID != runs[2].ID ||
+				refresh.LibraryID == nil || *refresh.LibraryID != union.ID ||
+				refresh.TriggerType != "union_refresh" || refresh.Status != "success" ||
+				refresh.ProviderType != database.ProviderUnion || refresh.SeriesSeen != 1 || refresh.BooksSeen != wantBooks {
+				t.Fatalf("unexpected serial task order or result: %+v", ordered)
+			}
+
+			var previousEnd time.Time
+			for _, run := range ordered {
+				if run.StartedAt != nil {
+					start, err := time.Parse(time.RFC3339Nano, *run.StartedAt)
+					if err != nil || start.Before(previousEnd) {
+						t.Fatalf("overlapping scan jobs: %+v", ordered)
+					}
+				}
+				var err error
+				previousEnd, err = time.Parse(time.RFC3339Nano, *run.CompletedAt)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			all, err := manager.Runs(ctx, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var unionRuns, davRuns int
+			for _, run := range all {
+				if run.TriggerType == "union_refresh" {
+					unionRuns++
+				}
+				if run.LibraryID != nil && *run.LibraryID == dav.ID {
+					davRuns++
+					if run.ProviderType != database.ProviderWebDAV || run.WebDAVAccountName != account.Name {
+						t.Fatalf("WebDAV run source = %+v", run)
+					}
+				}
+			}
+			if unionRuns != 1 || davRuns != 1 {
+				t.Fatalf("union jobs=%d, WebDAV jobs=%d, runs=%+v", unionRuns, davRuns, all)
+			}
+		})
+	}
+}
+
+func TestScannerQueueExceeds64WhileWorkerIsBlocked(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	store, _, _ := scannerTestStore(t, false)
+	blocker := scannerLocalLibrary(t, store, "blocker", false)
+	lib := scannerLocalLibrary(t, store, "fixture", false)
+	var ids []string
+	for i := range 70 {
+		lib.ID = fmt.Sprintf("library-%02d", i)
+		lib.RootCID = lib.ID
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, lib.ID)
+	}
+	manager := New(store, nil, nil)
+	defer manager.Close()
+	manager.localIOSlot <- struct{}{}
+	if _, err := manager.StartLibrary(ctx, blocker.ID, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	var last database.ScanRun
+	for _, id := range ids {
+		var err error
+		last, err = manager.StartLibrary(ctx, id, "manual")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := manager.ActiveOrQueuedRunID(ids[len(ids)-1]); got != last.ID {
+		t.Fatalf("last queued ID = %q, want %q", got, last.ID)
+	}
+	<-manager.localIOSlot
+	drainCtx, stopDrain := context.WithTimeout(t.Context(), time.Minute)
+	defer stopDrain()
+	run := waitScannerRun(t, drainCtx, manager, last.ID)
+	if run.Status != "success" {
+		t.Fatalf("last queued scan = %+v", run)
+	}
+}
+
+func TestScannerRecoversAndCancelsUnionRefreshRuns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store, _, _ := scannerTestStore(t, false)
+	member := scannerLocalLibrary(t, store, "member", false)
+	union, _, err := store.CreateUnionLibrary(ctx, "Union", true, []string{member.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO scan_runs(id,library_id,status,trigger_type,created_at)
+VALUES('interrupted',?,'running','union_refresh','2025-01-01'),('old-physical',?,'running','manual','2025-01-01')`,
+		union.ID, member.ID); err != nil {
+		t.Fatal(err)
+	}
+	manager := New(store, nil, nil)
+	defer manager.Close()
+	if run := waitScannerRun(t, ctx, manager, "interrupted"); run.Status != "success" || run.ProviderType != database.ProviderUnion {
+		t.Fatalf("recovered union run = %+v", run)
+	}
+	if run := waitScannerRun(t, ctx, manager, "old-physical"); run.Status != "failed" || !strings.Contains(run.Error, "restarted") {
+		t.Fatalf("interrupted physical scan = %+v", run)
+	}
+
+	manager.localIOSlot <- struct{}{}
+	if _, err := manager.StartLibrary(ctx, member.ID, "pipeline"); err != nil {
+		t.Fatal(err)
+	}
+	run, err := manager.StartUnionRefresh(ctx, union.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.StartUnionRefresh(ctx, union.ID, "pipeline"); !errors.Is(err, ErrAlreadyQueued) {
+		t.Fatalf("duplicate union run: %v", err)
+	}
+	if err := manager.Cancel(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	<-manager.localIOSlot
+	if canceled := waitScannerRun(t, ctx, manager, run.ID); canceled.Status != "canceled" || canceled.StartedAt != nil {
+		t.Fatalf("canceled queued union run = %+v", canceled)
+	}
+}
+
+func scannerLocalLibrary(t *testing.T, store *database.Store, libraryID string, withBook bool) database.Library {
+	t.Helper()
+	root := t.TempDir()
+	if withBook {
+		work := filepath.Join(root, "Work")
+		if err := os.Mkdir(work, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, libraryID+".cbz"), []byte("directory scan only"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	library := database.Library{ID: libraryID, Name: "Fixture library", ProviderType: database.ProviderLocal,
+		RootCID: libraryID, RootPath: root, Enabled: true}
+	if err := store.UpsertLibrary(t.Context(), library); err != nil {
+		t.Fatal(err)
+	}
+	return library
+}
+
+func waitScannerRun(t *testing.T, ctx context.Context, manager *Manager, runID string) database.ScanRun {
+	t.Helper()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		run, err := manager.Run(ctx, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.Status != "queued" && run.Status != "running" {
+			return run
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("scan %s did not finish", runID)
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestScannerDiscardsStagingWhenProgressWriteFails(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store, _, _ := scannerTestStore(t, false)
+	library := scannerLocalLibrary(t, store, "member", true)
+	manager := New(store, nil, nil)
+	defer manager.Close()
+	if _, err := store.DB().ExecContext(ctx, `
+CREATE TRIGGER fixture_fail_scan_progress BEFORE UPDATE OF current_path ON scan_runs
+WHEN NEW.books_seen>0
+BEGIN SELECT RAISE(ABORT,'fixture progress write failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	run, err := manager.StartLibrary(ctx, library.ID, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitScannerRun(t, ctx, manager, run.ID)
+	if done.Status != "failed" || !strings.Contains(done.Error, "fixture progress write failed") {
+		t.Fatalf("failed scan = %+v", done)
+	}
+	var stagedSeries, stagedBooks int
+	if err := store.DB().QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM scan_series_staging WHERE run_id=?),
+ (SELECT count(*) FROM scan_books_staging WHERE run_id=?)`, run.ID, run.ID).Scan(&stagedSeries, &stagedBooks); err != nil {
+		t.Fatal(err)
+	}
+	if stagedSeries != 0 || stagedBooks != 0 {
+		t.Fatalf("failed scan left %d staged series and %d staged books", stagedSeries, stagedBooks)
 	}
 }

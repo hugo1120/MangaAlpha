@@ -5655,24 +5655,17 @@
       const libraries = selectedLibraries().filter(scannable);
       const headers = { 'X-FK115-User-Id': userId };
       const active = () => batchScan.isConnected && state.auth?.userId === userId;
-      let succeeded = 0;
-      let queued = 0;
-      let failed = 0;
       scanning = true;
       syncLibBatch();
       try {
-        for (const lib of libraries) {
-          if (!active()) return;
-          try {
-            await api('/admin/api/scans', { method: 'POST', headers, body: { libraryId: lib.id } });
-            succeeded++;
-          } catch (err) {
-            if (err.code === 'USER_CONTEXT_MISMATCH') return;
-            if (err.code === 'SCAN_START_FAILED' && err.message === 'library scan is already queued or running') queued++;
-            else failed++;
-          }
+        const { started, alreadyQueued, failed } = await api('/admin/api/scans', {
+          method: 'POST', headers, body: { libraryIds: libraries.map((lib) => lib.id) },
+        });
+        if (active()) {
+          toast(`批量扫描提交完成：成功 ${started} 个，已在队列或运行 ${alreadyQueued} 个，失败 ${failed} 个`, failed ? 'error' : 'ok');
         }
-        if (active()) toast(`批量扫描提交完成：成功 ${succeeded} 个，已在队列或运行 ${queued} 个，失败 ${failed} 个`, failed ? 'error' : 'ok');
+      } catch (err) {
+        if (active() && err.code !== 'USER_CONTEXT_MISMATCH') toast(err.message, 'error');
       } finally {
         scanning = false;
         syncLibBatch();
@@ -8186,6 +8179,8 @@
   function paintAdminJobs(body, pipelines, scans, covers, maints) {
     const isActive = (r) => r.status === 'queued' || r.status === 'running';
     const anyActive = pipelines.some(isActive) || scans.some(isActive) || covers.some(isActive) || maints.some(isActive);
+    const jobLibrary = (r) => `<strong>${esc(r.libraryName || r.libraryId)}</strong>
+      ${r.providerType ? `<span class="badge">${esc(providerLabel(r.providerType, r.webdavAccountName))}</span>` : ''}`;
 
     body.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
@@ -8203,7 +8198,7 @@
             <tbody>
               ${pipelines.map((p) => `
                 <tr>
-                  <td><strong>${esc(p.libraryName || p.libraryId)}</strong></td>
+                  <td>${jobLibrary(p)}</td>
                   <td><span class="badge">${esc(p.triggerType === 'scheduled' ? '定时' : '手动')}</span></td>
                   <td><span class="badge">${esc(pipelineStageLabel(p.stage))}</span></td>
                   <td><span class="badge ${p.status === 'success' ? 'badge-success' : p.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(p.status)}</span></td>
@@ -8226,9 +8221,11 @@
             <tbody>
               ${scans.map((s) => `
                 <tr>
-                  <td><strong>${esc(s.libraryName || s.libraryId)}</strong></td>
+                  <td>${jobLibrary(s)} ${s.triggerType === 'union_refresh' ? '<span class="badge badge-accent">合并刷新</span>' : ''}</td>
                   <td><span class="badge ${(s.status === 'completed' || s.status === 'success') ? 'badge-success' : s.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(s.status)}</span></td>
-                  <td>目录 ${s.directoriesSeen ?? s.directoriesScanned ?? 0} · 系列 ${s.seriesSeen ?? s.seriesFound ?? 0} · 单册 ${s.booksSeen ?? s.booksFound ?? 0}</td>
+                  <td>${s.triggerType === 'union_refresh'
+                    ? `合并系列 ${s.seriesSeen ?? 0} · 单册 ${s.booksSeen ?? 0}`
+                    : `目录 ${s.directoriesSeen ?? s.directoriesScanned ?? 0} · 系列 ${s.seriesSeen ?? s.seriesFound ?? 0} · 单册 ${s.booksSeen ?? s.booksFound ?? 0}`}</td>
                   <td>${fmtTime(s.startedAt)}</td>
                   <td class="cell-wrap" style="color:var(--danger);font-size:12px">${esc(s.error || '')}</td>
                   <td>${isActive(s) ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-scan="${esc(s.id)}">取消</button>` : ''}</td>
@@ -8245,7 +8242,7 @@
             <tbody>
               ${covers.map((c) => `
                 <tr>
-                  <td><strong>${esc(c.libraryName || c.libraryId)}</strong></td>
+                  <td>${jobLibrary(c)}</td>
                   <td><span class="badge ${(c.status === 'completed' || c.status === 'success') ? 'badge-success' : c.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(c.status)}</span></td>
                   <td>${c.processedSeries || 0} / ${c.totalSeries || 0}</td>
                   <td>${c.generatedCount || 0} / ${c.skippedCount || 0} / ${c.failedCount || 0}</td>

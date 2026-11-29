@@ -378,3 +378,138 @@ VALUES('101','Blue River','https://covers.example.test/101.png',0)`)
 		t.Fatalf("pipeline cover = %+v, err = %v", cover, err)
 	}
 }
+
+func TestPipelineJoinsManualMemberScanAndQueuedUnionRefresh(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tmp := t.TempDir()
+	store, err := database.Open(filepath.Join(tmp, "pipeline.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	makeLocal := func(id string) database.Library {
+		lib := database.Library{ID: id, Name: id, ProviderType: database.ProviderLocal,
+			RootCID: id, RootPath: t.TempDir(), Enabled: true}
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+		return lib
+	}
+	blocker, member := makeLocal("blocker"), makeLocal("member")
+	makeTinyCBZ(t, filepath.Join(member.RootPath, "Work", "01.cbz"))
+	union, _, err := store.CreateUnionLibrary(ctx, "Union", true, []string{member.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertLibrarySchedule(ctx, database.LibrarySchedule{
+		LibraryID: union.ID, TimeOfDay: "03:00", ScanMemberLibraryIDs: []string{member.ID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	scans := scanner.New(store, nil, logger)
+	defer scans.Close()
+	pipelines := New(store, scans, nil, nil, logger)
+	defer pipelines.Close()
+	// Stop the worker at two completion boundaries so the pipeline sees the
+	// existing manual run first and the automatically queued refresh next.
+	blockerDone, memberDone := make(chan struct{}), make(chan struct{})
+	allowMember, allowRefresh := make(chan struct{}), make(chan struct{})
+	defer cancel() // Unblock the completion listener before closing the managers.
+	scans.AddCompletionListener(func(libraryID, _, trigger, _ string) {
+		if trigger != "manual" {
+			return
+		}
+		switch libraryID {
+		case blocker.ID:
+			close(blockerDone)
+			select {
+			case <-allowMember:
+			case <-ctx.Done():
+			}
+		case member.ID:
+			close(memberDone)
+			select {
+			case <-allowRefresh:
+			case <-ctx.Done():
+			}
+		}
+	})
+	await := func(gate <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			t.Fatal("scan completion gate was not reached")
+		}
+	}
+
+	if _, err := scans.StartLibrary(ctx, blocker.ID, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	await(blockerDone)
+	manual, err := scans.StartLibrary(ctx, member.ID, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeline, err := pipelines.Start(ctx, union.ID, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitPipeline := func(stage, status string) database.PipelineRun {
+		t.Helper()
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			run, err := pipelines.Run(ctx, pipeline.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if run.Stage == stage && run.Status == status {
+				return run
+			}
+			if run.Status == "failed" || run.Status == "canceled" {
+				t.Fatalf("pipeline stopped early: %+v", run)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("pipeline did not reach %s/%s: %+v", stage, status, run)
+			case <-ticker.C:
+			}
+		}
+	}
+	if pipeline.ProviderType != database.ProviderUnion {
+		t.Fatalf("pipeline source = %+v", pipeline)
+	}
+	waitPipeline("scan", "running")
+	close(allowMember)
+	await(memberDone)
+	waiting := waitPipeline("union_refresh", "running")
+	if len(waiting.ScanRunIDs) != 1 || waiting.ScanRunIDs[0] != manual.ID {
+		t.Fatalf("pipeline did not reuse manual scan: %+v", waiting)
+	}
+	refreshID := scans.ActiveOrQueuedRunID(union.ID)
+	refresh, err := scans.Run(ctx, refreshID)
+	if err != nil || refresh.Status != "queued" || refresh.TriggerType != "union_refresh" {
+		t.Fatalf("union refresh did not wait on the scanner queue: %+v, %v", refresh, err)
+	}
+	_, count, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{union.ID}, Unpaged: true})
+	if err != nil || count != 0 {
+		t.Fatalf("union materialized while scanner was blocked: count=%d err=%v", count, err)
+	}
+	close(allowRefresh)
+	done := waitPipeline("done", "success")
+	if done.ProviderType != database.ProviderUnion || !strings.Contains(done.Summary, "联合库合并 1 部/1 册") {
+		t.Fatalf("pipeline result = %+v", done)
+	}
+	runs, err := pipelines.Runs(ctx, 10)
+	if err != nil || len(runs) != 1 || runs[0].ProviderType != database.ProviderUnion {
+		t.Fatalf("pipeline history = %+v, %v", runs, err)
+	}
+	runsInScanner, err := scans.Runs(ctx, 10)
+	if err != nil || len(runsInScanner) != 3 {
+		t.Fatalf("expected blocker, manual scan and one union refresh, got %+v, %v", runsInScanner, err)
+	}
+}

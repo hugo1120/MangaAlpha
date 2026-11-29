@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -212,5 +213,49 @@ VALUES('valid','book-valid','1','fixture','image/jpeg',1,1,1,'','')`); err != ni
 	}
 	if generated, err := manager.runSeries(t.Context(), "newer", true); err != nil || generated || len(called) != 0 {
 		t.Fatalf("bound external cover generated = %v, err = %v, calls = %d", generated, err, len(called))
+	}
+}
+
+func TestBatchProgressDatabaseErrorFailsRunAndReportsLibrarySource(t *testing.T) {
+	ctx := t.Context()
+	store, libraryID := batchTestStore(t)
+	account, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "Fixture DAV", BaseURL: "https://example.invalid"},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: libraryID, Name: "Fixture library", ProviderType: database.ProviderWebDAV,
+		RootCID: "root", RootPath: "/comics", WebDAVAccountID: account.ID, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	insertBatchSeries(t, store, libraryID, "book-series", "Series", "2024-01-01T00:00:00Z")
+	if _, err := store.DB().ExecContext(ctx, `
+CREATE TRIGGER fixture_fail_progress BEFORE UPDATE OF processed_series ON thumbnail_runs
+WHEN NEW.completed_at IS NULL
+BEGIN SELECT RAISE(ABORT,'fixture progress write failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	manager := newBatchManager(store, func(context.Context, string) (bool, error) { return true, nil }, batchTestLogger())
+	defer manager.Close()
+
+	started, err := manager.Start(ctx, libraryID, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := waitBatchRun(t, manager, started.ID)
+	if run.Status != "failed" || len(run.Errors) != 1 || !strings.Contains(run.Errors[0], "fixture progress write failed") {
+		t.Fatalf("progress DB error produced %+v", run)
+	}
+	all, err := manager.Runs(ctx, 10)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("thumbnail jobs = %+v, %v", all, err)
+	}
+	for _, result := range []BatchRun{started, run, all[0]} {
+		if result.ProviderType != database.ProviderWebDAV || result.WebDAVAccountName != account.Name {
+			t.Fatalf("thumbnail job source = %+v", result)
+		}
 	}
 }

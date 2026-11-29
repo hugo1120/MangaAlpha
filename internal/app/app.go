@@ -237,27 +237,6 @@ func New(_ context.Context, options Options) (*App, error) {
 		store, scanManager, bangumiService, coverManager, options.Logger,
 	)
 	pipelineManager.SetMetadataManager(metadataManager)
-	// When a physical sub-library finishes a manual/standalone scan, silently refresh its parent union library.
-	scanManager.AddCompletionListener(func(libraryID, _ string, trigger, status string) {
-		if status != "success" || trigger == "pipeline" {
-			return
-		}
-		parentID, isSub, err := store.UnionParentLibraryID(context.Background(), libraryID)
-		if err != nil || !isSub || parentID == "" {
-			return
-		}
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-			if stats, rErr := store.RefreshUnionLibrary(ctx, parentID); rErr != nil {
-				options.Logger.Error("auto-refresh union library after sub-library scan",
-					"union", parentID, "member", libraryID, "error", rErr)
-			} else {
-				options.Logger.Info("auto-refreshed union library after sub-library scan",
-					"union", parentID, "member", libraryID, "series", stats.SeriesCount, "books", stats.BooksCount)
-			}
-		}()
-	})
 	updaterService := updater.NewService(store, options.Logger)
 	updaterService.SetDataDir(dataDir)
 	handler := httpserver.New(

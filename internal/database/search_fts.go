@@ -403,28 +403,31 @@ func (s *Store) drainDirtyLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		moreS := false
 		moreB := false
+		busy := false
 		if s.ftsSeriesReady.Load() {
 			n, err := s.syncDirtySearchFTSKind(ctx, "s", searchFTSSeriesBatchSize)
-			if err == nil && n >= searchFTSSeriesBatchSize {
-				moreS = true
-			}
+			moreS = err == nil && n >= searchFTSSeriesBatchSize
+			busy = IsBusyError(err)
 		}
 		if ctx.Err() != nil {
 			return
 		}
 		if s.ftsBooksReady.Load() {
 			n, err := s.syncDirtySearchFTSKind(ctx, "b", searchFTSBooksBatchSize)
-			if err == nil && n >= searchFTSBooksBatchSize {
-				moreB = true
-			}
+			moreB = err == nil && n >= searchFTSBooksBatchSize
+			busy = busy || IsBusyError(err)
 		}
-		if !moreS && !moreB {
+		if !moreS && !moreB && !busy {
 			return
+		}
+		delay := 5 * time.Millisecond
+		if busy {
+			delay = 150 * time.Millisecond
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(5 * time.Millisecond):
+		case <-time.After(delay):
 		}
 	}
 }

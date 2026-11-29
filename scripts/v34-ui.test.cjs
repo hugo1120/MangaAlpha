@@ -549,6 +549,7 @@ function createV34Harness(options = {}) {
     fmtBgmCollectionType: () => '',
     renderSeriesTrackerBadge: () => '',
     providerLabel: (pt, acc) => (pt === 'webdav' && acc ? `WebDAV · ${acc}` : (pt === 'local' ? '本地 / SMB' : (pt === 'union' ? '联合库' : '115 网盘'))),
+    pipelineStageLabel: (s) => String(s || ''),
     librarySourceText: (id) => {
       const lib = (ctx.state?.libraries || []).find((l) => l.id === id);
       return lib ? `${lib.name} · ${ctx.providerLabel(lib.providerType, lib.webdavAccountName)}` : '';
@@ -1106,6 +1107,32 @@ test('series and admin maintenance rows render DTO progress, error lists, and al
     }
     assert.deepEqual([...html.matchAll(/data-cancel-maint="([^"]+)"/g)].map((m) => m[1]), ['waiting', 'active']);
   }
+});
+
+test('admin jobs renders storage source badges across pipeline, scan, and cover tables plus union refresh badge', () => {
+  const h = createV34Harness({ includeAdminJobs: true });
+  const adminBody = h.doc.createElement('div');
+  h.ctx.paintAdminJobs(
+    adminBody,
+    [
+      { id: 'p1', libraryId: 'lib-wd', libraryName: 'Alpha', providerType: 'webdav', webdavAccountName: 'RemoteDrive', triggerType: 'manual', stage: 'scan', status: 'running' },
+    ],
+    [
+      { id: 's1', libraryId: 'lib-115', libraryName: 'Alpha', providerType: '115', triggerType: 'manual', status: 'success', directoriesSeen: 3, seriesSeen: 5, booksSeen: 20 },
+      { id: 's2', libraryId: 'lib-union', libraryName: 'Alpha Union', providerType: 'union', triggerType: 'union_refresh', status: 'running', seriesSeen: 12, booksSeen: 88 },
+    ],
+    [
+      { id: 'c1', libraryId: 'lib-local', libraryName: 'Alpha', providerType: 'local', status: 'success', processedSeries: 4, totalSeries: 4, generatedCount: 4, skippedCount: 0, failedCount: 0 },
+    ],
+    [],
+  );
+  const html = adminBody.innerHTML;
+  assert.match(html, /<strong>Alpha<\/strong>\s*<span class="badge">WebDAV · RemoteDrive<\/span>/);
+  assert.match(html, /<strong>Alpha<\/strong>\s*<span class="badge">115 网盘<\/span>/);
+  assert.match(html, /<strong>Alpha Union<\/strong>\s*<span class="badge">联合库<\/span>\s*<span class="badge badge-accent">合并刷新<\/span>/);
+  assert.match(html, /合并系列 12 · 单册 88/);
+  assert.match(html, /目录 3 · 系列 5 · 单册 20/);
+  assert.match(html, /<strong>Alpha<\/strong>\s*<span class="badge">本地 \/ SMB<\/span>/);
 });
 
 // ---------------------------------------------------------------------------
@@ -2326,12 +2353,7 @@ test('library batch selection separates scan and scrape targets and survives fol
     apiHandler: async (url, opts) => {
       if (url === '/admin/api/libraries') return libraries;
       if (url === '/admin/api/webdav-accounts') return [];
-      if (url === '/admin/api/scans') {
-        if (opts.body.libraryId === 'member-a') {
-          throw Object.assign(new Error('library scan is already queued or running'), { code: 'SCAN_START_FAILED', status: 409 });
-        }
-        if (opts.body.libraryId === 'member-b') throw new Error('扫描失败');
-      }
+      if (url === '/admin/api/scans') return { started: 1, alreadyQueued: 1, failed: 1 };
       return {};
     },
   });
@@ -2398,8 +2420,10 @@ test('library batch selection separates scan and scrape targets and survives fol
   await scanSubmission;
   assert.equal(selectAll.disabled, false);
   const scans = h.apiCalls.filter(({ url }) => url === '/admin/api/scans');
-  assert.deepEqual(scans.map(({ opts }) => opts.body.libraryId), ['standalone', 'member-a', 'member-b']);
-  assert.ok(scans.every(({ method, opts }) => method === 'POST' && opts.headers['X-FK115-User-Id'] === 'u-admin'));
+  assert.equal(scans.length, 1);
+  assert.equal(scans[0].method, 'POST');
+  assert.equal(scans[0].opts.headers['X-FK115-User-Id'], 'u-admin');
+  assert.deepEqual(Array.from(scans[0].opts.body.libraryIds), ['standalone', 'member-a', 'member-b']);
   assert.match(h.toasts.at(-1).msg, /成功 1 个，已在队列或运行 1 个，失败 1 个/);
 
   selectAll.onclick();

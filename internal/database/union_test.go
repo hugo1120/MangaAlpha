@@ -833,3 +833,187 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 		t.Fatalf("incremental 04.cbz merge = %+v, ok=%v err=%v", m4, ok4, err)
 	}
 }
+
+func TestUnionLargeIncrementalRefreshMatchesSingleTransaction(t *testing.T) {
+	const existingBooks, addedBooks = 2200, 125
+	type projection struct {
+		volume, sources, title, comicInfo string
+		size                              int64
+		order                             float64
+	}
+	refreshFixture := func(t *testing.T, chunked bool) ([]projection, UnionRefreshStats) {
+		t.Helper()
+		store := openR1AStore(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		for _, member := range []string{"top", "backup"} {
+			if err := store.UpsertLibrary(ctx, Library{ID: member, Name: member, RootCID: member, Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r1aExec(t, store, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('top-series','top','work','Work','Top/Work','time','time','scan');
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+SELECT 'top-'||i,'top-series','top','top-'||i,'work',printf('vol-%04d.cbz',i),100,'',i,'time','time','scan' FROM n;
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('top-obsolete','top-series','top','obsolete','work','obsolete.cbz',10,'',1,'time','time','scan');
+INSERT INTO book_metadata(book_id,title,comicinfo_version,comicinfo_status,updated_at)
+VALUES('top-1','Inherited title','old-version','parsed','time');`, existingBooks)
+		union, _, err := store.CreateUnionLibrary(ctx, "Union", true, []string{"top", "backup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1aExec(t, store, `
+DELETE FROM books WHERE id IN ('top-obsolete','top-2');
+UPDATE books SET size=200 WHERE library_id='top';
+UPDATE book_metadata SET comicinfo_version='new-version' WHERE book_id='top-1';
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('backup-series','backup','work','Work','Backup/Work','time','time','scan');
+INSERT INTO series_metadata(series_id,title,is_nsfw,updated_at) VALUES('backup-series','Inherited series',1,'time');
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+SELECT 'backup-'||i,'backup-series','backup','backup-'||i,'work',printf('vol-%04d.cbz',i),50,'',i,'time','time','scan' FROM n;
+INSERT INTO book_metadata(book_id,title,comicinfo_version,comicinfo_status,updated_at)
+VALUES('backup-2','Replacement title','backup-version','parsed','time'),
+ ('backup-2201','Standalone title','standalone-version','parsed','time');`, existingBooks+addedBooks)
+		r1aExec(t, store, `
+CREATE TABLE fixture_checkpoints(changed INTEGER NOT NULL, incomplete INTEGER NOT NULL, hidden INTEGER NOT NULL);
+CREATE TABLE fixture_writer(value INTEGER NOT NULL);
+INSERT INTO fixture_writer VALUES(0);
+CREATE TRIGGER fixture_union_checkpoints AFTER UPDATE OF bulk_mode ON shelf_revision
+WHEN OLD.bulk_mode=1 AND NEW.bulk_mode=0
+BEGIN
+ INSERT INTO fixture_checkpoints
+ SELECT count(*) FILTER (WHERE b.size<>100 AND b.name<>'obsolete.cbz'),
+        count(*) FILTER (WHERE b.size<>100 AND b.name<>'obsolete.cbz' AND b.size IS NOT (
+          SELECT bs.source_size FROM union_book_sources bs WHERE bs.union_book_id=b.id ORDER BY bs.priority LIMIT 1
+        )),
+        min(coalesce(sm.is_nsfw,0))
+ FROM books b JOIN libraries l ON l.id=b.library_id AND l.provider_type='union'
+ LEFT JOIN series_metadata sm ON sm.series_id=b.series_id;
+END;`)
+		var stats UnionRefreshStats
+		if chunked {
+			// Keep an independent reader/writer active as the refresh releases the WAL write lock.
+			writer, err := store.DB().Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			if _, err := writer.ExecContext(ctx, `PRAGMA busy_timeout=8000`); err != nil {
+				t.Fatal(err)
+			}
+			started := make(chan struct{})
+			finished := make(chan struct{})
+			writerDone := make(chan error, 1)
+			go func() {
+				ticker := time.NewTicker(5 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					if _, err := writer.ExecContext(ctx, `UPDATE fixture_writer SET value=value+1`); err != nil {
+						writerDone <- err
+						return
+					}
+					var checkpointCount int
+					if err := writer.QueryRowContext(ctx, `SELECT count(*) FROM fixture_checkpoints`).Scan(&checkpointCount); err != nil {
+						writerDone <- err
+						return
+					}
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					select {
+					case <-finished:
+						writerDone <- nil
+						return
+					case <-ticker.C:
+					case <-ctx.Done():
+						writerDone <- ctx.Err()
+						return
+					}
+				}
+			}()
+			select {
+			case <-started:
+			case err := <-writerDone:
+				t.Fatal(err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			stats, err = store.RefreshUnionLibrary(ctx, union.ID)
+			close(finished)
+			if writerErr := <-writerDone; writerErr != nil {
+				t.Fatalf("competing catalog read/short write: %v", writerErr)
+			}
+		} else {
+			tx, beginErr := store.DB().BeginTx(ctx, nil)
+			if beginErr != nil {
+				t.Fatal(beginErr)
+			}
+			defer tx.Rollback()
+			stats, err = store.refreshUnionLibrary(ctx, union.ID, tx)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stats.SeriesCount != 1 || stats.BooksCount != existingBooks+addedBooks || stats.RemovedStaleBooks != 1 {
+			t.Fatalf("incremental stats = %+v", stats)
+		}
+		var invalid, partial, full int
+		if err := store.DB().QueryRowContext(ctx, `
+SELECT count(*) FILTER (WHERE incomplete<>0 OR hidden<>1),
+       count(*) FILTER (WHERE changed>0 AND changed<?),
+       count(*) FILTER (WHERE changed=?)
+FROM fixture_checkpoints`, existingBooks+addedBooks, existingBooks+addedBooks).Scan(&invalid, &partial, &full); err != nil {
+			t.Fatal(err)
+		}
+		if invalid != 0 || (partial > 0) != chunked || full == 0 {
+			t.Fatalf("chunked=%v incomplete checkpoints=%d partial=%d full=%d", chunked, invalid, partial, full)
+		}
+		var dirty int
+		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM union_book_metadata_dirty WHERE library_id=?`, union.ID).Scan(&dirty); err != nil || dirty != 0 {
+			t.Fatalf("union book metadata dirty rows=%d, err=%v", dirty, err)
+		}
+		var bulkMode bool
+		if err := store.DB().QueryRowContext(ctx, `SELECT bulk_mode FROM shelf_revision WHERE id=1`).Scan(&bulkMode); err != nil || bulkMode {
+			t.Fatalf("bulk mode=%v, err=%v", bulkMode, err)
+		}
+
+		rows, err := store.DB().QueryContext(ctx, `
+SELECT b.name,b.size,b.number_sort,
+ (SELECT group_concat(source_book_id, ',' ORDER BY priority) FROM union_book_sources WHERE union_book_id=b.id),
+ coalesce(bm.title,''),coalesce(bm.comicinfo_version,'')
+FROM books b LEFT JOIN book_metadata bm ON bm.book_id=b.id WHERE b.library_id=? ORDER BY b.name`, union.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var snapshot []projection
+		for rows.Next() {
+			var p projection
+			if err := rows.Scan(&p.volume, &p.size, &p.order, &p.sources, &p.title, &p.comicInfo); err != nil {
+				t.Fatal(err)
+			}
+			snapshot = append(snapshot, p)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(snapshot) != existingBooks+addedBooks ||
+			snapshot[0] != (projection{"vol-0001.cbz", "top-1,backup-1", "Inherited title", "new-version", 200, 1}) ||
+			snapshot[1] != (projection{"vol-0002.cbz", "backup-2", "Replacement title", "backup-version", 50, 2}) ||
+			snapshot[2200] != (projection{"vol-2201.cbz", "backup-2201", "Standalone title", "standalone-version", 50, 2201}) {
+			t.Fatalf("unexpected result for updated, replaced or new books")
+		}
+		stats.UnionLibraryID = ""
+		return snapshot, stats
+	}
+	got, gotStats := refreshFixture(t, true)
+	want, wantStats := refreshFixture(t, false)
+	if gotStats != wantStats || !slices.Equal(got, want) {
+		t.Fatalf("chunked refresh diverged from the single-transaction path: stats %+v vs %+v", gotStats, wantStats)
+	}
+}

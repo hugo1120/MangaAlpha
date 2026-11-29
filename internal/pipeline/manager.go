@@ -393,7 +393,7 @@ func (m *Manager) execute(item pipelineJob) {
 
 		// Stage 2 (union): Refresh materialized union library
 		m.updateProgress(item.runID, "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
-		uStats, uErr := m.store.RefreshUnionLibrary(ctx, lib.ID)
+		uRun, uErr := m.runAndWaitUnionRefresh(ctx, lib.ID)
 		if uErr != nil {
 			status := "failed"
 			if errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
@@ -402,7 +402,7 @@ func (m *Manager) execute(item pipelineJob) {
 			m.finish(item.runID, status, "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), uErr.Error())
 			return
 		}
-		summaryParts = append(summaryParts, fmt.Sprintf("联合库合并 %d 部/%d 册", uStats.SeriesCount, uStats.BooksCount))
+		summaryParts = append(summaryParts, fmt.Sprintf("联合库合并 %d 部/%d 册", uRun.SeriesSeen, uRun.BooksSeen))
 	} else {
 		// Physical library scan
 		sRun, sErr := m.runAndWaitScan(ctx, lib.ID)
@@ -422,12 +422,16 @@ func (m *Manager) execute(item pipelineJob) {
 		// If this physical library is a union sub-library, refresh parent union and finish (no duplicate scrape/cover on sub-lib).
 		if parentID, isSub, _ := m.store.UnionParentLibraryID(ctx, lib.ID); isSub && parentID != "" {
 			m.updateProgress(item.runID, "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
-			uStats, uErr := m.store.RefreshUnionLibrary(ctx, parentID)
+			uRun, uErr := m.runAndWaitUnionRefresh(ctx, parentID)
 			if uErr != nil {
-				m.finish(item.runID, "failed", "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), uErr.Error())
+				status := "failed"
+				if errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
+					status = "canceled"
+				}
+				m.finish(item.runID, status, "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), uErr.Error())
 				return
 			}
-			summaryParts = append(summaryParts, fmt.Sprintf("已刷新所属联合库（%d 部/%d 册）", uStats.SeriesCount, uStats.BooksCount))
+			summaryParts = append(summaryParts, fmt.Sprintf("已刷新所属联合库（%d 部/%d 册）", uRun.SeriesSeen, uRun.BooksSeen))
 			m.finish(item.runID, "success", "done", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), "")
 			return
 		}
@@ -541,20 +545,53 @@ func (m *Manager) runAndWaitScan(ctx context.Context, libraryID string) (databas
 	if m.scanner == nil {
 		return database.ScanRun{}, errors.New("scanner service unavailable")
 	}
-	run, err := m.scanner.StartLibrary(ctx, libraryID, "pipeline")
+	return m.runAndWaitScanJob(ctx, libraryID, m.scanner.StartLibrary)
+}
+
+func (m *Manager) runAndWaitUnionRefresh(ctx context.Context, libraryID string) (database.ScanRun, error) {
+	if m.scanner == nil {
+		stats, err := m.store.RefreshUnionLibrary(ctx, libraryID)
+		return database.ScanRun{SeriesSeen: int64(stats.SeriesCount), BooksSeen: int64(stats.BooksCount)}, err
+	}
+	return m.runAndWaitScanJob(ctx, libraryID, m.scanner.StartUnionRefresh)
+}
+
+func (m *Manager) runAndWaitScanJob(ctx context.Context, libraryID string,
+	start func(context.Context, string, string) (database.ScanRun, error),
+) (database.ScanRun, error) {
+	run, err := start(ctx, libraryID, "pipeline")
+	owned := err == nil
+	if errors.Is(err, scanner.ErrAlreadyQueued) {
+		// The run can complete between Start and the lookup. Start includes the
+		// conflicting ID so we can still read the terminal result in that case.
+		if activeID := m.scanner.ActiveOrQueuedRunID(libraryID); run.ID == "" {
+			run.ID = activeID
+		}
+		if run.ID != "" {
+			err = nil
+		}
+	}
 	if err != nil {
 		return database.ScanRun{}, err
 	}
-	m.setChildCancel(func() {
-		_ = m.scanner.Cancel(context.Background(), run.ID)
-	})
-	defer m.setChildCancel(nil)
+	cancelRun := func() {
+		if owned {
+			_ = m.scanner.Cancel(context.Background(), run.ID)
+		}
+	}
+	if owned {
+		m.setChildCancel(cancelRun)
+		defer m.setChildCancel(nil)
+	}
 
 	ticker := time.NewTicker(m.pollInterval)
 	defer ticker.Stop()
 	for {
-		cur, err := m.scanner.Run(context.Background(), run.ID)
+		cur, err := m.scanner.Run(ctx, run.ID)
 		if err != nil {
+			if ctx.Err() != nil {
+				cancelRun()
+			}
 			return run, err
 		}
 		switch cur.Status {
@@ -571,7 +608,7 @@ func (m *Manager) runAndWaitScan(ctx context.Context, libraryID string) (databas
 		}
 		select {
 		case <-ctx.Done():
-			_ = m.scanner.Cancel(context.Background(), run.ID)
+			cancelRun()
 			return cur, context.Canceled
 		case <-ticker.C:
 		}

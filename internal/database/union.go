@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -405,8 +406,24 @@ type unionBookSrcRow struct {
 	Src         unionBookSrcRef
 }
 
+type unionSeriesChange struct {
+	series         *unionMergedSeries
+	insert         bool
+	update         bool
+	replaceSources bool
+}
+
+type unionBookChange struct {
+	unionBookRow
+	insert         bool
+	update         bool
+	replaceSources bool
+	archiveChanged bool
+}
+
 const (
-	unionBulkChunkSeries      = 2500
+	unionIncrementalThreshold = 1000
+	unionWriteChunkSize       = 2000
 	unionBulkCacheBoostOps    = 5000
 	unionBulkCacheSizePragmas = -131072 // 128 MiB temporary page cache during large union writes
 	unionSeriesBatchRows      = 50
@@ -414,6 +431,18 @@ const (
 	unionSeriesSrcBatchRows   = 100
 	unionBookSrcBatchRows     = 150
 )
+
+const insertUnionSeriesPrefix = `INSERT INTO series(
+ id,library_id,cid,name,relative_path,one_shot,one_shot_override,file_modified_at,
+ books_count,latest_book_modified_at,latest_book_created_at,sort_modified_at,sort_created_at,
+ created_at,updated_at,seen_scan_id
+) VALUES `
+const insertUnionBookPrefix = `INSERT INTO books(
+ id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
+ file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id
+) VALUES `
+const insertUnionSeriesSrcPrefix = `INSERT INTO union_series_sources(union_series_id,priority,source_series_id,source_library_id) VALUES `
+const insertUnionBookSrcPrefix = `INSERT INTO union_book_sources(union_book_id,priority,source_book_id,source_library_id,source_size) VALUES `
 
 func buildMultiInsertSQL(prefix, rowTuple string, rows int) string {
 	var sb strings.Builder
@@ -426,6 +455,183 @@ func buildMultiInsertSQL(prefix, rowTuple string, rows int) string {
 		sb.WriteString(rowTuple)
 	}
 	return sb.String()
+}
+
+func insertUnionRows[T any](ctx context.Context, tx *sql.Tx, prefix, tuple string, batchRows, columns int,
+	rows []T, appendRow func([]any, T) []any,
+) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	var stmt *sql.Stmt
+	if len(rows) >= batchRows {
+		var err error
+		stmt, err = tx.PrepareContext(ctx, buildMultiInsertSQL(prefix, tuple, batchRows))
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+	}
+	args := make([]any, 0, min(batchRows, len(rows))*columns)
+	for batch := range slices.Chunk(rows, batchRows) {
+		args = args[:0]
+		for _, row := range batch {
+			args = appendRow(args, row)
+		}
+		var err error
+		if len(batch) == batchRows {
+			_, err = stmt.ExecContext(ctx, args...)
+		} else {
+			_, err = tx.ExecContext(ctx, buildMultiInsertSQL(prefix, tuple, len(batch)), args...)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeUnionSeriesChanges(ctx context.Context, tx *sql.Tx, libraryID string, changes []unionSeriesChange) error {
+	var inserts, updates []*unionMergedSeries
+	var sourceDeletes []string
+	var sources []unionSeriesSrcRow
+	for _, change := range changes {
+		ms := change.series
+		if change.insert {
+			inserts = append(inserts, ms)
+		} else if change.update {
+			updates = append(updates, ms)
+		}
+		if change.replaceSources {
+			if !change.insert {
+				sourceDeletes = append(sourceDeletes, ms.ID)
+			}
+			for _, src := range ms.Sources {
+				sources = append(sources, unionSeriesSrcRow{UnionSeriesID: ms.ID, Src: src})
+			}
+		}
+	}
+	if err := execChunkedDelete(ctx, tx, `DELETE FROM union_series_sources WHERE union_series_id IN `, sourceDeletes); err != nil {
+		return err
+	}
+	if err := insertUnionRows(ctx, tx, insertUnionSeriesPrefix, `(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'union')`, unionSeriesBatchRows, 15,
+		inserts, func(args []any, ms *unionMergedSeries) []any {
+			return append(args, ms.ID, libraryID, ms.CID, ms.Name, ms.RelativePath,
+				ms.OneShot, ms.OneShotOverride, ms.FileModifiedAt, ms.BooksCount,
+				ms.LatestBookModifiedAt, ms.LatestBookCreatedAt, ms.SortModifiedAt, ms.SortCreatedAt,
+				ms.CreatedAt, ms.UpdatedAt)
+		}); err != nil {
+		return err
+	}
+	if len(updates) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `
+UPDATE series SET
+ cid=?,name=?,relative_path=?,one_shot=?,one_shot_override=?,file_modified_at=?,
+ books_count=?,latest_book_modified_at=?,latest_book_created_at=?,
+ sort_modified_at=?,sort_created_at=?,updated_at=?
+WHERE id=?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, ms := range updates {
+			if _, err := stmt.ExecContext(ctx,
+				ms.CID, ms.Name, ms.RelativePath, ms.OneShot, ms.OneShotOverride, ms.FileModifiedAt,
+				ms.BooksCount, ms.LatestBookModifiedAt, ms.LatestBookCreatedAt,
+				ms.SortModifiedAt, ms.SortCreatedAt, ms.UpdatedAt, ms.ID,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return insertUnionRows(ctx, tx, insertUnionSeriesSrcPrefix, `(?,?,?,?)`, unionSeriesSrcBatchRows, 4,
+		sources, func(args []any, row unionSeriesSrcRow) []any {
+			return append(args, row.UnionSeriesID, row.Src.Priority, row.Src.SeriesID, row.Src.LibraryID)
+		})
+}
+
+func writeUnionBookChanges(ctx context.Context, tx *sql.Tx, libraryID, now string, changes []unionBookChange, incremental bool) (bool, error) {
+	var inserts, updates []unionBookRow
+	var sourceDeletes, archiveChanges []string
+	var sources []unionBookSrcRow
+	for _, change := range changes {
+		mb := change.Book
+		if change.insert {
+			inserts = append(inserts, change.unionBookRow)
+		} else if change.update {
+			updates = append(updates, change.unionBookRow)
+		}
+		if change.replaceSources {
+			if !change.insert {
+				sourceDeletes = append(sourceDeletes, mb.ID)
+			}
+			for _, src := range mb.Sources {
+				sources = append(sources, unionBookSrcRow{UnionBookID: mb.ID, Src: src})
+			}
+		}
+		if change.archiveChanged {
+			archiveChanges = append(archiveChanges, mb.ID)
+		}
+	}
+	if err := execChunkedDelete(ctx, tx, `DELETE FROM union_book_sources WHERE union_book_id IN `, sourceDeletes); err != nil {
+		return false, err
+	}
+	if err := insertUnionRows(ctx, tx, insertUnionBookPrefix, `(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'union')`, unionBookBatchRows, 14,
+		inserts, func(args []any, row unionBookRow) []any {
+			mb := row.Book
+			return append(args, mb.ID, row.SeriesID, libraryID, mb.FileID, row.ParentCID, mb.Name,
+				mb.Size, mb.PickCode, mb.SHA1, mb.FileCreatedAt, mb.FileModifiedAt, mb.NumberSort, now, now)
+		}); err != nil {
+		return false, err
+	}
+	if len(updates) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `
+UPDATE books SET
+ series_id=?,file_id=?,parent_cid=?,name=?,size=?,pick_code=?,sha1=?,
+ file_created_at=?,file_modified_at=?,number_sort=?,updated_at=?
+WHERE id=?`)
+		if err != nil {
+			return false, err
+		}
+		defer stmt.Close()
+		for _, row := range updates {
+			mb := row.Book
+			if _, err := stmt.ExecContext(ctx,
+				row.SeriesID, mb.FileID, row.ParentCID, mb.Name, mb.Size, mb.PickCode, mb.SHA1,
+				mb.FileCreatedAt, mb.FileModifiedAt, mb.NumberSort, now, mb.ID,
+			); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := insertUnionRows(ctx, tx, insertUnionBookSrcPrefix, `(?,?,?,?,?)`, unionBookSrcBatchRows, 5,
+		sources, func(args []any, row unionBookSrcRow) []any {
+			return append(args, row.UnionBookID, row.Src.Priority, row.Src.BookID, row.Src.LibraryID, row.Src.Size)
+		}); err != nil {
+		return false, err
+	}
+	if err := execChunkedDelete(ctx, tx, `DELETE FROM zip_indexes WHERE book_id IN `, archiveChanges); err != nil {
+		return false, err
+	}
+	if incremental && len(archiveChanges) > 0 {
+		// Keep the need to refresh the ComicInfo cache across cancellation or restart,
+		// including archive replacements that retain the same source ID and size.
+		ids, err := json.Marshal(archiveChanges)
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE book_metadata SET comicinfo_version='',comicinfo_status='',updated_at=?
+WHERE book_id IN (SELECT value FROM json_each(?)) AND (comicinfo_version<>'' OR comicinfo_status<>'')`, now, string(ids)); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO union_book_metadata_dirty(library_id,book_id)
+SELECT ?,value FROM json_each(?) WHERE true ON CONFLICT DO NOTHING`, libraryID, string(ids)); err != nil {
+			return false, err
+		}
+	}
+	return len(archiveChanges) > 0, nil
 }
 
 func nullStrEqual(a, b sql.NullString) bool {
@@ -921,90 +1127,96 @@ WHERE ub.library_id=?`, unionLibraryID)
 	stats.RemovedStaleBooks = len(bookIDsToDelete)
 	stats.RemovedStaleSeries = len(seriesIDsToDelete)
 
-	type newSeriesBundle struct {
-		Series   *unionMergedSeries
-		NewBooks []unionBookRow
+	var seriesChanges []unionSeriesChange
+	var bookChanges []unionBookChange
+	var newSeriesChanges []unionSeriesChange
+	newSeriesBooks := make(map[string][]unionBookChange)
+	var winningSrcChangedIDs []string
+	totalCatalogOps := len(bookIDsToDelete) + len(seriesIDsToDelete)
+
+	for _, ms := range mergedList {
+		_, seriesExists := existingSeries[ms.ID]
+		for _, mb := range ms.Books {
+			oldB, bExists := existingBooks[mb.ID]
+			change := unionBookChange{
+				unionBookRow: unionBookRow{SeriesID: ms.ID, ParentCID: ms.CID, Book: mb},
+				insert:       !bExists,
+			}
+			if bExists {
+				change.update = oldB.SeriesID != ms.ID || oldB.FileID != mb.FileID || oldB.ParentCID != ms.CID ||
+					oldB.Name != mb.Name || oldB.Size != mb.Size || oldB.PickCode != mb.PickCode ||
+					oldB.SHA1 != mb.SHA1 || !nullStrEqual(oldB.FileCreatedAt, mb.FileCreatedAt) ||
+					!nullStrEqual(oldB.FileModifiedAt, mb.FileModifiedAt) || oldB.NumberSort != mb.NumberSort
+			}
+			oldBSrc := existingBookSrc[mb.ID]
+			change.replaceSources = !unionBookSourcesEqual(oldBSrc, mb.Sources)
+			change.archiveChanged = len(oldBSrc) > 0 && !sameUnionArchive(oldB, oldBSrc, mb)
+			if change.insert || change.update {
+				totalCatalogOps++
+				seriesWithBookChange[ms.ID] = true
+				if bExists && oldB.SeriesID != ms.ID {
+					seriesWithBookChange[oldB.SeriesID] = true
+				}
+			}
+			if change.replaceSources {
+				totalCatalogOps += len(oldBSrc) + len(mb.Sources)
+			}
+			if change.archiveChanged {
+				winningSrcChangedIDs = append(winningSrcChangedIDs, mb.ID)
+			}
+			if change.insert || change.update || change.replaceSources || change.archiveChanged {
+				if change.insert && !seriesExists {
+					newSeriesBooks[ms.ID] = append(newSeriesBooks[ms.ID], change)
+				} else {
+					bookChanges = append(bookChanges, change)
+				}
+			}
+		}
 	}
-	var (
-		newSeriesBundles        []newSeriesBundle
-		seriesToUpdate          []*unionMergedSeries
-		booksToInsertStandalone []unionBookRow
-		booksToUpdate           []unionBookRow
-		seriesSrcDeleteIDs      []string
-		seriesSrcInsert         []unionSeriesSrcRow
-		bookSrcDeleteIDs        []string
-		bookSrcInsert           []unionBookSrcRow
-		winningSrcChangedIDs    []string
-		totalNewBooksInBundles  int
-	)
 
 	for _, ms := range mergedList {
 		oldS, sExists := existingSeries[ms.ID]
-		var bundleNewBooks []unionBookRow
-		for _, mb := range ms.Books {
-			oldB, bExists := existingBooks[mb.ID]
-			if !bExists {
-				row := unionBookRow{SeriesID: ms.ID, ParentCID: ms.CID, Book: mb}
-				if !sExists {
-					bundleNewBooks = append(bundleNewBooks, row)
-				} else {
-					booksToInsertStandalone = append(booksToInsertStandalone, row)
-					for _, src := range mb.Sources {
-						bookSrcInsert = append(bookSrcInsert, unionBookSrcRow{UnionBookID: mb.ID, Src: src})
-					}
-				}
-				seriesWithBookChange[ms.ID] = true
-				continue
-			}
-			if oldB.SeriesID != ms.ID || oldB.FileID != mb.FileID || oldB.ParentCID != ms.CID ||
-				oldB.Name != mb.Name || oldB.Size != mb.Size || oldB.PickCode != mb.PickCode ||
-				oldB.SHA1 != mb.SHA1 || !nullStrEqual(oldB.FileCreatedAt, mb.FileCreatedAt) ||
-				!nullStrEqual(oldB.FileModifiedAt, mb.FileModifiedAt) || oldB.NumberSort != mb.NumberSort {
-				booksToUpdate = append(booksToUpdate, unionBookRow{SeriesID: ms.ID, ParentCID: ms.CID, Book: mb})
-				seriesWithBookChange[ms.ID] = true
-			}
-			oldBSrc := existingBookSrc[mb.ID]
-			if !unionBookSourcesEqual(oldBSrc, mb.Sources) {
-				if len(oldBSrc) > 0 {
-					bookSrcDeleteIDs = append(bookSrcDeleteIDs, mb.ID)
-				}
-				for _, src := range mb.Sources {
-					bookSrcInsert = append(bookSrcInsert, unionBookSrcRow{UnionBookID: mb.ID, Src: src})
-				}
-			}
-			if len(oldBSrc) > 0 && !sameUnionArchive(oldB, oldBSrc, mb) {
-				winningSrcChangedIDs = append(winningSrcChangedIDs, mb.ID)
-			}
-		}
-
+		change := unionSeriesChange{series: ms, insert: !sExists}
 		if !sExists {
 			computeUnionSeriesRollup(ms, now, now)
-			newSeriesBundles = append(newSeriesBundles, newSeriesBundle{Series: ms, NewBooks: bundleNewBooks})
-			totalNewBooksInBundles += len(bundleNewBooks)
-			continue
-		}
-
-		ms.OneShotOverride = ms.OneShotOverride || oldS.OneShotOverride
-		computeUnionSeriesRollup(ms, oldS.CreatedAt, oldS.UpdatedAt)
-		seriesChanged := oldS.CID != ms.CID || oldS.Name != ms.Name || oldS.RelativePath != ms.RelativePath ||
-			oldS.OneShot != ms.OneShot || oldS.OneShotOverride != ms.OneShotOverride || !nullStrEqual(oldS.FileModifiedAt, ms.FileModifiedAt) ||
-			oldS.BooksCount != ms.BooksCount || !nullStrEqual(oldS.LatestBookModifiedAt, ms.LatestBookModifiedAt) ||
-			!nullStrEqual(oldS.LatestBookCreatedAt, ms.LatestBookCreatedAt) ||
-			oldS.SortModifiedAt != ms.SortModifiedAt || oldS.SortCreatedAt != ms.SortCreatedAt ||
-			seriesWithBookChange[ms.ID]
-		if seriesChanged {
-			computeUnionSeriesRollup(ms, oldS.CreatedAt, now)
-			seriesToUpdate = append(seriesToUpdate, ms)
+		} else {
+			ms.OneShotOverride = ms.OneShotOverride || oldS.OneShotOverride
+			computeUnionSeriesRollup(ms, oldS.CreatedAt, oldS.UpdatedAt)
+			change.update = oldS.CID != ms.CID || oldS.Name != ms.Name || oldS.RelativePath != ms.RelativePath ||
+				oldS.OneShot != ms.OneShot || oldS.OneShotOverride != ms.OneShotOverride || !nullStrEqual(oldS.FileModifiedAt, ms.FileModifiedAt) ||
+				oldS.BooksCount != ms.BooksCount || !nullStrEqual(oldS.LatestBookModifiedAt, ms.LatestBookModifiedAt) ||
+				!nullStrEqual(oldS.LatestBookCreatedAt, ms.LatestBookCreatedAt) ||
+				oldS.SortModifiedAt != ms.SortModifiedAt || oldS.SortCreatedAt != ms.SortCreatedAt ||
+				seriesWithBookChange[ms.ID]
+			if change.update {
+				computeUnionSeriesRollup(ms, oldS.CreatedAt, now)
+			}
 		}
 		oldSSrc := existingSeriesSrc[ms.ID]
-		if !unionSeriesSourcesEqual(oldSSrc, ms.Sources) {
-			if len(oldSSrc) > 0 {
-				seriesSrcDeleteIDs = append(seriesSrcDeleteIDs, ms.ID)
-			}
-			for _, src := range ms.Sources {
-				seriesSrcInsert = append(seriesSrcInsert, unionSeriesSrcRow{UnionSeriesID: ms.ID, Src: src})
-			}
+		change.replaceSources = !unionSeriesSourcesEqual(oldSSrc, ms.Sources)
+		if change.insert || change.update {
+			totalCatalogOps++
 		}
+		if change.replaceSources {
+			totalCatalogOps += len(oldSSrc) + len(ms.Sources)
+		}
+		if change.insert {
+			newSeriesChanges = append(newSeriesChanges, change)
+		} else if change.update || change.replaceSources {
+			seriesChanges = append(seriesChanges, change)
+		}
+	}
+	sortBookChanges := func(a, b unionBookChange) int {
+		return strings.Compare(a.Book.ID, b.Book.ID)
+	}
+	slices.SortFunc(bookChanges, sortBookChanges)
+	bundleBooks := func(changes []unionSeriesChange) []unionBookChange {
+		var books []unionBookChange
+		for _, change := range changes {
+			books = append(books, newSeriesBooks[change.series.ID]...)
+		}
+		slices.SortFunc(books, sortBookChanges)
+		return books
 	}
 
 	var bookMoves []unionBookMove
@@ -1019,11 +1231,7 @@ WHERE ub.library_id=?`, unionLibraryID)
 	existingSeriesSrc = nil
 	existingBookSrc = nil
 
-	totalCatalogOps := len(newSeriesBundles) + len(seriesToUpdate) + len(seriesIDsToDelete) +
-		totalNewBooksInBundles + len(booksToInsertStandalone) + len(booksToUpdate) + len(bookIDsToDelete) +
-		len(seriesSrcDeleteIDs) + len(seriesSrcInsert) + len(bookSrcDeleteIDs) + len(bookSrcInsert)
-
-	// 4. Execute minimal writes using a dedicated connection (with temporary cache boost for large writes).
+	// Use a dedicated connection to reuse SQLite's page cache across write transactions.
 	var conn *sql.Conn
 	if tx == nil {
 		conn, err = s.db.Conn(ctx)
@@ -1037,258 +1245,150 @@ WHERE ub.library_id=?`, unionLibraryID)
 		}
 	}
 
-	const insertSeriesPrefix = `INSERT INTO series(
- id,library_id,cid,name,relative_path,one_shot,one_shot_override,file_modified_at,
- books_count,latest_book_modified_at,latest_book_created_at,sort_modified_at,sort_created_at,
- created_at,updated_at,seen_scan_id
-) VALUES `
-	const insertSeriesTuple = `(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'union')`
-	const insertBookPrefix = `INSERT INTO books(
- id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
- file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id
-) VALUES `
-	const insertBookTuple = `(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'union')`
-	const insertBookSQL = insertBookPrefix + insertBookTuple
-	const insertSeriesSrcPrefix = `INSERT INTO union_series_sources(union_series_id,priority,source_series_id,source_library_id) VALUES `
-	const insertSeriesSrcTuple = `(?,?,?,?)`
-	const insertSeriesSrcSQL = insertSeriesSrcPrefix + insertSeriesSrcTuple
-	const insertBookSrcPrefix = `INSERT INTO union_book_sources(union_book_id,priority,source_book_id,source_library_id,source_size) VALUES `
-	const insertBookSrcTuple = `(?,?,?,?,?)`
-	const insertBookSrcSQL = insertBookSrcPrefix + insertBookSrcTuple
+	var coverRefs []string
+	wroteIncrementalChunks := false
+	if tx == nil {
+		defer func() {
+			// A canceled refresh may have committed some catalog changes already.
+			if wroteIncrementalChunks {
+				s.NotifyBookSearchDirty()
+			}
+			if cleanup := s.importedCoverCleanup(); cleanup != nil && len(coverRefs) > 0 {
+				cleanup(context.WithoutCancel(ctx), coverRefs)
+			}
+		}()
+	}
 
-	writeNewBundlesTx := func(tx *sql.Tx, bundles []newSeriesBundle) error {
-		if len(bundles) == 0 {
-			return nil
-		}
-		var (
-			chunkBooks      []unionBookRow
-			chunkSeriesSrcs []unionSeriesSrcRow
-			chunkBookSrcs   []unionBookSrcRow
-		)
-
-		// 1. Multi-row batch insert series
-		batchSStmt, err := tx.PrepareContext(ctx, buildMultiInsertSQL(insertSeriesPrefix, insertSeriesTuple, unionSeriesBatchRows))
-		if err != nil {
+	inheritedMeta := 0
+	if tx == nil && len(bookMoves) == 0 && len(regroupLineage) == 0 && totalCatalogOps > unionIncrementalThreshold {
+		writeChunk := func(write func(*sql.Tx) (bool, error)) error {
+			err := RetryOnBusyDefault(ctx, func() error {
+				chunkTx, err := conn.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer chunkTx.Rollback()
+				if _, err := chunkTx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
+					return err
+				}
+				progressChanged, err := write(chunkTx)
+				if err != nil {
+					return err
+				}
+				if _, err := chunkTx.ExecContext(ctx, `
+UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+? WHERE id=1`, boolInt(progressChanged)); err != nil {
+					return err
+				}
+				return chunkTx.Commit()
+			})
+			wroteIncrementalChunks = wroteIncrementalChunks || err == nil
 			return err
 		}
-		defer batchSStmt.Close()
-		sArgs := make([]any, 0, unionSeriesBatchRows*15)
-		for i := 0; i < len(bundles); {
-			end := i + unionSeriesBatchRows
-			if end > len(bundles) {
-				end = len(bundles)
-			}
-			sArgs = sArgs[:0]
-			for _, b := range bundles[i:end] {
-				ms := b.Series
-				sArgs = append(sArgs,
-					ms.ID, unionLibraryID, ms.CID, ms.Name, ms.RelativePath,
-					ms.OneShot, ms.OneShotOverride, ms.FileModifiedAt,
-					ms.BooksCount, ms.LatestBookModifiedAt, ms.LatestBookCreatedAt,
-					ms.SortModifiedAt, ms.SortCreatedAt,
-					ms.CreatedAt, ms.UpdatedAt,
-				)
-				for _, src := range ms.Sources {
-					chunkSeriesSrcs = append(chunkSeriesSrcs, unionSeriesSrcRow{UnionSeriesID: ms.ID, Src: src})
+
+		writeSeriesChunk := func(chunk []unionSeriesChange, books []unionBookChange) error {
+			var inherited int
+			if err := writeChunk(func(chunkTx *sql.Tx) (bool, error) {
+				if err := writeUnionSeriesChanges(ctx, chunkTx, unionLibraryID, chunk); err != nil {
+					return false, err
 				}
-				chunkBooks = append(chunkBooks, b.NewBooks...)
+				// Propagate classification before any books from a newly mapped layer become visible.
+				var mappedIDs []string
+				for _, change := range chunk {
+					if change.replaceSources {
+						mappedIDs = append(mappedIDs, change.series.ID)
+					}
+				}
+				if len(mappedIDs) > 0 {
+					var err error
+					inherited, err = inheritUnionMetadataForSeriesTx(ctx, chunkTx, unionLibraryID, now, mappedIDs, func() error { return nil })
+					if err != nil {
+						return false, err
+					}
+				}
+				return writeUnionBookChanges(ctx, chunkTx, unionLibraryID, now, books, true)
+			}); err != nil {
+				return err
 			}
-			if end-i == unionSeriesBatchRows {
-				if _, err := batchSStmt.ExecContext(ctx, sArgs...); err != nil {
+			inheritedMeta += inherited
+			return nil
+		}
+		// Publish new series with their books, including their source mappings.
+		for len(newSeriesChanges) > 0 {
+			end, books := 1, len(newSeriesBooks[newSeriesChanges[0].series.ID])
+			for end < min(len(newSeriesChanges), unionWriteChunkSize) {
+				nextBooks := len(newSeriesBooks[newSeriesChanges[end].series.ID])
+				if books+nextBooks > unionWriteChunkSize {
+					break
+				}
+				books += nextBooks
+				end++
+			}
+			chunk := newSeriesChanges[:end]
+			if err := writeSeriesChunk(chunk, bundleBooks(chunk)); err != nil {
+				return UnionRefreshStats{}, err
+			}
+			newSeriesChanges = newSeriesChanges[end:]
+		}
+		newSeriesBooks = nil
+		for chunk := range slices.Chunk(seriesChanges, unionWriteChunkSize) {
+			if err := writeSeriesChunk(chunk, nil); err != nil {
+				return UnionRefreshStats{}, err
+			}
+		}
+		seriesChanges = nil
+
+		for chunk := range slices.Chunk(bookChanges, unionWriteChunkSize) {
+			if err := writeChunk(func(chunkTx *sql.Tx) (bool, error) {
+				return writeUnionBookChanges(ctx, chunkTx, unionLibraryID, now, chunk, true)
+			}); err != nil {
+				return UnionRefreshStats{}, err
+			}
+		}
+		bookChanges = nil
+
+		deleteChunks := func(ids []string, books bool) error {
+			slices.Sort(ids)
+			for chunk := range slices.Chunk(ids, unionWriteChunkSize) {
+				var refs []string
+				if err := writeChunk(func(chunkTx *sql.Tx) (bool, error) {
+					var err error
+					if books {
+						refs, err = s.deleteUnionCatalogRows(ctx, chunkTx, chunk, nil)
+					} else {
+						refs, err = s.deleteUnionCatalogRows(ctx, chunkTx, nil, chunk)
+					}
+					return false, err
+				}); err != nil {
 					return err
 				}
-			} else {
-				if _, err := tx.ExecContext(ctx, buildMultiInsertSQL(insertSeriesPrefix, insertSeriesTuple, end-i), sArgs...); err != nil {
-					return err
-				}
+				coverRefs = append(coverRefs, refs...)
 			}
-			i = end
+			return nil
 		}
-
-		// 2. Multi-row batch insert books
-		if len(chunkBooks) > 0 {
-			batchBStmt, err := tx.PrepareContext(ctx, buildMultiInsertSQL(insertBookPrefix, insertBookTuple, unionBookBatchRows))
-			if err != nil {
-				return err
-			}
-			defer batchBStmt.Close()
-			bArgs := make([]any, 0, unionBookBatchRows*14)
-			for i := 0; i < len(chunkBooks); {
-				end := i + unionBookBatchRows
-				if end > len(chunkBooks) {
-					end = len(chunkBooks)
-				}
-				bArgs = bArgs[:0]
-				for _, br := range chunkBooks[i:end] {
-					mb := br.Book
-					bArgs = append(bArgs,
-						mb.ID, br.SeriesID, unionLibraryID, mb.FileID, br.ParentCID, mb.Name,
-						mb.Size, mb.PickCode, mb.SHA1, mb.FileCreatedAt, mb.FileModifiedAt,
-						mb.NumberSort, now, now,
-					)
-					for _, src := range mb.Sources {
-						chunkBookSrcs = append(chunkBookSrcs, unionBookSrcRow{UnionBookID: mb.ID, Src: src})
-					}
-				}
-				if end-i == unionBookBatchRows {
-					if _, err := batchBStmt.ExecContext(ctx, bArgs...); err != nil {
-						return err
-					}
-				} else {
-					if _, err := tx.ExecContext(ctx, buildMultiInsertSQL(insertBookPrefix, insertBookTuple, end-i), bArgs...); err != nil {
-						return err
-					}
-				}
-				i = end
-			}
+		if err := deleteChunks(bookIDsToDelete, true); err != nil {
+			return UnionRefreshStats{}, err
 		}
-
-		// 3. Multi-row batch insert union_series_sources (already sorted by union_series_id, priority)
-		if len(chunkSeriesSrcs) > 0 {
-			batchSSStmt, err := tx.PrepareContext(ctx, buildMultiInsertSQL(insertSeriesSrcPrefix, insertSeriesSrcTuple, unionSeriesSrcBatchRows))
-			if err != nil {
-				return err
-			}
-			defer batchSSStmt.Close()
-			ssArgs := make([]any, 0, unionSeriesSrcBatchRows*4)
-			for i := 0; i < len(chunkSeriesSrcs); {
-				end := i + unionSeriesSrcBatchRows
-				if end > len(chunkSeriesSrcs) {
-					end = len(chunkSeriesSrcs)
-				}
-				ssArgs = ssArgs[:0]
-				for _, row := range chunkSeriesSrcs[i:end] {
-					ssArgs = append(ssArgs, row.UnionSeriesID, row.Src.Priority, row.Src.SeriesID, row.Src.LibraryID)
-				}
-				if end-i == unionSeriesSrcBatchRows {
-					if _, err := batchSSStmt.ExecContext(ctx, ssArgs...); err != nil {
-						return err
-					}
-				} else {
-					if _, err := tx.ExecContext(ctx, buildMultiInsertSQL(insertSeriesSrcPrefix, insertSeriesSrcTuple, end-i), ssArgs...); err != nil {
-						return err
-					}
-				}
-				i = end
-			}
+		if err := deleteChunks(seriesIDsToDelete, false); err != nil {
+			return UnionRefreshStats{}, err
 		}
-
-		// 4. Multi-row batch insert union_book_sources (sorted by WITHOUT ROWID primary key)
-		if len(chunkBookSrcs) > 0 {
-			slices.SortFunc(chunkBookSrcs, func(a, b unionBookSrcRow) int {
-				if c := strings.Compare(a.UnionBookID, b.UnionBookID); c != 0 {
-					return c
-				}
-				return a.Src.Priority - b.Src.Priority
-			})
-			batchBSStmt, err := tx.PrepareContext(ctx, buildMultiInsertSQL(insertBookSrcPrefix, insertBookSrcTuple, unionBookSrcBatchRows))
-			if err != nil {
-				return err
-			}
-			defer batchBSStmt.Close()
-			bsArgs := make([]any, 0, unionBookSrcBatchRows*5)
-			for i := 0; i < len(chunkBookSrcs); {
-				end := i + unionBookSrcBatchRows
-				if end > len(chunkBookSrcs) {
-					end = len(chunkBookSrcs)
-				}
-				bsArgs = bsArgs[:0]
-				for _, row := range chunkBookSrcs[i:end] {
-					bsArgs = append(bsArgs, row.UnionBookID, row.Src.Priority, row.Src.BookID, row.Src.LibraryID, row.Src.Size)
-				}
-				if end-i == unionBookSrcBatchRows {
-					if _, err := batchBSStmt.ExecContext(ctx, bsArgs...); err != nil {
-						return err
-					}
-				} else {
-					if _, err := tx.ExecContext(ctx, buildMultiInsertSQL(insertBookSrcPrefix, insertBookSrcTuple, end-i), bsArgs...); err != nil {
-						return err
-					}
-				}
-				i = end
-			}
-		}
-		return nil
+		bookIDsToDelete = nil
+		seriesIDsToDelete = nil
 	}
 
-	// For large cold/bulk inserts, delete stale rows first and write new series in bounded chunks
-	// so each write transaction holds the lock briefly and WAL stays compact.
-	wroteBundlesInChunks := false
-	if tx == nil && len(newSeriesBundles) > unionBulkChunkSeries && len(bookMoves) == 0 && len(regroupLineage) == 0 {
-		if len(bookIDsToDelete) > 0 || len(seriesIDsToDelete) > 0 {
-			delTx, err := conn.BeginTx(ctx, nil)
-			if err != nil {
-				return UnionRefreshStats{}, err
-			}
-			if _, err := delTx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
-				delTx.Rollback()
-				return UnionRefreshStats{}, err
-			}
-			refs, err := s.deleteUnionCatalogRows(ctx, delTx, bookIDsToDelete, seriesIDsToDelete)
-			if err != nil {
-				delTx.Rollback()
-				return UnionRefreshStats{}, err
-			}
-			if _, err := delTx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1 WHERE id=1`); err != nil {
-				delTx.Rollback()
-				return UnionRefreshStats{}, err
-			}
-			if err := delTx.Commit(); err != nil {
-				return UnionRefreshStats{}, err
-			}
-			if cleanup := s.importedCoverCleanup(); cleanup != nil && len(refs) > 0 {
-				cleanup(ctx, refs)
-			}
-			bookIDsToDelete = nil
-			seriesIDsToDelete = nil
-		}
-
-		for start := 0; start < len(newSeriesBundles); start += unionBulkChunkSeries {
-			if err := ctx.Err(); err != nil {
-				return UnionRefreshStats{}, err
-			}
-			end := start + unionBulkChunkSeries
-			if end > len(newSeriesBundles) {
-				end = len(newSeriesBundles)
-			}
-			chunkTx, err := conn.BeginTx(ctx, nil)
-			if err != nil {
-				return UnionRefreshStats{}, err
-			}
-			if _, err := chunkTx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
-				chunkTx.Rollback()
-				return UnionRefreshStats{}, err
-			}
-			if err := writeNewBundlesTx(chunkTx, newSeriesBundles[start:end]); err != nil {
-				chunkTx.Rollback()
-				return UnionRefreshStats{}, err
-			}
-			if _, err := chunkTx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1 WHERE id=1`); err != nil {
-				chunkTx.Rollback()
-				return UnionRefreshStats{}, err
-			}
-			if err := chunkTx.Commit(); err != nil {
-				return UnionRefreshStats{}, err
-			}
-		}
-		newSeriesBundles = nil
-		wroteBundlesInChunks = true
-	}
-
-	// Final transaction: remaining catalog diffs + metadata/progress/zip/collection inheritance + library status.
-	if tx == nil {
-		tx, err = conn.BeginTx(ctx, nil)
+	// Finish inheritance and publish the scan status after all catalog chunks have committed.
+	ownsTx := tx == nil
+	if ownsTx {
+		err = RetryOnBusyDefault(ctx, func() error {
+			tx, err = conn.BeginTx(ctx, nil)
+			return err
+		})
 		if err != nil {
 			return UnionRefreshStats{}, err
 		}
 	}
 	defer tx.Rollback()
 
-	hasPendingCatalogWrites := len(newSeriesBundles) > 0 || len(seriesToUpdate) > 0 ||
-		len(seriesIDsToDelete) > 0 || len(booksToInsertStandalone) > 0 || len(booksToUpdate) > 0 ||
-		len(bookIDsToDelete) > 0 || len(seriesSrcDeleteIDs) > 0 || len(seriesSrcInsert) > 0 ||
-		len(bookSrcDeleteIDs) > 0 || len(bookSrcInsert) > 0
-
+	hasPendingCatalogWrites := len(newSeriesChanges)+len(seriesChanges)+len(bookChanges)+len(bookIDsToDelete)+len(seriesIDsToDelete) > 0
 	bulkEnabled := false
 	enableBulk := func() error {
 		if bulkEnabled {
@@ -1303,8 +1403,7 @@ WHERE ub.library_id=?`, unionLibraryID)
 
 	catalogMutated := false
 	progressMutated := false
-	inheritedMeta := 0
-	var coverRefs []string
+	var finalCoverRefs []string
 
 	if hasPendingCatalogWrites {
 		if err := enableBulk(); err != nil {
@@ -1312,122 +1411,18 @@ WHERE ub.library_id=?`, unionLibraryID)
 		}
 		catalogMutated = true
 
-		if err := execChunkedDelete(ctx, tx, `DELETE FROM union_book_sources WHERE union_book_id IN `, bookSrcDeleteIDs); err != nil {
+		if err := writeUnionSeriesChanges(ctx, tx, unionLibraryID, newSeriesChanges); err != nil {
 			return UnionRefreshStats{}, err
 		}
-		if err := execChunkedDelete(ctx, tx, `DELETE FROM union_series_sources WHERE union_series_id IN `, seriesSrcDeleteIDs); err != nil {
+		if _, err := writeUnionBookChanges(ctx, tx, unionLibraryID, now, bundleBooks(newSeriesChanges), false); err != nil {
 			return UnionRefreshStats{}, err
 		}
-		if err := writeNewBundlesTx(tx, newSeriesBundles); err != nil {
+		if err := writeUnionSeriesChanges(ctx, tx, unionLibraryID, seriesChanges); err != nil {
 			return UnionRefreshStats{}, err
 		}
-
-		if len(seriesToUpdate) > 0 {
-			stmtUpdS, err := tx.PrepareContext(ctx, `
-UPDATE series SET
- cid=?,name=?,relative_path=?,one_shot=?,one_shot_override=?,file_modified_at=?,
- books_count=?,latest_book_modified_at=?,latest_book_created_at=?,
- sort_modified_at=?,sort_created_at=?,updated_at=?
-WHERE id=?`)
-			if err != nil {
-				return UnionRefreshStats{}, err
-			}
-			for _, ms := range seriesToUpdate {
-				if _, err := stmtUpdS.ExecContext(ctx,
-					ms.CID, ms.Name, ms.RelativePath, ms.OneShot, ms.OneShotOverride, ms.FileModifiedAt,
-					ms.BooksCount, ms.LatestBookModifiedAt, ms.LatestBookCreatedAt,
-					ms.SortModifiedAt, ms.SortCreatedAt, ms.UpdatedAt, ms.ID,
-				); err != nil {
-					stmtUpdS.Close()
-					return UnionRefreshStats{}, err
-				}
-			}
-			stmtUpdS.Close()
-		}
-
-		if len(booksToInsertStandalone) > 0 {
-			stmtInsB, err := tx.PrepareContext(ctx, insertBookSQL)
-			if err != nil {
-				return UnionRefreshStats{}, err
-			}
-			for _, br := range booksToInsertStandalone {
-				mb := br.Book
-				if _, err := stmtInsB.ExecContext(ctx,
-					mb.ID, br.SeriesID, unionLibraryID, mb.FileID, br.ParentCID, mb.Name,
-					mb.Size, mb.PickCode, mb.SHA1, mb.FileCreatedAt, mb.FileModifiedAt,
-					mb.NumberSort, now, now,
-				); err != nil {
-					stmtInsB.Close()
-					return UnionRefreshStats{}, err
-				}
-			}
-			stmtInsB.Close()
-		}
-
-		if len(booksToUpdate) > 0 {
-			stmtUpdB, err := tx.PrepareContext(ctx, `
-UPDATE books SET
- series_id=?,file_id=?,parent_cid=?,name=?,size=?,pick_code=?,sha1=?,
- file_created_at=?,file_modified_at=?,number_sort=?,updated_at=?
-WHERE id=?`)
-			if err != nil {
-				return UnionRefreshStats{}, err
-			}
-			for _, br := range booksToUpdate {
-				mb := br.Book
-				if _, err := stmtUpdB.ExecContext(ctx,
-					br.SeriesID, mb.FileID, br.ParentCID, mb.Name, mb.Size, mb.PickCode, mb.SHA1,
-					mb.FileCreatedAt, mb.FileModifiedAt, mb.NumberSort, now, mb.ID,
-				); err != nil {
-					stmtUpdB.Close()
-					return UnionRefreshStats{}, err
-				}
-			}
-			stmtUpdB.Close()
-		}
-
-		if len(seriesSrcInsert) > 0 {
-			stmtSS, err := tx.PrepareContext(ctx, insertSeriesSrcSQL)
-			if err != nil {
-				return UnionRefreshStats{}, err
-			}
-			for _, row := range seriesSrcInsert {
-				if _, err := stmtSS.ExecContext(ctx,
-					row.UnionSeriesID, row.Src.Priority, row.Src.SeriesID, row.Src.LibraryID,
-				); err != nil {
-					stmtSS.Close()
-					return UnionRefreshStats{}, err
-				}
-			}
-			stmtSS.Close()
-		}
-
-		if len(bookSrcInsert) > 0 {
-			slices.SortFunc(bookSrcInsert, func(a, b unionBookSrcRow) int {
-				if c := strings.Compare(a.UnionBookID, b.UnionBookID); c != 0 {
-					return c
-				}
-				return a.Src.Priority - b.Src.Priority
-			})
-			stmtBS, err := tx.PrepareContext(ctx, insertBookSrcSQL)
-			if err != nil {
-				return UnionRefreshStats{}, err
-			}
-			for _, row := range bookSrcInsert {
-				if _, err := stmtBS.ExecContext(ctx,
-					row.UnionBookID, row.Src.Priority, row.Src.BookID, row.Src.LibraryID, row.Src.Size,
-				); err != nil {
-					stmtBS.Close()
-					return UnionRefreshStats{}, err
-				}
-			}
-			stmtBS.Close()
-		}
-		if len(winningSrcChangedIDs) > 0 {
-			if err := execChunkedDelete(ctx, tx, `DELETE FROM zip_indexes WHERE book_id IN `, winningSrcChangedIDs); err != nil {
-				return UnionRefreshStats{}, err
-			}
-			progressMutated = true
+		progressMutated, err = writeUnionBookChanges(ctx, tx, unionLibraryID, now, bookChanges, false)
+		if err != nil {
+			return UnionRefreshStats{}, err
 		}
 		if len(bookMoves) > 0 {
 			if err := moveUnionRegroupState(ctx, tx, bookMoves, seriesMoves); err != nil {
@@ -1445,7 +1440,7 @@ WHERE id=?`)
 				return UnionRefreshStats{}, err
 			}
 		}
-		coverRefs, err = s.deleteUnionCatalogRows(ctx, tx, bookIDsToDelete, seriesIDsToDelete)
+		finalCoverRefs, err = s.deleteUnionCatalogRows(ctx, tx, bookIDsToDelete, seriesIDsToDelete)
 		if err != nil {
 			return UnionRefreshStats{}, err
 		}
@@ -1453,15 +1448,14 @@ WHERE id=?`)
 
 	// 5. Inherit series_metadata (and genres/tags/authors) for union series lacking metadata yet.
 	if len(regroupLineage) == 0 {
-		inheritedMeta, err = inheritUnionMetadataTx(ctx, tx, unionLibraryID, now, enableBulk)
+		count, err := inheritUnionMetadataTx(ctx, tx, unionLibraryID, now, enableBulk)
 		if err != nil {
 			return UnionRefreshStats{}, err
 		}
+		inheritedMeta += count
+		catalogMutated = catalogMutated || count > 0
 	}
 	stats.InheritedMetadata = inheritedMeta
-	if inheritedMeta > 0 {
-		catalogMutated = true
-	}
 
 	// 6. Inherit book_read_progress & book_page_progress for union books without progress (and without reset tombstone).
 	inheritedProg, err := inheritUnionProgressTx(ctx, tx, unionLibraryID, enableBulk)
@@ -1514,7 +1508,7 @@ WHERE id=?`, now, now, unionLibraryID); err != nil {
 
 	if bulkEnabled {
 		catBump, progBump := 0, 0
-		if catalogMutated || wroteBundlesInChunks {
+		if catalogMutated || wroteIncrementalChunks {
 			catBump = 1
 		}
 		if progressMutated {
@@ -1531,10 +1525,12 @@ WHERE id=1`, catBump, progBump); err != nil {
 	if err := tx.Commit(); err != nil {
 		return UnionRefreshStats{}, err
 	}
-	if cleanup := s.importedCoverCleanup(); cleanup != nil && len(coverRefs) > 0 {
-		cleanup(ctx, coverRefs)
+	if ownsTx {
+		coverRefs = append(coverRefs, finalCoverRefs...)
+	} else if cleanup := s.importedCoverCleanup(); cleanup != nil && len(finalCoverRefs) > 0 {
+		cleanup(ctx, finalCoverRefs)
 	}
-	if inheritedBookMeta > 0 || catalogMutated {
+	if !wroteIncrementalChunks && (inheritedBookMeta > 0 || catalogMutated) {
 		s.NotifyBookSearchDirty()
 	}
 	return stats, nil
@@ -1583,13 +1579,33 @@ func inheritUnionMetadataTx(
 	unionLibraryID, now string,
 	enableBulk func() error,
 ) (int, error) {
+	return inheritUnionMetadataForSeriesTx(ctx, tx, unionLibraryID, now, nil, enableBulk)
+}
+
+func inheritUnionMetadataForSeriesTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	unionLibraryID, now string,
+	seriesIDs []string,
+	enableBulk func() error,
+) (int, error) {
+	filter := "us.library_id=?"
+	args := []any{unionLibraryID}
+	if len(seriesIDs) > 0 {
+		ids, err := json.Marshal(seriesIDs)
+		if err != nil {
+			return 0, err
+		}
+		filter += " AND us.id IN (SELECT value FROM json_each(?))"
+		args = append(args, string(ids))
+	}
 	var hasMissing int
 	if err := tx.QueryRowContext(ctx, `
 SELECT EXISTS(
   SELECT 1 FROM series us
   LEFT JOIN series_metadata um ON um.series_id=us.id
-  WHERE us.library_id=? AND um.series_id IS NULL
-)`, unionLibraryID).Scan(&hasMissing); err != nil {
+  WHERE `+filter+` AND um.series_id IS NULL
+)`, args...).Scan(&hasMissing); err != nil {
 		return 0, err
 	}
 	// Conservatively propagate NSFW status from ANY backing source series to unlocked union metadata
@@ -1602,8 +1618,8 @@ WHERE nsfw_lock=0 AND is_nsfw=0 AND series_id IN (
   FROM series us
   JOIN union_series_sources uss ON uss.union_series_id=us.id
   JOIN series_metadata ssm ON ssm.series_id=uss.source_series_id
-  WHERE us.library_id=? AND ssm.is_nsfw=1
-)`, now, unionLibraryID); err != nil {
+  WHERE `+filter+` AND ssm.is_nsfw=1
+)`, append([]any{now}, args...)...); err != nil {
 		return 0, err
 	}
 	if hasMissing == 0 {
@@ -1635,11 +1651,11 @@ SELECT union_series_id, source_series_id FROM (
            uss.priority ASC
          ) AS rn
   FROM union_series_sources uss
-  JOIN series us ON us.id=uss.union_series_id AND us.library_id=?
+  JOIN series us ON us.id=uss.union_series_id
   JOIN series_metadata sm ON sm.series_id=uss.source_series_id
   LEFT JOIN series_metadata um ON um.series_id=uss.union_series_id
-  WHERE um.series_id IS NULL
-) WHERE rn=1`, unionLibraryID)
+  WHERE `+filter+` AND um.series_id IS NULL
+) WHERE rn=1`, args...)
 	if err != nil {
 		return 0, err
 	}

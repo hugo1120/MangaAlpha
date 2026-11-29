@@ -387,21 +387,23 @@ type GlobalPerformanceStats struct {
 }
 
 type ScanRun struct {
-	ID              string  `json:"id"`
-	LibraryID       *string `json:"libraryId"`
-	LibraryName     string  `json:"libraryName"`
-	Status          string  `json:"status"`
-	TriggerType     string  `json:"triggerType"`
-	StartedAt       *string `json:"startedAt"`
-	CompletedAt     *string `json:"completedAt"`
-	DirectoriesSeen int64   `json:"directoriesSeen"`
-	FilesSeen       int64   `json:"filesSeen"`
-	SeriesSeen      int64   `json:"seriesSeen"`
-	BooksSeen       int64   `json:"booksSeen"`
-	CurrentPath     string  `json:"currentPath"`
-	Error           string  `json:"error"`
-	CancelRequested bool    `json:"cancelRequested"`
-	CreatedAt       string  `json:"createdAt"`
+	ID                string  `json:"id"`
+	LibraryID         *string `json:"libraryId"`
+	LibraryName       string  `json:"libraryName"`
+	ProviderType      string  `json:"providerType,omitempty"`
+	WebDAVAccountName string  `json:"webdavAccountName,omitempty"`
+	Status            string  `json:"status"`
+	TriggerType       string  `json:"triggerType"`
+	StartedAt         *string `json:"startedAt"`
+	CompletedAt       *string `json:"completedAt"`
+	DirectoriesSeen   int64   `json:"directoriesSeen"`
+	FilesSeen         int64   `json:"filesSeen"`
+	SeriesSeen        int64   `json:"seriesSeen"`
+	BooksSeen         int64   `json:"booksSeen"`
+	CurrentPath       string  `json:"currentPath"`
+	Error             string  `json:"error"`
+	CancelRequested   bool    `json:"cancelRequested"`
+	CreatedAt         string  `json:"createdAt"`
 }
 
 type CacheStats struct {
@@ -425,21 +427,23 @@ type LibrarySchedule struct {
 }
 
 type PipelineRun struct {
-	ID              string   `json:"id"`
-	LibraryID       string   `json:"libraryId"`
-	LibraryName     string   `json:"libraryName"`
-	TriggerType     string   `json:"triggerType"`
-	Status          string   `json:"status"` // queued | running | success | partial | failed | canceled
-	Stage           string   `json:"stage"`  // queued | scan | union_refresh | bangumi | cover | done
-	ScanRunIDs      []string `json:"scanRunIds"`
-	BangumiRunID    string   `json:"bangumiRunId,omitempty"`
-	CoverRunID      string   `json:"coverRunId,omitempty"`
-	Summary         string   `json:"summary"`
-	Error           string   `json:"error"`
-	CancelRequested bool     `json:"cancelRequested"`
-	StartedAt       *string  `json:"startedAt"`
-	CompletedAt     *string  `json:"completedAt"`
-	CreatedAt       string   `json:"createdAt"`
+	ID                string   `json:"id"`
+	LibraryID         string   `json:"libraryId"`
+	LibraryName       string   `json:"libraryName"`
+	ProviderType      string   `json:"providerType,omitempty"`
+	WebDAVAccountName string   `json:"webdavAccountName,omitempty"`
+	TriggerType       string   `json:"triggerType"`
+	Status            string   `json:"status"` // queued | running | success | partial | failed | canceled
+	Stage             string   `json:"stage"`  // queued | scan | union_refresh | bangumi | cover | done
+	ScanRunIDs        []string `json:"scanRunIds"`
+	BangumiRunID      string   `json:"bangumiRunId,omitempty"`
+	CoverRunID        string   `json:"coverRunId,omitempty"`
+	Summary           string   `json:"summary"`
+	Error             string   `json:"error"`
+	CancelRequested   bool     `json:"cancelRequested"`
+	StartedAt         *string  `json:"startedAt"`
+	CompletedAt       *string  `json:"completedAt"`
+	CreatedAt         string   `json:"createdAt"`
 }
 
 type BangumiMatch struct {

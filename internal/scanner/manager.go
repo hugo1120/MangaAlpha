@@ -33,21 +33,26 @@ type Manager struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	jobs   chan job
+	notify chan struct{}
 	wg     sync.WaitGroup
 	stop   sync.Once
 
 	localIOSlot chan struct{}
-	mu          sync.Mutex
-	queued      map[string]string
-	activeRunID string
-	activeStop  context.CancelFunc
-	listeners   []func(libraryID, runID, trigger, status string)
+	// Serialize submissions with the worker's deferred union enqueue decision.
+	enqueueMu      sync.Mutex
+	mu             sync.Mutex
+	pending        []job
+	queued         map[string]string
+	deferredUnions map[string]bool
+	activeRunID    string
+	activeStop     context.CancelFunc
+	listeners      []func(libraryID, runID, trigger, status string)
 }
 
 type job struct {
 	runID   string
 	library database.Library
+	trigger string
 }
 
 type queueDir struct {
@@ -65,6 +70,8 @@ type counters struct {
 	books       int64
 }
 
+const unionRefreshTrigger = "union_refresh"
+
 func New(store *database.Store, client *oneonefive.Client, logger *slog.Logger) *Manager {
 	return NewWithWebDAV(store, client, webdav.NewManager(), logger)
 }
@@ -79,26 +86,23 @@ func NewWithWebDAV(
 		webdavManager = webdav.NewManager()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, _ = store.DB().ExecContext(ctx, `
-UPDATE scan_runs SET status='failed',completed_at=?,error='service restarted before scan completed'
-WHERE status IN ('queued','running')`, now)
-	_, _ = store.DB().ExecContext(ctx, `
-UPDATE libraries SET last_scan_status='failed',last_scan_completed_at=?,
- last_scan_error='service restarted before scan completed'
-WHERE last_scan_status='running'`, now)
-	_, _ = store.DB().ExecContext(ctx, `DELETE FROM scan_books_staging`)
-	_, _ = store.DB().ExecContext(ctx, `DELETE FROM scan_series_staging`)
+	if logger == nil {
+		logger = slog.Default()
+	}
 	m := &Manager{
-		store:       store,
-		client:      client,
-		webdav:      webdavManager,
-		logger:      logger,
-		ctx:         ctx,
-		cancel:      cancel,
-		jobs:        make(chan job, 64),
-		localIOSlot: make(chan struct{}, 1),
-		queued:      make(map[string]string),
+		store:          store,
+		client:         client,
+		webdav:         webdavManager,
+		logger:         logger,
+		ctx:            ctx,
+		cancel:         cancel,
+		notify:         make(chan struct{}, 1),
+		localIOSlot:    make(chan struct{}, 1),
+		queued:         make(map[string]string),
+		deferredUnions: make(map[string]bool),
+	}
+	if err := m.recoverRuns(ctx); err != nil {
+		logger.Error("recover scan queue", "error", err)
 	}
 	m.wg.Add(1)
 	go m.worker()
@@ -141,24 +145,74 @@ func (m *Manager) Close() {
 	})
 }
 
+func (m *Manager) recoverRuns(ctx context.Context) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	var recovered []job
+	err := m.writeTx(ctx, func(tx *sql.Tx) error {
+		recovered = nil
+		if _, err := tx.ExecContext(ctx, `
+UPDATE scan_runs SET status='failed',completed_at=?,error='service restarted before scan completed'
+WHERE status IN ('queued','running') AND (trigger_type<>? OR library_id IS NULL);
+UPDATE libraries SET last_scan_status='failed',last_scan_completed_at=?,
+ last_scan_error='service restarted before scan completed'
+WHERE last_scan_status='running' AND provider_type<>'union';
+DELETE FROM scan_books_staging;
+DELETE FROM scan_series_staging;`, now, unionRefreshTrigger, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE scan_runs SET status='queued',started_at=NULL
+WHERE status IN ('queued','running') AND trigger_type=?`, unionRefreshTrigger); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `
+SELECT r.id,r.library_id,l.name FROM scan_runs r JOIN libraries l ON l.id=r.library_id
+WHERE r.status='queued' AND r.trigger_type=? ORDER BY r.created_at,r.id`, unionRefreshTrigger)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item job
+			if err := rows.Scan(&item.runID, &item.library.ID, &item.library.Name); err != nil {
+				return err
+			}
+			item.library.ProviderType = database.ProviderUnion
+			item.trigger = unionRefreshTrigger
+			recovered = append(recovered, item)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return err
+	}
+	m.publishJobs(recovered, false)
+	return nil
+}
+
 func (m *Manager) StartAll(ctx context.Context, trigger string) ([]database.ScanRun, error) {
 	libraries, err := m.store.LibrariesBasic(ctx, false)
 	if err != nil {
 		return nil, err
 	}
+	m.enqueueMu.Lock()
+	defer m.enqueueMu.Unlock()
+	var jobs []job
 	runs := make([]database.ScanRun, 0)
+	defer func() { m.publishJobs(jobs, false) }()
 	for _, library := range libraries {
 		if !library.Enabled || library.EffectiveProvider() == database.ProviderUnion {
 			continue
 		}
-		run, err := m.StartLibrary(ctx, library.ID, trigger)
+		run, err := m.createRun(ctx, library, scanTrigger(trigger))
+		if errors.Is(err, ErrAlreadyQueued) {
+			continue
+		}
 		if err != nil {
-			if errors.Is(err, ErrAlreadyQueued) {
-				continue
-			}
 			return runs, err
 		}
 		runs = append(runs, run)
+		jobs = append(jobs, job{runID: run.ID, library: library, trigger: run.TriggerType})
 	}
 	return runs, nil
 }
@@ -169,7 +223,77 @@ var (
 	ErrUnionLibraryNotScannable = errors.New("union library cannot be scanned directly; scan member libraries or refresh the union")
 )
 
+func scanTrigger(trigger string) string {
+	if trigger == "" || trigger == unionRefreshTrigger {
+		return "manual"
+	}
+	return trigger
+}
+
+// StartLibraries publishes a selection together so related jobs can be coalesced
+// even when a physical scan finishes before the next job could be submitted.
+func (m *Manager) StartLibraries(ctx context.Context, libraryIDs []string, trigger string) (runs []database.ScanRun, alreadyQueued, failed int) {
+	m.enqueueMu.Lock()
+	defer m.enqueueMu.Unlock()
+	var jobs []job
+	seen := make(map[string]bool, len(libraryIDs))
+	for _, libraryID := range libraryIDs {
+		if seen[libraryID] {
+			continue
+		}
+		seen[libraryID] = true
+		library, err := m.physicalLibrary(ctx, libraryID)
+		if err != nil {
+			failed++
+			continue
+		}
+		run, err := m.createRun(ctx, library, scanTrigger(trigger))
+		switch {
+		case errors.Is(err, ErrAlreadyQueued):
+			alreadyQueued++
+		case err != nil:
+			failed++
+		default:
+			runs = append(runs, run)
+			jobs = append(jobs, job{runID: run.ID, library: library, trigger: run.TriggerType})
+		}
+	}
+	m.publishJobs(jobs, false)
+	return runs, alreadyQueued, failed
+}
+
+func (m *Manager) physicalLibrary(ctx context.Context, libraryID string) (database.Library, error) {
+	library, err := m.store.LibraryBasic(ctx, libraryID)
+	if err == nil {
+		switch {
+		case !library.Enabled:
+			err = ErrLibraryHidden
+		case library.EffectiveProvider() == database.ProviderUnion:
+			err = ErrUnionLibraryNotScannable
+		}
+	}
+	return library, err
+}
+
 func (m *Manager) StartLibrary(ctx context.Context, libraryID, trigger string) (database.ScanRun, error) {
+	library, err := m.physicalLibrary(ctx, libraryID)
+	if err != nil {
+		return database.ScanRun{}, err
+	}
+	m.enqueueMu.Lock()
+	defer m.enqueueMu.Unlock()
+	return m.enqueueLibrary(ctx, library, scanTrigger(trigger), false)
+}
+
+// StartUnionRefresh queues a union materialization on the same worker as physical scans.
+// All refreshes use the same persisted trigger type.
+func (m *Manager) StartUnionRefresh(ctx context.Context, unionLibraryID, _ string) (database.ScanRun, error) {
+	m.enqueueMu.Lock()
+	defer m.enqueueMu.Unlock()
+	return m.enqueueUnionRefresh(ctx, unionLibraryID, false)
+}
+
+func (m *Manager) enqueueUnionRefresh(ctx context.Context, libraryID string, front bool) (database.ScanRun, error) {
 	library, err := m.store.LibraryBasic(ctx, libraryID)
 	if err != nil {
 		return database.ScanRun{}, err
@@ -177,46 +301,80 @@ func (m *Manager) StartLibrary(ctx context.Context, libraryID, trigger string) (
 	if !library.Enabled {
 		return database.ScanRun{}, ErrLibraryHidden
 	}
-	if library.EffectiveProvider() == database.ProviderUnion {
-		return database.ScanRun{}, ErrUnionLibraryNotScannable
+	if library.EffectiveProvider() != database.ProviderUnion {
+		return database.ScanRun{}, errors.New("target library is not a union library")
+	}
+	return m.enqueueLibrary(ctx, library, unionRefreshTrigger, front)
+}
+
+func (m *Manager) enqueueLibrary(ctx context.Context, library database.Library, trigger string, front bool) (database.ScanRun, error) {
+	run, err := m.createRun(ctx, library, trigger)
+	if err != nil {
+		return run, err
+	}
+	m.publishJobs([]job{{runID: run.ID, library: library, trigger: trigger}}, front)
+	return run, nil
+}
+
+// createRun is called with enqueueMu held. Jobs are published only after their rows are durable.
+func (m *Manager) createRun(ctx context.Context, library database.Library, trigger string) (database.ScanRun, error) {
+	if err := m.ctx.Err(); err != nil {
+		return database.ScanRun{}, err
+	}
+	if existing := m.ActiveOrQueuedRunID(library.ID); existing != "" {
+		return database.ScanRun{ID: existing}, ErrAlreadyQueued
+	}
+	run := database.ScanRun{
+		ID: randomID(), LibraryID: &library.ID, LibraryName: library.Name,
+		ProviderType: library.EffectiveProvider(), WebDAVAccountName: library.WebDAVAccountName,
+		TriggerType: trigger, Status: "queued", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	err := database.RetryOnBusyDefault(ctx, func() error {
+		_, err := m.store.DB().ExecContext(ctx, `
+INSERT INTO scan_runs(id,library_id,status,trigger_type,created_at)
+VALUES(?,?,'queued',?,?)`, run.ID, library.ID, trigger, run.CreatedAt)
+		return err
+	})
+	if err != nil {
+		return database.ScanRun{}, err
+	}
+	return run, nil
+}
+
+func (m *Manager) publishJobs(jobs []job, front bool) {
+	if len(jobs) == 0 {
+		return
 	}
 	m.mu.Lock()
-	if _, exists := m.queued[libraryID]; exists {
-		m.mu.Unlock()
-		return database.ScanRun{}, ErrAlreadyQueued
+	if front {
+		m.pending = slices.Insert(m.pending, 0, jobs...)
+	} else {
+		m.pending = append(m.pending, jobs...)
 	}
-	runID := randomID()
-	m.queued[libraryID] = runID
+	for _, item := range jobs {
+		m.queued[item.library.ID] = item.runID
+	}
 	m.mu.Unlock()
-
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if trigger == "" {
-		trigger = "manual"
-	}
-	_, err = m.store.DB().ExecContext(ctx, `
-INSERT INTO scan_runs(id,library_id,status,trigger_type,created_at)
-VALUES(?,?,'queued',?,?)`, runID, library.ID, trigger, now)
-	if err != nil {
-		m.mu.Lock()
-		delete(m.queued, libraryID)
-		m.mu.Unlock()
-		return database.ScanRun{}, err
-	}
-	run, err := m.Run(ctx, runID)
-	if err != nil {
-		return database.ScanRun{}, err
-	}
 	select {
-	case m.jobs <- job{runID: runID, library: library}:
-		return run, nil
-	case <-m.ctx.Done():
-		return database.ScanRun{}, context.Canceled
+	case m.notify <- struct{}{}:
+	default:
 	}
 }
 
+func (m *Manager) ActiveOrQueuedRunID(libraryID string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.queued[libraryID]
+}
+
 func (m *Manager) Cancel(ctx context.Context, runID string) error {
-	result, err := m.store.DB().ExecContext(ctx,
-		`UPDATE scan_runs SET cancel_requested=1 WHERE id=? AND status IN ('queued','running')`, runID)
+	var result sql.Result
+	err := database.RetryOnBusyDefault(ctx, func() error {
+		var err error
+		result, err = m.store.DB().ExecContext(ctx,
+			`UPDATE scan_runs SET cancel_requested=1 WHERE id=? AND status IN ('queued','running')`, runID)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -251,29 +409,26 @@ func (m *Manager) CancelLibrary(ctx context.Context, libraryID string) {
 	}
 }
 
+const scanRunSelect = `
+SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),
+ r.status,r.trigger_type,r.started_at,r.completed_at,r.directories_seen,r.files_seen,
+ r.series_seen,r.books_seen,r.current_path,r.error,r.cancel_requested,r.created_at
+FROM scan_runs r LEFT JOIN libraries l ON l.id=r.library_id
+LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id`
+
 func (m *Manager) Runs(ctx context.Context, limit int) ([]database.ScanRun, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := m.store.DB().QueryContext(ctx, `
-SELECT r.id,r.library_id,coalesce(l.name,''),r.status,r.trigger_type,r.started_at,r.completed_at,
- r.directories_seen,r.files_seen,r.series_seen,r.books_seen,r.current_path,r.error,
- r.cancel_requested,r.created_at
-FROM scan_runs r LEFT JOIN libraries l ON l.id=r.library_id
-ORDER BY r.created_at DESC LIMIT ?`, limit)
+	rows, err := m.store.DB().QueryContext(ctx, scanRunSelect+` ORDER BY r.created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make([]database.ScanRun, 0)
 	for rows.Next() {
-		var run database.ScanRun
-		if err := rows.Scan(
-			&run.ID, &run.LibraryID, &run.LibraryName, &run.Status, &run.TriggerType,
-			&run.StartedAt, &run.CompletedAt, &run.DirectoriesSeen, &run.FilesSeen,
-			&run.SeriesSeen, &run.BooksSeen, &run.CurrentPath, &run.Error,
-			&run.CancelRequested, &run.CreatedAt,
-		); err != nil {
+		run, err := scanRun(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, run)
@@ -282,149 +437,187 @@ ORDER BY r.created_at DESC LIMIT ?`, limit)
 }
 
 func (m *Manager) Run(ctx context.Context, id string) (database.ScanRun, error) {
+	return scanRun(m.store.DB().QueryRowContext(ctx, scanRunSelect+` WHERE r.id=?`, id))
+}
+
+func scanRun(row interface{ Scan(...any) error }) (database.ScanRun, error) {
 	var run database.ScanRun
-	err := m.store.DB().QueryRowContext(ctx, `
-SELECT r.id,r.library_id,coalesce(l.name,''),r.status,r.trigger_type,r.started_at,r.completed_at,
- r.directories_seen,r.files_seen,r.series_seen,r.books_seen,r.current_path,r.error,
- r.cancel_requested,r.created_at
-FROM scan_runs r LEFT JOIN libraries l ON l.id=r.library_id WHERE r.id=?`, id).Scan(
-		&run.ID, &run.LibraryID, &run.LibraryName, &run.Status, &run.TriggerType,
-		&run.StartedAt, &run.CompletedAt, &run.DirectoriesSeen, &run.FilesSeen,
-		&run.SeriesSeen, &run.BooksSeen, &run.CurrentPath, &run.Error,
-		&run.CancelRequested, &run.CreatedAt,
+	err := row.Scan(
+		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName,
+		&run.Status, &run.TriggerType, &run.StartedAt, &run.CompletedAt, &run.DirectoriesSeen, &run.FilesSeen,
+		&run.SeriesSeen, &run.BooksSeen, &run.CurrentPath, &run.Error, &run.CancelRequested, &run.CreatedAt,
 	)
 	return run, err
 }
 
 func (m *Manager) worker() {
 	defer m.wg.Done()
-	for {
+	for m.ctx.Err() == nil {
+		m.mu.Lock()
+		if len(m.pending) > 0 {
+			item := m.pending[0]
+			m.pending[0] = job{}
+			m.pending = m.pending[1:]
+			m.mu.Unlock()
+			m.execute(item)
+			continue
+		}
+		m.mu.Unlock()
 		select {
 		case <-m.ctx.Done():
 			return
-		case item := <-m.jobs:
-			m.execute(item)
+		case <-m.notify:
 		}
 	}
 }
 
 func (m *Manager) execute(item job) {
 	ctx, cancel := context.WithCancel(m.ctx)
+	defer cancel()
 	m.mu.Lock()
 	m.activeRunID = item.runID
 	m.activeStop = cancel
 	m.mu.Unlock()
 
-	defer func() {
-		cancel()
-		m.mu.Lock()
-		delete(m.queued, item.library.ID)
-		m.activeRunID = ""
-		m.activeStop = nil
-		m.mu.Unlock()
-	}()
-
-	var canceled bool
-	if err := m.store.DB().QueryRowContext(ctx,
-		`SELECT cancel_requested FROM scan_runs WHERE id=?`, item.runID).Scan(&canceled); err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			m.finish(item, "failed", counters{}, err.Error())
+	status, counts, message := m.runJob(ctx, item)
+	if status != "success" && item.trigger != unionRefreshTrigger {
+		if err := m.discardStaging(item); err != nil {
+			m.logger.Error("discard scan staging", "run", item.runID, "error", err)
+			message += "; clean staged data: " + err.Error()
 		}
-		return
-	}
-	if canceled {
-		m.finish(item, "canceled", counters{}, "scan canceled before start")
-		return
-	}
-	if !m.store.IsLibraryEnabled(ctx, item.library.ID) {
-		m.finish(item, "canceled", counters{}, "library is hidden")
-		return
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, _ = m.store.DB().ExecContext(ctx, `
-UPDATE scan_runs SET status='running',started_at=? WHERE id=?;
-`, now, item.runID)
-	_, _ = m.store.DB().ExecContext(ctx, `
-UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan_error='' WHERE id=?`,
-		now, item.library.ID)
+	m.enqueueMu.Lock()
+	// Leave an interrupted union refresh recoverable at the next startup.
+	var finishErr error
+	if item.trigger != unionRefreshTrigger || m.ctx.Err() == nil || status != "canceled" {
+		finishErr = m.finish(item, status, counts, message)
+	}
+	m.mu.Lock()
+	delete(m.queued, item.library.ID)
+	m.activeRunID = ""
+	m.activeStop = nil
+	m.mu.Unlock()
+	if item.trigger != unionRefreshTrigger {
+		m.scheduleParentRefresh(item, status)
+	}
+	m.enqueueMu.Unlock()
+	if finishErr != nil {
+		m.logger.Error("finish scan job", "run", item.runID, "error", finishErr)
+		return
+	}
+	if status == "success" {
+		m.logger.Info("scan completed", "run", item.runID, "library", item.library.ID, "trigger", item.trigger,
+			"directories", counts.directories, "files", counts.files, "series", counts.series, "books", counts.books)
+	}
+	m.notifyCompleted(item.library.ID, item.runID, item.trigger, status)
+}
 
-	startedAt := time.Now()
-	provider := item.library.EffectiveProvider()
-	m.logger.Info("scan started", "run", item.runID, "library", item.library.Name)
-	diagnostics.Default().Record(diagnostics.Event{
-		Level:         diagnostics.LevelInfo,
-		Component:     "scanner",
-		Stage:         "scan_start",
-		Action:        "start",
-		CorrelationID: item.runID,
-		Meta:          map[string]any{"provider": provider},
-	})
-	counts, err := m.scan(ctx, item)
-	if errors.Is(err, context.Canceled) {
-		m.discardStaging(item)
-		diagnostics.Default().Record(diagnostics.Event{
-			Level:         diagnostics.LevelWarn,
-			Component:     "scanner",
-			Stage:         "scan_done",
-			Action:        "canceled",
-			Code:          "CANCELED",
-			DurationMs:    time.Since(startedAt).Milliseconds(),
-			CorrelationID: item.runID,
-			Meta:          map[string]any{"provider": provider, "directories": counts.directories, "files": counts.files},
-		})
-		m.finish(item, "canceled", counts, "scan canceled")
+func (m *Manager) scheduleParentRefresh(item job, status string) {
+	if m.ctx.Err() != nil {
+		return
+	}
+	parentID, isSub, err := m.store.UnionParentLibraryID(m.ctx, item.library.ID)
+	if err != nil {
+		m.logger.Error("look up union parent after scan", "library", item.library.ID, "error", err)
+		return
+	}
+	if isSub && status == "success" && item.trigger != "pipeline" {
+		m.deferredUnions[parentID] = true
+	}
+	if !m.deferredUnions[parentID] {
+		return
+	}
+	parent, err := m.store.LibraryBasic(m.ctx, parentID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !parent.Enabled) {
+		delete(m.deferredUnions, parentID)
 		return
 	}
 	if err != nil {
-		m.discardStaging(item)
-		m.logger.Error("scan failed", "run", item.runID, "library", item.library.Name, "error", err)
-		diagnostics.Default().Record(diagnostics.Event{
-			Level:         diagnostics.LevelError,
-			Component:     "scanner",
-			Stage:         "scan_done",
-			Action:        "failed",
-			Code:          diagnostics.ClassifyError(err),
-			DurationMs:    time.Since(startedAt).Milliseconds(),
-			CorrelationID: item.runID,
-			Detail:        err.Error(),
-			Meta:          map[string]any{"provider": provider, "directories": counts.directories, "files": counts.files, "series": counts.series, "books": counts.books},
-		})
-		m.finish(item, "failed", counts, err.Error())
+		m.logger.Error("load union after member scan", "library", parentID, "error", err)
 		return
 	}
-	if err := m.store.CommitLibraryScan(ctx, item.library.ID, item.runID); err != nil {
-		m.discardStaging(item)
-		if errors.Is(err, context.Canceled) {
-			m.finish(item, "canceled", counts, "scan canceled")
-			return
-		}
-		diagnostics.Default().Record(diagnostics.Event{
-			Level:         diagnostics.LevelError,
-			Component:     "scanner",
-			Stage:         "scan_done",
-			Action:        "commit",
-			Code:          diagnostics.ClassifyError(err),
-			DurationMs:    time.Since(startedAt).Milliseconds(),
-			CorrelationID: item.runID,
-			Detail:        err.Error(),
-			Meta:          map[string]any{"provider": provider},
-		})
-		m.finish(item, "failed", counts, err.Error())
-		return
-	}
-	m.finish(item, "success", counts, "")
-	diagnostics.Default().Record(diagnostics.Event{
-		Level:         diagnostics.LevelInfo,
-		Component:     "scanner",
-		Stage:         "scan_done",
-		Action:        "success",
-		DurationMs:    time.Since(startedAt).Milliseconds(),
-		CorrelationID: item.runID,
-		Meta:          map[string]any{"provider": provider, "directories": counts.directories, "files": counts.files, "series": counts.series, "books": counts.books},
+	m.mu.Lock()
+	siblingsPending := slices.ContainsFunc(parent.UnionLayers, func(layer database.UnionLayer) bool {
+		return m.queued[layer.MemberLibraryID] != ""
 	})
-	m.logger.Info("scan completed", "run", item.runID, "library", item.library.Name,
-		"directories", counts.directories, "files", counts.files, "series", counts.series, "books", counts.books)
+	m.mu.Unlock()
+	if siblingsPending {
+		return
+	}
+	_, err = m.enqueueLibrary(m.ctx, parent, unionRefreshTrigger, true)
+	if err == nil || errors.Is(err, ErrAlreadyQueued) {
+		delete(m.deferredUnions, parentID)
+	} else {
+		m.logger.Error("queue union refresh after member scan", "library", parentID, "error", err)
+	}
+}
+
+func (m *Manager) runJob(ctx context.Context, item job) (string, counters, string) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	err := m.writeTx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `
+UPDATE scan_runs SET status='running',started_at=?
+WHERE id=? AND status='queued' AND cancel_requested=0
+  AND EXISTS (SELECT 1 FROM libraries WHERE id=? AND enabled=1)`, now, item.runID, item.library.ID)
+		if err != nil {
+			return err
+		}
+		if affected, _ := result.RowsAffected(); affected == 0 {
+			return context.Canceled
+		}
+		_, err = tx.ExecContext(ctx, `
+UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan_error='' WHERE id=?`, now, item.library.ID)
+		return err
+	})
+	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		return "canceled", counters{}, "scan canceled before start or library is hidden"
+	}
+	if err != nil {
+		return "failed", counters{}, err.Error()
+	}
+
+	startedAt := time.Now()
+	provider := item.library.EffectiveProvider()
+	m.logger.Info("scan started", "run", item.runID, "library", item.library.ID, "trigger", item.trigger)
+	diagnostics.Default().Record(diagnostics.Event{
+		Level: diagnostics.LevelInfo, Component: "scanner", Stage: "scan_start",
+		Action: "start", CorrelationID: item.runID, Meta: map[string]any{"provider": provider},
+	})
+
+	var counts counters
+	stage := "scan"
+	if item.trigger == unionRefreshTrigger {
+		stage = unionRefreshTrigger
+		var stats database.UnionRefreshStats
+		stats, err = m.store.RefreshUnionLibrary(ctx, item.library.ID)
+		counts.series, counts.books = int64(stats.SeriesCount), int64(stats.BooksCount)
+	} else {
+		counts, err = m.scan(ctx, item)
+		if err == nil {
+			stage = "commit"
+			err = database.RetryOnBusyDefault(ctx, func() error {
+				return m.store.CommitLibraryScan(ctx, item.library.ID, item.runID)
+			})
+		}
+	}
+
+	event := diagnostics.Event{
+		Level: diagnostics.LevelInfo, Component: "scanner", Stage: "scan_done", Action: "success",
+		DurationMs: time.Since(startedAt).Milliseconds(), CorrelationID: item.runID,
+		Meta: map[string]any{"provider": provider, "directories": counts.directories, "files": counts.files, "series": counts.series, "books": counts.books},
+	}
+	status, message := "success", ""
+	if errors.Is(err, context.Canceled) || (err != nil && ctx.Err() != nil) {
+		status, message = "canceled", "scan canceled"
+		event.Level, event.Action, event.Code = diagnostics.LevelWarn, "canceled", "CANCELED"
+	} else if err != nil {
+		status, message = "failed", err.Error()
+		event.Level, event.Action, event.Code, event.Detail = diagnostics.LevelError, stage, diagnostics.ClassifyError(err), message
+		m.logger.Error("scan failed", "run", item.runID, "library", item.library.ID, "stage", stage, "error", err)
+	}
+	diagnostics.Default().Record(event)
+	return status, counts, message
 }
 
 func (m *Manager) scan(ctx context.Context, item job) (counters, error) {
@@ -784,17 +977,14 @@ func (m *Manager) saveOneShots(
 	dir queueDir,
 	files []oneonefive.File,
 ) error {
-	tx, err := m.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, file := range files {
-		if err := m.saveScannedSeriesTx(ctx, tx, item, oneShotSeries(item, dir, file)); err != nil {
-			return err
+	return m.writeTx(ctx, func(tx *sql.Tx) error {
+		for _, file := range files {
+			if err := m.saveScannedSeriesTx(ctx, tx, item, oneShotSeries(item, dir, file)); err != nil {
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 func oneShotSeries(item job, dir queueDir, file oneonefive.File) scannedSeries {
@@ -826,15 +1016,9 @@ func (m *Manager) saveScannedSeries(
 	item job,
 	series scannedSeries,
 ) error {
-	tx, err := m.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := m.saveScannedSeriesTx(ctx, tx, item, series); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return m.writeTx(ctx, func(tx *sql.Tx) error {
+		return m.saveScannedSeriesTx(ctx, tx, item, series)
+	})
 }
 
 func (m *Manager) saveScannedSeriesTx(
@@ -881,39 +1065,66 @@ ON CONFLICT(run_id,library_id,file_id) DO UPDATE SET
 }
 
 func (m *Manager) updateProgress(ctx context.Context, runID, currentPath string, counts counters) error {
-	result, err := m.store.DB().ExecContext(ctx, `
+	return database.RetryOnBusyDefault(ctx, func() error {
+		result, err := m.store.DB().ExecContext(ctx, `
 UPDATE scan_runs SET directories_seen=?,files_seen=?,series_seen=?,books_seen=?,current_path=?
 WHERE id=? AND cancel_requested=0`,
-		counts.directories, counts.files, counts.series, counts.books, currentPath, runID)
-	if err != nil {
-		return err
-	}
-	affected, _ := result.RowsAffected()
-	if affected == 0 {
-		return context.Canceled
-	}
-	return nil
+			counts.directories, counts.files, counts.series, counts.books, currentPath, runID)
+		if err != nil {
+			return err
+		}
+		affected, _ := result.RowsAffected()
+		if affected == 0 {
+			return context.Canceled
+		}
+		return nil
+	})
 }
 
-func (m *Manager) discardStaging(item job) {
-	_, _ = m.store.DB().ExecContext(context.Background(),
-		`DELETE FROM scan_books_staging WHERE run_id=?`, item.runID)
-	_, _ = m.store.DB().ExecContext(context.Background(),
-		`DELETE FROM scan_series_staging WHERE run_id=?`, item.runID)
+func (m *Manager) writeTx(ctx context.Context, write func(*sql.Tx) error) error {
+	return database.RetryOnBusyDefault(ctx, func() error {
+		tx, err := m.store.DB().BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := write(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
-func (m *Manager) finish(item job, status string, counts counters, message string) {
+func (m *Manager) discardStaging(item job) error {
+	return m.writeTx(context.Background(), func(tx *sql.Tx) error {
+		for _, table := range []string{"scan_books_staging", "scan_series_staging"} {
+			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE run_id=?`, item.runID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (m *Manager) finish(item job, status string, counts counters, message string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, _ = m.store.DB().ExecContext(context.Background(), `
+	ctx := context.Background()
+	return m.writeTx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `
 UPDATE scan_runs SET status=?,completed_at=?,directories_seen=?,files_seen=?,series_seen=?,
  books_seen=?,error=? WHERE id=?`,
-		status, now, counts.directories, counts.files, counts.series, counts.books, message, item.runID)
-	_, _ = m.store.DB().ExecContext(context.Background(), `
+			status, now, counts.directories, counts.files, counts.series, counts.books, message, item.runID)
+		if err != nil {
+			return err
+		}
+		if affected, _ := result.RowsAffected(); affected == 0 {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `
 UPDATE libraries SET last_scan_status=?,last_scan_completed_at=?,last_scan_error=? WHERE id=?`,
-		status, now, message, item.library.ID)
-	var trigger string
-	_ = m.store.DB().QueryRowContext(context.Background(), `SELECT trigger_type FROM scan_runs WHERE id=?`, item.runID).Scan(&trigger)
-	m.notifyCompleted(item.library.ID, item.runID, trigger, status)
+			status, now, message, item.library.ID)
+		return err
+	})
 }
 
 func isComic(name string) bool {

@@ -190,17 +190,19 @@ UPDATE library_schedules SET last_run_at=?,last_slot_key=?,updated_at=? WHERE li
 	return err
 }
 
-func (s *Store) PipelineRuns(ctx context.Context, limit int) ([]PipelineRun, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 30
-	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT r.id,r.library_id,coalesce(l.name,''),r.trigger_type,r.status,r.stage,
+const pipelineRunSelect = `
+SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),r.trigger_type,r.status,r.stage,
  r.scan_run_ids_json,r.bangumi_run_id,r.cover_run_id,r.summary,r.error,
  r.cancel_requested,r.started_at,r.completed_at,r.created_at
 FROM pipeline_runs r
 LEFT JOIN libraries l ON l.id=r.library_id
-ORDER BY r.created_at DESC LIMIT ?`, limit)
+LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id`
+
+func (s *Store) PipelineRuns(ctx context.Context, limit int) ([]PipelineRun, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 30
+	}
+	rows, err := s.db.QueryContext(ctx, pipelineRunSelect+` ORDER BY r.created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -217,13 +219,7 @@ ORDER BY r.created_at DESC LIMIT ?`, limit)
 }
 
 func (s *Store) PipelineRunByID(ctx context.Context, id string) (PipelineRun, error) {
-	row := s.db.QueryRowContext(ctx, `
-SELECT r.id,r.library_id,coalesce(l.name,''),r.trigger_type,r.status,r.stage,
- r.scan_run_ids_json,r.bangumi_run_id,r.cover_run_id,r.summary,r.error,
- r.cancel_requested,r.started_at,r.completed_at,r.created_at
-FROM pipeline_runs r
-LEFT JOIN libraries l ON l.id=r.library_id
-WHERE r.id=?`, id)
+	row := s.db.QueryRowContext(ctx, pipelineRunSelect+` WHERE r.id=?`, id)
 	return scanPipelineRun(row)
 }
 
@@ -234,7 +230,8 @@ func scanPipelineRun(scanner interface{ Scan(...any) error }) (PipelineRun, erro
 		cancelInt   int
 	)
 	if err := scanner.Scan(
-		&item.ID, &item.LibraryID, &item.LibraryName, &item.TriggerType, &item.Status, &item.Stage,
+		&item.ID, &item.LibraryID, &item.LibraryName, &item.ProviderType, &item.WebDAVAccountName,
+		&item.TriggerType, &item.Status, &item.Stage,
 		&scanIDsJSON, &item.BangumiRunID, &item.CoverRunID, &item.Summary, &item.Error,
 		&cancelInt, &item.StartedAt, &item.CompletedAt, &item.CreatedAt,
 	); err != nil {

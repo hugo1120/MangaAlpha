@@ -1096,9 +1096,21 @@ func (s *Server) listScans(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) startScan(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		LibraryID string `json:"libraryId"`
+		LibraryID  string   `json:"libraryId"`
+		LibraryIDs []string `json:"libraryIds"`
 	}
 	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if request.LibraryIDs != nil {
+		if request.LibraryID != "" {
+			writeError(w, 400, "INVALID_SCAN_SELECTION", "Provide either libraryId or libraryIds.")
+			return
+		}
+		runs, alreadyQueued, failed := s.scanner.StartLibraries(r.Context(), request.LibraryIDs, "manual")
+		writeJSON(w, 202, map[string]any{
+			"started": len(runs), "alreadyQueued": alreadyQueued, "failed": failed,
+		})
 		return
 	}
 	if request.LibraryID == "" {

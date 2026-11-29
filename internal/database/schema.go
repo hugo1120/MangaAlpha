@@ -3,7 +3,7 @@ package database
 const schema = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 10000;
+PRAGMA busy_timeout = 30000;
 
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,

@@ -31,23 +31,25 @@ var (
 )
 
 type BatchRun struct {
-	ID              string   `json:"id"`
-	LibraryID       string   `json:"libraryId"`
-	LibraryName     string   `json:"libraryName"`
-	Mode            string   `json:"mode"`
-	RequestedLimit  int      `json:"requestedLimit"`
-	Status          string   `json:"status"`
-	TotalSeries     int      `json:"totalSeries"`
-	ProcessedSeries int      `json:"processedSeries"`
-	GeneratedCount  int      `json:"generatedCount"`
-	SkippedCount    int      `json:"skippedCount"`
-	FailedCount     int      `json:"failedCount"`
-	CurrentSeries   string   `json:"currentSeries"`
-	Errors          []string `json:"errors"`
-	CancelRequested bool     `json:"cancelRequested"`
-	StartedAt       *string  `json:"startedAt"`
-	CompletedAt     *string  `json:"completedAt"`
-	CreatedAt       string   `json:"createdAt"`
+	ID                string   `json:"id"`
+	LibraryID         string   `json:"libraryId"`
+	LibraryName       string   `json:"libraryName"`
+	ProviderType      string   `json:"providerType,omitempty"`
+	WebDAVAccountName string   `json:"webdavAccountName,omitempty"`
+	Mode              string   `json:"mode"`
+	RequestedLimit    int      `json:"requestedLimit"`
+	Status            string   `json:"status"`
+	TotalSeries       int      `json:"totalSeries"`
+	ProcessedSeries   int      `json:"processedSeries"`
+	GeneratedCount    int      `json:"generatedCount"`
+	SkippedCount      int      `json:"skippedCount"`
+	FailedCount       int      `json:"failedCount"`
+	CurrentSeries     string   `json:"currentSeries"`
+	Errors            []string `json:"errors"`
+	CancelRequested   bool     `json:"cancelRequested"`
+	StartedAt         *string  `json:"startedAt"`
+	CompletedAt       *string  `json:"completedAt"`
+	CreatedAt         string   `json:"createdAt"`
 }
 
 type batchJob struct {
@@ -283,16 +285,18 @@ func (m *BatchManager) CancelLibrary(ctx context.Context, libraryID string) {
 	}
 }
 
+const batchRunSelect = `
+SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),r.mode,r.requested_limit,r.status,
+ r.total_series,r.processed_series,r.generated_count,r.skipped_count,r.failed_count,
+ r.current_series,r.errors_json,r.cancel_requested,r.started_at,r.completed_at,r.created_at
+FROM thumbnail_runs r LEFT JOIN libraries l ON l.id=r.library_id
+LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id`
+
 func (m *BatchManager) Runs(ctx context.Context, limit int) ([]BatchRun, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := m.store.DB().QueryContext(ctx, `
-SELECT r.id,r.library_id,coalesce(l.name,''),r.mode,r.requested_limit,r.status,
- r.total_series,r.processed_series,r.generated_count,r.skipped_count,r.failed_count,
- r.current_series,r.errors_json,r.cancel_requested,r.started_at,r.completed_at,r.created_at
-FROM thumbnail_runs r LEFT JOIN libraries l ON l.id=r.library_id
-ORDER BY r.created_at DESC LIMIT ?`, limit)
+	rows, err := m.store.DB().QueryContext(ctx, batchRunSelect+` ORDER BY r.created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -309,11 +313,7 @@ ORDER BY r.created_at DESC LIMIT ?`, limit)
 }
 
 func (m *BatchManager) Run(ctx context.Context, runID string) (BatchRun, error) {
-	row := m.store.DB().QueryRowContext(ctx, `
-SELECT r.id,r.library_id,coalesce(l.name,''),r.mode,r.requested_limit,r.status,
- r.total_series,r.processed_series,r.generated_count,r.skipped_count,r.failed_count,
- r.current_series,r.errors_json,r.cancel_requested,r.started_at,r.completed_at,r.created_at
-FROM thumbnail_runs r LEFT JOIN libraries l ON l.id=r.library_id WHERE r.id=?`, runID)
+	row := m.store.DB().QueryRowContext(ctx, batchRunSelect+` WHERE r.id=?`, runID)
 	return scanBatchRun(row)
 }
 
@@ -325,7 +325,8 @@ func scanBatchRun(row rowScanner) (BatchRun, error) {
 	var run BatchRun
 	var errorsJSON string
 	err := row.Scan(
-		&run.ID, &run.LibraryID, &run.LibraryName, &run.Mode, &run.RequestedLimit,
+		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName,
+		&run.Mode, &run.RequestedLimit,
 		&run.Status, &run.TotalSeries, &run.ProcessedSeries, &run.GeneratedCount,
 		&run.SkippedCount, &run.FailedCount, &run.CurrentSeries, &errorsJSON,
 		&run.CancelRequested, &run.StartedAt, &run.CompletedAt, &run.CreatedAt,
@@ -419,7 +420,12 @@ func (m *BatchManager) execute(item batchJob) {
 			run.SkippedCount++
 		}
 		if err := m.updateProgress(ctx, item.runID, run); err != nil {
-			m.finish(item, run, "canceled")
+			status := "canceled"
+			if !errors.Is(err, context.Canceled) {
+				status = "failed"
+				run.Errors = append(run.Errors, safeBatchError(err))
+			}
+			m.finish(item, run, status)
 			return
 		}
 	}
@@ -441,31 +447,40 @@ func (m *BatchManager) updateProgress(
 	run BatchRun,
 ) error {
 	errorsJSON, _ := json.Marshal(run.Errors)
-	result, err := m.store.DB().ExecContext(ctx, `
+	return database.RetryOnBusyDefault(ctx, func() error {
+		result, err := m.store.DB().ExecContext(ctx, `
 UPDATE thumbnail_runs SET processed_series=?,generated_count=?,skipped_count=?,
  failed_count=?,current_series=?,errors_json=?
 WHERE id=? AND cancel_requested=0`,
-		run.ProcessedSeries, run.GeneratedCount, run.SkippedCount, run.FailedCount,
-		run.CurrentSeries, string(errorsJSON), runID)
-	if err != nil {
-		return err
-	}
-	affected, _ := result.RowsAffected()
-	if affected == 0 {
-		return context.Canceled
-	}
-	return nil
+			run.ProcessedSeries, run.GeneratedCount, run.SkippedCount, run.FailedCount,
+			run.CurrentSeries, string(errorsJSON), runID)
+		if err != nil {
+			return err
+		}
+		affected, _ := result.RowsAffected()
+		if affected == 0 {
+			return context.Canceled
+		}
+		return nil
+	})
 }
 
 func (m *BatchManager) finish(item batchJob, run BatchRun, status string) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	errorsJSON, _ := json.Marshal(run.Errors)
-	_, _ = m.store.DB().ExecContext(context.Background(), `
+	ctx := context.Background()
+	err := database.RetryOnBusyDefault(ctx, func() error {
+		_, err := m.store.DB().ExecContext(ctx, `
 UPDATE thumbnail_runs SET status=?,completed_at=?,total_series=?,processed_series=?,
  generated_count=?,skipped_count=?,failed_count=?,current_series=?,errors_json=?
 WHERE id=?`,
-		status, now, run.TotalSeries, run.ProcessedSeries, run.GeneratedCount,
-		run.SkippedCount, run.FailedCount, run.CurrentSeries, string(errorsJSON), item.runID)
+			status, now, run.TotalSeries, run.ProcessedSeries, run.GeneratedCount,
+			run.SkippedCount, run.FailedCount, run.CurrentSeries, string(errorsJSON), item.runID)
+		return err
+	})
+	if err != nil && m.logger != nil {
+		m.logger.Error("finish thumbnail job", "run", item.runID, "error", err)
+	}
 }
 
 func (m *BatchManager) selectedCount(

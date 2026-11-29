@@ -74,10 +74,14 @@ func (a *pdfAnalysis) extract(rotate int) ([]byte, string, error) {
 		return nil, "", err
 	}
 	invert := false
+	packed := bits == 1 || bits == 2 || bits == 4
 	if decode != nil {
 		limit := float64(1)
 		if space == "Indexed" {
-			limit = 255
+			if !packed && bits != 8 {
+				return nil, "", errPDFSyntax
+			}
+			limit = float64((int(1) << bits) - 1)
 		}
 		if !pdfDefaultDecode(decode, channels, 0, limit) {
 			invert = space == "DeviceGray" && bits == 1 && pdfDefaultDecode(decode, 1, 1, 0)
@@ -121,20 +125,41 @@ func (a *pdfAnalysis) extract(rotate int) ([]byte, string, error) {
 		out, err := pdfJPEG(pdfRotate(img, rotate), 95)
 		return out, "image/jpeg", err
 	case "FlateDecode", "Fl":
-		if bits != 8 || space == "DeviceCMYK" {
+		if space == "DeviceCMYK" || (bits != 8 && !(packed && channels == 1)) {
 			return nil, "", errPDFSyntax
 		}
 		predictor := pdfParam(params[last], "Predictor", 1)
 		if predictor != 1 && (pdfParam(params[last], "Columns", 1) != int64(w) ||
-			pdfParam(params[last], "Colors", 1) != int64(channels) || pdfParam(params[last], "BitsPerComponent", 8) != 8) {
+			pdfParam(params[last], "Colors", 1) != int64(channels) || pdfParam(params[last], "BitsPerComponent", 8) != int64(bits)) {
 			return nil, "", errPDFSyntax
 		}
 		data, err = pdfDecodeStream(data, filters[last], params[last])
 		if err != nil {
 			return nil, "", err
 		}
-		if len(data) != w*h*channels {
+		rowBytes := (w*channels*bits + 7) / 8
+		if len(data) != rowBytes*h {
 			return nil, "", errPDFSyntax
+		}
+		if packed {
+			pix := make([]byte, w*h)
+			mask := byte((1 << bits) - 1)
+			scale := 255 / mask
+			for y := range h {
+				row := data[y*rowBytes : (y+1)*rowBytes]
+				for x := range w {
+					bitOffset := x * bits
+					sample := (row[bitOffset/8] >> uint(8-bits-bitOffset%8)) & mask
+					if space == "DeviceGray" {
+						if invert {
+							sample ^= 1
+						}
+						sample *= scale
+					}
+					pix[y*w+x] = sample
+				}
+			}
+			data = pix
 		}
 		rect := image.Rect(0, 0, w, h)
 		switch space {

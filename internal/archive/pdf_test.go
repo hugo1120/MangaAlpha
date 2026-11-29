@@ -36,8 +36,12 @@ func newPDFFixture() *pdfFixture {
 }
 
 func (p *pdfFixture) add(object string) {
-	n := len(p.offsets)
-	p.offsets = append(p.offsets, p.Len())
+	p.offsets = append(p.offsets, 0)
+	p.set(len(p.offsets)-1, object)
+}
+
+func (p *pdfFixture) set(n int, object string) {
+	p.offsets[n] = p.Len()
 	fmt.Fprintf(p, "%d 0 obj\n%s\nendobj\n", n, object)
 }
 
@@ -112,7 +116,7 @@ func pdfFixtureFast(t *testing.T, raw []byte, page int) ([]byte, string) {
 	if err != nil || page < 1 || page > len(entries) {
 		t.Fatalf("page %d, index %+v, err=%v", page, entries, err)
 	}
-	data, mime, err := fastPDFPage(reader, entries[page-1].PDF)
+	data, mime, err := fastPDFPage(reader, entries[page-1].PDF, page)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,6 +190,95 @@ func TestPDFFlateColorsAndRotate(t *testing.T) {
 			if color.RGBAModel.Convert(img.At(0, 0)) != color.RGBAModel.Convert(tc.topLeft) ||
 				color.RGBAModel.Convert(img.At(2, 0)) != color.RGBAModel.Convert(tc.topRight) {
 				t.Fatalf("unexpected rotated pixels %v %v", img.At(0, 0), img.At(2, 0))
+			}
+		})
+	}
+}
+
+func TestPDFFlatePackedSamples(t *testing.T) {
+	const gray = "/DeviceGray"
+	const indexed = "[/Indexed /DeviceRGB 3 <ff000000ff000000ffff00ff>]"
+	const indexed16 = "[/Indexed /DeviceGray 15 <000102030405060708090a0b0c0d0e0f>]"
+	for _, tc := range []struct {
+		name, space, options, inherited string
+		bits, width, height             int
+		raw                             []byte
+		wantSize                        image.Point
+		wantRGB                         []uint32
+	}{
+		{"gray 1", gray, "", "", 1, 3, 2, []byte{0x5f, 0xbf},
+			image.Pt(3, 2), []uint32{0, 0xffffff, 0, 0xffffff, 0, 0xffffff}},
+		{"gray 1 inverted", gray, "/Decode [1 0]", "", 1, 3, 2, []byte{0x5f, 0xbf},
+			image.Pt(3, 2), []uint32{0xffffff, 0, 0xffffff, 0, 0xffffff, 0}},
+		{"gray 2", gray, "", "", 2, 3, 2, []byte{0x1b, 0xe7},
+			image.Pt(3, 2), []uint32{0, 0x555555, 0xaaaaaa, 0xffffff, 0xaaaaaa, 0x555555}},
+		{"gray 4", gray, "", "", 4, 3, 2, []byte{0x01, 0x7e, 0xf8, 0x2f},
+			image.Pt(3, 2), []uint32{0, 0x111111, 0x777777, 0xffffff, 0x888888, 0x222222}},
+		{"indexed 1", indexed, "/Decode [0 1]", "", 1, 3, 1, []byte{0xa0},
+			image.Pt(3, 1), []uint32{0x00ff00, 0xff0000, 0x00ff00}},
+		{"indexed 2", indexed, "/Decode [0 3]", "", 2, 3, 2, []byte{0x1b, 0xe7},
+			image.Pt(3, 2), []uint32{0xff0000, 0x00ff00, 0x0000ff, 0xff00ff, 0x0000ff, 0x00ff00}},
+		// Sub and Up filters reconstruct rows 0x01234f and 0xfedcba.
+		{"indexed 4 png predictor rotated", indexed16, "/Decode [0 15] /DecodeParms << /Predictor 15 /Columns 5 /Colors 1 /BitsPerComponent 4 >>",
+			"/Rotate 90", 4, 5, 2, []byte{1, 0x01, 0x22, 0x2c, 2, 0xfd, 0xb9, 0x6b},
+			image.Pt(2, 5), []uint32{0x0f0f0f, 0, 0x0e0e0e, 0x010101, 0x0d0d0d, 0x020202, 0x0c0c0c, 0x030303, 0x0b0b0b, 0x040404}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pdfFixtureBase("200 0 0 300 0 0 cm /Im Do", "/Resources << /XObject << /Im 5 0 R >> >>", tc.inherited)
+			dict := fmt.Sprintf("/Subtype /Image /Width %d /Height %d /BitsPerComponent %d /ColorSpace %s /Filter /FlateDecode %s",
+				tc.width, tc.height, tc.bits, tc.space, tc.options)
+			p.add(pdfFixtureStream(dict, pdfFixtureFlate(t, tc.raw)))
+			p.classic("")
+			data, mime := pdfFixtureFast(t, p.Bytes(), 1)
+			img, format, err := image.Decode(bytes.NewReader(data))
+			if err != nil || format != "png" || mime != "image/png" || img.Bounds().Size() != tc.wantSize {
+				t.Fatalf("packed PNG: image=%v format=%q MIME=%q err=%v", img, format, mime, err)
+			}
+			for i, want := range tc.wantRGB {
+				x, y := i%tc.wantSize.X, i/tc.wantSize.X
+				r, g, b, a := img.At(x, y).RGBA()
+				if got := r>>8<<16 | g>>8<<8 | b>>8; got != want || a != 0xffff {
+					t.Fatalf("pixel (%d,%d) = #%06x, alpha %04x, want #%06x opaque", x, y, got, a, want)
+				}
+			}
+		})
+	}
+}
+
+func TestPDFFlatePackedFallback(t *testing.T) {
+	store, service, book, file := comicInfoFixture(t, "")
+	for _, tc := range []struct {
+		name, dict, placement string
+		raw                   []byte
+	}{
+		{"palette index out of range", "/ColorSpace [/Indexed /DeviceRGB 1 <ff000000ff00>]", "200 0 0 300 0 0", []byte{0xc0}},
+		{"predictor bit depth mismatch", "/ColorSpace /DeviceGray /DecodeParms << /Predictor 15 /Columns 3 /Colors 1 /BitsPerComponent 1 >>",
+			"200 0 0 300 0 0", []byte{0, 0x60}},
+		{"placement outside tolerance", "/ColorSpace /DeviceGray", "199.4 0 0 300 0.6 0", []byte{0x18}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pdfFixtureBase(tc.placement+" cm /Im Do", "/Resources << /XObject << /Im 5 0 R >> >>", "")
+			p.add(pdfFixtureStream("/Subtype /Image /Width 3 /Height 1 /BitsPerComponent 2 /Filter /FlateDecode "+tc.dict, pdfFixtureFlate(t, tc.raw)))
+			p.classic("")
+			reader := pdfFixtureReader(t, p.Bytes())
+			doc, err := openPDF(reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := doc.pageIndex()
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("index: %v, %v", entries, err)
+			}
+			if _, _, err := fastPDFPage(reader, entries[0].PDF, 1); !errors.Is(err, errPDFSyntax) {
+				t.Fatalf("fast path accepted unsupported packed image: %v", err)
+			}
+			fixture := replaceComicInfoArchive(t, store, book, file, "packed.pdf", p.Bytes())
+			page, err := service.ReadPage(t.Context(), fixture, 1)
+			if err != nil || page.Entry.MimeType != "image/jpeg" || service.pdf.renderer.pool == nil {
+				t.Fatalf("fallback: MIME=%q err=%v", page.Entry.MimeType, err)
+			}
+			if _, err := jpeg.DecodeConfig(bytes.NewReader(page.Data)); err != nil {
+				t.Fatalf("fallback did not produce JPEG: %v", err)
 			}
 		})
 	}
@@ -362,6 +455,268 @@ func TestPDFReadsOnlyTargetRanges(t *testing.T) {
 		if r[0] < unrelated[1] && r[1] > unrelated[0] {
 			t.Fatalf("read %v touched unrelated image %v", r, unrelated)
 		}
+	}
+}
+
+const (
+	pdfScatteredPages  = 8
+	pdfScatteredWidth  = 400
+	pdfScatteredHeight = 500
+)
+
+func pdfScatteredPixel(page, x, y int) byte {
+	return byte(page*17 + x*3 + y*5)
+}
+
+func pdfFixtureScattered(t *testing.T, balanced bool, rootCount int) *pdfFixture {
+	t.Helper()
+	p := newPDFFixture()
+	p.Reset()
+	p.WriteString("%PDF-1.4\n")
+	firstImage := 3
+	if balanced {
+		firstImage += 2
+	}
+	p.offsets = make([]int, firstImage+3*pdfScatteredPages)
+	var kids, left, right strings.Builder
+	pad := func(block int) {
+		p.Write(bytes.Repeat([]byte{'\n'}, block*pdfIndexRangeBlockSize-p.Len()))
+	}
+	for i := range pdfScatteredPages {
+		pad(2*i + 1)
+		imageRef, contentRef, pageRef := firstImage+3*i, firstImage+3*i+1, firstImage+3*i+2
+		raw := make([]byte, pdfScatteredWidth*pdfScatteredHeight)
+		for y := range pdfScatteredHeight {
+			for x := range pdfScatteredWidth {
+				raw[y*pdfScatteredWidth+x] = pdfScatteredPixel(i+1, x, y)
+			}
+		}
+		var compressed bytes.Buffer
+		z, err := zlib.NewWriterLevel(&compressed, zlib.NoCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dict := fmt.Sprintf("/Subtype /Image /Width %d /Height %d /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /FlateDecode",
+			pdfScatteredWidth, pdfScatteredHeight)
+		p.set(imageRef, pdfFixtureStream(dict, compressed.Bytes()))
+		content := "q 200 0 0 300 0 0 cm /Im Do Q"
+		if i == 6 {
+			content += " 1 0 0 rg 10 10 20 20 re f"
+		}
+		p.set(contentRef, pdfFixtureStream("", []byte(content)))
+		parent := 2
+		if balanced {
+			if i < pdfScatteredPages/2 {
+				parent = 3
+				fmt.Fprintf(&left, "%d 0 R ", pageRef)
+			} else {
+				parent = 4
+				fmt.Fprintf(&right, "%d 0 R ", pageRef)
+			}
+		}
+		fmt.Fprintf(&kids, "%d 0 R ", pageRef)
+		p.set(pageRef, fmt.Sprintf("<< /Type /Page /Parent %d 0 R /Contents %d 0 R /Resources << /XObject << /Im %d 0 R >> >> >>",
+			parent, contentRef, imageRef))
+	}
+	pad(2 * pdfScatteredPages)
+	p.set(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	const inherited = "/CropBox [0 0 200 300] /Rotate 90"
+	if balanced {
+		p.set(2, fmt.Sprintf("<< /Type /Pages /Count %d /Kids [3 0 R 4 0 R] /MediaBox [0 0 220 320] >>", rootCount))
+		p.set(3, fmt.Sprintf("<< /Type /Pages /Parent 2 0 R /Count 4 /Kids [%s] %s >>", left.String(), inherited))
+		p.set(4, fmt.Sprintf("<< /Type /Pages /Parent 2 0 R /Count 4 /Kids [%s] %s >>", right.String(), inherited))
+	} else {
+		p.set(2, fmt.Sprintf("<< /Type /Pages /Count %d /Kids [%s] /MediaBox [0 0 220 320] %s >>", rootCount, kids.String(), inherited))
+	}
+	p.WriteString(strings.Repeat("\n", 2048)) // Keep the startxref search inside the tail block.
+	p.classic("")
+	return p
+}
+
+func TestPDFScatteredPagesReadOnlyTargetBlocks(t *testing.T) {
+	for _, topology := range []string{"flat", "balanced"} {
+		t.Run(topology, func(t *testing.T) {
+			p := pdfFixtureScattered(t, topology == "balanced", pdfScatteredPages)
+			store, service, book, file := comicInfoFixture(t, "")
+			book = replaceComicInfoArchive(t, store, book, file, "scattered.pdf", p.Bytes())
+			count := &pdfCountingReader{ReaderAt: bytes.NewReader(p.Bytes())}
+			service.pdf.open = func(context.Context, database.Book) (ReaderAtCloser, int64, error) {
+				size := int64(p.Len())
+				return &pdfRangeReader{ReaderAtCloser: noopCloseReaderAt{count}, size: size,
+					blockSize: pdfIndexRangeBlockSize, remaining: 256 << 20}, size, nil
+			}
+			assertBlocks := func(page int) {
+				t.Helper()
+				tail := int64(p.offsets[1])
+				target := int64(2*page-1) * pdfIndexRangeBlockSize
+				seen := make(map[int64]bool)
+				for _, r := range count.ranges {
+					if r[0] != target && r[0] != tail {
+						t.Fatalf("page %d: unexpected range %v, allowed starts %d and %d", page, r, target, tail)
+					}
+					seen[r[0]] = true
+				}
+				if !seen[target] || !seen[tail] {
+					t.Fatalf("page %d: missing target or tail read: %v", page, count.ranges)
+				}
+				count.ranges = nil
+			}
+			entries, err := service.ListPages(t.Context(), book)
+			if err != nil || len(entries) != pdfScatteredPages {
+				t.Fatalf("index: pages=%d err=%v", len(entries), err)
+			}
+			first := entries[0].PDF
+			if first.Object == 0 || first.Lazy || first.Rotate != 90 || first.Box != (pdfBox{0, 0, 200, 300}) {
+				t.Fatalf("missing first leaf or inherited placement: %+v", first)
+			}
+			for i, entry := range entries[1:] {
+				if !entry.PDF.Lazy || entry.PDF.Object != 0 || entry.Number != i+2 || entry.PDF.Version != 1 {
+					t.Fatalf("page %d: unexpected lazy index %+v", i+2, entry.PDF)
+				}
+			}
+			assertBlocks(1)
+
+			const target = 6
+			page, err := service.ReadPage(t.Context(), book, target)
+			if err != nil || page.Entry.MimeType != "image/png" || service.pdf.renderer.pool != nil {
+				t.Fatalf("direct read: MIME=%q err=%v", page.Entry.MimeType, err)
+			}
+			assertBlocks(target)
+			img, format, err := image.Decode(bytes.NewReader(page.Data))
+			if err != nil || format != "png" || img.Bounds().Size() != image.Pt(pdfScatteredHeight, pdfScatteredWidth) {
+				t.Fatalf("rotated page: image=%v format=%q err=%v", img, format, err)
+			}
+			for y := range pdfScatteredWidth {
+				for x := range pdfScatteredHeight {
+					want := color.Gray{Y: pdfScatteredPixel(target, y, pdfScatteredHeight-1-x)}
+					if got := color.GrayModel.Convert(img.At(x, y)); got != want {
+						t.Fatalf("pixel (%d,%d) = %v, want %v", x, y, got, want)
+					}
+				}
+			}
+			if topology == "balanced" {
+				page, err := service.ReadPage(t.Context(), book, 7)
+				if err != nil || page.Entry.MimeType != "image/jpeg" || service.pdf.renderer.pool == nil {
+					t.Fatalf("lazy PDFium fallback: MIME=%q err=%v", page.Entry.MimeType, err)
+				}
+				img, err := jpeg.Decode(bytes.NewReader(page.Data))
+				if err != nil || img.Bounds().Dx() <= img.Bounds().Dy() {
+					t.Fatalf("rotated render: image=%v err=%v", img, err)
+				}
+				r, g, b, _ := img.At(40, 40).RGBA()
+				if r < 50_000 || g > 7_000 || b > 7_000 {
+					t.Fatalf("fallback lost vector overlay: RGB=(%d,%d,%d)", r, g, b)
+				}
+			}
+		})
+	}
+}
+
+func TestPDFScatteredPagesInvalidCounts(t *testing.T) {
+	t.Run("invalid root count uses eager index", func(t *testing.T) {
+		p := pdfFixtureScattered(t, false, 0)
+		doc, err := openPDF(pdfFixtureReader(t, p.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := doc.pageIndex()
+		if err != nil || len(entries) != pdfScatteredPages {
+			t.Fatalf("eager fallback: pages=%d err=%v", len(entries), err)
+		}
+		for _, entry := range entries {
+			if entry.PDF.Lazy || entry.PDF.Object == 0 {
+				t.Fatalf("page %d lacks an eager entry: %+v", entry.Number, entry.PDF)
+			}
+		}
+	})
+	t.Run("missing subtree count prevents lazy probe", func(t *testing.T) {
+		p := pdfFixtureScattered(t, true, pdfScatteredPages)
+		doc, err := openPDF(pdfFixtureReader(t, p.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		left, err := doc.dictionary(pdfRef{3, 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(left, "Count")
+		entries, err := doc.pageIndex()
+		if err != nil || len(entries) != pdfScatteredPages || entries[1].PDF.Lazy {
+			t.Fatalf("eager fallback: pages=%d err=%v", len(entries), err)
+		}
+	})
+	t.Run("phantom page rejected", func(t *testing.T) {
+		const phantom = pdfScatteredPages + 1
+		p := pdfFixtureScattered(t, true, phantom)
+		store, service, book, file := comicInfoFixture(t, "")
+		book = replaceComicInfoArchive(t, store, book, file, "mismatched.pdf", p.Bytes())
+		entries, err := service.ListPages(t.Context(), book)
+		if err != nil || len(entries) != phantom || !entries[phantom-1].PDF.Lazy {
+			t.Fatalf("index: pages=%d err=%v", len(entries), err)
+		}
+		if _, _, err := fastPDFPage(pdfFixtureReader(t, p.Bytes()), entries[phantom-1].PDF, phantom); !errors.Is(err, errPDFSyntax) {
+			t.Fatalf("fast lookup accepted nonexistent page: %v", err)
+		}
+		if _, err := service.ReadPage(t.Context(), book, phantom); !errors.Is(err, ErrInvalidPDF) {
+			t.Fatalf("service did not reject nonexistent page: %v", err)
+		}
+	})
+}
+
+func TestPDFScatteredPagesProbeReturnsRangeError(t *testing.T) {
+	p := pdfFixtureScattered(t, false, pdfScatteredPages)
+	size := int64(p.Len())
+	rangeReader := &pdfRangeReader{
+		ReaderAtCloser: noopCloseReaderAt{bytes.NewReader(p.Bytes())},
+		size:           size,
+		blockSize:      pdfIndexRangeBlockSize,
+		remaining:      size - int64(p.offsets[1]), // Allow only the tail block.
+	}
+	reader := &pdfReader{ctx: t.Context(), source: rangeReader, size: size, remaining: pdfParseBudget}
+	doc, err := openPDF(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := doc.pageIndex()
+	if !errors.Is(err, ErrPageTooLarge) || len(entries) != 0 {
+		t.Fatalf("page-one probe: pages=%d err=%v", len(entries), err)
+	}
+}
+
+func TestPDFPageAtFallsThroughToSubtrees(t *testing.T) {
+	p := newPDFFixture()
+	p.add("<< /Type /Catalog /Pages 2 0 R >>")
+	p.add("<< /Type /Pages /Kids 7 0 R /Count 8 0 R /MediaBox [0 0 200 300] >>")
+	p.add("<< /Type /Pages /Parent 2 0 R /Kids [] /Count 0 >>")
+	p.add("<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 6 0 R] /Count 2 /Rotate -90 >>")
+	p.add("<< /Type /Page /Parent 4 0 R >>")
+	p.add("<< /Type /Page /Parent 4 0 R >>")
+	p.add("[3 0 R 4 0 R]")
+	p.add("2")
+	p.classic("")
+	doc, err := openPDF(pdfFixtureReader(t, p.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= 2; n++ {
+		index, err := doc.pageAt(n)
+		if err != nil || index.Object != n+4 || index.Rotate != 270 || index.Box != (pdfBox{0, 0, 200, 300}) {
+			t.Fatalf("page %d: index=%+v err=%v", n, index, err)
+		}
+	}
+	child, err := doc.dictionary(pdfRef{4, 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child["Kids"] = pdfArray{pdfRef{2, 0}, pdfRef{6, 0}}
+	if _, err := doc.pageAt(1); !errors.Is(err, errPDFSyntax) {
+		t.Fatalf("cyclic path accepted: %v", err)
 	}
 }
 

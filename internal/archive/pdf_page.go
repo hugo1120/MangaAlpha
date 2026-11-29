@@ -2,14 +2,23 @@ package archive
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"math"
 )
 
-const pdfIndexVersion = 1
+const (
+	pdfIndexVersion        = 1
+	pdfIndexRangeBlockSize = 256 << 10
+	pdfEagerIndexMaxBlocks = 4
+	pdfPageTreeMaxDepth    = 64
+)
+
+var errPDFScatteredPages = errors.New("PDF page tree spans too many blocks for eager indexing")
 
 type pdfPageIndex struct {
 	Version    int    `json:"v"`
+	Lazy       bool   `json:"lazy,omitempty"`
 	Object     int    `json:"object,omitempty"`
 	Generation int    `json:"generation,omitempty"`
 	Rotate     int    `json:"rotate,omitempty"`
@@ -42,20 +51,85 @@ type pdfInherited struct {
 	media, crop, rotation any
 }
 
+func (inherited pdfInherited) withNode(node pdfDict) pdfInherited {
+	if v := node["MediaBox"]; v != nil {
+		inherited.media = v
+	}
+	if v := node["CropBox"]; v != nil {
+		inherited.crop = v
+	}
+	if v := node["Rotate"]; v != nil {
+		inherited.rotation = v
+	}
+	return inherited
+}
+
+func (d *pdfDocument) buildPageIndex(ref pdfRef, inherited pdfInherited) pdfPageIndex {
+	index := pdfPageIndex{Version: pdfIndexVersion, Object: ref.number, Generation: ref.generation}
+	box, ok := d.box(inherited.media)
+	if ok && inherited.crop != nil {
+		if crop, valid := d.box(inherited.crop); valid {
+			box = pdfBox{max(box[0], crop[0]), max(box[1], crop[1]), min(box[2], crop[2]), min(box[3], crop[3])}
+		} else {
+			ok = false
+		}
+	}
+	if v, err := d.resolve(inherited.rotation); err == nil && v != nil {
+		if angle, valid := pdfInt(v); valid && angle%90 == 0 {
+			index.Rotate = int((angle%360 + 360) % 360)
+		} else {
+			ok = false
+		}
+	} else if err != nil {
+		ok = false
+	}
+	if ok {
+		index.Box = box
+	}
+	return index
+}
+
 func (d *pdfDocument) pageIndex() ([]PageEntry, error) {
 	root, err := d.dictionary(d.root)
 	if err != nil {
 		return nil, err
 	}
-	pages, ok := root["Pages"].(pdfRef)
+	pagesRef, ok := root["Pages"].(pdfRef)
 	if !ok {
 		return nil, errPDFSyntax
 	}
+	rootPages, err := d.dictionary(pagesRef)
+	if err != nil {
+		return nil, err
+	}
+	if !pdfNameIs(rootPages["Type"], "Pages") {
+		return nil, errPDFSyntax
+	}
+	blocks := make(map[int64]struct{})
+	d.trackPageBlock(blocks, pagesRef)
+	entries, err := d.walkPageIndex(pagesRef, blocks)
+	if err == errPDFScatteredPages {
+		return d.lazyPageIndex(pagesRef, rootPages)
+	}
+	return entries, err
+}
+
+func (d *pdfDocument) trackPageBlock(blocks map[int64]struct{}, ref pdfRef) {
+	loc := d.xref[ref.number]
+	switch loc.kind {
+	case 1:
+		blocks[loc.offset/pdfIndexRangeBlockSize] = struct{}{}
+	case 2:
+		blocks[-loc.offset] = struct{}{}
+	}
+}
+
+func (d *pdfDocument) walkPageIndex(pagesRef pdfRef, blocks map[int64]struct{}) ([]PageEntry, error) {
 	var entries []PageEntry
 	visited := make(map[pdfRef]bool)
 	var walk func(pdfRef, pdfInherited, int) error
 	walk = func(ref pdfRef, inherited pdfInherited, depth int) error {
-		if depth > 64 || visited[ref] || len(visited) >= pdfMaxObjects || len(entries) >= pdfMaxPages {
+		if depth > pdfPageTreeMaxDepth || visited[ref] || len(visited) >= pdfMaxObjects || len(entries) >= pdfMaxPages {
 			return errPDFSyntax
 		}
 		visited[ref] = true
@@ -63,39 +137,11 @@ func (d *pdfDocument) pageIndex() ([]PageEntry, error) {
 		if err != nil {
 			return err
 		}
-		if v := node["MediaBox"]; v != nil {
-			inherited.media = v
-		}
-		if v := node["CropBox"]; v != nil {
-			inherited.crop = v
-		}
-		if v := node["Rotate"]; v != nil {
-			inherited.rotation = v
-		}
+		inherited = inherited.withNode(node)
 		switch {
 		case pdfNameIs(node["Type"], "Page"):
 			entry := newPDFPageEntry(len(entries) + 1)
-			entry.PDF.Object, entry.PDF.Generation = ref.number, ref.generation
-			box, ok := d.box(inherited.media)
-			if ok && inherited.crop != nil {
-				if crop, valid := d.box(inherited.crop); valid {
-					box = pdfBox{max(box[0], crop[0]), max(box[1], crop[1]), min(box[2], crop[2]), min(box[3], crop[3])}
-				} else {
-					ok = false
-				}
-			}
-			if v, err := d.resolve(inherited.rotation); err == nil && v != nil {
-				if angle, valid := pdfInt(v); valid && angle%90 == 0 {
-					entry.PDF.Rotate = int((angle%360 + 360) % 360)
-				} else {
-					ok = false
-				}
-			} else if err != nil {
-				ok = false
-			}
-			if ok {
-				entry.PDF.Box = box
-			}
+			*entry.PDF = d.buildPageIndex(ref, inherited)
 			entries = append(entries, entry)
 		case pdfNameIs(node["Type"], "Pages"):
 			v, err := d.resolve(node["Kids"])
@@ -105,6 +151,17 @@ func (d *pdfDocument) pageIndex() ([]PageEntry, error) {
 			kids, ok := v.(pdfArray)
 			if !ok {
 				return errPDFSyntax
+			}
+			if blocks != nil {
+				// Inspect sibling locations before opening any of their objects.
+				for _, v := range kids {
+					if kid, ok := v.(pdfRef); ok {
+						d.trackPageBlock(blocks, kid)
+					}
+				}
+				if len(blocks) > pdfEagerIndexMaxBlocks {
+					return errPDFScatteredPages
+				}
 			}
 			for _, v := range kids {
 				kid, ok := v.(pdfRef)
@@ -120,8 +177,117 @@ func (d *pdfDocument) pageIndex() ([]PageEntry, error) {
 		}
 		return nil
 	}
-	err = walk(pages, pdfInherited{}, 0)
+	err := walk(pagesRef, pdfInherited{}, 0)
 	return entries, err
+}
+
+func (d *pdfDocument) lazyPageIndex(pagesRef pdfRef, rootPages pdfDict) ([]PageEntry, error) {
+	value, countErr := d.resolve(rootPages["Count"])
+	count, ok := pdfInt(value)
+	if countErr == nil && ok && count >= 1 && count <= pdfMaxPages {
+		value, err := d.resolve(rootPages["Kids"])
+		if kids, ok := value.(pdfArray); err == nil && ok && len(kids) > 0 {
+			first, err := d.pageAt(1)
+			if err == nil && d.reader.err == nil {
+				entries := make([]PageEntry, count)
+				for i := range entries {
+					entries[i] = newPDFPageEntry(i + 1)
+					entries[i].PDF.Lazy = i != 0
+				}
+				*entries[0].PDF = first
+				return entries, nil
+			}
+		}
+	}
+	if d.reader.err != nil {
+		return nil, d.reader.err
+	}
+	return d.walkPageIndex(pagesRef, nil)
+}
+
+func (d *pdfDocument) pageAt(number int) (pdfPageIndex, error) {
+	if number < 1 || number > pdfMaxPages {
+		return pdfPageIndex{}, errPDFSyntax
+	}
+	root, err := d.dictionary(d.root)
+	if err != nil {
+		return pdfPageIndex{}, err
+	}
+	ref, ok := root["Pages"].(pdfRef)
+	if !ok {
+		return pdfPageIndex{}, errPDFSyntax
+	}
+	node, err := d.dictionary(ref)
+	if err != nil {
+		return pdfPageIndex{}, err
+	}
+	remaining := int64(number)
+	visited := make(map[pdfRef]bool)
+	var inherited pdfInherited
+descend:
+	for depth := 0; depth < pdfPageTreeMaxDepth; depth++ {
+		if visited[ref] || !pdfNameIs(node["Type"], "Pages") {
+			return pdfPageIndex{}, errPDFSyntax
+		}
+		visited[ref] = true
+		inherited = inherited.withNode(node)
+		value, err := d.resolve(node["Kids"])
+		if err != nil {
+			return pdfPageIndex{}, err
+		}
+		kids, ok := value.(pdfArray)
+		if !ok || len(kids) == 0 {
+			return pdfPageIndex{}, errPDFSyntax
+		}
+
+		// In a flat node, looking up the selected leaf avoids reading its siblings.
+		value, err = d.resolve(node["Count"])
+		count, ok := pdfInt(value)
+		if err == nil && ok && count == int64(len(kids)) && remaining <= count {
+			if kid, ok := kids[remaining-1].(pdfRef); ok && !visited[kid] {
+				leaf, err := d.dictionary(kid)
+				if err == nil && pdfNameIs(leaf["Type"], "Page") {
+					return d.buildPageIndex(kid, inherited.withNode(leaf)), nil
+				}
+			}
+		}
+		if d.reader.err != nil {
+			return pdfPageIndex{}, d.reader.err
+		}
+
+		for _, value := range kids {
+			kid, ok := value.(pdfRef)
+			if !ok || visited[kid] {
+				return pdfPageIndex{}, errPDFSyntax
+			}
+			child, err := d.dictionary(kid)
+			if err != nil {
+				return pdfPageIndex{}, err
+			}
+			switch {
+			case pdfNameIs(child["Type"], "Page"):
+				if remaining == 1 {
+					return d.buildPageIndex(kid, inherited.withNode(child)), nil
+				}
+				remaining--
+			case pdfNameIs(child["Type"], "Pages"):
+				value, err := d.resolve(child["Count"])
+				count, ok := pdfInt(value)
+				if err != nil || !ok || count < 0 {
+					return pdfPageIndex{}, errPDFSyntax
+				}
+				if remaining <= count {
+					ref, node = kid, child
+					continue descend
+				}
+				remaining -= count
+			default:
+				return pdfPageIndex{}, errPDFSyntax
+			}
+		}
+		break
+	}
+	return pdfPageIndex{}, errPDFSyntax
 }
 
 type pdfMatrix [6]float64

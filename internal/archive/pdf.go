@@ -192,8 +192,8 @@ func (s *pdfService) readPage(ctx context.Context, book database.Book, number in
 		page = PageData{Entry: index.pages[number-1], TotalPages: len(index.pages)}
 	}
 	reader := &pdfReader{ctx: ctx, source: source, size: size, remaining: pdfParseBudget}
-	if page.Entry.PDF.Object != 0 {
-		data, mimeType, err := fastPDFPage(reader, page.Entry.PDF)
+	if page.Entry.PDF.Object != 0 || page.Entry.PDF.Lazy {
+		data, mimeType, err := fastPDFPage(reader, page.Entry.PDF, number)
 		if err == nil {
 			page.Data, page.Entry.MimeType = data, mimeType
 			if mimeType == "image/png" {
@@ -226,13 +226,23 @@ func pdfRenderKey(book database.Book, number int) string {
 	return fmt.Sprintf("%s:%s:%s:%d", book.ID, pdfRenderVersion, bookVersion(book), number)
 }
 
-func fastPDFPage(reader *pdfReader, index *pdfPageIndex) ([]byte, string, error) {
+func fastPDFPage(reader *pdfReader, index *pdfPageIndex, number int) ([]byte, string, error) {
 	doc, err := openPDF(reader)
 	if err != nil {
 		return nil, "", err
 	}
 	if doc.encrypted {
 		return nil, "", errPDFSyntax
+	}
+	if index.Lazy {
+		resolved, err := doc.pageAt(number)
+		if reader.err != nil {
+			return nil, "", reader.err
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		index = &resolved
 	}
 	analysis, err := doc.analyzePage(index)
 	if err != nil {

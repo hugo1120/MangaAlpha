@@ -458,7 +458,7 @@ func TestPipelineJoinsManualMemberScanAndQueuedUnionRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitPipeline := func(stage, status string) database.PipelineRun {
+	waitPipeline := func(stage, status string, ready func(database.PipelineRun) bool) database.PipelineRun {
 		t.Helper()
 		ticker := time.NewTicker(5 * time.Millisecond)
 		defer ticker.Stop()
@@ -467,7 +467,7 @@ func TestPipelineJoinsManualMemberScanAndQueuedUnionRefresh(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if run.Stage == stage && run.Status == status {
+			if run.Stage == stage && run.Status == status && (ready == nil || ready(run)) {
 				return run
 			}
 			if run.Status == "failed" || run.Status == "canceled" {
@@ -483,10 +483,13 @@ func TestPipelineJoinsManualMemberScanAndQueuedUnionRefresh(t *testing.T) {
 	if pipeline.ProviderType != database.ProviderUnion {
 		t.Fatalf("pipeline source = %+v", pipeline)
 	}
-	waitPipeline("scan", "running")
+	// Wait until the pipeline actually attaches to the queued manual scan before releasing the blocker.
+	waitPipeline("scan", "running", func(run database.PipelineRun) bool {
+		return len(run.ScanRunIDs) == 1 && run.ScanRunIDs[0] == manual.ID
+	})
 	close(allowMember)
 	await(memberDone)
-	waiting := waitPipeline("union_refresh", "running")
+	waiting := waitPipeline("union_refresh", "running", nil)
 	if len(waiting.ScanRunIDs) != 1 || waiting.ScanRunIDs[0] != manual.ID {
 		t.Fatalf("pipeline did not reuse manual scan: %+v", waiting)
 	}
@@ -500,7 +503,7 @@ func TestPipelineJoinsManualMemberScanAndQueuedUnionRefresh(t *testing.T) {
 		t.Fatalf("union materialized while scanner was blocked: count=%d err=%v", count, err)
 	}
 	close(allowRefresh)
-	done := waitPipeline("done", "success")
+	done := waitPipeline("done", "success", nil)
 	if done.ProviderType != database.ProviderUnion || !strings.Contains(done.Summary, "联合库合并 1 部/1 册") {
 		t.Fatalf("pipeline result = %+v", done)
 	}

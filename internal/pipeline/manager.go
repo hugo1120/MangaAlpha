@@ -371,8 +371,13 @@ func (m *Manager) execute(item pipelineJob) {
 				continue
 			}
 			m.updateProgress(item.runID, "scan", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
-			sRun, sErr := m.runAndWaitScan(ctx, memberID)
-			if sRun.ID != "" {
+			attached := false
+			sRun, sErr := m.runAndWaitScan(ctx, memberID, func(runID string) {
+				attached = true
+				scanRunIDs = append(scanRunIDs, runID)
+				m.updateProgress(item.runID, "scan", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
+			})
+			if !attached && sRun.ID != "" {
 				scanRunIDs = append(scanRunIDs, sRun.ID)
 			}
 			if sErr != nil {
@@ -405,8 +410,13 @@ func (m *Manager) execute(item pipelineJob) {
 		summaryParts = append(summaryParts, fmt.Sprintf("联合库合并 %d 部/%d 册", uRun.SeriesSeen, uRun.BooksSeen))
 	} else {
 		// Physical library scan
-		sRun, sErr := m.runAndWaitScan(ctx, lib.ID)
-		if sRun.ID != "" {
+		attached := false
+		sRun, sErr := m.runAndWaitScan(ctx, lib.ID, func(runID string) {
+			attached = true
+			scanRunIDs = append(scanRunIDs, runID)
+			m.updateProgress(item.runID, "scan", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
+		})
+		if !attached && sRun.ID != "" {
 			scanRunIDs = append(scanRunIDs, sRun.ID)
 		}
 		if sErr != nil {
@@ -541,11 +551,11 @@ func (m *Manager) execute(item pipelineJob) {
 	m.finish(item.runID, finalStatus, "done", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), "")
 }
 
-func (m *Manager) runAndWaitScan(ctx context.Context, libraryID string) (database.ScanRun, error) {
+func (m *Manager) runAndWaitScan(ctx context.Context, libraryID string, onStarted func(string)) (database.ScanRun, error) {
 	if m.scanner == nil {
 		return database.ScanRun{}, errors.New("scanner service unavailable")
 	}
-	return m.runAndWaitScanJob(ctx, libraryID, m.scanner.StartLibrary)
+	return m.runAndWaitScanJob(ctx, libraryID, m.scanner.StartLibrary, onStarted)
 }
 
 func (m *Manager) runAndWaitUnionRefresh(ctx context.Context, libraryID string) (database.ScanRun, error) {
@@ -553,11 +563,12 @@ func (m *Manager) runAndWaitUnionRefresh(ctx context.Context, libraryID string) 
 		stats, err := m.store.RefreshUnionLibrary(ctx, libraryID)
 		return database.ScanRun{SeriesSeen: int64(stats.SeriesCount), BooksSeen: int64(stats.BooksCount)}, err
 	}
-	return m.runAndWaitScanJob(ctx, libraryID, m.scanner.StartUnionRefresh)
+	return m.runAndWaitScanJob(ctx, libraryID, m.scanner.StartUnionRefresh, nil)
 }
 
 func (m *Manager) runAndWaitScanJob(ctx context.Context, libraryID string,
 	start func(context.Context, string, string) (database.ScanRun, error),
+	onStarted func(string),
 ) (database.ScanRun, error) {
 	run, err := start(ctx, libraryID, "pipeline")
 	owned := err == nil
@@ -573,6 +584,9 @@ func (m *Manager) runAndWaitScanJob(ctx context.Context, libraryID string,
 	}
 	if err != nil {
 		return database.ScanRun{}, err
+	}
+	if onStarted != nil && run.ID != "" {
+		onStarted(run.ID)
 	}
 	cancelRun := func() {
 		if owned {

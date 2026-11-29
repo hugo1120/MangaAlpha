@@ -85,7 +85,7 @@ jobs:
           MANGAALPHA_VERSION_NAME: ${{ inputs.version-name }}
         run: |
           set -euo pipefail
-          gradle -p android --no-daemon :app:assembleRelease
+          gradle -p android --no-daemon --stacktrace :app:assembleRelease
           apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
           libraries=$(unzip -Z1 "${apk}" 'lib/*/*.so')
           objdump="${ANDROID_HOME}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"

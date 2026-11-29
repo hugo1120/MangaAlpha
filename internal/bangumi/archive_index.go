@@ -133,6 +133,7 @@ type ArchiveIndex struct {
 	hasRelationsTable   bool
 	importFormatVersion string
 	hasISBNCol          bool
+	hasTotalEpisodesCol bool
 	status              ArchiveStatus
 	cancel              context.CancelFunc
 	onImport            func()
@@ -667,6 +668,7 @@ CREATE TABLE bgm_subjects (
   status TEXT NOT NULL,
   release_date TEXT NOT NULL,
   total_volumes INTEGER,
+  total_episodes INTEGER,
   score REAL,
   rank INTEGER NOT NULL,
   genres_json TEXT NOT NULL,
@@ -699,8 +701,8 @@ CREATE TABLE IF NOT EXISTS bgm_subject_relations (
 	subjStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO bgm_subjects(
  id,platform,is_series,is_nsfw,name,name_cn,summary,publisher,status,release_date,
- total_volumes,score,rank,genres_json,tags_json,authors_json,aliases_json,isbn
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+ total_volumes,total_episodes,score,rank,genres_json,tags_json,authors_json,aliases_json,isbn
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -764,7 +766,7 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 		if _, err := subjStmt.ExecContext(ctx,
 			s.ID, s.Platform, isSeriesInt, isNSFWInt, strings.TrimSpace(s.Name), nameCN,
 			strings.TrimSpace(s.Summary), wiki.Publisher, wiki.Status, relDate,
-			volsPtr, scorePtr, s.Rank,
+			volsPtr, wiki.TotalEpisodes, scorePtr, s.Rank,
 			string(genresJSON), string(tagsJSON), string(authorsJSON), string(aliasesJSON), wiki.ISBN,
 		); err != nil {
 			return err
@@ -915,7 +917,7 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 	}
 	var schemaVer string
 	_ = checkDB.QueryRow(`SELECT value FROM meta WHERE key='terms_schema_version'`).Scan(&schemaVer)
-	hasNSFWCol, hasISBNCol, hasRelTable := inspectArchiveCapabilities(checkDB)
+	hasNSFWCol, hasISBNCol, hasRelTable, _ := inspectArchiveCapabilities(checkDB)
 	checkDB.Close()
 
 	if schemaVer == currentTermsSchemaVersion && hasNSFWCol && hasISBNCol && hasRelTable {
@@ -952,7 +954,7 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 	}
 }
 
-func inspectArchiveCapabilities(db *sql.DB) (hasNSFWCol, hasISBNCol, hasRelTable bool) {
+func inspectArchiveCapabilities(db *sql.DB) (hasNSFWCol, hasISBNCol, hasRelTable, hasTotalEpisodesCol bool) {
 	if cRows, err := db.Query(`PRAGMA table_info(bgm_subjects)`); err == nil {
 		for cRows.Next() {
 			var cid, notNull, pk int
@@ -964,6 +966,8 @@ func inspectArchiveCapabilities(db *sql.DB) (hasNSFWCol, hasISBNCol, hasRelTable
 					hasNSFWCol = true
 				case "isbn":
 					hasISBNCol = true
+				case "total_episodes":
+					hasTotalEpisodesCol = true
 				}
 			}
 		}
@@ -973,7 +977,7 @@ func inspectArchiveCapabilities(db *sql.DB) (hasNSFWCol, hasISBNCol, hasRelTable
 	if err := db.QueryRow(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='bgm_subject_relations'`).Scan(&relExists); err == nil && relExists == 1 {
 		hasRelTable = true
 	}
-	return hasNSFWCol, hasISBNCol, hasRelTable
+	return hasNSFWCol, hasISBNCol, hasRelTable, hasTotalEpisodesCol
 }
 
 func upgradeArchiveRelationsSchema(ctx context.Context, db *sql.DB, addISBN, addRelTable bool) error {
@@ -1112,7 +1116,7 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 	rows.Close()
 	var count int64
 	_ = db.QueryRow(`SELECT count(*) FROM bgm_subjects`).Scan(&count)
-	_, hasISBNCol, hasRelTable := inspectArchiveCapabilities(db)
+	_, hasISBNCol, hasRelTable, hasTotalEpisodesCol := inspectArchiveCapabilities(db)
 	var tankobons int
 	if hasRelTable {
 		_ = db.QueryRow(`SELECT count(*) FROM bgm_subject_relations WHERE relation_type=1003`).Scan(&tankobons)
@@ -1126,6 +1130,7 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 	a.hasRelationsTable = hasRelTable
 	a.importFormatVersion = meta["import_format_version"]
 	a.hasISBNCol = hasISBNCol
+	a.hasTotalEpisodesCol = hasTotalEpisodesCol
 	a.status.Ready = count > 0
 	a.status.TankobonRelationCount = tankobons
 	a.status.NeedsTankobonReimport = a.status.Ready && legacyArchiveFormat(a.importFormatVersion)
@@ -1147,7 +1152,7 @@ func (a *ArchiveIndex) Search(
 	limit int,
 ) ([]SubjectCandidate, error) {
 	a.mu.RLock()
-	db := a.db
+	db, hasTotalEpisodes := a.db, a.hasTotalEpisodesCol
 	a.mu.RUnlock()
 	if db == nil {
 		return nil, errors.New("Bangumi offline index is not initialized")
@@ -1237,9 +1242,7 @@ func (a *ArchiveIndex) Search(
 		idArgs = append(idArgs, id)
 	}
 	sRows, err := db.QueryContext(ctx, `
-SELECT id,platform,is_series,coalesce(is_nsfw,0),name,name_cn,summary,publisher,status,release_date,
- total_volumes,score,rank,genres_json,tags_json,authors_json,aliases_json
-FROM bgm_subjects WHERE id IN `+database.Placeholders(len(idArgs)), idArgs...)
+SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN `+database.Placeholders(len(idArgs)), idArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -1284,15 +1287,13 @@ FROM bgm_subjects WHERE id IN `+database.Placeholders(len(idArgs)), idArgs...)
 
 func (a *ArchiveIndex) SubjectByID(ctx context.Context, subjectID int64) (SubjectCandidate, bool, error) {
 	a.mu.RLock()
-	db := a.db
+	db, hasTotalEpisodes := a.db, a.hasTotalEpisodesCol
 	a.mu.RUnlock()
 	if db == nil {
 		return SubjectCandidate{}, false, nil
 	}
 	row := db.QueryRowContext(ctx, `
-SELECT id,platform,is_series,coalesce(is_nsfw,0),name,name_cn,summary,publisher,status,release_date,
- total_volumes,score,rank,genres_json,tags_json,authors_json,aliases_json
-FROM bgm_subjects WHERE id=?`, subjectID)
+SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id=?`, subjectID)
 	cand, err := scanSubjectCandidateRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SubjectCandidate{}, false, nil
@@ -1361,12 +1362,21 @@ func loadArchiveTankobonsBatch(ctx context.Context, db *sql.DB, hasISBN bool, pa
 	return loadArchiveRelatedRows(ctx, db, hasISBN, parents, []int{relationTypeTankobon})
 }
 
+func archiveSubjectColumns(hasTotalEpisodes bool) string {
+	const columns = `id,platform,is_series,coalesce(is_nsfw,0),name,name_cn,summary,publisher,status,release_date,
+ total_volumes,score,rank,genres_json,tags_json,authors_json,aliases_json`
+	if hasTotalEpisodes {
+		return columns + ",total_episodes"
+	}
+	return columns + ",NULL"
+}
+
 func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCandidate, error) {
 	var (
 		c                          SubjectCandidate
 		isSeries                   int
 		isNSFW                     int
-		totalVols                  sql.NullInt64
+		totalVols, totalEpisodes   sql.NullInt64
 		score                      sql.NullFloat64
 		genresJSON, tagsJSON       string
 		authorsJSON, altTitlesJSON string
@@ -1374,7 +1384,7 @@ func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCa
 	if err := scanner.Scan(
 		&c.ID, &c.Platform, &isSeries, &isNSFW, &c.Name, &c.NameCN, &c.Summary,
 		&c.Publisher, &c.Status, &c.ReleaseDate, &totalVols, &score, &c.Rank,
-		&genresJSON, &tagsJSON, &authorsJSON, &altTitlesJSON,
+		&genresJSON, &tagsJSON, &authorsJSON, &altTitlesJSON, &totalEpisodes,
 	); err != nil {
 		return SubjectCandidate{}, err
 	}
@@ -1385,6 +1395,10 @@ func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCa
 	if totalVols.Valid && totalVols.Int64 > 0 {
 		v := int(totalVols.Int64)
 		c.TotalVolumes = &v
+	}
+	if totalEpisodes.Valid && totalEpisodes.Int64 > 0 {
+		v := int(totalEpisodes.Int64)
+		c.TotalEpisodes = &v
 	}
 	if score.Valid && score.Float64 > 0 {
 		v := score.Float64

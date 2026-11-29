@@ -252,7 +252,10 @@ func TestSeriesScrapePreservesBangumiAndComicInfoOnlyFillsBlanks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bgm, err := store.ApplyScrapedMetadata(ctx, series, ScrapedMetadata{SubjectID: 12, Title: "Bangumi title", CoverURL: "https://example.test/bgm.jpg"})
+	episodeCount := 42
+	bgm, err := store.ApplyScrapedMetadata(ctx, series, ScrapedMetadata{
+		SubjectID: 12, Title: "Bangumi title", CoverURL: "https://example.test/bgm.jpg", TotalEpisodeCount: &episodeCount,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +280,8 @@ func TestSeriesScrapePreservesBangumiAndComicInfoOnlyFillsBlanks(t *testing.T) {
 		external.BgmCoverPath != "bgm.jpg" || external.ExtCoverPath != "external.jpg" ||
 		external.Title != "Bangumi title" || external.TitleSort != "custom sort" || external.Language != "ja" ||
 		external.Status != "ENDED" || external.ReadingDirection != "RIGHT_TO_LEFT" ||
-		external.TotalBookCount == nil || *external.TotalBookCount != count || external.AgeRating == nil || *external.AgeRating != age ||
+		external.TotalBookCount == nil || *external.TotalBookCount != count ||
+		external.TotalEpisodeCount == nil || *external.TotalEpisodeCount != episodeCount || external.AgeRating == nil || *external.AgeRating != age ||
 		len(external.Links) != 1 || len(external.SharingLabels) != 1 || len(external.AlternateTitles) != 1 {
 		t.Fatalf("external scrape = %+v, %v", external, err)
 	}
@@ -513,7 +517,10 @@ func TestTrackerSnapshotAndReadingActivityEffectiveOneShotAndNumberSort(t *testi
 		t.Fatal(err)
 	}
 	snapMulti, ok, err := store.BangumiTrackerSeriesSnapshot(ctx, "s_multi")
-	if err != nil || !ok || snapMulti.OneShot || snapMulti.MaxCompletedOrdinal != 1 {
+	if err != nil || !ok || snapMulti.OneShot || snapMulti.MaxCompletedOrdinal != 1 ||
+		snapMulti.CompletedCount != 1 || snapMulti.AllCompleted || len(snapMulti.Books) != 2 ||
+		snapMulti.Books[0].BookID != "s_multi-book-b" || !snapMulti.Books[0].Completed || snapMulti.Books[0].EffectiveNumberSort != 1 ||
+		snapMulti.Books[1].BookID != "s_multi-book-a" || snapMulti.Books[1].Completed || snapMulti.Books[1].Page != page {
 		t.Fatalf("multi tracker snapshot with bm.number_sort = %+v, ok=%v err=%v", snapMulti, ok, err)
 	}
 	activity, err := store.ReadingActivity(ctx, ReadingActivityQuery{InProgressOnly: true, Size: 10})

@@ -1191,7 +1191,7 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
   assert.deepEqual(JSON.parse(JSON.stringify(patchOneshot.opts.body)), { oneShotOverride: true });
   await flushMicrotasks();
 
-  // 2. File-backed one-shot shows read-only badge and no toggle
+  // 2. File-backed one-shot shows read-only badge, hides redundant 1-item volume list, and has no toggle
   h.ctx.routeSeq += 1;
   h.ctx.paintSeriesDetail('s-file', {
     series: { id: 's-file', oneshot: true, booksCount: 1, booksReadCount: 0, booksInProgressCount: 0, metadata: { title: '文件单篇', status: 'ENDED', genres: [], tags: [], alternateTitles: [] } },
@@ -1208,13 +1208,32 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
     bookExtras: {},
   }, []);
   assert.equal(h.doc.getElementById('series-oneshot-toggle'), null);
+  assert.equal(h.doc.getElementById('series-books-section'), null);
   assert.match(h.doc.getElementById('page-content').innerHTML, /文件型单篇/);
 
-  // 3. Batch book covers modal (archive page-1 extraction decoupled from metadata matching) & Batch ComicInfo modal
+  // 3. Batch book covers modal (archive page-1 extraction decoupled from metadata matching) & Batch ComicInfo modal on multi-volume series
+  h.ctx.routeSeq += 1;
+  h.ctx.paintSeriesDetail('s-multi', {
+    series: { id: 's-multi', oneshot: false, booksCount: 2, booksReadCount: 0, booksInProgressCount: 0, metadata: { title: '多卷连载', status: 'ONGOING', genres: [], tags: [], alternateTitles: [] } },
+    rawMeta: { coverSource: 'auto', authors: [] },
+    originalName: '多卷连载',
+    relativePath: '多卷连载',
+    totalSize: '24 MB',
+    oneShotOverride: false,
+    fileBackedOneShot: false,
+    effectiveOneShot: false,
+    canToggleOneShot: false,
+    library: { id: 'lib-1', name: '主库', providerType: 'local' },
+    books: [
+      { id: 'b-m1', name: 'Vol 1.cbz', size: '12 MB', number: 1, media: { pagesCount: 30 } },
+      { id: 'b-m2', name: 'Vol 2.cbz', size: '12 MB', number: 2, media: { pagesCount: 30 } },
+    ],
+    bookExtras: {},
+  }, []);
   const batchCoverBtn = h.doc.getElementById('btn-series-batch-covers');
   assert.equal(batchCoverBtn.textContent, '提取归档卷封面');
   batchCoverBtn.onclick();
-  assert.match(h.modalRoot.innerHTML, /提取归档卷封面 · 文件单篇/);
+  assert.match(h.modalRoot.innerHTML, /提取归档卷封面 · 多卷连载/);
   assert.match(h.modalRoot.innerHTML, /离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配/);
   assert.equal(h.doc.getElementById('bm-job-extra'), null, 'archive cover extraction modal must not render fallback toggle');
   const forceCb1 = h.doc.getElementById('bm-job-force');
@@ -1226,7 +1245,7 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
   assert.deepEqual(JSON.parse(JSON.stringify(coverJobCall.opts.body)), {
     operation: 'batch_book_covers',
     targetType: 'series',
-    targetId: 's-file',
+    targetId: 's-multi',
     fallbackPage1: true,
     force: true,
   });
@@ -1239,7 +1258,7 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
   assert.deepEqual(JSON.parse(JSON.stringify(ciJobCall.opts.body)), {
     operation: 'batch_comicinfo',
     targetType: 'series',
-    targetId: 's-file',
+    targetId: 's-multi',
     extractPage1: true,
     force: false,
   });
@@ -1556,13 +1575,16 @@ test('admin libraries supports oneshotsDirectory quick-fill, create/edit payload
   assert.ok(body.querySelector('button[data-lib-batch-covers="lib-1"]'));
   assert.ok(body.querySelector('button[data-lib-batch-comicinfo="lib-1"]'));
 
-  // Quick-fill _oneshots in create form & create library
+  // Open create-library modal, quick-fill _oneshots & create library
+  assert.equal(h.doc.getElementById('nl-create-btn'), null, 'create library form should live inside modal');
+  h.doc.getElementById('lib-create-open-btn').onclick();
   h.doc.getElementById('nl-oneshots-fill').onclick();
   assert.equal(h.doc.getElementById('nl-oneshots-dir').value, '_oneshots');
   h.doc.getElementById('nl-provider').value = 'local';
   h.doc.getElementById('nl-name').value = '新建测试库';
   h.doc.getElementById('nl-local-path').value = '/new-comics';
   await h.doc.getElementById('nl-create-btn').onclick({ currentTarget: h.doc.getElementById('nl-create-btn') });
+  assert.equal(h.modalRoot.innerHTML, '', 'modal should auto-close after creating library');
 
   const postLib = h.apiCalls.find((c) => c.url === '/admin/api/libraries' && c.method === 'POST');
   assert.ok(postLib);
@@ -1701,7 +1723,7 @@ test('metadata center renders schemaFormat badges, -wal warnings, and streams SQ
   const body = h.doc.createElement('div');
   body.id = 'admin-tab-body';
 
-  h.ctx.paintAdminBangumi(body, bgmStatus, [], [], {}, overview, []);
+  h.ctx.paintAdminBangumi(body, bgmStatus, [], {}, overview);
 
   // Friendly schemaFormat badges & walWarning alert
   assert.match(body.innerHTML, />Komga DB</);
@@ -2475,6 +2497,7 @@ test('union creation checks both One-Shots fields and editing submits the shared
   const body = h.doc.createElement('div');
   await h.ctx.renderAdminLibraries(body);
   const byID = (id) => h.doc.getElementById(id);
+  byID('lib-create-open-btn').onclick();
   assert.match(byID('nl-union-picker').innerHTML, /标准连载/);
   assert.match(byID('nl-union-picker').innerHTML, /单篇目录：_oneshots/);
   assert.match(byID('nl-union-picker').innerHTML, /全库单篇/);
@@ -2502,15 +2525,18 @@ test('union creation checks both One-Shots fields and editing submits the shared
   assert.deepEqual(JSON.parse(JSON.stringify(h.apiCalls.find(({ method }) => method === 'POST').opts.body)), {
     name: '测试联合库', providerType: 'union', enabled: true, oneShot: false, oneshotsDirectory: '', memberLibraryIds: ['standard'],
   });
-  select('standard', false);
+  byID('lib-create-open-btn').onclick();
+  byID('nl-provider').value = 'union';
+  byID('nl-provider').onchange();
+  const warning2 = byID('nl-union-rule-warning');
   select('directory');
   select('directory-case');
-  assert.equal(warning.hidden, true);
+  assert.equal(warning2.hidden, true);
   select('directory', false);
   select('directory-case', false);
   select('single');
   select('single-alt');
-  assert.equal(warning.hidden, true);
+  assert.equal(warning2.hidden, true);
 
   const union = body.querySelector('button[data-lib-edit-union]');
   union.onclick();

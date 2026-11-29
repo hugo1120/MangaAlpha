@@ -199,6 +199,7 @@ type apiSubjectResponse struct {
 	Series   bool       `json:"series"`
 	Date     string     `json:"date"`
 	Volumes  int        `json:"volumes"`
+	Eps      int        `json:"eps"`
 	MetaTags []string   `json:"meta_tags"`
 	Tags     []TagCount `json:"tags"`
 	Images   struct {
@@ -675,6 +676,9 @@ func mapAPISubject(item apiSubjectResponse, persons []apiPersonRelation) Subject
 		v := item.Volumes
 		totalVols = &v
 	}
+	if info.TotalEpisodes == nil && item.Eps > 0 {
+		info.TotalEpisodes = &item.Eps
+	}
 	relDate := strings.TrimSpace(item.Date)
 	if relDate == "" {
 		relDate = info.ReleaseDate
@@ -701,6 +705,7 @@ func mapAPISubject(item apiSubjectResponse, persons []apiPersonRelation) Subject
 		Status:          info.Status,
 		ReleaseDate:     relDate,
 		TotalVolumes:    totalVols,
+		TotalEpisodes:   info.TotalEpisodes,
 		Score:           scorePtr,
 		Rank:            rank,
 		CoverURL:        coverURL,

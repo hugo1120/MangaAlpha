@@ -73,6 +73,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 	r.Group(func(ar chi.Router) {
 		ar.Use(s.requireAdmin)
 		s.metadataRoutes(ar)
+		ar.Patch("/series/{seriesID}/oneshot-metadata", s.patchOneShotSeriesMetadata)
 
 		// Multi-user management
 		ar.Get("/users", s.adminListUsers)
@@ -1352,6 +1353,42 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 
 // --- Rich Detail & Bangumi Handlers ---
 
+func (s *Server) patchOneShotSeriesMetadata(w http.ResponseWriter, r *http.Request) {
+	series, err := s.store.SeriesByID(r.Context(), chi.URLParam(r, "seriesID"))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
+		return
+	}
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	var patch struct {
+		database.SeriesMetadataPatch
+		BookPatch *database.OneShotBookMetadataPatch `json:"bookPatch"`
+	}
+	if !decodeJSON(w, r, &patch) {
+		return
+	}
+	if patch.BookPatch == nil || strings.TrimSpace(patch.BookPatch.BookID) == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "bookPatch.bookId is required.")
+		return
+	}
+	_, err = s.store.PatchOneShotMetadata(r.Context(), series, patch.SeriesMetadataPatch, *patch.BookPatch)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
+	case errors.Is(err, database.ErrInvalidOneShotBook):
+		writeError(w, http.StatusConflict, "INVALID_ONESHOT_BOOK", err.Error())
+	case errors.Is(err, database.ErrBookBangumiNSFWConflict):
+		writeError(w, http.StatusConflict, "BANGUMI_NSFW_CONFLICT", "请先清除手工绑定的 NSFW 单卷，再将所属系列锁定为非 NSFW。")
+	case err != nil:
+		s.writeDBError(w, r, err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 	series, err := s.store.SeriesByID(r.Context(), chi.URLParam(r, "seriesID"))
 	if err != nil {
@@ -1363,7 +1400,16 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	library, _ := s.store.LibraryBasic(r.Context(), series.LibraryID)
-	meta, _ := s.store.SeriesMetadataByID(r.Context(), series)
+	meta, err := s.store.SeriesMetadataByID(r.Context(), series)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	booksMeta, err := s.store.SeriesBooksMetadataByID(r.Context(), series.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	progress, _ := s.store.SeriesReadProgress(r.Context(), series.ID)
 	books, _, err := s.store.BooksPage(r.Context(), database.BookQuery{SeriesID: series.ID, DirectSeriesAccess: true, Unpaged: true})
 	if err != nil {
@@ -1423,10 +1469,12 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		bookExtras[b.ID] = extra
 	}
 	perf, _ := s.store.SeriesPerformance(r.Context(), series.ID, currentVersions)
-	if coverStats, hasCover, _ := s.thumbs.SeriesStats(r.Context(), series.ID); hasCover && coverStats.GenerationDuration > 0 {
-		perf.HasCoverDuration = true
-		perf.CoverDuration = coverStats.GenerationDuration
-		perf.CoverCompletedAt = coverStats.UpdatedAt
+	if s.thumbs != nil {
+		if coverStats, hasCover, _ := s.thumbs.SeriesStats(r.Context(), series.ID); hasCover && coverStats.GenerationDuration > 0 {
+			perf.HasCoverDuration = true
+			perf.CoverDuration = coverStats.GenerationDuration
+			perf.CoverCompletedAt = coverStats.UpdatedAt
+		}
 	}
 	var inferred map[string]any
 	if latest, hasLatest, _ := s.store.LatestBookPageProgressInSeries(r.Context(), series.ID); hasLatest {
@@ -1453,8 +1501,8 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 	if s.bangumi != nil && meta.BgmSubjectID != nil && *meta.BgmSubjectID > 0 {
 		trackerSummary = s.bangumi.SeriesTrackerSummary(r.Context(), *meta.BgmSubjectID)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"series":             seriesDTOFull(series, progress, meta),
+	payload := map[string]any{
+		"series":             seriesDTOFull(series, progress, meta, booksMeta),
 		"rawMeta":            meta,
 		"oneShotOverride":    series.OneShotOverride,
 		"fileBackedOneShot":  series.OneShot,
@@ -1472,7 +1520,17 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		"indexSummary":       seriesIndexSummary(perf),
 		"coverSummary":       seriesCoverSummary(perf),
 		"downloadStat":       seriesDownloadSummary(perf),
-	})
+	}
+	if series.EffectiveOneShot() && len(books) == 1 {
+		book := books[0]
+		detail, err := s.buildBookRichDetail(r, book, series, library, meta, bookMetas[book.ID], coverCandidates[book.ID])
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		payload["oneShotBookDetail"] = detail
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
@@ -1497,6 +1555,23 @@ func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	coverCandidates, err := s.store.ListBookCoverCandidates(r.Context(), book.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	detail, err := s.buildBookRichDetail(r, book, series, library, seriesMeta, bookMeta, coverCandidates)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) buildBookRichDetail(
+	r *http.Request, book database.Book, series database.Series, library database.Library,
+	seriesMeta database.SeriesMetadata, bookMeta database.BookMetadata, coverCandidates []database.BookCoverCandidate,
+) (map[string]any, error) {
 	progress, hasProgress, _ := s.store.BookReadProgress(r.Context(), book.ID)
 	pageProgress, hasPageProgress, _ := s.store.BookPageProgress(r.Context(), book.ID)
 	indexStats, hasIndexStats, _ := s.store.ArchiveIndexStats(r.Context(), book.ID)
@@ -1542,32 +1617,100 @@ func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ctx := r.Context()
+	scope, scoped := database.UserScopeFromContext(ctx)
+	showNSFW := s.store.ShowNSFW(ctx)
 	var unionSources []database.UnionBookSource
+	indexBook, indexMeta := book, bookMeta
 	if library.EffectiveProvider() == database.ProviderUnion {
-		_, allSources, _ := s.store.UnionBookSourceBooks(r.Context(), book.ID)
-		scope, hasScope := database.UserScopeFromContext(r.Context())
+		physicalBooks, allSources, err := s.store.UnionBookSourceBooks(ctx, book.ID)
+		if err != nil {
+			return nil, err
+		}
 		for i, src := range allSources {
-			if hasScope && !scope.IsAdmin && !scope.AllowsLibrary(src.SourceLibraryID) {
+			if src.Active {
+				indexBook = physicalBooks[i]
+				indexMeta, _, err = s.store.BookMetadataByID(ctx, indexBook.ID)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if scoped && !scope.AllowsLibrary(src.SourceLibraryID) {
 				continue
 			}
-			src.Active = i == 0
 			unionSources = append(unionSources, src)
 		}
 	}
-
-	coverCandidates, err := s.store.ListBookCoverCandidates(r.Context(), book.ID)
+	encrypted, unlocked, err := s.cachedBookEncryption(ctx, indexBook, indexMeta)
 	if err != nil {
-		s.writeDBError(w, r, err)
-		return
+		return nil, err
 	}
-	rawBookMeta := bookMetadataSummary(bookMeta, coverCandidates, s.store.ShowNSFW(r.Context()))
+	rawBookMeta := bookMetadataSummary(bookMeta, coverCandidates, showNSFW)
 	rawBookMeta["title"] = bookMeta.Title
 	rawBookMeta["hasTitle"] = bookMeta.HasTitle()
+	rawBookMeta["summary"], rawBookMeta["number"], rawBookMeta["numberSort"] = bookMeta.Summary, bookMeta.Number, bookMeta.NumberSort
+	rawBookMeta["releaseDate"], rawBookMeta["isbn"] = bookMeta.ReleaseDate, bookMeta.ISBN
+	rawBookMeta["authors"], rawBookMeta["tags"], rawBookMeta["links"] = bookMeta.Authors, bookMeta.Tags, bookMeta.Links
+	rawBookMeta["titleLock"], rawBookMeta["summaryLock"] = bookMeta.TitleLock, bookMeta.SummaryLock
+	rawBookMeta["numberLock"], rawBookMeta["numberSortLock"] = bookMeta.NumberLock, bookMeta.NumberSortLock
+	rawBookMeta["releaseDateLock"], rawBookMeta["isbnLock"] = bookMeta.ReleaseDateLock, bookMeta.ISBNLock
+	rawBookMeta["authorsLock"], rawBookMeta["tagsLock"], rawBookMeta["linksLock"] = bookMeta.AuthorsLock, bookMeta.TagsLock, bookMeta.LinksLock
 	rawBookMeta["customCoverUrl"] = ""
 	rawBookMeta["extSourceId"] = ""
 	rawBookMeta["extEntryId"] = ""
 	rawBookMeta["matchOrigin"] = ""
-	if scope, ok := database.UserScopeFromContext(r.Context()); ok && scope.IsAdmin {
+	var bgmVolume, extSource map[string]any
+	if bookMeta.BgmSubjectID > 0 && (showNSFW || !bookMeta.BgmIsNSFW) {
+		bgmVolume = map[string]any{
+			"subjectId": bookMeta.BgmSubjectID, "seriesSubjectId": seriesMeta.BgmSubjectID, "isNsfw": bookMeta.BgmIsNSFW,
+		}
+	}
+	candidateDetails := make([]map[string]any, 0, len(coverCandidates)+1)
+	if rawBookMeta["hasCustomCover"] == true {
+		candidateDetails = append(candidateDetails, map[string]any{"coverKind": "custom"})
+	}
+	if scoped && scope.IsAdmin {
+		for _, c := range coverCandidates {
+			if showNSFW || (c.NSFWKnown && !c.IsNSFW) {
+				candidateDetails = append(candidateDetails, map[string]any{
+					"sourceId": c.SourceID, "entryId": c.EntryID, "seriesEntryId": c.SeriesEntryID,
+					"coverKind": c.CoverKind, "rankOrder": c.RankOrder, "isNsfw": c.IsNSFW,
+				})
+			}
+		}
+		if bookMeta.ExtSourceID != "" && bookMeta.ExtEntryID != "" {
+			name := bookMeta.ExtSourceID
+			if source, err := s.store.GetMetadataSource(ctx, bookMeta.ExtSourceID); err == nil && source.Name != "" {
+				name = source.Name
+			}
+			extSource = map[string]any{
+				"sourceId": bookMeta.ExtSourceID, "entryId": bookMeta.ExtEntryID, "sourceName": name, "matchOrigin": bookMeta.MatchOrigin,
+			}
+		}
+		if bgmVolume != nil || extSource != nil {
+			bindings, err := s.store.ListBookSourceBindings(ctx, book.ID)
+			if err != nil {
+				return nil, err
+			}
+			for _, binding := range bindings {
+				if bgmVolume != nil && binding.EntryID == strconv.FormatInt(bookMeta.BgmSubjectID, 10) &&
+					seriesMeta.BgmSubjectID != nil && binding.SeriesEntryID == strconv.FormatInt(*seriesMeta.BgmSubjectID, 10) {
+					if binding.SourceID == "bangumi" {
+						bgmVolume["binding"] = binding
+					} else if bgmVolume["binding"] == nil {
+						if src, err := s.store.GetMetadataSource(ctx, binding.SourceID); err == nil && src.Kind == "bangumi_archive" {
+							bgmVolume["binding"] = binding
+						}
+					}
+				}
+				if extSource != nil && binding.SourceID == bookMeta.ExtSourceID && binding.EntryID == bookMeta.ExtEntryID {
+					extSource["binding"] = binding
+				}
+			}
+		}
+		if bgmVolume != nil {
+			bgmVolume["matchOrigin"] = bookMeta.MatchOrigin
+		}
 		rawBookMeta["customCoverUrl"] = bookMeta.CustomCoverURL
 		rawBookMeta["extSourceId"] = bookMeta.ExtSourceID
 		rawBookMeta["extEntryId"] = bookMeta.ExtEntryID
@@ -1579,7 +1722,7 @@ func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
 	rawBookMeta["updatedAt"] = webTime(bookMeta.UpdatedAt)
 	s.addEffectiveBookCover(r, book.ID, rawBookMeta)
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"book":               bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, hasProgress, bookMeta),
 		"rawBookMeta":        rawBookMeta,
 		"seriesId":           series.ID,
@@ -1593,6 +1736,11 @@ func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
 		"unionSources":       unionSources,
 		"relativePath":       webBookPath(series, book),
 		"archiveType":        webArchiveType(book.Name),
+		"encrypted":          encrypted,
+		"unlocked":           unlocked,
+		"coverCandidates":    candidateDetails,
+		"bgmVolume":          bgmVolume,
+		"extSource":          extSource,
 		"previousBookId":     prevBookID,
 		"nextBookId":         nextBookID,
 		"indexStatus":        indexText,
@@ -1602,7 +1750,33 @@ func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
 		"downloadBytes":      dlBytes,
 		"downloadAt":         dlUpdated,
 		"inferred":           inferred,
-	})
+	}, nil
+}
+
+// cachedBookEncryption reports the known state of the current archive version.
+func (s *Server) cachedBookEncryption(ctx context.Context, book database.Book, meta database.BookMetadata) (encrypted, unlocked bool, err error) {
+	if archive.IsPDF(book.Name) {
+		return false, false, nil
+	}
+	version := archive.BookVersion(book)
+	raw, found, err := s.store.ArchiveIndexRawForVersion(ctx, book.ID, version)
+	if err != nil {
+		return false, false, err
+	}
+	if found {
+		var pages []struct {
+			Encrypted bool `json:"encrypted"`
+		}
+		if json.Unmarshal([]byte(raw), &pages) == nil && len(pages) > 0 {
+			for _, page := range pages {
+				if page.Encrypted {
+					return true, true, nil
+				}
+			}
+			return false, false, nil
+		}
+	}
+	return meta.ComicInfoVersion == version && meta.ComicInfoStatus == archive.ComicInfoSkippedEncrypted, false, nil
 }
 
 func (s *Server) bangumiStatus(w http.ResponseWriter, r *http.Request) {

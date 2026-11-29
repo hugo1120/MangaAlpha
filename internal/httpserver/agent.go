@@ -13,13 +13,14 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/buildinfo"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/extmeta"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
 )
 
 func (s *Server) agentRoutes(r chi.Router) {
 	// Public read-only discovery & device-auth handshake routes
-	r.Get("/guide", s.agentGuide)
-	r.Get("/playbooks/bangumi-match", s.agentGuide)
+	r.Get("/guide", s.agentGuideWithExtMeta)
+	r.Get("/playbooks/bangumi-match", s.agentGuideWithExtMeta)
 	r.Post("/auth/requests", s.createAgentAuthRequest)
 	r.Get("/auth/requests/{requestID}", s.pollAgentAuthRequest)
 
@@ -42,6 +43,7 @@ func (s *Server) agentRoutes(r chi.Router) {
 		ar.Get("/series/{seriesID}/bangumi/candidates", s.agentSearchSeriesBangumi)
 		ar.Post("/series/batch", s.agentBatchSeries)
 		s.registerBookBangumiRoutes(ar, "agent")
+		s.registerAgentExtMetaRoutes(ar)
 
 		ar.Post("/bangumi/scrape", s.startBangumiRun)
 		ar.Get("/bangumi/archive/source", s.getBangumiArchiveSource)
@@ -81,29 +83,41 @@ func (s *Server) agentManifest(w http.ResponseWriter, _ *http.Request) {
 			},
 			"note": "Create an API key in /admin -> 账号与安全, then send it via Authorization: Bearer or X-API-Key.",
 		},
-		"providers":   []string{database.Provider115, database.ProviderLocal, database.ProviderWebDAV, database.ProviderUnion},
-		"scrapeModes": []string{bangumi.ScrapeModeIncremental, bangumi.ScrapeModeRetryUnmatched, bangumi.ScrapeModeForce},
-		"nsfwFilters": []string{"all", "only", "exclude"},
+		"providers":           []string{database.Provider115, database.ProviderLocal, database.ProviderWebDAV, database.ProviderUnion},
+		"scrapeModes":         []string{bangumi.ScrapeModeIncremental, bangumi.ScrapeModeRetryUnmatched, bangumi.ScrapeModeForce},
+		"nsfwFilters":         []string{"all", "only", "exclude"},
+		"metadataSourceKinds": []string{extmeta.KindBangumiArchive, extmeta.KindOfflineSQLite, extmeta.KindTagDictionary, extmeta.KindMappingPack},
+		"batchActions":        []string{"bind_bangumi", "bind_extmeta", "patch_metadata", "auto_scrape", "clear_bangumi", "clear_extmeta"},
+		"jobTypes":            []string{"scan", "bangumi", "metadata", "cover"},
 		"endpoints": []map[string]string{
-			{"method": "GET", "path": "/api/agent/v1/guide", "summary": "Public read-only Agent onboarding guide & Bangumi matching SOP (Markdown or ?format=json)"},
-			{"method": "GET", "path": "/api/agent/v1/playbooks/bangumi-match", "summary": "Alias of /api/agent/v1/guide focused on Bangumi unmatched series curation"},
+			{"method": "GET", "path": "/api/agent/v1/guide", "summary": "Public read-only Agent onboarding guide, Bangumi & multi-source extmeta matching SOP (Markdown or ?format=json)"},
+			{"method": "GET", "path": "/api/agent/v1/playbooks/bangumi-match", "summary": "Alias of /api/agent/v1/guide focused on Bangumi & multi-source unmatched series curation"},
 			{"method": "POST", "path": "/api/agent/v1/auth/requests", "summary": "Public rate-limited Device Auth request returning an admin approval link + verification code"},
 			{"method": "GET", "path": "/api/agent/v1/auth/requests/{requestID}", "summary": "Poll authorization status with X-Poll-Token and receive the approved API key once"},
 			{"method": "GET", "path": "/api/agent/v1/manifest", "summary": "Self-describing capability and endpoint manifest"},
-			{"method": "GET", "path": "/api/agent/v1/overview", "summary": "Compact library, Bangumi scrape, and NSFW visibility summary"},
+			{"method": "GET", "path": "/api/agent/v1/overview", "summary": "Compact library, Bangumi scrape, external metadata, and NSFW visibility summary"},
 			{"method": "GET", "path": "/api/agent/v1/libraries", "summary": "List libraries (includes hidden libraries by default)"},
 			{"method": "POST", "path": "/api/agent/v1/libraries", "summary": "Create a 115, local/SMB, or WebDAV library"},
 			{"method": "PATCH", "path": "/api/agent/v1/libraries/{libraryID}", "summary": "Update library name, hidden/enabled state, or oneShot mode"},
 			{"method": "DELETE", "path": "/api/agent/v1/libraries/{libraryID}", "summary": "Delete a library"},
 			{"method": "POST", "path": "/api/agent/v1/libraries/{libraryID}/scan", "summary": "Queue a directory scan for one library"},
+			{"method": "GET", "path": "/api/agent/v1/libraries/{libraryID}/metadata-sources", "summary": "Read effective per-library multi-source metadata fallback chain and readiness"},
 			{"method": "POST", "path": "/api/agent/v1/scans", "summary": "Queue scans for one libraryId or all unhidden libraries"},
+			{"method": "GET", "path": "/api/agent/v1/metadata/sources", "summary": "List configured external metadata sources (sanitized DTO, optional ?kind= filter)"},
+			{"method": "POST", "path": "/api/agent/v1/metadata/scrape", "summary": "Start multi-source fallback scrape (mode: incremental | retry_unmatched | force, allowOnline: false)"},
+			{"method": "GET", "path": "/api/agent/v1/metadata/scrape-runs", "summary": "List multi-source metadata scrape runs and online enrichment status"},
+			{"method": "GET", "path": "/api/agent/v1/metadata/scrape-runs/{runID}", "summary": "Get details of a multi-source metadata scrape run and online enrichment status"},
 			{"method": "GET", "path": "/api/agent/v1/series", "summary": "Compact paginated series query (search, scrape_status, nsfw=all|only|exclude, include_hidden)"},
-			{"method": "GET", "path": "/api/agent/v1/series/{seriesID}", "summary": "Full series metadata, field locks, and book list"},
+			{"method": "GET", "path": "/api/agent/v1/series/{seriesID}", "summary": "Full series metadata, field locks, external source bindings summary, and book list"},
 			{"method": "GET", "path": "/api/agent/v1/series/{seriesID}/bangumi/candidates", "summary": "Search Bangumi candidates or subject ID for a series (?q=...)"},
+			{"method": "GET", "path": "/api/agent/v1/series/{seriesID}/metadata/candidates", "summary": "Search sanitized candidates for a series in an external metadata source (?sourceId=...&q=...)"},
+			{"method": "GET", "path": "/api/agent/v1/series/{seriesID}/metadata/bindings", "summary": "List current external metadata and sparse source bindings for a series"},
+			{"method": "PUT", "path": "/api/agent/v1/series/{seriesID}/metadata/binding", "summary": "Bind a series to an external metadata source entry (matchOrigin forced to agent)"},
+			{"method": "DELETE", "path": "/api/agent/v1/series/{seriesID}/metadata/binding", "summary": "Clear external metadata bindings for a series (preserves manual/agent volume bindings)"},
 			{"method": "GET", "path": "/api/agent/v1/books/{bookID}/bangumi/candidates", "summary": "List the parent series and its related Bangumi books (?live=1 refreshes online)"},
 			{"method": "PUT", "path": "/api/agent/v1/books/{bookID}/bangumi/binding", "summary": "Bind an eligible Bangumi book (subjectId) to this volume"},
 			{"method": "DELETE", "path": "/api/agent/v1/books/{bookID}/bangumi/binding", "summary": "Clear the Bangumi volume binding and suppress automatic rematching"},
-			{"method": "POST", "path": "/api/agent/v1/series/batch", "summary": "Batch bind_bangumi, patch_metadata, auto_scrape, or clear_bangumi (up to 200 items)"},
+			{"method": "POST", "path": "/api/agent/v1/series/batch", "summary": "Batch bind_bangumi, bind_extmeta, patch_metadata, auto_scrape, clear_bangumi, or clear_extmeta (up to 200 items)"},
 			{"method": "POST", "path": "/api/agent/v1/bangumi/scrape", "summary": "Start batch Bangumi scrape (mode: incremental | retry_unmatched | force)"},
 			{"method": "GET", "path": "/api/agent/v1/bangumi/archive/source", "summary": "Read active Bangumi offline archive source (zh_cn | official | custom)"},
 			{"method": "PUT", "path": "/api/agent/v1/bangumi/archive/source", "summary": "Switch Bangumi offline archive source (zh_cn | official | custom + customUrl)"},
@@ -117,8 +131,8 @@ func (s *Server) agentManifest(w http.ResponseWriter, _ *http.Request) {
 			{"method": "PUT", "path": "/api/agent/v1/diagnostics/config", "summary": "Toggle verbose sanitized diagnostic logging"},
 			{"method": "GET", "path": "/api/agent/v1/diagnostics/export", "summary": "Download sanitized diagnostic log report"},
 			{"method": "DELETE", "path": "/api/agent/v1/diagnostics", "summary": "Clear stored diagnostic log files"},
-			{"method": "GET", "path": "/api/agent/v1/jobs", "summary": "Unified view of scan, Bangumi scrape, cover, and maintenance jobs"},
-			{"method": "POST", "path": "/api/agent/v1/jobs/{jobType}/{runID}/cancel", "summary": "Cancel a queued/running job (jobType: scan | bangumi | cover)"},
+			{"method": "GET", "path": "/api/agent/v1/jobs", "summary": "Unified view of scan, Bangumi scrape, multi-source metadata scrape, cover, and maintenance jobs"},
+			{"method": "POST", "path": "/api/agent/v1/jobs/{jobType}/{runID}/cancel", "summary": "Cancel a queued/running job (jobType: scan | bangumi | metadata | cover)"},
 			{"method": "GET", "path": "/api/agent/v1/settings", "summary": "Read runtime settings"},
 			{"method": "PATCH", "path": "/api/agent/v1/settings", "summary": "Update runtime settings (including show_nsfw)"},
 		},
@@ -158,6 +172,7 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 			"pending":   max(int64(0), total-matched-unmatched),
 			"total":     total,
 		},
+		"extmeta": s.buildAgentExtMetaOverview(ctx),
 	})
 }
 
@@ -306,6 +321,9 @@ func (s *Server) agentListSeries(w http.ResponseWriter, r *http.Request) {
 			"scrapeConfidence": meta.ScrapeConfidence,
 			"bgmSubjectId":     meta.BgmSubjectID,
 			"bgmScore":         meta.BgmScore,
+			"extSourceId":      meta.ExtSourceID,
+			"extEntryId":       meta.ExtEntryID,
+			"matchOrigin":      meta.MatchOrigin,
 			"publisher":        meta.Publisher,
 			"status":           meta.Status,
 			"isNsfw":           meta.IsNSFW,
@@ -346,6 +364,7 @@ func (s *Server) agentGetSeries(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	meta = sanitizeAgentSeriesMetadata(meta)
 	progress, _ := s.store.SeriesReadProgress(ctx, series.ID)
 	var books []map[string]any
 	bRows, qErr := s.store.DB().QueryContext(ctx, `
@@ -371,18 +390,23 @@ ORDER BY b.number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, series.ID)
 	if books == nil {
 		books = []map[string]any{}
 	}
+	bindings := s.agentSeriesSourceBindings(ctx, series.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":            series.ID,
-		"libraryId":     series.LibraryID,
-		"libraryName":   lib.Name,
-		"libraryHidden": !lib.Enabled,
-		"folderName":    series.Name,
-		"relativePath":  series.RelativePath,
-		"oneShot":       series.EffectiveOneShot(),
-		"booksCount":    series.BooksCount,
-		"progress":      progress,
-		"metadata":      meta,
-		"books":         books,
+		"id":               series.ID,
+		"libraryId":        series.LibraryID,
+		"libraryName":      lib.Name,
+		"libraryHidden":    !lib.Enabled,
+		"folderName":       series.Name,
+		"relativePath":     series.RelativePath,
+		"oneShot":          series.EffectiveOneShot(),
+		"booksCount":       series.BooksCount,
+		"extSourceId":      meta.ExtSourceID,
+		"extEntryId":       meta.ExtEntryID,
+		"matchOrigin":      meta.MatchOrigin,
+		"metadataBindings": bindings,
+		"progress":         progress,
+		"metadata":         meta,
+		"books":            books,
 	})
 }
 
@@ -411,6 +435,8 @@ type agentSeriesBatchOp struct {
 	SeriesID  string                        `json:"seriesId"`
 	Action    string                        `json:"action"`
 	SubjectID int64                         `json:"subjectId,omitempty"`
+	SourceID  string                        `json:"sourceId,omitempty"`
+	EntryID   string                        `json:"entryId,omitempty"`
 	Patch     *database.SeriesMetadataPatch `json:"patch,omitempty"`
 }
 
@@ -419,6 +445,8 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 		Action     string                        `json:"action"`
 		SeriesIDs  []string                      `json:"seriesIds"`
 		SubjectID  int64                         `json:"subjectId"`
+		SourceID   string                        `json:"sourceId"`
+		EntryID    string                        `json:"entryId"`
 		Patch      *database.SeriesMetadataPatch `json:"patch"`
 		Operations []agentSeriesBatchOp          `json:"operations"`
 	}
@@ -432,6 +460,8 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			SeriesID:  sid,
 			Action:    req.Action,
 			SubjectID: req.SubjectID,
+			SourceID:  req.SourceID,
+			EntryID:   req.EntryID,
 			Patch:     req.Patch,
 		})
 	}
@@ -517,6 +547,59 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			results = append(results, map[string]any{
 				"seriesId": sid, "action": action, "ok": true, "title": meta.Title,
 			})
+		case "bind_extmeta":
+			sourceID := strings.TrimSpace(op.SourceID)
+			entryID := strings.TrimSpace(op.EntryID)
+			if s.metadata == nil {
+				failed++
+				results = append(results, map[string]any{
+					"seriesId": sid, "action": action, "ok": false, "error": "metadata service unavailable",
+				})
+				continue
+			}
+			if sourceID == "" || entryID == "" {
+				failed++
+				results = append(results, map[string]any{
+					"seriesId": sid, "action": action, "ok": false, "error": "sourceId and entryId are required",
+				})
+				continue
+			}
+			meta, bErr := s.metadata.BindSeriesExternal(ctx, series.ID, sourceID, entryID, "agent")
+			if bErr != nil {
+				failed++
+				results = append(results, map[string]any{
+					"seriesId": sid, "action": action, "ok": false, "error": sanitizeAgentMetadataBatchError(bErr),
+				})
+				continue
+			}
+			succeeded++
+			results = append(results, map[string]any{
+				"seriesId": sid, "action": action, "ok": true,
+				"title": meta.Title, "extSourceId": meta.ExtSourceID, "extEntryId": meta.ExtEntryID,
+				"bgmSubjectId": meta.BgmSubjectID, "matchOrigin": meta.MatchOrigin, "isNsfw": meta.IsNSFW,
+			})
+		case "clear_extmeta":
+			if s.metadata == nil {
+				failed++
+				results = append(results, map[string]any{
+					"seriesId": sid, "action": action, "ok": false, "error": "metadata service unavailable",
+				})
+				continue
+			}
+			meta, cErr := s.metadata.ClearSeriesExternal(ctx, series.ID)
+			if cErr != nil {
+				failed++
+				results = append(results, map[string]any{
+					"seriesId": sid, "action": action, "ok": false, "error": sanitizeAgentMetadataBatchError(cErr),
+				})
+				continue
+			}
+			succeeded++
+			results = append(results, map[string]any{
+				"seriesId": sid, "action": action, "ok": true,
+				"title": meta.Title, "extSourceId": meta.ExtSourceID, "extEntryId": meta.ExtEntryID,
+				"matchOrigin": meta.MatchOrigin,
+			})
 		case "patch_metadata":
 			if op.Patch == nil {
 				failed++
@@ -542,7 +625,7 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			failed++
 			results = append(results, map[string]any{
 				"seriesId": sid, "action": action, "ok": false,
-				"error": "unsupported action (expected bind_bangumi, auto_scrape, clear_bangumi, or patch_metadata)",
+				"error": "unsupported action (expected bind_bangumi, bind_extmeta, auto_scrape, clear_bangumi, clear_extmeta, or patch_metadata)",
 			})
 		}
 	}
@@ -565,12 +648,23 @@ func (s *Server) agentListJobs(w http.ResponseWriter, r *http.Request) {
 		bgmRuns, _ = s.bangumi.Runs(ctx, limit)
 		arch = s.bangumi.ArchiveStatus()
 	}
+	metadataRuns := []extmeta.ScrapeRun{}
+	if s.metadata != nil {
+		runs := s.metadata.ScrapeRuns()
+		if len(runs) > limit {
+			runs = runs[:limit]
+		}
+		if runs != nil {
+			metadataRuns = runs
+		}
+	}
 	coverRuns, _ := s.covers.Runs(ctx, limit)
 	maintRuns, _ := s.tasks.Runs(ctx, maintenance.ListFilter{Limit: limit})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"scans":           scans,
 		"bangumiRuns":     bgmRuns,
 		"bangumiArchive":  arch,
+		"metadataRuns":    metadataRuns,
 		"coverRuns":       coverRuns,
 		"maintenanceRuns": maintRuns,
 	})
@@ -589,10 +683,16 @@ func (s *Server) agentCancelJob(w http.ResponseWriter, r *http.Request) {
 		} else {
 			err = s.bangumi.CancelBatch(r.Context(), runID)
 		}
+	case "metadata":
+		if s.metadata == nil {
+			err = sql.ErrNoRows
+		} else {
+			err = s.metadata.CancelScrape(runID)
+		}
 	case "cover", "covers":
 		err = s.covers.Cancel(r.Context(), runID)
 	default:
-		writeError(w, http.StatusBadRequest, "INVALID_JOB_TYPE", "jobType must be scan, bangumi, or cover")
+		writeError(w, http.StatusBadRequest, "INVALID_JOB_TYPE", "jobType must be scan, bangumi, metadata, or cover")
 		return
 	}
 	if err != nil {

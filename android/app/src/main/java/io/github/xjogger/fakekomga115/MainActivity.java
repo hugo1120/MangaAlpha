@@ -8,14 +8,18 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -25,6 +29,7 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
+import android.webkit.ServiceWorkerController;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -36,10 +41,13 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONObject;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import mobile.Instance;
 
@@ -55,20 +63,35 @@ public final class MainActivity extends Activity {
     private LinearLayout statusPane;
     private TextView status;
     private FrameLayout frame;
+    private LinearLayout viewerPane;
     private ReaderService.LocalBinder service;
     private boolean bound;
-    private volatile String origin = "";
+    private ServerOrigin origin;
+    private OriginWebRequests webRequests;
+    private AppBootstrapPrefs bootstrap;
+    private AppBootstrapPrefs.Mode mode;
+    private String configuredRemote;
+    private Uri retryUrl;
+    private String failedUrl;
+    private String mainFrameUrl;
+    private int redirects;
+    private Button retryButton;
+    private final ReaderLaunchInterceptor reader = new ReaderLaunchInterceptor();
+    private String readerReturnScript;
+    private final ExecutorService preferencesIO = Executors.newSingleThreadExecutor();
+    private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> applyMode();
     private String pendingFolder;
 
     private final ReaderService.Observer observer = this::update;
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (!isLocal() || !bound) return;
             service = (ReaderService.LocalBinder) binder;
             service.watch(observer);
         }
         @Override public void onServiceDisconnected(ComponentName name) {
             service = null;
-            update(null, "本机书库已停止，请重新打开应用");
+            if (isLocal()) update(null, "本机书库已停止");
         }
     };
 
@@ -88,30 +111,30 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        ReaderLaunchInterceptor.register((host, requestCode, request) -> NativeReaderActivity.launch(
+                host, requestCode, request.origin, request.local, request.sessionKey,
+                request.seriesId, request.bookId, request.page, request.incognito));
+        try {
+            readerReturnScript = ServerHttp.readText(getAssets().open("reader-return.js"), 64 * 1024);
+        } catch (java.io.IOException ignored) {}
+        bootstrap = new AppBootstrapPrefs(this);
         boolean sysDark = isSystemNightMode();
         statusPane = new LinearLayout(this);
         statusPane.setOrientation(LinearLayout.VERTICAL);
-        statusPane.setGravity(Gravity.CENTER_HORIZONTAL);
-        statusPane.setPadding(64, 140, 64, 48);
-
+        statusPane.setGravity(Gravity.CENTER);
+        statusPane.setPadding(dp(24), dp(24), dp(24), dp(24));
+        statusPane.setBackgroundColor(sysDark ? COLOR_DARK_BG : COLOR_LIGHT_BG);
+        statusPane.setClickable(true);
         status = new TextView(this);
-        status.setTextSize(16f);
+        status.setTextSize(17f);
+        status.setGravity(Gravity.CENTER);
         status.setTextColor(sysDark ? 0xFFEEF1F7 : 0xFF141923);
-        status.setText("正在启动本机书库…");
         statusPane.addView(status);
-
-        Button settingsBtn = new Button(this);
-        settingsBtn.setText("手机端设置与诊断日志");
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = 36;
-        settingsBtn.setLayoutParams(lp);
-        settingsBtn.setOnClickListener(v -> startActivity(
-                new Intent(this, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)));
-        statusPane.addView(settingsBtn);
+        retryButton = actionButton("重试连接", this::retry);
+        statusPane.addView(retryButton);
+        statusPane.addView(actionButton("打开手机端设置", this::openSettings));
 
         frame = new FrameLayout(this);
-        frame.addView(statusPane);
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
             frame.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -123,15 +146,177 @@ public final class MainActivity extends Activity {
         }
         setContentView(frame);
         applySystemBarStyle(sysDark ? COLOR_DARK_BG : COLOR_LIGHT_BG, !sysDark);
+        // The shell loads online content itself. Disable any previously registered worker's network.
+        ServiceWorkerController.getInstance().getServiceWorkerWebSettings().setBlockNetworkLoads(true);
+        bootstrap.listen(bootstrapListener);
+        applyMode();
+    }
 
-        Intent intent = new Intent(this, ReaderService.class);
-        startForegroundService(intent);
-        bound = bindService(intent, connection, Context.BIND_AUTO_CREATE);
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED && !getPreferences(0).getBoolean("notifications-asked", false)) {
+    @Override protected void onResume() {
+        super.onResume();
+        applyMode();
+        if (isLocal() && Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                && !getPreferences(0).getBoolean("notifications-asked", false)) {
             getPreferences(0).edit().putBoolean("notifications-asked", true).apply();
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 12);
         }
+        refreshReaderPreference();
+    }
+
+    private boolean isLocal() {
+        return mode == AppBootstrapPrefs.Mode.LOCAL;
+    }
+
+    private void applyMode() {
+        if (bootstrap == null) return;
+        AppBootstrapPrefs.Mode next = bootstrap.mode();
+        String remote = bootstrap.remoteUrl();
+        if (mode == next && (next != AppBootstrapPrefs.Mode.REMOTE || remote.equals(configuredRemote))) return;
+        if (isLocal() && next != AppBootstrapPrefs.Mode.LOCAL) {
+            if (service != null) service.stopNow();
+            else stopService(new Intent(this, ReaderService.class));
+            disconnectLocal();
+        }
+        mode = next;
+        configuredRemote = remote;
+        retryUrl = null;
+        destroyWeb();
+        switch (mode) {
+            case UNSET:
+                showBootstrap();
+                break;
+            case LOCAL:
+                startLocal();
+                break;
+            case REMOTE:
+                showStatus("正在连接远端服务器…", false);
+                try {
+                    openWeb(ServerOrigin.parse(remote), null);
+                } catch (IllegalArgumentException ignored) {
+                    showStatus("服务器地址无效，请在手机端设置中修改。", false);
+                }
+                break;
+        }
+    }
+
+    private void startLocal() {
+        if (!isLocal()) return;
+        showStatus("正在启动本机书库…", false);
+        try {
+            Intent intent = new Intent(this, ReaderService.class);
+            startForegroundService(intent);
+            if (!bound) bound = bindService(intent, connection, Context.BIND_AUTO_CREATE);
+            if (service != null) service.startIfStopped();
+        } catch (RuntimeException e) {
+            DiagnosticsLog.append(this, "error", "android_service", "start", e.getClass().getSimpleName(), "");
+            showStatus("本机书库启动失败，请重试或打开手机端设置。", true);
+        }
+    }
+
+    private void disconnectLocal() {
+        if (service != null) service.unwatch(observer);
+        service = null;
+        if (bound) unbindService(connection);
+        bound = false;
+    }
+
+    private void openSettings() {
+        startActivity(new Intent(this, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP));
+    }
+
+    private void retry() {
+        if (web != null && origin != null && retryUrl != null && origin.contains(retryUrl)) {
+            redirects = 0;
+            failedUrl = null;
+            showStatus("正在重新连接…", false);
+            loadMainFrame(web, retryUrl.toString());
+        } else if (isLocal()) {
+            Instance instance = service == null ? null : service.getInstance();
+            if (instance != null) openWeb(ServerOrigin.parse(instance.origin()), instance.token());
+            else startLocal();
+        } else if (mode == AppBootstrapPrefs.Mode.REMOTE) {
+            openWeb(ServerOrigin.parse(configuredRemote), null);
+        }
+    }
+
+    private void showStatus(String message, boolean canRetry) {
+        status.setText(message);
+        retryButton.setVisibility(canRetry ? View.VISIBLE : View.GONE);
+        if (viewerPane != null && viewerPane.getParent() == frame) {
+            if (statusPane.getParent() == null) frame.addView(statusPane, new FrameLayout.LayoutParams(-1, -1));
+        } else {
+            show(statusPane);
+        }
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private Button actionButton(String label, Runnable action) {
+        Button button = new Button(this);
+        button.setAllCaps(false);
+        button.setText(label);
+        button.setOnClickListener(v -> action.run());
+        return button;
+    }
+
+    private void showBootstrap() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.CENTER_VERTICAL);
+        content.setPadding(dp(24), dp(24), dp(24), dp(24));
+        scroll.addView(content);
+        content.addView(text("MangaAlpha", 28, true));
+        content.addView(text("选择书库的运行方式", 16, false));
+
+        LinearLayout remote = setupCard(content);
+        remote.addView(text("连接远端 MangaAlpha 服务器", 18, true));
+        EditText address = new EditText(this);
+        address.setSingleLine(true);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setHint("https://manga.example.com");
+        address.setText(configuredRemote);
+        remote.addView(address);
+        remote.addView(actionButton("连接服务器", () -> {
+            try {
+                bootstrap.useRemote(address.getText().toString());
+            } catch (IllegalArgumentException e) {
+                address.setError(e.getMessage());
+            }
+        }));
+
+        LinearLayout local = setupCard(content);
+        local.addView(text("在手机本机启动服务端", 18, true));
+        local.addView(text(AppBootstrapPrefs.hasExistingLibrary(this)
+                ? "检测到已有本机书库，进入后可继续使用。" : "在这台手机上管理书库和后台任务。", 14, false));
+        local.addView(actionButton("启动本机书库", bootstrap::useLocal));
+        show(scroll);
+    }
+
+    private LinearLayout setupCard(LinearLayout parent) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(isSystemNightMode() ? 0xFF1C212C : 0xFFFFFFFF);
+        background.setCornerRadius(dp(16));
+        card.setBackground(background);
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+        layout.topMargin = dp(16);
+        parent.addView(card, layout);
+        return card;
+    }
+
+    private TextView text(String value, int size, boolean bold) {
+        TextView text = new TextView(this);
+        text.setText(value);
+        text.setTextSize(size);
+        if (bold) text.setTypeface(null, Typeface.BOLD);
+        return text;
     }
 
     private boolean isSystemNightMode() {
@@ -187,7 +372,7 @@ public final class MainActivity extends Activity {
         view.evaluateJavascript(
             "(function(){return document.documentElement.getAttribute('data-theme')||'';})()",
             result -> {
-                if (result == null) return;
+                if (result == null || web != view || !url.equals(view.getUrl())) return;
                 String clean = result.replace("\"", "").trim();
                 if ("light".equals(clean)) {
                     applySystemBarStyle(COLOR_LIGHT_BG, true);
@@ -199,80 +384,145 @@ public final class MainActivity extends Activity {
     }
 
     private void update(Instance instance, String message) {
+        if (!isLocal()) return;
         if (instance == null) {
-            status.setText(message);
-            dismissActiveJsDialog();
-            if (web != null) {
-                origin = "";
-                show(statusPane);
-                web.destroy();
-                web = null;
-            }
+            destroyWeb();
+            showStatus(message, service == null || !service.isStarting());
             return;
         }
-        if (web != null && origin.equals(instance.origin())) return;
-        dismissActiveJsDialog();
-        origin = instance.origin();
-        final String readyOrigin = origin;
-        web = new WebView(this);
+        ServerOrigin target = ServerOrigin.parse(instance.origin());
+        if (web == null || origin == null || !origin.url.equals(target.url)) {
+            openWeb(target, instance.token());
+        }
+    }
+
+    private void openWeb(ServerOrigin target, String guard) {
+        destroyWeb();
+        origin = target;
+        redirects = 0;
+        final boolean local = isLocal();
+        final WebView view = new WebView(this);
+        web = view;
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowFileAccess(false);
         web.getSettings().setAllowContentAccess(false);
         web.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        web.getSettings().setUserAgentString(web.getSettings().getUserAgentString() + " FK115Android/1");
+        String userAgent = web.getSettings().getUserAgentString() + " FK115Android/1";
+        web.getSettings().setUserAgentString(userAgent);
         web.addJavascriptInterface(new AndroidBridge(), "FK115AndroidBridge");
+        attachViewer(view);
+        showStatus(local ? "正在连接本机书库…" : "正在连接远端服务器…", false);
+        OriginWebRequests requests = new OriginWebRequests(target, local, userAgent, new OriginWebRequests.Navigation() {
+            @Override public void redirect(Uri from, Uri to) {
+                runOnUiThread(() -> {
+                    if (web != view || target == null || !target.contains(from)) return;
+                    failedUrl = null;
+                    if (!target.contains(to)) {
+                        openExternal(to);
+                        if (statusPane.getParent() == frame) {
+                            mainFrameUrl = from.toString();
+                            connectionFailed(view, from, "EXTERNAL_REDIRECT");
+                        } else {
+                            String currentUrl = view.getUrl();
+                            if (currentUrl != null && target.contains(currentUrl)) {
+                                mainFrameUrl = currentUrl;
+                            }
+                        }
+                    } else if (++redirects > 5) {
+                        mainFrameUrl = from.toString();
+                        connectionFailed(view, from, "REDIRECT_LOOP");
+                    } else if (isWebReaderPage(from.toString()) || !reader.open(MainActivity.this, target, to, local)) {
+                        loadMainFrame(view, to.toString());
+                    } else {
+                        String currentUrl = view.getUrl();
+                        if (currentUrl != null && target.contains(currentUrl)) {
+                            mainFrameUrl = currentUrl;
+                        }
+                    }
+                });
+            }
+
+            @Override public void failed(Uri url, String code) {
+                runOnUiThread(() -> connectionFailed(view, url, code));
+            }
+        });
+        webRequests = requests;
         web.setWebViewClient(new WebViewClient() {
-            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            @Override public boolean shouldOverrideUrlLoading(WebView current, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                if (!request.isForMainFrame()) return !inside(uri);
-                if (inside(uri)) {
-                    if ("/__android/pick-folder".equals(uri.getPath()) && request.hasGesture()) {
-                        pickFolder();
-                        return true;
-                    }
-                    if ("/__android/settings".equals(uri.getPath()) && request.hasGesture()) {
-                        startActivity(new Intent(MainActivity.this, SettingsActivity.class)
-                                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP));
-                        return true;
-                    }
-                    if ("/__android/stop".equals(uri.getPath()) && request.hasGesture()) {
+                if (web != current) return true;
+                if (!request.isForMainFrame()) return !target.contains(uri);
+                if (!target.contains(uri)) {
+                    openExternal(uri);
+                    return true;
+                }
+                String path = uri.getPath();
+                if (path != null && path.startsWith("/__android/")) {
+                    if (!request.hasGesture()) return true;
+                    if ("/__android/settings".equals(path)) openSettings();
+                    else if (local && "/__android/pick-folder".equals(path)) pickFolder();
+                    else if (local && "/__android/stop".equals(path)) {
                         new AlertDialog.Builder(MainActivity.this).setMessage("停止本机书库和后台任务？")
                             .setNegativeButton("取消", null)
                             .setPositiveButton("停止", (dialog, action) -> {
-                                startService(new Intent(MainActivity.this, ReaderService.class).setAction(ReaderService.STOP));
+                                if (service != null) service.stopNow();
+                                else stopService(new Intent(MainActivity.this, ReaderService.class));
                                 finish();
                             }).show();
-                        return true;
                     }
-                    return false;
+                    return true;
                 }
-                if (request.hasGesture() && ("https".equals(uri.getScheme()) || "http".equals(uri.getScheme()))) {
-                    try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); } catch (ActivityNotFoundException ignored) {}
+                if (!request.isRedirect()) {
+                    redirects = 0;
+                    failedUrl = null;
                 }
-                return true;
+                if (!isWebReaderPage(current.getUrl()) && reader.open(MainActivity.this, target, uri, local)) {
+                    return true;
+                }
+                mainFrameUrl = uri.toString();
+                return false;
             }
-            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (inside(request.getUrl())) return null;
-                return new WebResourceResponse("text/plain", "UTF-8", null);
+
+            @Override public WebResourceResponse shouldInterceptRequest(WebView current, WebResourceRequest request) {
+                return requests.intercept(request);
             }
-            @Override public void onPageFinished(WebView view, String url) {
-                if (url != null && inside(Uri.parse(url))) {
+
+            @Override public void onPageStarted(WebView current, String url, android.graphics.Bitmap icon) {
+                if (web != current) return;
+                if (!target.contains(url)) {
+                    current.stopLoading();
+                    openExternal(Uri.parse(url));
+                    return;
+                }
+                mainFrameUrl = url;
+            }
+
+            @Override public void onPageCommitVisible(WebView current, String url) {
+                if (web != current || !url.equals(mainFrameUrl) || url.equals(failedUrl)) return;
+                redirects = 0;
+                frame.removeView(statusPane);
+            }
+
+            @Override public void onPageFinished(WebView current, String url) {
+                if (web == current && url.equals(mainFrameUrl) && !url.equals(failedUrl)) {
+                    frame.removeView(statusPane);
                     showPickedFolder();
-                    syncSystemBarsFromPage(view, url);
+                    syncSystemBarsFromPage(current, url);
+                    if (ReaderLaunchInterceptor.available() && !isWebReaderPage(url)) {
+                        refreshReaderPreference();
+                        current.evaluateJavascript(ReaderLaunchInterceptor.SPA_SCRIPT, null);
+                        if (readerReturnScript != null) current.evaluateJavascript(readerReturnScript, null);
+                    }
                 }
             }
-            @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request != null && request.isForMainFrame()) {
-                    DiagnosticsLog.append(MainActivity.this, "error", "android_webview", "main_frame_error",
-                            "WEBVIEW_" + error.getErrorCode(), String.valueOf(error.getDescription()));
-                }
+
+            @Override public void onReceivedError(WebView current, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) connectionFailed(current, request.getUrl(), "WEBVIEW_" + error.getErrorCode());
             }
-            @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
-                if (request != null && request.isForMainFrame() && errorResponse != null && errorResponse.getStatusCode() >= 500) {
-                    DiagnosticsLog.append(MainActivity.this, "error", "android_webview", "http_error",
-                            "HTTP_" + errorResponse.getStatusCode(), "main frame returned HTTP " + errorResponse.getStatusCode());
-                }
+
+            @Override public void onReceivedHttpError(WebView current, WebResourceRequest request, WebResourceResponse error) {
+                if (request.isForMainFrame()) connectionFailed(current, request.getUrl(), "HTTP_" + error.getStatusCode());
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -338,6 +588,13 @@ public final class MainActivity extends Activity {
             }
 
             @Override public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, JsPromptResult result) {
+                if (ReaderLaunchInterceptor.SPA_PROMPT.equals(message)) {
+                    boolean handled = web == view && target.contains(url) && target.contains(view.getUrl())
+                            && defaultValue != null
+                            && reader.open(MainActivity.this, target, Uri.parse(defaultValue), local);
+                    result.confirm(handled ? "handled" : "");
+                    return true;
+                }
                 if (!isInsideUrl(url) || isFinishing() || isDestroyed()) {
                     result.cancel();
                     return true;
@@ -375,12 +632,97 @@ public final class MainActivity extends Activity {
                 return true;
             }
         });
-        show(web);
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
-        cookies.setAcceptThirdPartyCookies(web, false);
-        cookies.setCookie(origin, "fk115_mobile_guard=" + instance.token() + "; Path=/; HttpOnly; SameSite=Strict",
-            ok -> { if (ok && web != null && origin.equals(readyOrigin)) web.loadUrl(readyOrigin + "/"); });
+        cookies.setAcceptThirdPartyCookies(view, false);
+        Runnable load = () -> {
+            if (web == view) loadMainFrame(view, target.url + "/");
+        };
+        if (local) {
+            cookies.setCookie(target.url, ServerHttp.GUARD + "=" + guard + "; Path=/; HttpOnly; SameSite=Strict",
+                    ok -> {
+                        if (ok) load.run();
+                        else if (web == view) {
+                            mainFrameUrl = target.url + "/";
+                            connectionFailed(view, Uri.parse(mainFrameUrl), "GUARD_COOKIE");
+                        }
+                    });
+        } else {
+            // Cookies are scoped by hostname and path, so changing ports alone would retain the guard.
+            String expired = ServerHttp.GUARD + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict";
+            cookies.setCookie(ServerHttp.LOOPBACK, expired, ok -> {
+                if (web == view) cookies.setCookie(target.url, expired, ignored -> load.run());
+            });
+        }
+    }
+
+    private void attachViewer(WebView current) {
+        LinearLayout pane = new LinearLayout(this);
+        pane.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout toolbar = new LinearLayout(this);
+        toolbar.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        Button settings = actionButton("⚙  手机端设置", this::openSettings);
+        settings.setTextSize(12);
+        settings.setMinHeight(dp(40));
+        toolbar.addView(settings, new LinearLayout.LayoutParams(-2, dp(44)));
+        pane.addView(toolbar, new LinearLayout.LayoutParams(-1, dp(44)));
+        pane.addView(current, new LinearLayout.LayoutParams(-1, 0, 1));
+        viewerPane = pane;
+        show(pane);
+    }
+
+    private void refreshReaderPreference() {
+        if (origin == null || !ReaderLaunchInterceptor.available()) return;
+        ReaderPreferences.Session session = new ReaderPreferences.Session(origin, isLocal());
+        preferencesIO.execute(() -> ReaderPreferences.load(session));
+    }
+
+    private static boolean isWebReaderPage(String address) {
+        if (address == null) return false;
+        String path = Uri.parse(address).getPath();
+        return path != null && path.startsWith("/reader/");
+    }
+
+    private void loadMainFrame(WebView view, String url) {
+        mainFrameUrl = url;
+        view.loadUrl(url);
+    }
+
+    private void connectionFailed(WebView current, Uri url, String code) {
+        if (web != current || !inside(url) || !url.toString().equals(mainFrameUrl)) return;
+        retryUrl = "GUARD_COOKIE".equals(code) ? null : url;
+        if (url.toString().equals(failedUrl)) return;
+        failedUrl = url.toString();
+        DiagnosticsLog.append(this, "warn", "android_webview", "main_frame_error", code, "");
+        dismissActiveJsDialog();
+        showStatus(isLocal() ? "无法连接本机书库，请重试或检查服务状态。"
+                : "无法连接远端服务器。请检查网络和服务器地址，或在设置中切换模式。", true);
+    }
+
+    private void openExternal(Uri uri) {
+        if (!ServerOrigin.isHttp(uri)) return;
+        try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); } catch (ActivityNotFoundException ignored) {}
+    }
+
+    private void destroyWeb() {
+        dismissActiveJsDialog();
+        reader.clear();
+        failedUrl = null;
+        mainFrameUrl = null;
+        pendingFolder = null;
+        origin = null;
+        if (webRequests != null) webRequests.close();
+        webRequests = null;
+        if (viewerPane != null) frame.removeView(viewerPane);
+        viewerPane = null;
+        if (web != null) {
+            if (web.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) web.getParent()).removeView(web);
+            }
+            web.stopLoading();
+            web.destroy();
+            web = null;
+        }
     }
 
     private void show(View content) {
@@ -389,7 +731,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean inside(Uri uri) {
-        return uri != null && origin.equals("http://" + uri.getEncodedAuthority()) && "http".equals(uri.getScheme());
+        return origin != null && origin.contains(uri);
     }
 
     private boolean isInsideUrl(String url) {
@@ -425,7 +767,12 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != FOLDER || result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == ReaderLaunchInterceptor.REQUEST_CODE) {
+            Uri destination = reader.dispatchReturn(origin, web, isLocal(), result, data);
+            if (destination != null && web != null) loadMainFrame(web, destination.toString());
+            return;
+        }
+        if (!isLocal() || request != FOLDER || result != RESULT_OK || data == null || data.getData() == null) return;
         try {
             Uri tree = data.getData();
             getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -445,15 +792,19 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (web != null && web.canGoBack()) web.goBack();
-        else super.onBackPressed();
+        if (web != null && web.canGoBack()) {
+            failedUrl = null;
+            web.goBack();
+        } else {
+            super.onBackPressed();
+        }
     }
 
     @Override protected void onDestroy() {
-        dismissActiveJsDialog();
-        if (service != null) service.unwatch(observer);
-        if (bound) unbindService(connection);
-        if (web != null) web.destroy();
+        bootstrap.unlisten(bootstrapListener);
+        preferencesIO.shutdownNow();
+        disconnectLocal();
+        destroyWeb();
         super.onDestroy();
     }
 }

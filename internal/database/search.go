@@ -382,8 +382,8 @@ func renderSeriesSearchExpr(expr searchExpr, useFTS bool, args *[]any) string {
 		like := "%" + escapeLike(val) + "%"
 		switch node.field {
 		case "tag", "series_tag", "book_tag":
-			*args = append(*args, like)
-			return `EXISTS (SELECT 1 FROM series_tags st WHERE st.series_id=s.id AND st.tag LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			*args = append(*args, like, like)
+			return `(EXISTS (SELECT 1 FROM series_tags st WHERE st.series_id=s.id AND st.tag LIKE ? ESCAPE '\' COLLATE NOCASE) OR EXISTS (SELECT 1 FROM series_book_tags sbt WHERE sbt.series_id=s.id AND sbt.tag LIKE ? ESCAPE '\' COLLATE NOCASE))`
 		case "genre":
 			*args = append(*args, like)
 			return `EXISTS (SELECT 1 FROM series_genres sg WHERE sg.series_id=s.id AND sg.genre LIKE ? ESCAPE '\' COLLATE NOCASE)`
@@ -499,8 +499,8 @@ func renderBookSearchExpr(expr searchExpr, useSeriesFTS, useBooksFTS bool, args 
 		like := "%" + escapeLike(val) + "%"
 		switch node.field {
 		case "tag", "series_tag", "book_tag":
-			*args = append(*args, like)
-			return `b.series_id IN (SELECT st.series_id FROM series_tags st WHERE st.tag LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			*args = append(*args, like, like)
+			return `b.series_id IN (SELECT st.series_id FROM series_tags st WHERE st.tag LIKE ? ESCAPE '\' COLLATE NOCASE UNION SELECT sbt.series_id FROM series_book_tags sbt WHERE sbt.tag LIKE ? ESCAPE '\' COLLATE NOCASE)`
 		case "genre":
 			*args = append(*args, like)
 			return `b.series_id IN (SELECT sg.series_id FROM series_genres sg WHERE sg.genre LIKE ? ESCAPE '\' COLLATE NOCASE)`
@@ -646,8 +646,8 @@ func renderSeriesCandidateSet(expr searchExpr, libs []string, useFTS bool, args 
 		like := "%" + escapeLike(val) + "%"
 		switch node.field {
 		case "tag", "series_tag", "book_tag":
-			*args = append(*args, like)
-			return `SELECT DISTINCT st.series_id AS series_id FROM series_tags st WHERE st.tag LIKE ? ESCAPE '\' COLLATE NOCASE`, true
+			*args = append(*args, like, like)
+			return `SELECT st.series_id AS series_id FROM series_tags st WHERE st.tag LIKE ? ESCAPE '\' COLLATE NOCASE UNION SELECT sbt.series_id AS series_id FROM series_book_tags sbt WHERE sbt.tag LIKE ? ESCAPE '\' COLLATE NOCASE`, true
 		case "genre":
 			*args = append(*args, like)
 			return `SELECT DISTINCT sg.series_id AS series_id FROM series_genres sg WHERE sg.genre LIKE ? ESCAPE '\' COLLATE NOCASE`, true

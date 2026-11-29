@@ -34,6 +34,9 @@ func (s *Store) ApplyMetadataChain(ctx context.Context, series Series, match Cha
 		return SeriesMetadata{}, nil, err
 	}
 	defer tx.Rollback()
+	if err := deferSeriesBooksMetadataTx(ctx, tx, series.ID); err != nil {
+		return SeriesMetadata{}, nil, err
+	}
 	if match.Replace {
 		ctx = context.WithValue(ctx, rematchLegacyKey{}, true)
 	}
@@ -61,6 +64,9 @@ func (s *Store) ApplyMetadataChain(ctx context.Context, series Series, match Cha
 		}
 	}
 	if err := applyChainBooks(ctx, tx, current, match, &refs); err != nil {
+		return SeriesMetadata{}, nil, err
+	}
+	if err := recomputeSeriesBooksMetadataTx(ctx, tx, series.ID); err != nil {
 		return SeriesMetadata{}, nil, err
 	}
 	if err := tx.Commit(); err != nil {

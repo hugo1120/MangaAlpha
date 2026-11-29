@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/time/rate"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -98,6 +99,7 @@ type SeriesTrackerSummary struct {
 	Status          string  `json:"status"`
 	RemoteType      int     `json:"remoteType"`
 	RemoteVolStatus int     `json:"remoteVolStatus"`
+	RemoteEpStatus  int     `json:"remoteEpStatus"`
 	RemotePrivate   bool    `json:"remotePrivate"`
 	LastError       string  `json:"lastError,omitempty"`
 	LastSyncedAt    *string `json:"lastSyncedAt,omitempty"`
@@ -137,26 +139,32 @@ type trackerManager struct {
 	svc     *Service
 	limiter *rate.Limiter
 
-	mu           sync.Mutex
-	refreshMu    sync.Mutex
-	oauthBaseURL string
-	debounce     time.Duration
-	timers       map[string]*time.Timer
-	queue        chan trackerQueueItem
-	done         chan struct{}
-	refreshDone  chan struct{}
-	closed       bool
+	mu                   sync.Mutex
+	refreshMu            sync.Mutex
+	oauthBaseURL         string
+	debounce             time.Duration
+	timers               map[trackerQueueItem]*time.Timer
+	seriesMarkedComplete map[trackerQueueItem]bool
+	syncLocks            [64]*semaphore.Weighted
+	queue                chan trackerQueueItem
+	done                 chan struct{}
+	refreshDone          chan struct{}
+	closed               bool
 }
 
 func newTrackerManager(svc *Service) *trackerManager {
 	tm := &trackerManager{
-		svc:         svc,
-		limiter:     rate.NewLimiter(rate.Limit(1.0), 2),
-		debounce:    defaultTrackerDebounce,
-		timers:      make(map[string]*time.Timer),
-		queue:       make(chan trackerQueueItem, 256),
-		done:        make(chan struct{}),
-		refreshDone: make(chan struct{}),
+		svc:                  svc,
+		limiter:              rate.NewLimiter(rate.Limit(1.0), 2),
+		debounce:             defaultTrackerDebounce,
+		timers:               make(map[trackerQueueItem]*time.Timer),
+		seriesMarkedComplete: make(map[trackerQueueItem]bool),
+		queue:                make(chan trackerQueueItem, 256),
+		done:                 make(chan struct{}),
+		refreshDone:          make(chan struct{}),
+	}
+	for i := range tm.syncLocks {
+		tm.syncLocks[i] = semaphore.NewWeighted(1)
 	}
 	go tm.worker()
 	go tm.refreshLoop()
@@ -199,40 +207,60 @@ func (tm *trackerManager) NotifyProgress(seriesID string) {
 	tm.NotifyProgressForUser(database.PrimaryAdminUserID, seriesID)
 }
 
-func (tm *trackerManager) NotifyProgressForUser(userID, seriesID string) {
-	seriesID = strings.TrimSpace(seriesID)
+func newTrackerQueueItem(userID, seriesID string) trackerQueueItem {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
 		userID = database.PrimaryAdminUserID
 	}
-	if tm == nil || seriesID == "" {
+	return trackerQueueItem{UserID: userID, SeriesID: strings.TrimSpace(seriesID)}
+}
+
+func (tm *trackerManager) NotifyProgressForUser(userID, seriesID string) {
+	tm.scheduleProgress(newTrackerQueueItem(userID, seriesID), false)
+}
+
+func (tm *trackerManager) NotifySeriesMarkedCompletedForUser(userID, seriesID string) {
+	tm.scheduleProgress(newTrackerQueueItem(userID, seriesID), true)
+}
+
+func (tm *trackerManager) ClearSeriesMarkedCompletedForUser(userID, seriesID string) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	delete(tm.seriesMarkedComplete, newTrackerQueueItem(userID, seriesID))
+}
+
+func (tm *trackerManager) scheduleProgress(item trackerQueueItem, explicitSeriesComplete bool) {
+	if tm == nil || item.SeriesID == "" {
 		return
 	}
-	key := userID + "\x00" + seriesID
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	if tm.closed {
 		return
 	}
-	if prev, exists := tm.timers[key]; exists {
-		prev.Reset(tm.debounce)
-		return
+	if explicitSeriesComplete {
+		tm.seriesMarkedComplete[item] = true
 	}
-	delay := tm.debounce
-	tm.timers[key] = time.AfterFunc(delay, func() {
+	if prev := tm.timers[item]; prev != nil {
+		prev.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(tm.debounce, func() {
 		tm.mu.Lock()
-		delete(tm.timers, key)
-		closed := tm.closed
-		tm.mu.Unlock()
-		if closed {
-			return
+		active := !tm.closed && tm.timers[item] == timer
+		if active {
+			delete(tm.timers, item)
 		}
-		select {
-		case tm.queue <- trackerQueueItem{UserID: userID, SeriesID: seriesID}:
-		case <-tm.svc.ctx.Done():
-		default:
+		tm.mu.Unlock()
+		if active {
+			select {
+			case tm.queue <- item:
+			case <-tm.svc.ctx.Done():
+			default:
+			}
 		}
 	})
+	tm.timers[item] = timer
 }
 
 func (tm *trackerManager) worker() {
@@ -242,31 +270,9 @@ func (tm *trackerManager) worker() {
 		case <-tm.svc.ctx.Done():
 			return
 		case item := <-tm.queue:
-			if tm.svc.store == nil {
-				continue
-			}
-			var baseCtx context.Context
-			user, err := tm.svc.store.UserByID(tm.svc.ctx, item.UserID)
-			if err == nil {
-				if !user.Enabled {
-					continue
-				}
-				scope := database.UserScope{
-					UserID:            user.ID,
-					Username:          user.Username,
-					IsAdmin:           user.IsAdmin(),
-					AllowNSFW:         user.AllowNSFW,
-					ShowNSFW:          user.EffectiveShowNSFW(),
-					AllLibraries:      user.AllLibraries || user.IsAdmin(),
-					AllowedLibraryIDs: user.AllowedLibraryIDs,
-				}
-				baseCtx = database.WithUserScope(tm.svc.ctx, scope)
-			} else {
-				hasAdmin, aErr := tm.svc.store.HasAdmin(tm.svc.ctx)
-				if aErr != nil || hasAdmin || item.UserID != database.PrimaryAdminUserID {
-					continue
-				}
-				baseCtx = database.WithUserID(tm.svc.ctx, item.UserID)
+			baseCtx := tm.svc.ctx
+			if item.UserID != database.PrimaryAdminUserID {
+				baseCtx = database.WithUserID(baseCtx, item.UserID)
 			}
 			syncCtx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
 			_, _ = tm.SyncSeries(syncCtx, item.SeriesID, false)
@@ -443,6 +449,7 @@ func (tm *trackerManager) SeriesSummary(ctx context.Context, subjectID int64) *S
 		Status:          rec.Status,
 		RemoteType:      rec.RemoteType,
 		RemoteVolStatus: rec.RemoteVolStatus,
+		RemoteEpStatus:  rec.RemoteEpStatus,
 		RemotePrivate:   rec.RemotePrivate,
 		LastError:       rec.LastError,
 		LastSyncedAt:    rec.LastSyncedAt,
@@ -662,49 +669,34 @@ type remoteCollectionState struct {
 // SyncSeries pushes monotonic reading progress for a single series to Bangumi.
 // When manualRetry is false, automatic sync requires tracker to be enabled and skips no-op pushes.
 func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manualRetry bool) (database.BangumiTrackerRecord, error) {
-	cfg := tm.loadConfig(ctx)
-	if cfg.Token == "" {
-		if manualRetry {
-			return database.BangumiTrackerRecord{}, ErrTrackerNotBound
-		}
+	store := tm.svc.store
+	if store == nil {
 		return database.BangumiTrackerRecord{}, nil
 	}
-	if !cfg.Enabled && !manualRetry {
-		return database.BangumiTrackerRecord{}, nil
-	}
-
 	userID := database.UserIDFromContext(ctx)
-	if tm.svc.store != nil {
-		if user, uErr := tm.svc.store.UserByID(ctx, userID); uErr == nil {
-			if !user.Enabled {
-				return database.BangumiTrackerRecord{}, nil
-			}
-			scope := database.UserScope{
-				UserID:            user.ID,
-				Username:          user.Username,
-				IsAdmin:           user.IsAdmin(),
-				AllowNSFW:         user.AllowNSFW,
-				ShowNSFW:          user.AllowNSFW,
-				AllLibraries:      user.AllLibraries || user.IsAdmin(),
-				AllowedLibraryIDs: user.AllowedLibraryIDs,
-			}
-			ctx = database.WithUserScope(ctx, scope)
-			if _, sErr := tm.svc.store.SeriesByID(ctx, seriesID); sErr != nil {
-				return database.BangumiTrackerRecord{}, nil
-			}
-		} else if hasAdmin, aErr := tm.svc.store.HasAdmin(ctx); aErr != nil || hasAdmin || userID != database.PrimaryAdminUserID {
+	if user, err := store.UserByID(ctx, userID); err == nil {
+		if !user.Enabled {
 			return database.BangumiTrackerRecord{}, nil
 		}
+		ctx = database.WithUserScope(ctx, user.Scope())
+	} else if hasAdmin, err := store.HasAdmin(ctx); err != nil || hasAdmin || userID != database.PrimaryAdminUserID {
+		return database.BangumiTrackerRecord{}, nil
 	}
 
-	snap, ok, err := tm.svc.store.BangumiTrackerSeriesSnapshot(ctx, seriesID)
+	cfg := tm.loadConfig(ctx)
+	if !manualRetry && (!cfg.Enabled || cfg.Token == "") {
+		return database.BangumiTrackerRecord{}, nil
+	}
+	if cfg.Token == "" {
+		return database.BangumiTrackerRecord{}, ErrTrackerNotBound
+	}
+	snap, ok, err := store.BangumiTrackerSeriesSnapshot(ctx, seriesID)
 	if err != nil || !ok {
 		return database.BangumiTrackerRecord{}, err
 	}
-	if snap.IsNSFW {
-		if scope, hasScope := database.UserScopeFromContext(ctx); hasScope && !scope.AllowNSFW {
-			return database.BangumiTrackerRecord{}, nil
-		}
+	if snap.CompletedCount <= 0 {
+		existing, _, err := store.BangumiTrackerRecordBySubject(ctx, snap.BgmSubjectID)
+		return existing, err
 	}
 	if snap.BgmSubjectID <= 0 {
 		if manualRetry {
@@ -712,63 +704,44 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 		}
 		return database.BangumiTrackerRecord{}, nil
 	}
-	if !snap.HasAnyProgress {
-		return database.BangumiTrackerRecord{}, nil
-	}
 
+	// Serialize the remote read and write for a subject across background and manual syncs.
+	lock := tm.syncLocks[snap.BgmSubjectID%int64(len(tm.syncLocks))]
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return database.BangumiTrackerRecord{}, err
+	}
+	defer lock.Release(1)
+	existingRec, hasExisting, err := store.BangumiTrackerRecordBySubject(ctx, snap.BgmSubjectID)
+	if err != nil {
+		return database.BangumiTrackerRecord{}, err
+	}
+	tm.mu.Lock()
+	explicitSeriesComplete := tm.seriesMarkedComplete[newTrackerQueueItem(userID, snap.SeriesID)]
+	tm.mu.Unlock()
+	desiredType, desiredVol, desiredEp := desiredTrackerProgress(snap, explicitSeriesComplete)
 	nowStr := tm.svc.now().UTC().Format(time.RFC3339)
 
-	// NSFW policy: skip by default, or sync as private: true.
 	wantPrivate := cfg.PrivateDefault
 	if snap.IsNSFW {
 		if cfg.NSFWMode == TrackerNSFWModeSkip {
-			rec := database.BangumiTrackerRecord{
-				BgmSubjectID: snap.BgmSubjectID,
-				SeriesID:     snap.SeriesID,
-				SeriesTitle:  snap.SeriesTitle,
-				Status:       "skipped",
-				LastLocalVol: snap.MaxCompletedOrdinal,
-				LastError:    "NSFW 作品已按设置跳过同步",
-				UpdatedAt:    nowStr,
-			}
-			_ = tm.svc.store.UpsertBangumiTrackerRecord(ctx, rec)
-			return rec, nil
+			rec := existingRec
+			rec.BgmSubjectID, rec.SeriesID, rec.SeriesTitle = snap.BgmSubjectID, snap.SeriesID, snap.SeriesTitle
+			rec.Status = "skipped"
+			rec.LastLocalVol, rec.LastLocalEp = desiredVol, desiredEp
+			rec.LastError = "NSFW 作品已按设置跳过同步"
+			rec.UpdatedAt = nowStr
+			return rec, store.UpsertBangumiTrackerRecord(ctx, rec)
 		}
 		wantPrivate = true
 	}
 
-	// Compute desired local state (monotonic vol_status, clamped to known total_book_count).
-	desiredVol := snap.MaxCompletedOrdinal
-	totalKnown := 0
-	if snap.TotalBookCount != nil && *snap.TotalBookCount > 0 {
-		totalKnown = *snap.TotalBookCount
-	}
-	if totalKnown > 0 && desiredVol > totalKnown {
-		desiredVol = totalKnown
-	}
-	desiredType := CollectionTypeDoing
-	if snap.OneShot && snap.AllCompleted {
-		desiredType = CollectionTypeCollect
-		if desiredVol < 1 {
-			desiredVol = 1
-		}
-		if totalKnown > 0 && desiredVol > totalKnown {
-			desiredVol = totalKnown
-		}
-	} else if snap.AllCompleted && strings.EqualFold(snap.SeriesStatus, "ENDED") {
-		if totalKnown <= 0 || desiredVol >= totalKnown {
-			desiredType = CollectionTypeCollect
-		}
-	}
-
-	existingRec, hasExisting, _ := tm.svc.store.BangumiTrackerRecordBySubject(ctx, snap.BgmSubjectID)
 	if !manualRetry && hasExisting && existingRec.Status == "synced" {
 		volNoop := desiredVol <= existingRec.RemoteVolStatus
 		typeNoop := desiredType == existingRec.RemoteType ||
 			existingRec.RemoteType == CollectionTypeCollect ||
 			existingRec.RemoteType == CollectionTypeOnHold ||
 			existingRec.RemoteType == CollectionTypeDropped
-		if volNoop && typeNoop {
+		if volNoop && desiredEp <= existingRec.RemoteEpStatus && typeNoop {
 			return existingRec, nil
 		}
 	}
@@ -803,7 +776,7 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 			user, uErr = tm.VerifyToken(ctx, cfg.Token)
 		}
 		if uErr != nil {
-			return tm.saveFailure(ctx, snap, desiredVol, existingRec, nowStr, uErr)
+			return tm.saveFailure(ctx, snap, desiredVol, desiredEp, existingRec, nowStr, uErr)
 		}
 		cfg.Username = user.Username
 		cfg.Nickname = user.Nickname
@@ -821,11 +794,11 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 		remote, exists, err = tm.fetchRemoteCollection(ctx, cfg.Token, userKey, snap.BgmSubjectID)
 	}
 	if err != nil {
-		return tm.saveFailure(ctx, snap, desiredVol, existingRec, nowStr, err)
+		return tm.saveFailure(ctx, snap, desiredVol, desiredEp, existingRec, nowStr, err)
 	}
 
 	finalType := desiredType
-	finalVol := desiredVol
+	finalVol, finalEp := desiredVol, desiredEp
 	finalPrivate := wantPrivate
 
 	if !exists {
@@ -836,16 +809,18 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 		if desiredVol > 0 {
 			payload["vol_status"] = desiredVol
 		}
+		if desiredEp > 0 {
+			payload["ep_status"] = desiredEp
+		}
 		err = tm.pushCollection(ctx, http.MethodPost, cfg.Token, snap.BgmSubjectID, payload)
 		if errors.Is(err, ErrTrackerTokenInvalid) && tryRefreshAfter401() {
 			err = tm.pushCollection(ctx, http.MethodPost, cfg.Token, snap.BgmSubjectID, payload)
 		}
 		if err != nil {
-			return tm.saveFailure(ctx, snap, desiredVol, existingRec, nowStr, err)
+			return tm.saveFailure(ctx, snap, desiredVol, desiredEp, existingRec, nowStr, err)
 		}
 	} else {
 		finalType = remote.Type
-		finalVol = remote.VolStatus
 		finalPrivate = remote.Private
 
 		patch := map[string]any{}
@@ -857,10 +832,18 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 			patch["type"] = CollectionTypeCollect
 			finalType = CollectionTypeCollect
 		}
-		// Strictly monotonic vol_status.
-		if desiredVol > remote.VolStatus {
-			patch["vol_status"] = desiredVol
-			finalVol = desiredVol
+		volAdvanced := desiredVol > remote.VolStatus
+		epAdvanced := desiredEp > remote.EpStatus
+		finalVol, finalEp = max(desiredVol, remote.VolStatus), max(desiredEp, remote.EpStatus)
+		if volAdvanced || epAdvanced {
+			// Include both sides of mixed progress so Bangumi's timeline retains both counters.
+			mixed := finalVol > 0 && finalEp > 0
+			if volAdvanced || mixed {
+				patch["vol_status"] = finalVol
+			}
+			if epAdvanced || mixed {
+				patch["ep_status"] = finalEp
+			}
 		}
 		if len(patch) > 0 {
 			err = tm.pushCollection(ctx, http.MethodPatch, cfg.Token, snap.BgmSubjectID, patch)
@@ -868,7 +851,7 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 				err = tm.pushCollection(ctx, http.MethodPatch, cfg.Token, snap.BgmSubjectID, patch)
 			}
 			if err != nil {
-				return tm.saveFailure(ctx, snap, desiredVol, existingRec, nowStr, err)
+				return tm.saveFailure(ctx, snap, desiredVol, desiredEp, existingRec, nowStr, err)
 			}
 		}
 	}
@@ -881,19 +864,23 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 		Status:          "synced",
 		RemoteType:      finalType,
 		RemoteVolStatus: finalVol,
+		RemoteEpStatus:  finalEp,
 		RemotePrivate:   finalPrivate,
 		LastLocalVol:    desiredVol,
+		LastLocalEp:     desiredEp,
 		LastError:       "",
 		LastSyncedAt:    &syncedAt,
 		UpdatedAt:       nowStr,
 	}
-	_ = tm.svc.store.UpsertBangumiTrackerRecord(ctx, rec)
+	if err := store.UpsertBangumiTrackerRecord(ctx, rec); err != nil {
+		return rec, err
+	}
 	diagnostics.Default().RecordVerbose(diagnostics.Event{
 		Level:     diagnostics.LevelInfo,
 		Component: "bangumi",
 		Stage:     "tracker",
 		Action:    "synced",
-		Detail:    fmt.Sprintf("synced subject #%d (type=%d vol=%d)", snap.BgmSubjectID, finalType, finalVol),
+		Detail:    fmt.Sprintf("synced subject #%d (type=%d vol=%d ep=%d)", snap.BgmSubjectID, finalType, finalVol, finalEp),
 	})
 	return rec, nil
 }
@@ -901,7 +888,7 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 func (tm *trackerManager) saveFailure(
 	ctx context.Context,
 	snap database.BangumiTrackerSeriesSnapshot,
-	desiredVol int,
+	desiredVol, desiredEp int,
 	prev database.BangumiTrackerRecord,
 	nowStr string,
 	syncErr error,
@@ -915,8 +902,10 @@ func (tm *trackerManager) saveFailure(
 		Status:          "failed",
 		RemoteType:      prev.RemoteType,
 		RemoteVolStatus: prev.RemoteVolStatus,
+		RemoteEpStatus:  prev.RemoteEpStatus,
 		RemotePrivate:   prev.RemotePrivate,
 		LastLocalVol:    desiredVol,
+		LastLocalEp:     desiredEp,
 		LastError:       cleanErr,
 		LastSyncedAt:    prev.LastSyncedAt,
 		UpdatedAt:       nowStr,

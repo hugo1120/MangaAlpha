@@ -9,14 +9,15 @@ import (
 )
 
 type WikiInfo struct {
-	TitleCN      string
-	Aliases      []database.AlternateTitle
-	Authors      []database.Author
-	Publisher    string
-	Status       string
-	TotalVolumes *int
-	ReleaseDate  string
-	ISBN         string
+	TitleCN       string
+	Aliases       []database.AlternateTitle
+	Authors       []database.Author
+	Publisher     string
+	Status        string
+	TotalVolumes  *int
+	TotalEpisodes *int
+	ReleaseDate   string
+	ISBN          string
 }
 
 var (
@@ -162,6 +163,16 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 		if m := digitsPrefixRe.FindString(val); m != "" {
 			if n, err := strconv.Atoi(m); err == nil && n > 0 {
 				info.TotalVolumes = &n
+			}
+		}
+		if strings.Contains(val, "完") {
+			info.Status = "ENDED"
+		}
+	case "话数", "話数", "章节数", "章節數", "总话数", "總話數", "集数", "集數", "話數":
+		value := ToSimplified(val)
+		if digits := digitsPrefixRe.FindString(value); digits != "" && strings.HasPrefix(value, digits) {
+			if n, err := strconv.Atoi(digits); err == nil && n > 0 {
+				info.TotalEpisodes = &n
 			}
 		}
 		if strings.Contains(val, "完") {

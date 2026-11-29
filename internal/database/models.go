@@ -221,6 +221,7 @@ type SeriesMetadata struct {
 	Language            string           `json:"language"`
 	LanguageLock        bool             `json:"languageLock"`
 	TotalBookCount      *int             `json:"totalBookCount"`
+	TotalEpisodeCount   *int             `json:"totalEpisodeCount,omitempty"`
 	TotalBookCountLock  bool             `json:"totalBookCountLock"`
 	ReleaseDate         string           `json:"releaseDate"`
 	ReleaseDateLock     bool             `json:"releaseDateLock"`

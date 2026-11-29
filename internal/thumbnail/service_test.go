@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -612,4 +613,241 @@ VALUES(?,?,0,'bangumi','')`, bookID, subj); err != nil {
 		}
 	}
 	service.bgmMu.RUnlock()
+}
+
+func TestOneShotSeriesThumbnailUsesBookCustomCoverAndRespectsPrecedenceAndScope(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "oneshot-cover.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	service, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.UpsertLibrary(ctx, database.Library{ID: "lib", Name: "Local", ProviderType: database.ProviderLocal, RootCID: "local:/comics", RootPath: "/comics", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, s := range []struct {
+		id      string
+		oneShot bool
+	}{
+		{"os", true},
+		{"regular", false},
+	} {
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,one_shot,created_at,updated_at,seen_scan_id)
+VALUES(?,'lib',?,?,?, ?,?,?,'scan')`, s.id, s.id, s.id, s.id, s.oneShot, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,?,'lib',?,?,'01.cbz',123,'','sha',?,?,1,?,?,'scan')`,
+			s.id+"-book", s.id, s.id+"-file", s.id, now, now, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	solidPNG := func(r, g, b uint8, w, h int) []byte {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				img.Set(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+			}
+		}
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	customBytes := solidPNG(220, 20, 20, 40, 60)
+	bgmBytes := solidPNG(20, 20, 220, 48, 64)
+	archiveBytes := solidPNG(20, 200, 20, 32, 48)
+
+	osBook, err := store.BookByID(ctx, "os-book")
+	if err != nil {
+		t.Fatal(err)
+	}
+	regBook, err := store.BookByID(ctx, "regular-book")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Generate(ctx, osBook, archiveBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Generate(ctx, regBook, archiveBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SaveBookCustomCover(ctx, osBook.ID, customBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SaveBookCustomCover(ctx, regBook.ID, customBytes); err != nil {
+		t.Fatal(err)
+	}
+	wantCustom, ok, err := service.GetBookCover(ctx, osBook.ID)
+	if err != nil || !ok || len(wantCustom.Bytes) == 0 {
+		t.Fatalf("book custom cover missing: ok=%v err=%v", ok, err)
+	}
+
+	// 1. One-shot with NO series_metadata row uses book custom cover instead of archive first page.
+	got, ok, err := service.Get(ctx, "os")
+	if err != nil || !ok || !bytes.Equal(got.Bytes, wantCustom.Bytes) {
+		t.Fatalf("unscraped one-shot did not serve book custom cover: ok=%v err=%v", ok, err)
+	}
+
+	// 2. Non-one-shot single-book series must NOT override series cover with book custom cover.
+	regGot, ok, err := service.Get(ctx, "regular")
+	if err != nil || !ok || bytes.Equal(regGot.Bytes, wantCustom.Bytes) {
+		t.Fatalf("regular series unexpectedly used book custom cover: ok=%v err=%v", ok, err)
+	}
+
+	// 3. One-shot with series_metadata(cover_source='auto') + Bangumi cover still prefers uploaded book custom cover.
+	var bgmAvailable atomic.Bool
+	bgmAvailable.Store(true)
+	service.SetBangumiCoverFetcher(func(context.Context, string, int64) ([]byte, error) {
+		if !bgmAvailable.Load() {
+			return nil, bangumi.ErrCoverUnavailable
+		}
+		return bgmBytes, nil
+	})
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,cover_source,updated_at)
+VALUES('os',777,'auto',?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = service.Get(ctx, "os")
+	if err != nil || !ok || !bytes.Equal(got.Bytes, wantCustom.Bytes) {
+		t.Fatalf("auto-mode one-shot did not prefer book custom cover: ok=%v err=%v", ok, err)
+	}
+
+	// 4. cover_source='book' also serves book custom cover before archive first page.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET cover_source='book' WHERE series_id='os'`); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = service.Get(ctx, "os")
+	if err != nil || !ok || !bytes.Equal(got.Bytes, wantCustom.Bytes) {
+		t.Fatalf("book-mode one-shot did not prefer book custom cover: ok=%v err=%v", ok, err)
+	}
+
+	// 5. cover_source='bangumi': respects Bangumi when book cover_source='auto',
+	// prefers book custom cover when book cover_source='custom', and falls back to book custom cover if Bangumi fails.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET cover_source='bangumi' WHERE series_id='os'`); err != nil {
+		t.Fatal(err)
+	}
+	gotBgm, ok, err := service.Get(ctx, "os")
+	if err != nil || !ok || bytes.Equal(gotBgm.Bytes, wantCustom.Bytes) {
+		t.Fatalf("bangumi-mode one-shot with auto book did not serve Bangumi cover: ok=%v err=%v", ok, err)
+	}
+	if err := store.SetBookCoverSource(ctx, osBook.ID, "custom"); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = service.Get(ctx, "os")
+	if err != nil || !ok || !bytes.Equal(got.Bytes, wantCustom.Bytes) {
+		t.Fatalf("bangumi-mode one-shot with explicit custom book did not serve custom cover: ok=%v err=%v", ok, err)
+	}
+	if err := store.SetBookCoverSource(ctx, osBook.ID, database.CoverSourceAuto); err != nil {
+		t.Fatal(err)
+	}
+	bgmAvailable.Store(false)
+	if err := service.ClearBangumiCovers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = service.Get(ctx, "os")
+	if err != nil || !ok || !bytes.Equal(got.Bytes, wantCustom.Bytes) {
+		t.Fatalf("bangumi-mode one-shot with unavailable Bangumi did not fall back to book custom cover: ok=%v err=%v", ok, err)
+	}
+
+	// 6. Manual series cover candidate takes precedence over book custom cover.
+	manualRef := strings.Repeat("a", 64) + ".png"
+	if err := os.MkdirAll(filepath.Join(dataDir, "imported-covers", "aa"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manualBytes := solidPNG(200, 200, 20, 30, 40)
+	if err := os.WriteFile(filepath.Join(dataDir, "imported-covers", "aa", manualRef), manualBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET cover_source='auto' WHERE series_id='os'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSeriesCoverCandidates(ctx, []database.SeriesCoverCandidate{{
+		SeriesID: "os", SourceID: database.CoverCandidateSourceManual, EntryID: "manual",
+		CoverKind: database.CoverKindImportedFile, CoverRef: manualRef, RankOrder: 0, NSFWKnown: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = service.Get(ctx, "os")
+	if err != nil || !ok || !bytes.Equal(got.Bytes, manualBytes) {
+		t.Fatalf("manual series cover did not take precedence: ok=%v err=%v", ok, err)
+	}
+
+	// 7. NSFW & scope isolation: user with ShowNSFW=false or missing library gets sql.ErrNoRows.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET is_nsfw=1 WHERE series_id='os'`); err != nil {
+		t.Fatal(err)
+	}
+	hiddenNSFW := database.WithUserScope(ctx, database.UserScope{
+		UserID: "reader", AllowNSFW: true, ShowNSFW: false, AllowedLibraryIDs: []string{"lib"},
+	})
+	if _, ok, err := service.Get(hiddenNSFW, "os"); ok || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("NSFW-hidden reader got cover: ok=%v err=%v", ok, err)
+	}
+	noLib := database.WithUserScope(ctx, database.UserScope{
+		UserID: "other", AllowNSFW: true, ShowNSFW: true, AllowedLibraryIDs: []string{},
+	})
+	if _, ok, err := service.Get(noLib, "os"); ok || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unassigned reader got cover: ok=%v err=%v", ok, err)
+	}
+
+	// 8. Union one-shot isolation: custom cover on unauthorized physical member library must not leak to union-only reader,
+	// whereas custom cover uploaded directly on the union book IS served to the union-only reader.
+	if err := store.UpsertLibrary(ctx, database.Library{ID: "phys", Name: "Phys", ProviderType: database.ProviderLocal, RootCID: "local:/phys", RootPath: "/phys", OneShot: true, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,one_shot,created_at,updated_at,seen_scan_id)
+VALUES('ps','phys','ps','PhysShot','PhysShot.cbz',1,?,?,'scan')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('pb','ps','phys','pf','ps','PhysShot.cbz',123,'','sha',?,?,1,?,?,'scan')`, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	union, _, err := store.CreateUnionLibrary(ctx, "UnionOS", true, []string{"phys"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Attach a custom cover directly to the physical member book (not the union book).
+	if err := os.WriteFile(filepath.Join(dataDir, "book-covers", "pb-member.jpg"), wantCustom.Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetBookCustomCover(ctx, "pb", "pb-member.jpg", ""); err != nil {
+		t.Fatal(err)
+	}
+	uSeriesList, total, err := store.SeriesPage(ctx, database.SeriesQuery{LibraryIDs: []string{union.ID}, Size: 10})
+	if err != nil || total != 1 {
+		t.Fatalf("union oneshot series=%+v total=%d err=%v", uSeriesList, total, err)
+	}
+	uBooks, bTotal, err := store.BooksPage(ctx, database.BookQuery{SeriesID: uSeriesList[0].ID, Size: 10})
+	if err != nil || bTotal != 1 {
+		t.Fatalf("union oneshot books=%+v total=%d err=%v", uBooks, bTotal, err)
+	}
+	unionOnlyReader := database.WithUserScope(ctx, database.UserScope{
+		UserID: "union-reader", AllowedLibraryIDs: []string{union.ID},
+	})
+	if _, ok, err := service.Get(unionOnlyReader, uSeriesList[0].ID); err != nil || ok {
+		t.Fatalf("union-only reader unexpectedly received unauthorized physical member custom cover: ok=%v err=%v", ok, err)
+	}
+	if _, err := service.SaveBookCustomCover(ctx, uBooks[0].ID, customBytes); err != nil {
+		t.Fatal(err)
+	}
+	unionGot, ok, err := service.Get(unionOnlyReader, uSeriesList[0].ID)
+	if err != nil || !ok || len(unionGot.Bytes) == 0 {
+		t.Fatalf("union-only reader did not receive union book custom cover: ok=%v err=%v", ok, err)
+	}
 }

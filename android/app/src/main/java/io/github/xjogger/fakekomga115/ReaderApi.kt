@@ -1,0 +1,192 @@
+package io.github.xjogger.fakekomga115
+
+import android.net.Uri
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.io.InputStream
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+internal class ReaderHttpError(val status: Int, val code: String) : IOException() {
+    val archiveLocked: Boolean
+        get() = status == 423 || code in setOf(
+            "ARCHIVE_LOCKED", "ARCHIVE_PASSWORD_REQUIRED", "ARCHIVE_PASSWORD_INVALID",
+        )
+}
+
+internal data class ReaderBook(val id: String, val seriesId: String, val title: String, val resumePage: Int) {
+    constructor(value: JSONObject) : this(
+        value.getString("id"),
+        value.getString("seriesId"),
+        value.optJSONObject("metadata")?.optString("title").orEmpty().ifBlank { value.optString("name") },
+        value.optJSONObject("readProgress")?.let {
+            if (it.optBoolean("completed")) 1 else it.optInt("page", 1)
+        } ?: 1,
+    )
+}
+
+internal data class PageSize(val width: Int, val height: Int) {
+    val wide: Boolean get() = width > height
+    val ratio: Float get() = height.toFloat() / width
+}
+
+internal class ReaderPage(val number: Int, initialSize: PageSize?) {
+    // Original aspect ratio, shared by spread planning and reading-mode detection.
+    @Volatile var size = initialSize
+    val downloadLock = kotlinx.coroutines.sync.Mutex()
+    val inspectLock = kotlinx.coroutines.sync.Mutex()
+}
+
+internal class ReaderApi(val session: ReaderPreferences.Session) {
+    val origin: ServerOrigin = requireNotNull(session.origin)
+    var userId: String? = null
+        private set
+
+    suspend fun identify() {
+        if (userId == null) {
+            userId = getObject("/api/v1/users/me").getString("id").also {
+                if (it.isBlank()) throw IOException("Missing user ID")
+            }
+        }
+    }
+
+    suspend fun book(id: String) = ReaderBook(getObject(bookPath(id)))
+
+    suspend fun series(id: String) = getObject("/api/v1/series/${Uri.encode(id)}")
+
+    suspend fun pages(id: String): List<ReaderPage> {
+        val response = JSONArray(json(bookPath(id) + "/pages"))
+        return List(response.length()) { index ->
+            val row = response.getJSONObject(index)
+            val number = row.getInt("number")
+            if (number != index + 1) throw IOException("Invalid page order")
+            val width = row.optInt("width")
+            val height = row.optInt("height")
+            ReaderPage(number, if (width > 0 && height > 0) PageSize(width, height) else null)
+        }
+    }
+
+    suspend fun sibling(book: ReaderBook, next: Boolean): ReaderBook? {
+        val path = bookPath(book.id) + if (next) "/next" else "/previous"
+        return try {
+            ReaderBook(getObject(path)).takeIf { it.seriesId == book.seriesId && it.id != book.id }
+        } catch (error: ReaderHttpError) {
+            if (error.status == 404) null else throw error
+        }
+    }
+
+    suspend fun unlock(id: String, password: String) {
+        json("/admin/api/books/${Uri.encode(id)}/unlock", "POST", JSONObject().put("password", password))
+    }
+
+    suspend fun progress(id: String, page: Int, total: Int) {
+        val body = JSONObject().put("page", page).put("completed", page >= total)
+        json(bookPath(id) + "/read-progress", "PATCH", body)
+    }
+
+    suspend fun settings(): JSONObject = getObject("$SETTINGS/list")
+
+    suspend fun changeSettings(key: String, changes: JSONObject) {
+        val update = JSONObject().put("allowUnauthenticated", false).put("changes", changes)
+        json(SETTINGS, "PATCH", JSONObject().put(key, update))
+    }
+
+    suspend fun <T> image(id: String, page: Int, transfer: (InputStream, Long) -> T): T {
+        // Komga's page GET records inferred progress even during prefetch. MangaAlpha's
+        // standard OPDS page route can serve the same bytes with both progress writes disabled.
+        val path = "/opds/v1.2/books/${Uri.encode(id)}/pages/$page?zero_based=false&updateProgress=false"
+        return request(path, accept = "image/*, application/octet-stream") { response ->
+            val body = response.body ?: throw IOException("Missing page body")
+            transfer(body.byteStream(), body.contentLength())
+        }
+    }
+
+    private suspend fun getObject(path: String) = JSONObject(json(path))
+
+    private suspend fun json(path: String, method: String = "GET", body: JSONObject? = null): String =
+        request(path, method, body) { response ->
+            if (response.code == 204) "" else readText(response, MAX_JSON_BYTES)
+        }
+
+    private suspend fun <T> request(
+        path: String,
+        method: String = "GET",
+        body: JSONObject? = null,
+        accept: String = "application/json",
+        consume: (Response) -> T,
+    ): T {
+        val address = origin.url + path
+        if (!origin.contains(address) || !session.current()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
+        val cookie = session.cookie(path)
+        if (cookie.isEmpty() || !session.current()) throw ReaderHttpError(401, "UNAUTHORIZED")
+        val request = Request.Builder().url(address)
+            .header("Accept", accept)
+            .header("Cookie", cookie)
+            .header("X-FK115-UI", "1")
+        userId?.let { request.header("X-FK115-User-Id", it) }
+        if (body != null) {
+            checkNotNull(userId)
+            request.header("Origin", origin.url)
+        }
+        val call = client.newCall(request.method(method, body?.toString()?.toRequestBody(jsonType)).build())
+        if (method == "PATCH") call.timeout().timeout(6, TimeUnit.SECONDS)
+        return suspendCancellableCoroutine { waiting ->
+            waiting.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    waiting.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching {
+                        response.use {
+                            if (!it.isSuccessful) {
+                                val code = runCatching {
+                                    val error = JSONObject(readText(it, 16 * 1024))
+                                    error.optString("error").ifEmpty { error.optString("code") }
+                                }.getOrDefault("")
+                                throw ReaderHttpError(it.code, code)
+                            }
+                            val value = consume(it)
+                            if (!session.current()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
+                            value
+                        }
+                    }
+                    waiting.resumeWith(result)
+                }
+            })
+        }
+    }
+
+    private fun readText(response: Response, limit: Int): String {
+        val body = response.body ?: throw IOException("Missing response body")
+        return ServerHttp.readText(body.byteStream(), limit)
+    }
+
+    private fun bookPath(id: String) = "/api/v1/books/${Uri.encode(id)}"
+
+    companion object {
+        const val GLOBAL = "android.reader.global"
+        fun seriesKey(id: String) = "android.reader.series.$id"
+        private const val SETTINGS = "/api/v1/client-settings/user"
+        private const val MAX_JSON_BYTES = 8 * 1024 * 1024
+        private val jsonType = "application/json; charset=utf-8".toMediaType()
+        private val client = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .callTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
+}

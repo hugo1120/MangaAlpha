@@ -1,0 +1,2 @@
+-keep class tachiyomi.decoder.** { *; }
+-keep class com.davemorrissey.labs.subscaleview.** { *; }

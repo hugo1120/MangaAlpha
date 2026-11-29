@@ -373,7 +373,7 @@ func selectiveSeriesDriver(q SeriesQuery, userID string, useFTS bool) (string, [
 		return sql, args, "author"
 	}
 	if len(q.Tags) > 0 {
-		sql, args := buildFoldedTaxonomySeriesSubquery("st", "series_tags", "tag", "tags_fts", q.Tags, useFTS)
+		sql, args := buildSeriesTagFilter(q.Tags, useFTS)
 		return sql, args, "tag"
 	}
 	if len(q.Genres) > 0 {
@@ -381,6 +381,61 @@ func selectiveSeriesDriver(q SeriesQuery, userID string, useFTS bool) (string, [
 		return sql, args, "genre"
 	}
 	return "", nil, ""
+}
+
+func buildSeriesTagFilter(tags []string, useFTS bool) (string, []any) {
+	cleaned := cleanStringSlice(tags)
+	if len(cleaned) == 0 {
+		return "", nil
+	}
+	folded := make([]string, 0, len(cleaned))
+	seenFolded := make(map[string]bool, len(cleaned))
+	phrases := make([]string, 0, len(cleaned))
+	allHavePhrase := true
+	for _, v := range cleaned {
+		key := cjk.SearchKey(v)
+		if key == "" {
+			continue
+		}
+		if !seenFolded[key] {
+			seenFolded[key] = true
+			folded = append(folded, key)
+		}
+		p := cjk.FTSQueryPhrase(v)
+		if p == "" {
+			allHavePhrase = false
+		} else {
+			phrases = append(phrases, p)
+		}
+	}
+	if len(folded) == 0 {
+		return `SELECT id AS series_id FROM series WHERE 0`, nil
+	}
+	if useFTS && allHavePhrase && len(phrases) > 0 {
+		matchExpr := "tags_fts : (" + strings.Join(phrases, " OR ") + ")"
+		ph := Placeholders(len(folded))
+		args := make([]any, 0, 1+2*len(folded))
+		args = append(args, matchExpr)
+		for _, k := range folded {
+			args = append(args, k)
+		}
+		for _, k := range folded {
+			args = append(args, k)
+		}
+		sql := `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid) AND (EXISTS (SELECT 1 FROM series_tags st WHERE st.series_id=sf.id AND cjk_key(st.tag) IN ` + ph + `) OR EXISTS (SELECT 1 FROM series_book_tags sbt WHERE sbt.series_id=sf.id AND cjk_key(sbt.tag) IN ` + ph + `))`
+		return sql, args
+	}
+	ph := Placeholders(len(cleaned))
+	args := make([]any, 0, 2*len(cleaned))
+	for _, v := range cleaned {
+		args = append(args, v)
+	}
+	for _, v := range cleaned {
+		args = append(args, v)
+	}
+	sql := `SELECT st.series_id AS series_id FROM series_tags st WHERE st.tag COLLATE NOCASE IN ` + ph +
+		` UNION SELECT sbt.series_id AS series_id FROM series_book_tags sbt WHERE sbt.tag COLLATE NOCASE IN ` + ph
+	return sql, args
 }
 
 func (s *Store) querySeriesBgmRankAscFast(
@@ -1245,7 +1300,7 @@ func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string, useF
 		}
 	}
 	if len(q.Tags) > 0 {
-		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("st", "series_tags", "tag", "tags_fts", q.Tags, useFTS); sub != "" {
+		if sub, subArgs := buildSeriesTagFilter(q.Tags, useFTS); sub != "" {
 			clauses = append(clauses, `s.id IN (`+sub+`)`)
 			args = append(args, subArgs...)
 		}
@@ -1409,7 +1464,7 @@ func buildBookFilters(q BookQuery, enabledLibs []string, excludeNSFW bool, userI
 		}
 	}
 	if len(q.Tags) > 0 {
-		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("st", "series_tags", "tag", "tags_fts", q.Tags, useSeriesFTS); sub != "" {
+		if sub, subArgs := buildSeriesTagFilter(q.Tags, useSeriesFTS); sub != "" {
 			clauses = append(clauses, `b.series_id IN (`+sub+`)`)
 			args = append(args, subArgs...)
 		}

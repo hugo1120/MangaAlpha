@@ -456,6 +456,12 @@ func MimeType(name string) string {
 		return "image/gif"
 	case ".avif":
 		return "image/avif"
+	case ".jxl":
+		return "image/jxl"
+	case ".heif":
+		return "image/heif"
+	case ".heic":
+		return "image/heic"
 	default:
 		return ""
 	}

@@ -14,8 +14,10 @@ type BangumiTrackerRecord struct {
 	Status          string  `json:"status"` // synced | skipped | failed | pending
 	RemoteType      int     `json:"remoteType"`
 	RemoteVolStatus int     `json:"remoteVolStatus"`
+	RemoteEpStatus  int     `json:"remoteEpStatus"`
 	RemotePrivate   bool    `json:"remotePrivate"`
 	LastLocalVol    int     `json:"lastLocalVol"`
+	LastLocalEp     int     `json:"lastLocalEp"`
 	LastError       string  `json:"lastError,omitempty"`
 	LastSyncedAt    *string `json:"lastSyncedAt,omitempty"`
 	UpdatedAt       string  `json:"updatedAt"`
@@ -24,17 +26,31 @@ type BangumiTrackerRecord struct {
 type BangumiTrackerSeriesSnapshot struct {
 	SeriesID            string
 	SeriesName          string
+	SeriesRelativePath  string
 	SeriesTitle         string
 	OneShot             bool
 	BgmSubjectID        int64
 	SeriesStatus        string
 	TotalBookCount      *int
+	TotalEpisodeCount   *int
+	Books               []BangumiTrackerBookEntry
 	IsNSFW              bool
 	TotalBooks          int
 	CompletedCount      int
 	HasAnyProgress      bool
 	MaxCompletedOrdinal int
 	AllCompleted        bool
+}
+
+type BangumiTrackerBookEntry struct {
+	BookID              string
+	Name                string
+	EffectiveNumberSort float64
+	MetaTitle           string
+	MetaNumber          string
+	BgmSubjectID        int64
+	Completed           bool
+	Page                int
 }
 
 func (s *Store) UpsertBangumiTrackerRecord(ctx context.Context, rec BangumiTrackerRecord) error {
@@ -52,23 +68,25 @@ func (s *Store) UpsertBangumiTrackerRecord(ctx context.Context, rec BangumiTrack
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO bangumi_tracker_records(
- user_id,bgm_subject_id,series_id,series_title,status,remote_type,remote_vol_status,
- remote_private,last_local_vol,last_error,last_synced_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+ user_id,bgm_subject_id,series_id,series_title,status,remote_type,remote_vol_status,remote_ep_status,
+ remote_private,last_local_vol,last_local_ep,last_error,last_synced_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(user_id,bgm_subject_id) DO UPDATE SET
  series_id=excluded.series_id,
  series_title=excluded.series_title,
  status=excluded.status,
  remote_type=excluded.remote_type,
  remote_vol_status=excluded.remote_vol_status,
+ remote_ep_status=excluded.remote_ep_status,
  remote_private=excluded.remote_private,
  last_local_vol=excluded.last_local_vol,
+ last_local_ep=excluded.last_local_ep,
  last_error=excluded.last_error,
  last_synced_at=coalesce(excluded.last_synced_at, bangumi_tracker_records.last_synced_at),
  updated_at=excluded.updated_at`,
 		userID, rec.BgmSubjectID, strings.TrimSpace(rec.SeriesID), strings.TrimSpace(rec.SeriesTitle),
-		strings.TrimSpace(rec.Status), rec.RemoteType, rec.RemoteVolStatus,
-		privateInt, rec.LastLocalVol, strings.TrimSpace(rec.LastError),
+		strings.TrimSpace(rec.Status), rec.RemoteType, rec.RemoteVolStatus, rec.RemoteEpStatus,
+		privateInt, rec.LastLocalVol, rec.LastLocalEp, strings.TrimSpace(rec.LastError),
 		rec.LastSyncedAt, rec.UpdatedAt,
 	)
 	return err
@@ -85,11 +103,11 @@ func (s *Store) BangumiTrackerRecordBySubject(ctx context.Context, subjectID int
 		syncedAt   sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT bgm_subject_id,series_id,series_title,status,remote_type,remote_vol_status,
- remote_private,last_local_vol,last_error,last_synced_at,updated_at
+SELECT bgm_subject_id,series_id,series_title,status,remote_type,remote_vol_status,remote_ep_status,
+ remote_private,last_local_vol,last_local_ep,last_error,last_synced_at,updated_at
 FROM bangumi_tracker_records WHERE user_id=? AND bgm_subject_id=?`, userID, subjectID).Scan(
 		&rec.BgmSubjectID, &rec.SeriesID, &rec.SeriesTitle, &rec.Status,
-		&rec.RemoteType, &rec.RemoteVolStatus, &privateInt, &rec.LastLocalVol,
+		&rec.RemoteType, &rec.RemoteVolStatus, &rec.RemoteEpStatus, &privateInt, &rec.LastLocalVol, &rec.LastLocalEp,
 		&rec.LastError, &syncedAt, &rec.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -112,8 +130,8 @@ func (s *Store) ListBangumiTrackerRecords(ctx context.Context, limit int) ([]Ban
 	}
 	userID := UserIDFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx, `
-SELECT bgm_subject_id,series_id,series_title,status,remote_type,remote_vol_status,
- remote_private,last_local_vol,last_error,last_synced_at,updated_at
+SELECT bgm_subject_id,series_id,series_title,status,remote_type,remote_vol_status,remote_ep_status,
+ remote_private,last_local_vol,last_local_ep,last_error,last_synced_at,updated_at
 FROM bangumi_tracker_records
 WHERE user_id=?
 ORDER BY updated_at DESC
@@ -131,7 +149,7 @@ LIMIT ?`, userID, limit)
 		)
 		if err := rows.Scan(
 			&rec.BgmSubjectID, &rec.SeriesID, &rec.SeriesTitle, &rec.Status,
-			&rec.RemoteType, &rec.RemoteVolStatus, &privateInt, &rec.LastLocalVol,
+			&rec.RemoteType, &rec.RemoteVolStatus, &rec.RemoteEpStatus, &privateInt, &rec.LastLocalVol, &rec.LastLocalEp,
 			&rec.LastError, &syncedAt, &rec.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -147,7 +165,8 @@ LIMIT ?`, userID, limit)
 }
 
 func (s *Store) BangumiTrackerSeriesSnapshot(ctx context.Context, seriesID string) (BangumiTrackerSeriesSnapshot, bool, error) {
-	series, err := s.SeriesByIDAny(ctx, seriesID, false)
+	scope, scoped := UserScopeFromContext(ctx)
+	series, err := s.seriesByID(ctx, seriesID, false, scoped && !scope.AllowNSFW)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return BangumiTrackerSeriesSnapshot{}, false, nil
@@ -167,21 +186,25 @@ func (s *Store) BangumiTrackerSeriesSnapshot(ctx context.Context, seriesID strin
 		displayTitle = series.Name
 	}
 	snap := BangumiTrackerSeriesSnapshot{
-		SeriesID:       series.ID,
-		SeriesName:     series.Name,
-		SeriesTitle:    displayTitle,
-		OneShot:        series.EffectiveOneShot(),
-		BgmSubjectID:   bgmID,
-		SeriesStatus:   strings.TrimSpace(meta.Status),
-		TotalBookCount: meta.TotalBookCount,
-		IsNSFW:         meta.IsNSFW,
+		SeriesID:           series.ID,
+		SeriesName:         series.Name,
+		SeriesRelativePath: series.RelativePath,
+		SeriesTitle:        displayTitle,
+		OneShot:            series.EffectiveOneShot(),
+		BgmSubjectID:       bgmID,
+		SeriesStatus:       strings.TrimSpace(meta.Status),
+		TotalBookCount:     meta.TotalBookCount,
+		TotalEpisodeCount:  meta.TotalEpisodeCount,
+		IsNSFW:             meta.IsNSFW,
 	}
 	userID := UserIDFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx, `
-SELECT CASE WHEN p.book_id IS NULL THEN 0 ELSE 1 END AS has_progress,
- coalesce(p.completed,0), coalesce(p.page,0)
+SELECT b.id, b.name, b.effective_number_sort,
+ coalesce(bm.title,''), coalesce(bm.number,''), coalesce(bm.bgm_subject_id,0),
+ p.book_id IS NOT NULL, coalesce(p.completed,0), coalesce(p.page,0)
 FROM books b
 LEFT JOIN book_read_progress p ON p.user_id=? AND p.book_id=b.id
+LEFT JOIN book_metadata bm ON bm.book_id=b.id
 WHERE b.series_id=?
 ORDER BY b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, userID, series.ID)
 	if err != nil {
@@ -189,22 +212,26 @@ ORDER BY b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, userID
 	}
 	defer rows.Close()
 
-	ordinal := 0
 	for rows.Next() {
-		var hasProg, completed, page int
-		if err := rows.Scan(&hasProg, &completed, &page); err != nil {
+		var book BangumiTrackerBookEntry
+		var hasProgress bool
+		var completed int
+		if err := rows.Scan(&book.BookID, &book.Name, &book.EffectiveNumberSort,
+			&book.MetaTitle, &book.MetaNumber, &book.BgmSubjectID,
+			&hasProgress, &completed, &book.Page); err != nil {
 			return BangumiTrackerSeriesSnapshot{}, false, err
 		}
-		ordinal++
-		snap.TotalBooks++
-		if hasProg != 0 && (completed != 0 || page > 0) {
+		book.Completed = hasProgress && completed != 0
+		snap.Books = append(snap.Books, book)
+		if hasProgress && (book.Completed || book.Page > 0) {
 			snap.HasAnyProgress = true
 		}
-		if hasProg != 0 && completed != 0 {
+		if book.Completed {
 			snap.CompletedCount++
-			snap.MaxCompletedOrdinal = ordinal
+			snap.MaxCompletedOrdinal = len(snap.Books)
 		}
 	}
+	snap.TotalBooks = len(snap.Books)
 	if err := rows.Err(); err != nil {
 		return BangumiTrackerSeriesSnapshot{}, false, err
 	}

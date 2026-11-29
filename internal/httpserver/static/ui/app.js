@@ -558,7 +558,8 @@
       const parts = [];
       const typeLabel = fmtBgmCollectionType(tr.remoteType);
       if (typeLabel) parts.push(typeLabel);
-      if (tr.remoteVolStatus > 0) parts.push(`第 ${tr.remoteVolStatus} 卷`);
+      if (Number(tr.remoteVolStatus) > 0) parts.push(`第 ${Number(tr.remoteVolStatus)} 卷`);
+      if (Number(tr.remoteEpStatus) > 0) parts.push(`第 ${Number(tr.remoteEpStatus)} 话`);
       if (tr.remotePrivate) parts.push('私密');
       const summary = parts.length ? parts.join(' · ') : '已同步';
       const tip = tr.lastSyncedAt ? `最近同步：${fmtTime(tr.lastSyncedAt)}` : '已单向同步至 Bangumi';
@@ -962,10 +963,11 @@
 
   let actionMenuId = 0;
 
-  function renderActionMenu(label, itemsHTML, accessibleLabel = label.replace(/ ▾$/, '')) {
+  function renderActionMenu(label, itemsHTML, accessibleLabel = label.replace(/ ▾$/, ''), sizeClass = 'btn-sm') {
     const panelId = `action-menu-panel-${++actionMenuId}`;
+    const triggerClass = sizeClass ? `btn ${sizeClass} action-menu-trigger` : 'btn action-menu-trigger';
     return `<div class="action-menu">
-      <button type="button" class="btn btn-sm action-menu-trigger" aria-label="${esc(accessibleLabel)}" aria-expanded="false" aria-controls="${panelId}">${esc(label)}</button>
+      <button type="button" class="${triggerClass}" aria-label="${esc(accessibleLabel)}" aria-expanded="false" aria-controls="${panelId}">${esc(label)}</button>
       <div class="action-menu-panel" id="${panelId}" hidden>${itemsHTML}</div>
     </div>`;
   }
@@ -1150,23 +1152,29 @@
     const meta = s.metadata || {};
     const title = meta.title || s.name || '未命名';
     const origDiff = s.name && s.name !== title ? s.name : '';
+    const isOneShot = Boolean(s.oneshot);
     const unread = Number(s.booksUnreadCount || 0);
     const total = Number(s.booksCount || 0);
     const read = Number(s.booksReadCount || 0);
     const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
     const score = typeof s.bgmScore === 'number' && s.bgmScore > 0 ? s.bgmScore.toFixed(1) : '';
     const sourceText = !libraryID ? librarySourceText(s.libraryId) : '';
-    const subText = origDiff || (s.oneshot ? '单本' : `共 ${total} 册`);
-    const subTooltip = origDiff && total > 0 ? `${origDiff} · 共 ${total} 册` : subText;
-    const href = mergedWorks() && s.bgmSubjectId && !s.oneshot
+    const subText = isOneShot
+      ? (origDiff ? `单篇 · ${origDiff}` : '单篇')
+      : (origDiff || `共 ${total} 册`);
+    const subTooltip = isOneShot
+      ? subText
+      : (origDiff && total > 0 ? `${origDiff} · 共 ${total} 册` : subText);
+    const href = mergedWorks() && s.bgmSubjectId && !isOneShot
       ? seriesVersionURL(s.id, libraryID)
       : `/series/${encodeURIComponent(s.id)}`;
     return `
-      <a href="${href}" data-nav class="poster-card">
+      <a href="${href}" data-nav class="poster-card" data-series-id="${esc(s.id)}"${isOneShot ? ' data-oneshot="1"' : ''}>
         <div class="poster-thumb">
           <img loading="lazy" src="/api/v1/series/${encodeURIComponent(s.id)}/thumbnail?v=${state.coverVer}" alt="${esc(title)}">
           ${score ? `<span class="poster-badge-top-left" title="Bangumi 评分 ${esc(score)}">★ ${esc(score)}</span>` : ''}
           ${unread > 0 ? `<span class="poster-badge-top-right" title="${unread} 册未读">${unread}</span>` : ''}
+          ${isOneShot ? `<span class="poster-badge-bottom-left" title="单篇 (One-shot)">单篇</span>` : ''}
           ${read > 0 ? `<div class="poster-progress-bar" title="已读 ${read} / ${total} 册"><span style="width:${pct}%"></span></div>` : ''}
         </div>
         <div class="poster-body">
@@ -1428,7 +1436,7 @@
               <p style="color:var(--text-secondary);max-width:540px;margin:8px auto 18px">
                 当前暂无可展示的书库（尚未创建书库，或所有书库均已设为隐藏）。支持挂载 <strong>115 网盘目录</strong>、<strong>本地 / SMB 挂载目录</strong> 与 <strong>WebDAV 远程目录（CloudDrive2 / OpenList / NAS）</strong>，并支持 Bangumi 中文元数据刮削与内置简体中文双页阅读器。
               </p>
-              <a href="/admin?tab=libraries" data-nav class="btn btn-primary btn-lg">前往管理后台管理书库</a>
+              <a href="/admin?tab=libraries" data-nav class="btn btn-primary">前往管理后台管理书库</a>
             </div>` : `
             <div class="card" style="text-align:center;padding:38px 20px">
               <h2>欢迎来到 MangaAlpha 书架</h2>
@@ -1455,48 +1463,7 @@
       return html;
     });
     if (continueSize > 0) {
-      load('home-continue', () => api(`/admin/api/bookshelf/continue-reading?size=${continueSize}&merge_bangumi=${mergedWorks() ? '1' : '0'}`), (res) => {
-        const contGroups = res?.content || [];
-        let html = '';
-        if (contGroups.length > 0) {
-          html += `
-            <section class="section-block">
-              <div class="section-head">
-                <h2>继续阅读</h2>
-              </div>
-              <div class="continue-grid">
-                ${contGroups.map((g) => {
-                  const b = (g && g.primary) || g;
-                  if (!b || !b.id) return '';
-                  const pg = (b.readProgress && b.readProgress.page) || 1;
-                  const totalPg = (b.media && b.media.pagesCount) || 0;
-                  const readerURL = `/reader/series/${encodeURIComponent(b.seriesId)}/book/${encodeURIComponent(b.id)}?page=${pg}`;
-                  const seriesURL = `/series/${encodeURIComponent(b.seriesId)}${g && g.mergedByBangumi && g.bgmSubjectId ? '?versions=1' : ''}`;
-                  const seriesTitle = b.seriesTitle || b.name || '未命名';
-                  const bookTitle = (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
-                  const otherInProgress = Number((g && g.otherInProgressCount) || 0);
-                  return `
-                    <div class="continue-card">
-                      <a href="${seriesURL}" data-nav>
-                        <img loading="lazy" src="/api/v1/series/${encodeURIComponent(b.seriesId)}/thumbnail?v=${state.coverVer}" alt="">
-                      </a>
-                      <div class="continue-info">
-                        <a href="${seriesURL}" data-nav class="continue-series" title="${esc(seriesTitle)}">${esc(seriesTitle)}</a>
-                        <div class="continue-book" title="${esc(bookTitle)}">${esc(bookTitle)}</div>
-                        <div class="continue-badges">
-                          <span class="badge badge-accent">第 ${pg}${totalPg > 0 ? ` / ${totalPg}` : ''} 页</span>
-                          ${otherInProgress > 0 ? `<span class="badge" title="同作品还有 ${otherInProgress} 卷正在阅读，点击系列名查看全部卷">另有 ${otherInProgress} 卷在读</span>` : ''}
-                        </div>
-                      </div>
-                      <a href="${readerURL}" class="btn btn-primary btn-sm">继续读</a>
-                    </div>`;
-                }).join('')}
-              </div>
-            </section>`;
-        }
-
-        return html;
-      });
+      load('home-continue', () => api(`/admin/api/bookshelf/continue-reading?size=${continueSize}&merge_bangumi=${mergedWorks() ? '1' : '0'}`), renderHomeContinueHTML);
     }
     if (updatedSize > 0) {
       load('home-updated', () => Promise.all([api(seriesURL + 'sort=lastModifiedDate,desc&size=' + updatedSize), libsReady]).then(([data]) => data), (res) => {
@@ -1536,11 +1503,75 @@
     }
   }
 
+  function renderHomeContinueHTML(res) {
+    const contGroups = res?.content || [];
+    if (contGroups.length === 0) return '';
+    return `
+      <section class="section-block">
+        <div class="section-head">
+          <h2>继续阅读</h2>
+        </div>
+        <div class="continue-grid">
+          ${contGroups.map((g) => {
+            const b = (g && g.primary) || g;
+            if (!b || !b.id) return '';
+            const pg = (b.readProgress && b.readProgress.page) || 1;
+            const totalPg = (b.media && b.media.pagesCount) || 0;
+            const readerURL = `/reader/series/${encodeURIComponent(b.seriesId)}/book/${encodeURIComponent(b.id)}?page=${pg}`;
+            const seriesURL = `/series/${encodeURIComponent(b.seriesId)}${g && g.mergedByBangumi && g.bgmSubjectId ? '?versions=1' : ''}`;
+            const seriesTitle = b.seriesTitle || b.name || '未命名';
+            const bookTitle = (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
+            const otherInProgress = Number((g && g.otherInProgressCount) || 0);
+            return `
+              <div class="continue-card">
+                <a href="${seriesURL}" data-nav>
+                  <img loading="lazy" src="/api/v1/series/${encodeURIComponent(b.seriesId)}/thumbnail?v=${state.coverVer}" alt="">
+                </a>
+                <div class="continue-info">
+                  <a href="${seriesURL}" data-nav class="continue-series" title="${esc(seriesTitle)}">${esc(seriesTitle)}</a>
+                  <div class="continue-book" title="${esc(bookTitle)}">${esc(bookTitle)}</div>
+                  <div class="continue-badges">
+                    <span class="badge badge-accent">第 ${pg}${totalPg > 0 ? ` / ${totalPg}` : ''} 页</span>
+                    ${otherInProgress > 0 ? `<span class="badge" title="同作品还有 ${otherInProgress} 卷正在阅读，点击系列名查看全部卷">另有 ${otherInProgress} 卷在读</span>` : ''}
+                  </div>
+                </div>
+                <a href="${readerURL}" class="btn btn-primary btn-sm">继续读</a>
+              </div>`;
+          }).join('')}
+        </div>
+      </section>`;
+  }
+
   // --- Libraries Browse View ---
 
-  async function renderLibraries(libraryID) {
+  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null } = {}) {
     const seq = routeSeq;
-    teardownShelfObserver();
+    const reqSeq = (state.shelfReqSeq = (state.shelfReqSeq || 0) + 1);
+    const startPathname = location.pathname || '';
+    let startSearch = location.search || '';
+    const shelfUserId = (state.auth && state.auth.userId) || '';
+    const isStillCurrent = () => seq === routeSeq
+      && reqSeq === state.shelfReqSeq
+      && ((state.auth && state.auth.userId) || '') === shelfUserId
+      && (!silent || ((location.pathname || '') === startPathname && (location.search || '') === startSearch));
+    const prevScrollX = silent && typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = silent && typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    const prevAdvOpen = silent ? Boolean(document.getElementById('filter-advanced-panel') && !document.getElementById('filter-advanced-panel').hidden) : false;
+    const prevSelectSnapshots = silent ? new Map() : null;
+    if (silent) {
+      ['f-genre', 'f-tag', 'f-pub'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el && !el.disabled && el.innerHTML) {
+          prevSelectSnapshots.set(id, { html: el.innerHTML, value: el.value });
+        }
+      });
+      if (state.shelfAbort) {
+        try { state.shelfAbort.abort(); } catch (_) {}
+        state.shelfAbort = null;
+      }
+    } else {
+      teardownShelfObserver();
+    }
     const sp = new URLSearchParams(location.search);
     const q = sp.get('q') || '';
     const readStatus = sp.get('read_status') || '';
@@ -1563,7 +1594,6 @@
     const rawPage = Math.max(0, parseInt(sp.get('page') || '0', 10) || 0);
     const page = infinite ? 0 : rawPage;
     const size = displayPref('shelfPageSize');
-    const shelfUserId = (state.auth && state.auth.userId) || '';
 
     const buildURL = (overrides = {}) => {
       const nextLib = overrides.libraryID !== undefined ? overrides.libraryID : libraryID;
@@ -1580,20 +1610,22 @@
     };
 
     document.title = '浏览书库 · MangaAlpha';
-    // Cards already in the DOM were rendered for one specific account. A sibling
-    // tab can switch users, so reuse them only for that same user and fall back
-    // to the skeleton otherwise — never hand another account's titles over.
-    const oldList = document.getElementById('library-cards');
-    const staleList = document.getElementById('library-updating');
-    const cardsOwner = oldList?.getAttribute('data-user-id') ?? staleList?.getAttribute('data-user-id') ?? null;
-    // Fail closed on an empty userId: an old `data-user-id=""` grid is not a
-    // safe preview for any account.
-    const currentCards = Boolean(shelfUserId) && cardsOwner === shelfUserId
-      ? (oldList?.innerHTML || staleList?.innerHTML || '')
-      : '';
-    renderShell('libraries', currentCards
-      ? `<p id="library-list-status" class="list-status" role="status">正在更新列表…</p><div id="library-updating" class="poster-grid poster-grid-stale" data-user-id="${esc(shelfUserId)}" inert>${currentCards}</div>`
-      : `<p id="library-list-status" class="visually-hidden" role="status">正在加载漫画列表…</p><div id="library-skeleton" class="poster-grid" aria-hidden="true">${posterSkeletonHTML(12)}</div>`, q);
+    if (!silent) {
+      // Cards already in the DOM were rendered for one specific account. A sibling
+      // tab can switch users, so reuse them only for that same user and fall back
+      // to the skeleton otherwise — never hand another account's titles over.
+      const oldList = document.getElementById('library-cards');
+      const staleList = document.getElementById('library-updating');
+      const cardsOwner = oldList?.getAttribute('data-user-id') ?? staleList?.getAttribute('data-user-id') ?? null;
+      // Fail closed on an empty userId: an old `data-user-id=""` grid is not a
+      // safe preview for any account.
+      const currentCards = Boolean(shelfUserId) && cardsOwner === shelfUserId
+        ? (oldList?.innerHTML || staleList?.innerHTML || '')
+        : '';
+      renderShell('libraries', currentCards
+        ? `<p id="library-list-status" class="list-status" role="status">正在更新列表…</p><div id="library-updating" class="poster-grid poster-grid-stale" data-user-id="${esc(shelfUserId)}" inert>${currentCards}</div>`
+        : `<p id="library-list-status" class="visually-hidden" role="status">正在加载漫画列表…</p><div id="library-skeleton" class="poster-grid" aria-hidden="true">${posterSkeletonHTML(12)}</div>`, q);
+    }
 
     // Abort the request when the route or the filters change, so a slow page
     // cannot land on a newer view (or trip the global 401 redirect) after the
@@ -1626,25 +1658,36 @@
 
       const seriesPath = mergedWorks() ? '/admin/api/bookshelf/series' : '/api/v1/series';
       if (mergedWorks()) apiParams.set('merge_bangumi', '1');
-      const filters = [
+      const filterSpecs = [
         ['f-genre', '/api/v1/genres', '类型', genre],
         ['f-tag', '/api/v1/tags', '标签', tag],
         ['f-pub', '/api/v1/publishers', '出版社', publisher],
-      ].map(async ([id, path, label, selected]) => {
-        try {
-          const values = await api(path, apiOpts);
-          return [id, label, selected, values || [], false];
-        } catch (_) {
-          return [id, label, selected, [], true];
-        }
-      });
-      const [libs, res] = await Promise.all([
-        api('/api/v1/libraries', apiOpts),
-        api(`${seriesPath}?${apiParams.toString()}`, apiOpts),
-      ]);
-      if (seq !== routeSeq) return;
+      ];
+      const filters = filterSpecs
+        .filter(([id]) => !(prevSelectSnapshots && prevSelectSnapshots.has(id)))
+        .map(async ([id, path, label, selected]) => {
+          try {
+            const values = await api(path, apiOpts);
+            return [id, label, selected, values || [], false];
+          } catch (_) {
+            return [id, label, selected, [], true];
+          }
+        });
+      const libsPromise = silent && Array.isArray(state.libraries) && state.libraries.length > 0
+        ? Promise.resolve(state.libraries)
+        : api('/api/v1/libraries', apiOpts);
+      const resPromise = silent && prefetchedRes
+        ? Promise.resolve(prefetchedRes)
+        : api(`${seriesPath}?${apiParams.toString()}`, apiOpts);
+      const [libs, res] = await Promise.all([libsPromise, resPromise]);
+      if (!isStillCurrent()) return false;
       if (infinite && sp.has('page') && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
         history.replaceState(null, '', buildURL({}));
+        startSearch = location.search || '';
+      }
+      if (silent && state.shelfObserver) {
+        try { state.shelfObserver.disconnect(); } catch (_) {}
+        state.shelfObserver = null;
       }
       state.libraries = libs || [];
       const items = (res && res.content) || [];
@@ -1652,12 +1695,22 @@
       const totalPages = Number((res && res.totalPages) || 0);
 
       const content = document.getElementById('page-content');
-      if (!content) return;
+      if (!content) return false;
       const activeLib = state.libraries.find((l) => l.id === libraryID);
       const allAuthorizedHidden = state.libraries.length === 0 && Boolean(
         state.auth && (state.auth.hasHiddenLibraries || Number(state.auth.authorizedLibrariesCount || 0) > 0),
       );
       const chipsHTML = filterChipsHTML(sp);
+      const advActiveCount = [
+        readStatus,
+        scrapeStatus,
+        oneshot,
+        seriesStatus,
+        genre,
+        tag,
+        publisher,
+        author,
+      ].filter((v) => String(v || '').trim() !== '').length;
       const outOfRangePage = !infinite && items.length === 0 && totalElements > 0 && page > 0;
       const libraryTitle = activeLib ? activeLib.name : '浏览书库';
       const modeLabel = infinite
@@ -1692,8 +1745,8 @@
               <input type="search" id="f-q" class="filter-search-input" aria-label="搜索书名、原文件夹名、别名或作者" placeholder="搜索书名、原文件夹名、别名或作者…" value="${esc(q)}" autocomplete="off">
             </label>
             <label class="filter-field filter-field-sort">
-              <span class="filter-label">排序</span>
-              <select id="f-sort">
+              <span class="visually-hidden">排序</span>
+              <select id="f-sort" aria-label="排序方式">
                 <option value="lastModifiedDate,desc" ${sort === 'lastModifiedDate,desc' ? 'selected' : ''}>最近更新</option>
                 <option value="createdDate,desc" ${sort === 'createdDate,desc' ? 'selected' : ''}>最新入库</option>
                 <option value="metadata.titleSort,asc" ${sort === 'metadata.titleSort,asc' ? 'selected' : ''}>标题 A-Z</option>
@@ -1702,88 +1755,89 @@
                 <option value="random" ${isRandomSort ? 'selected' : ''}>随机漫游</option>
               </select>
             </label>
+            <button type="button" class="btn filter-adv-toggle${advActiveCount > 0 ? ' filter-adv-active' : ''}" id="f-adv-toggle" aria-expanded="false" aria-controls="filter-advanced-panel">${advActiveCount > 0 ? `高级筛选 (${advActiveCount}) ▾` : '高级筛选 ▾'}</button>
             <div class="filter-actions">
               <button type="submit" class="btn btn-primary" id="f-apply">筛选</button>
               <button type="button" class="btn" id="f-reset">重置</button>
             </div>
-          </div>
-          <div class="filter-grid">
-            <label class="filter-field">
-              <span class="filter-label">阅读</span>
-              <select id="f-read">
-                <option value="">全部</option>
-                <option value="UNREAD" ${readStatus === 'UNREAD' ? 'selected' : ''}>未读</option>
-                <option value="IN_PROGRESS" ${readStatus === 'IN_PROGRESS' ? 'selected' : ''}>阅读中</option>
-                <option value="READ" ${readStatus === 'READ' ? 'selected' : ''}>已读完</option>
-              </select>
-            </label>
-            <label class="filter-field">
-              <span class="filter-label">匹配</span>
-              <select id="f-scrape">
-                <option value="">全部</option>
-                <option value="matched" ${scrapeStatus === 'matched' ? 'selected' : ''}>已匹配</option>
-                <option value="manual" ${scrapeStatus === 'manual' ? 'selected' : ''}>手动指定</option>
-                <option value="unmatched" ${scrapeStatus === 'unmatched' ? 'selected' : ''}>未匹配</option>
-                <option value="none" ${(scrapeStatus === 'none' || scrapeStatus === 'pending') ? 'selected' : ''}>尚未刮削</option>
-              </select>
-            </label>
-            <label class="filter-field">
-              <span class="filter-label">形态</span>
-              <select id="f-oneshot">
-                <option value="">全部</option>
-                <option value="false" ${oneshot === 'false' ? 'selected' : ''}>多卷系列</option>
-                <option value="true" ${oneshot === 'true' ? 'selected' : ''}>单本 One-Shot</option>
-              </select>
-            </label>
-            <label class="filter-field">
-              <span class="filter-label">连载</span>
-              <select id="f-status">
-                <option value="">全部</option>
-                <option value="ONGOING" ${seriesStatus === 'ONGOING' ? 'selected' : ''}>连载中</option>
-                <option value="ENDED" ${seriesStatus === 'ENDED' ? 'selected' : ''}>已完结</option>
-                <option value="HIATUS" ${seriesStatus === 'HIATUS' ? 'selected' : ''}>休刊</option>
-                <option value="ABANDONED" ${seriesStatus === 'ABANDONED' ? 'selected' : ''}>中止</option>
-              </select>
-            </label>
-            <label class="filter-field">
-              <span class="filter-label">类型</span>
-              <select id="f-genre" disabled>
-                <option value="">全部</option>
-                ${genre ? `<option value="${esc(genre)}" selected>${esc(genre)}</option>` : ''}
-              </select>
-            </label>
-            <label class="filter-field">
-              <span class="filter-label">标签</span>
-              <select id="f-tag" disabled>
-                <option value="">全部</option>
-                ${tag ? `<option value="${esc(tag)}" selected>${esc(tag)}</option>` : ''}
-              </select>
-            </label>
-            <label class="filter-field">
-              <span class="filter-label">出版社</span>
-              <select id="f-pub" disabled>
-                <option value="">全部</option>
-                ${publisher ? `<option value="${esc(publisher)}" selected>${esc(publisher)}</option>` : ''}
-              </select>
-            </label>
-            <label class="filter-field">
-              <span class="filter-label">作者</span>
-              <input type="text" id="f-author" class="filter-author-input" placeholder="全部作者" value="${esc(author)}" autocomplete="off">
-            </label>
-          </div>
-          <div class="filter-foot">
-            ${chipsHTML ? `<div class="filter-chips" id="f-active">${chipsHTML}</div>` : '<div class="filter-chips" id="f-active"></div>'}
             <label class="pref-toggle pref-toggle-inline filter-merge-toggle" for="f-merge-bgm" title="仅网页书架生效，第三方客户端仍独立展示，不改卷列表与阅读进度">
               <span class="pref-toggle-text">
-                <strong>合并相同 Bangumi ID</strong>
-                <span class="filter-merge-hint">（仅网页书架生效，第三方客户端仍独立展示）</span>
+                <strong class="filter-merge-label-full">合并相同 Bangumi ID</strong>
+                <strong class="filter-merge-label-short" aria-hidden="true">合并同条目</strong>
               </span>
               <span class="switch">
-                <input type="checkbox" id="f-merge-bgm" ${mergedWorks() ? 'checked' : ''}>
+                <input type="checkbox" id="f-merge-bgm" aria-label="合并相同 Bangumi ID" ${mergedWorks() ? 'checked' : ''}>
                 <span class="switch-track" aria-hidden="true"></span>
               </span>
             </label>
           </div>
+          <div class="filter-advanced" id="filter-advanced-panel" hidden>
+            <div class="filter-grid">
+              <label class="filter-field">
+                <span class="filter-label">阅读</span>
+                <select id="f-read">
+                  <option value="">全部</option>
+                  <option value="UNREAD" ${readStatus === 'UNREAD' ? 'selected' : ''}>未读</option>
+                  <option value="IN_PROGRESS" ${readStatus === 'IN_PROGRESS' ? 'selected' : ''}>阅读中</option>
+                  <option value="READ" ${readStatus === 'READ' ? 'selected' : ''}>已读完</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="filter-label">匹配</span>
+                <select id="f-scrape">
+                  <option value="">全部</option>
+                  <option value="matched" ${scrapeStatus === 'matched' ? 'selected' : ''}>已匹配</option>
+                  <option value="manual" ${scrapeStatus === 'manual' ? 'selected' : ''}>手动指定</option>
+                  <option value="unmatched" ${scrapeStatus === 'unmatched' ? 'selected' : ''}>未匹配</option>
+                  <option value="none" ${(scrapeStatus === 'none' || scrapeStatus === 'pending') ? 'selected' : ''}>尚未刮削</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="filter-label">形态</span>
+                <select id="f-oneshot">
+                  <option value="">全部</option>
+                  <option value="false" ${oneshot === 'false' ? 'selected' : ''}>多卷系列</option>
+                  <option value="true" ${oneshot === 'true' ? 'selected' : ''}>单本 One-Shot</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="filter-label">连载</span>
+                <select id="f-status">
+                  <option value="">全部</option>
+                  <option value="ONGOING" ${seriesStatus === 'ONGOING' ? 'selected' : ''}>连载中</option>
+                  <option value="ENDED" ${seriesStatus === 'ENDED' ? 'selected' : ''}>已完结</option>
+                  <option value="HIATUS" ${seriesStatus === 'HIATUS' ? 'selected' : ''}>休刊</option>
+                  <option value="ABANDONED" ${seriesStatus === 'ABANDONED' ? 'selected' : ''}>中止</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="filter-label">类型</span>
+                <select id="f-genre" disabled>
+                  <option value="">全部</option>
+                  ${genre ? `<option value="${esc(genre)}" selected>${esc(genre)}</option>` : ''}
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="filter-label">标签</span>
+                <select id="f-tag" disabled>
+                  <option value="">全部</option>
+                  ${tag ? `<option value="${esc(tag)}" selected>${esc(tag)}</option>` : ''}
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="filter-label">出版社</span>
+                <select id="f-pub" disabled>
+                  <option value="">全部</option>
+                  ${publisher ? `<option value="${esc(publisher)}" selected>${esc(publisher)}</option>` : ''}
+                </select>
+              </label>
+              <label class="filter-field">
+                <span class="filter-label">作者</span>
+                <input type="text" id="f-author" class="filter-author-input" placeholder="全部作者" value="${esc(author)}" autocomplete="off">
+              </label>
+            </div>
+          </div>
+          ${chipsHTML ? `<div class="filter-foot"><div class="filter-chips" id="f-active">${chipsHTML}</div></div>` : '<div class="filter-chips" id="f-active"></div>'}
         </form>
 
         ${items.length > 0
@@ -1835,6 +1889,32 @@
       };
       const filterForm = document.getElementById('filter-form');
       if (filterForm) filterForm.onsubmit = (e) => { e.preventDefault(); applyFilters(); };
+      const advToggle = document.getElementById('f-adv-toggle');
+      const advPanel = document.getElementById('filter-advanced-panel');
+      if (advToggle && advPanel) {
+        if (prevAdvOpen) {
+          advPanel.hidden = false;
+          advToggle.setAttribute('aria-expanded', 'true');
+          advToggle.textContent = advActiveCount > 0 ? `高级筛选 (${advActiveCount}) ▴` : '高级筛选 ▴';
+        }
+        advToggle.onclick = () => {
+          const nextOpen = Boolean(advPanel.hidden);
+          advPanel.hidden = !nextOpen;
+          advToggle.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+          advToggle.textContent = advActiveCount > 0
+            ? `高级筛选 (${advActiveCount}) ${nextOpen ? '▴' : '▾'}`
+            : `高级筛选 ${nextOpen ? '▴' : '▾'}`;
+        };
+      }
+      if (prevSelectSnapshots) {
+        prevSelectSnapshots.forEach((snap, id) => {
+          const select = document.getElementById(id);
+          if (!select) return;
+          select.innerHTML = snap.html;
+          select.value = snap.value;
+          select.disabled = false;
+        });
+      }
       ['f-sort', 'f-read', 'f-scrape', 'f-oneshot', 'f-status', 'f-genre', 'f-tag', 'f-pub'].forEach((id) => {
         const select = document.getElementById(id);
         if (select) select.onchange = applyFilters;
@@ -1848,7 +1928,7 @@
       }
       filters.forEach(async (loaded) => {
         const [id, label, selected, values, failed] = await loaded;
-        if (seq !== routeSeq) return;
+        if (!isStillCurrent()) return;
         const select = document.getElementById(id);
         if (!select) return;
         const choices = values.slice(0, id === 'f-genre' ? undefined : 150);
@@ -1972,7 +2052,7 @@
             const moreParams = new URLSearchParams(apiParams);
             moreParams.set('page', String(nextPage));
             const more = await api(`${seriesPath}?${moreParams.toString()}`, apiOpts);
-            if (seq !== routeSeq) return;
+            if (!isStillCurrent()) return;
             const moreItems = (more && more.content) || [];
             if (more && typeof more.totalElements === 'number' && Number.isFinite(more.totalElements)) {
               currentTotal = more.totalElements;
@@ -1995,7 +2075,7 @@
             showLoaded();
             shouldContinue = !done && moreItems.length > 0 && useObserver;
           } catch (err) {
-            if (seq !== routeSeq || isAbortError(err)) return;
+            if (!isStillCurrent() || (typeof isAbortError === 'function' && isAbortError(err))) return;
             if (status) {
               status.innerHTML = `<span class="shelf-status-error">加载失败：${esc(err.message)}</span><button type="button" class="btn btn-sm">重试</button>`;
               const retry = status.querySelector('button');
@@ -2011,12 +2091,12 @@
           } finally {
             loading = false;
           }
-          if (shouldContinue && seq === routeSeq) {
+          if (shouldContinue && isStillCurrent()) {
             const scheduleNext = typeof window.requestAnimationFrame === 'function'
               ? window.requestAnimationFrame.bind(window)
               : (cb) => setTimeout(cb, 0);
             scheduleNext(() => {
-              if (seq === routeSeq && !loading && !done && !paused && sentinelNearViewport()) {
+              if (isStillCurrent() && !loading && !done && !paused && sentinelNearViewport()) {
                 loadMore();
               }
             });
@@ -2025,7 +2105,7 @@
         showLoaded();
         if (!done && sentinel && useObserver) {
           observer = new IntersectionObserver((entries) => {
-            if (seq !== routeSeq) {
+            if (!isStillCurrent()) {
               stopObserver();
               return;
             }
@@ -2036,8 +2116,13 @@
           state.shelfObserver = observer;
         }
       }
+      if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
+      }
+      return true;
     } catch (err) {
-      if (seq !== routeSeq || isAbortError(err)) return;
+      if (!isStillCurrent() || (typeof isAbortError === 'function' && isAbortError(err))) return false;
+      if (silent) return false;
       const skeleton = document.getElementById('library-skeleton');
       if (skeleton) skeleton.remove();
       const status = document.getElementById('library-list-status');
@@ -2047,6 +2132,7 @@
         status.innerHTML = `<p>列表加载失败：${esc(err.message)}</p><button type="button" class="btn btn-sm btn-primary">重试</button>`;
         status.querySelector('button').onclick = () => renderLibraries(libraryID);
       }
+      return false;
     }
   }
 
@@ -2352,21 +2438,44 @@
     };
   }
 
-  async function renderSeriesDetail(seriesID) {
+  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false } = {}) {
     const seq = routeSeq;
+    const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
     const uid = currentUserId();
-    renderShell('libraries', `<div class="boot-splash" style="min-height:45vh"><div class="spinner"></div><p>正在读取作品详情…</p></div>`);
+    const prevScrollX = silent && typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = silent && typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    const maintOpen = silent ? Boolean(document.getElementById('series-maint-panel')?.open) : false;
+    if (!silent) {
+      renderShell('libraries', `<div class="boot-splash" style="min-height:45vh"><div class="spinner"></div><p>正在读取作品详情…</p></div>`);
+    }
+    const opts = uid ? { headers: { 'X-FK115-User-Id': uid } } : {};
     try {
       const [detail, maintJobs] = await Promise.all([
-        api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail`),
+        api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail`, opts),
         isAdminUser()
-          ? api(`/admin/api/maintenance-jobs?targetType=series&targetId=${encodeURIComponent(seriesID)}&limit=6`).catch(() => [])
+          ? api(`/admin/api/maintenance-jobs?targetType=series&targetId=${encodeURIComponent(seriesID)}&limit=6`, opts).catch(() => [])
           : Promise.resolve([]),
       ]);
-      if (seq !== routeSeq || uid !== currentUserId()) return;
+      if (reqSeq !== state.seriesDetailReqSeq || seq !== routeSeq || uid !== currentUserId()) return false;
+      if (silent && !isSeriesPath(seriesID)) return false;
       paintSeriesDetail(seriesID, detail, maintJobs || []);
+      if (silent) {
+        const panel = document.getElementById('series-maint-panel');
+        if (maintOpen && panel) panel.open = true;
+        if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+          window.scrollTo(prevScrollX, prevScrollY);
+        }
+      }
+      return true;
     } catch (err) {
-      if (seq === routeSeq && uid === currentUserId()) toast(err.message, 'error');
+      if (reqSeq !== state.seriesDetailReqSeq || seq !== routeSeq || uid !== currentUserId()) return false;
+      if ((boundNSFW || nsfwHiddenNotice) && !state.auth.showNsfw && (err.status === 404 || err.code === 'NOT_FOUND')) {
+        toast(nsfwHiddenNotice || '已绑定 Bangumi。所属系列已标记为 NSFW，在当前显示设置下已隐藏。');
+        navigate('/libraries');
+        return false;
+      }
+      if (!silent) toast(err.message, 'error');
+      return false;
     }
   }
 
@@ -2375,6 +2484,7 @@
     disconnectBookCoverObserver();
     const s = detail.series;
     const meta = s.metadata || {};
+    const booksMeta = s.booksMetadata || {};
     const rawMeta = detail.rawMeta || {};
     const books = detail.books || [];
     const extras = detail.bookExtras || {};
@@ -2386,6 +2496,63 @@
     const fileBackedOneShot = Boolean(detail.fileBackedOneShot ?? (effectiveOneShot && !detail.oneShotOverride));
     const oneShotOverride = Boolean(detail.oneShotOverride);
     const canToggleOneShot = Boolean(detail.canToggleOneShot);
+    const isOneShotView = effectiveOneShot && books.length === 1;
+    const oneShotBook = isOneShotView ? books[0] : null;
+    const oneShotBookDetail = isOneShotView ? (detail.oneShotBookDetail || null) : null;
+    const oneShotBookObj = isOneShotView ? ((oneShotBookDetail && oneShotBookDetail.book) || oneShotBook) : null;
+    const oneShotBookMeta = (oneShotBookObj && oneShotBookObj.metadata) || {};
+    const oneShotExtra = oneShotBook ? (extras[oneShotBook.id] || {}) : {};
+    const oneShotRawBookMeta = isOneShotView
+      ? ((oneShotBookDetail && (oneShotBookDetail.rawBookMeta ||= {})) || oneShotExtra)
+      : {};
+    const oneShotBookTitle = isOneShotView
+      ? ((oneShotBookMeta.title || '').trim() || oneShotBookObj?.name || title)
+      : '';
+    const inferArchiveType = (name) => {
+      const m = String(name || '').match(/\.([A-Za-z0-9]+)$/);
+      return m ? m[1].toUpperCase() : '';
+    };
+    const oneShotArchiveType = isOneShotView
+      ? ((oneShotBookDetail && oneShotBookDetail.archiveType) || inferArchiveType(oneShotBookObj?.name))
+      : '';
+    const oneShotMediaType = isOneShotView ? (oneShotBookObj?.media?.mediaType || '') : '';
+    const oneShotPagesCount = isOneShotView ? Number(oneShotBookObj?.media?.pagesCount || 0) : 0;
+    const oneShotSize = isOneShotView
+      ? (oneShotBookObj?.size || (oneShotBookObj?.sizeBytes ? fmtBytes(oneShotBookObj.sizeBytes) : detail.totalSize) || '')
+      : '';
+    const oneShotEncrypted = Boolean(oneShotBookDetail && oneShotBookDetail.encrypted);
+    const oneShotUnlocked = Boolean(oneShotBookDetail && oneShotBookDetail.unlocked);
+    const oneShotCiMeta = isOneShotView
+      ? (typeof comicInfoStatusMeta === 'function'
+        ? comicInfoStatusMeta(oneShotRawBookMeta.comicInfoStatus)
+        : { label: oneShotRawBookMeta.comicInfoStatus ? `ComicInfo：${oneShotRawBookMeta.comicInfoStatus}` : 'ComicInfo：未读取', cls: '' })
+      : null;
+    const oneShotBookBgmID = isOneShotView
+      ? Number((oneShotBookDetail && oneShotBookDetail.bgmVolume && oneShotBookDetail.bgmVolume.subjectId) || oneShotRawBookMeta.bgmSubjectId || 0)
+      : 0;
+    const oneShotBookExtSrcID = isOneShotView
+      ? ((oneShotBookDetail && oneShotBookDetail.extSource && oneShotBookDetail.extSource.sourceId) || oneShotRawBookMeta.extSourceId || '')
+      : '';
+    const oneShotBookExtEntryID = isOneShotView
+      ? ((oneShotBookDetail && oneShotBookDetail.extSource && oneShotBookDetail.extSource.entryId) || oneShotRawBookMeta.extEntryId || '')
+      : '';
+    const oneShotBookExtSrcName = isOneShotView
+      ? ((oneShotBookDetail && oneShotBookDetail.extSource && oneShotBookDetail.extSource.sourceName) || (state.extSourceNames && state.extSourceNames[oneShotBookExtSrcID]) || oneShotBookExtSrcID)
+      : '';
+    const oneShotUnionSources = isOneShotView
+      ? ((oneShotBookDetail && Array.isArray(oneShotBookDetail.unionSources) && oneShotBookDetail.unionSources.length > 0)
+        ? oneShotBookDetail.unionSources
+        : (Array.isArray(oneShotExtra.unionSources) ? oneShotExtra.unionSources : []))
+      : [];
+    const oneShotReleaseDate = isOneShotView ? (oneShotBookMeta.releaseDate || rawMeta.releaseDate || '') : '';
+    const safeHttp = typeof bookSafeHttpURL === 'function'
+      ? bookSafeHttpURL
+      : ((raw) => (/^https?:\/\/\S+$/i.test(String(raw || '').trim()) ? String(raw || '').trim() : ''));
+    const oneShotSafeLinks = isOneShotView
+      ? (Array.isArray(oneShotBookMeta.links) ? oneShotBookMeta.links : [])
+        .map((l) => ({ label: (l && l.label) || (l && l.url) || '链接', url: safeHttp(l && l.url) }))
+        .filter((l) => l.url)
+      : [];
 
     const coverSrc = rawMeta.coverSource || 'auto';
     const bgmID = rawMeta.bgmSubjectId || 0;
@@ -2394,10 +2561,57 @@
     const hasExtBind = Boolean(extSourceID && extEntryID);
     const extSourceName = detail.extSourceName || rawMeta.extSourceName || (state.extSourceNames && state.extSourceNames[extSourceID]) || extSourceID;
     const bgmScore = typeof rawMeta.bgmScore === 'number' && rawMeta.bgmScore > 0 ? rawMeta.bgmScore.toFixed(1) : '';
-    const authors = (rawMeta.authors || []);
+    const authors = (() => {
+      const list = [];
+      const seen = new Set();
+      const pushAuthors = (arr) => {
+        for (const a of (Array.isArray(arr) ? arr : [])) {
+          if (!a || !a.name) continue;
+          const role = a.role || 'writer';
+          const key = `${String(a.name).trim().toLowerCase()}|${String(role).trim().toLowerCase()}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          list.push(a);
+        }
+      };
+      pushAuthors(rawMeta.authors);
+      if (isOneShotView) pushAuthors(oneShotBookMeta.authors);
+      return list;
+    })();
     const genres = (meta.genres || []);
-    const tags = (meta.tags || []);
+    const mergedTags = (() => {
+      const seen = new Set();
+      const out = [];
+      for (const rawTag of (Array.isArray(meta.tags) ? meta.tags : [])) {
+        const val = String(rawTag || '').trim();
+        if (!val) continue;
+        const key = val.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ value: val, fromBooks: false });
+      }
+      const bookAggTags = Array.isArray(booksMeta.tags) && booksMeta.tags.length > 0
+        ? booksMeta.tags
+        : (isOneShotView && Array.isArray(oneShotBookMeta.tags) ? oneShotBookMeta.tags : []);
+      for (const rawTag of bookAggTags) {
+        const val = String(rawTag || '').trim();
+        if (!val) continue;
+        const key = val.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ value: val, fromBooks: true });
+      }
+      return out;
+    })();
     const altTitles = (meta.alternateTitles || []);
+
+    const seriesSummaryText = String(meta.summary || '').trim();
+    const fallbackBookSummary = String(booksMeta.summary || (isOneShotView ? oneShotBookMeta.summary : '') || '').trim();
+    const fallbackSummaryNumber = String(booksMeta.summaryNumber || (isOneShotView ? oneShotBookMeta.number : '') || '').trim();
+    const useBookSummaryFallback = !seriesSummaryText && Boolean(fallbackBookSummary);
+    const fallbackSummarySourceLabel = fallbackSummaryNumber
+      ? `简介来自第 ${fallbackSummaryNumber} 卷`
+      : '简介来自单卷元数据';
 
     const content = document.getElementById('page-content');
     if (!content) return;
@@ -2431,12 +2645,46 @@
         books.some((book) => book.readProgress && (book.readProgress.completed || book.readProgress.page > 0));
       const resetAction = hasAnyProgress && !allRead ? actionMenuItem('重置未读', 'id="btn-reset-series-read"') : '';
       const retryTrackerAction = detail.tracker?.status === 'failed' ? actionMenuItem('重试 Bangumi 追番同步', 'id="btn-retry-bgm-tracker"') : '';
+      if (isOneShotView && oneShotBookObj) {
+        const osRp = oneShotBookObj.readProgress;
+        const osInProg = Boolean(osRp && !osRp.completed && osRp.page > 0);
+        const osCompleted = Boolean(osRp && osRp.completed);
+        const osStartPg = osInProg ? osRp.page : 1;
+        const osReadLabel = osInProg
+          ? `继续阅读（第 ${osRp.page} 页）`
+          : (osCompleted ? '重新阅读' : '开始阅读');
+        const seriesBoundForBook = Boolean(oneShotBookDetail?.seriesBangumiBound || bgmID > 0);
+        const showBookBgmItem = seriesBoundForBook || oneShotBookBgmID > 0;
+        return `
+          <a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(oneShotBookObj.id)}?page=${osStartPg}" class="btn btn-primary btn-cta-read" data-oneshot-read-link title="${esc(osReadLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(osReadLabel)}</span></a>
+          <button type="button" class="btn" id="btn-series-collections">+ 收藏夹</button>
+          <button type="button" class="btn" id="btn-oneshot-readlist">+ 阅读列表</button>
+          ${oneShotEncrypted ? `<button type="button" class="btn" id="btn-oneshot-unlock-archive">${oneShotUnlocked ? '重新解锁归档' : '解锁加密归档'}</button>` : ''}
+          ${allRead
+            ? '<button type="button" class="btn" id="btn-reset-series-read">标为未读</button>'
+            : '<button type="button" class="btn" id="btn-mark-series-read">标为已读</button>'}
+          ${admin ? renderActionMenu('管理 ▾', `
+            <div class="action-menu-group-label">元数据</div>
+            ${actionMenuItem('元数据匹配 / 绑定', 'id="btn-open-bgm"')}
+            ${showBookBgmItem ? actionMenuItem(seriesBoundForBook ? '选择 Bangumi 单卷' : '管理单卷 Bangumi 匹配', 'id="btn-oneshot-bind-bangumi"') : ''}
+            ${actionMenuItem('编辑元数据', 'id="btn-edit-meta"')}
+            ${canToggleOneShot ? actionMenuItem(`标记为单篇 (One-shot) · ${oneShotOverride ? '已开启' : '未开启'}`, `id="series-oneshot-toggle" aria-pressed="${oneShotOverride}"`) : ''}
+            ${retryTrackerAction}
+            <div class="action-menu-divider"></div>
+            <div class="action-menu-group-label">归档与封面</div>
+            ${actionMenuItem('单卷封面管理', 'id="btn-oneshot-manage-cover"')}
+            ${actionMenuItem('提取归档封面', 'id="btn-series-batch-covers"')}
+            ${actionMenuItem('读取 ComicInfo.xml', 'id="btn-oneshot-refresh-comicinfo"')}
+            ${actionMenuItem('重建归档页索引', 'id="btn-oneshot-rebuild-index"')}
+            ${resetAction ? `<div class="action-menu-divider"></div>${resetAction}` : ''}
+          `, '管理', '') : resetAction || retryTrackerAction ? renderActionMenu('⋯', resetAction + retryTrackerAction, '作品操作', '') : ''}`;
+      }
       return `
-        ${startTarget ? `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(startTarget.book.id)}?page=${startTarget.page}" class="btn btn-primary btn-lg btn-cta-read" title="${esc(startTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(startTarget.prefix)}</span>${startTarget.middle ? `<span class="btn-part-ellipsis">${esc(startTarget.middle)}</span>` : ''}${startTarget.suffix ? `<span class="btn-part-fixed">${esc(startTarget.suffix)}</span>` : ''}</a>` : ''}
-        <button type="button" class="btn btn-sm" id="btn-series-collections">+ 收藏夹</button>
+        ${startTarget ? `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(startTarget.book.id)}?page=${startTarget.page}" class="btn btn-primary btn-cta-read" title="${esc(startTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(startTarget.prefix)}</span>${startTarget.middle ? `<span class="btn-part-ellipsis">${esc(startTarget.middle)}</span>` : ''}${startTarget.suffix ? `<span class="btn-part-fixed">${esc(startTarget.suffix)}</span>` : ''}</a>` : ''}
+        <button type="button" class="btn" id="btn-series-collections">+ 收藏夹</button>
         ${allRead
-          ? '<button type="button" class="btn btn-sm" id="btn-reset-series-read">标为未读</button>'
-          : '<button type="button" class="btn btn-sm" id="btn-mark-series-read">全部标为已读</button>'}
+          ? '<button type="button" class="btn" id="btn-reset-series-read">标为未读</button>'
+          : '<button type="button" class="btn" id="btn-mark-series-read">全部标为已读</button>'}
         ${admin ? renderActionMenu('管理 ▾', `
           <div class="action-menu-group-label">元数据</div>
           ${actionMenuItem('元数据匹配 / 绑定', 'id="btn-open-bgm"')}
@@ -2448,8 +2696,55 @@
           ${actionMenuItem('提取归档卷封面', `id="btn-series-batch-covers" ${books.length ? '' : 'disabled'}`)}
           ${actionMenuItem('批量读取 ComicInfo', `id="btn-series-batch-comicinfo" ${books.length ? '' : 'disabled'}`)}
           ${resetAction ? `<div class="action-menu-divider"></div>${resetAction}` : ''}
-        `) : resetAction || retryTrackerAction ? renderActionMenu('⋯', resetAction + retryTrackerAction, '作品操作') : ''}`;
+        `, '管理', '') : resetAction || retryTrackerAction ? renderActionMenu('⋯', resetAction + retryTrackerAction, '作品操作', '') : ''}`;
     };
+
+    const oneShotReadBadgeHTML = (() => {
+      if (!isOneShotView || !oneShotBookObj) return '';
+      const rp = oneShotBookObj.readProgress;
+      if (rp && rp.completed) return '<span class="badge badge-success" data-oneshot-read-badge>已读完</span>';
+      if (rp && rp.page > 0) return `<span class="badge badge-accent" data-oneshot-read-badge>阅读中 · 第 ${rp.page}${oneShotPagesCount > 0 ? ` / ${oneShotPagesCount}` : ''} 页</span>`;
+      return '<span class="badge" data-oneshot-read-badge>未读</span>';
+    })();
+
+    const oneShotFactsHTML = (() => {
+      if (!isOneShotView || !oneShotBookObj) return '';
+      const facts = [
+        { label: '文件格式', val: `${esc(oneShotArchiveType || '—')}${oneShotMediaType ? ` <span style="color:var(--text-muted);font-weight:400">(${esc(oneShotMediaType)})</span>` : ''}` },
+        { label: '总页数', val: esc(oneShotPagesCount > 0 ? `${oneShotPagesCount} 页` : '未建页数索引') },
+        { label: '文件大小', val: esc(oneShotSize || '—') },
+      ];
+      if (oneShotBookMeta.number) facts.push({ label: '单卷编号', val: esc(oneShotBookMeta.number) });
+      if (oneShotReleaseDate) facts.push({ label: '发行日期', val: esc(oneShotReleaseDate) });
+      if (oneShotBookMeta.isbn) facts.push({ label: 'ISBN', val: esc(oneShotBookMeta.isbn) });
+      if (oneShotRawBookMeta.numberSortExplicit && oneShotBookMeta.numberSort != null) {
+        facts.push({ label: '排序值 (numberSort)', val: `${esc(String(oneShotBookMeta.numberSort))} <span class="badge badge-accent">自定义</span>` });
+      }
+      return `
+        <div class="book-meta-facts" id="oneshot-book-facts">
+          ${facts.map((f) => `
+            <div class="book-meta-fact">
+              <div class="book-meta-fact-label">${esc(f.label)}</div>
+              <div class="book-meta-fact-val">${f.val}</div>
+            </div>`).join('')}
+        </div>`;
+    })();
+
+    const oneShotUnionHTML = isOneShotView && oneShotUnionSources.length > 0 ? `
+      <div class="union-source-box" id="oneshot-union-sources">
+        <div style="font-weight:600">联合库多副本来源（读取失败时按优先级自动回退）</div>
+        ${oneShotUnionSources.map((src, idx) => {
+          const isActiveLayer = Boolean(src.active);
+          return `
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+              <span class="badge ${isActiveLayer ? 'badge-success' : ''}">${isActiveLayer ? `生效层 #${idx + 1}` : `备用层 #${idx + 1}`}</span>
+              <strong>${esc(src.sourceLibraryName)}</strong>
+              <span style="color:var(--text-muted)">${esc(providerLabel(src.providerType, src.webdavAccountName))} · ${fmtBytes(src.sourceSize)}</span>
+            </div>`;
+        }).join('')}
+      </div>` : '';
+
+    const hasAnyMatchBadge = bgmID > 0 || hasExtBind || (isOneShotView && (oneShotBookBgmID > 0 || Boolean(oneShotBookExtSrcID && oneShotBookExtEntryID)));
 
     content.innerHTML = `
       <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted);overflow-wrap:anywhere;word-break:break-word">
@@ -2458,7 +2753,7 @@
         <span>${esc(title)}</span>
       </div>
 
-      <section class="detail-hero">
+      <section class="detail-hero"${isOneShotView ? ` data-oneshot-detail="1" data-oneshot-book-id="${esc(oneShotBook.id)}"` : ''}>
         <div class="detail-cover-col">
           <div class="detail-cover-frame">
             <img id="series-cover-img" src="/api/v1/series/${encodeURIComponent(seriesID)}/thumbnail?v=${state.coverVer}" alt="${esc(title)}">
@@ -2467,7 +2762,7 @@
             <div class="segmented" title="切换封面显示来源">
               <button type="button" data-cover-src="auto" class="${coverSrc === 'auto' ? 'active' : ''}">自动</button>
               <button type="button" data-cover-src="bangumi" class="${coverSrc === 'bangumi' ? 'active' : ''}">Bangumi</button>
-              <button type="button" data-cover-src="book" class="${coverSrc === 'book' ? 'active' : ''}">首卷图</button>
+              <button type="button" data-cover-src="book" class="${coverSrc === 'book' ? 'active' : ''}">${isOneShotView ? '单卷图' : '首卷图'}</button>
             </div>` : ''}
         </div>
 
@@ -2475,19 +2770,35 @@
           <div class="detail-badges">
             <span class="badge">${esc(lib.name || '书库')}</span>
             <span class="badge">${esc(providerLabel(lib.providerType, lib.webdavAccountName))}</span>
-            <span class="badge">${effectiveOneShot ? `单本 One-Shot · ${esc(detail.totalSize)}` : `共 ${books.length} 册 · ${esc(detail.totalSize)}`}</span>
+            ${isOneShotView && oneShotArchiveType ? `<span class="badge badge-accent">${esc(oneShotArchiveType)}</span>` : ''}
+            <span class="badge">${effectiveOneShot ? `单篇 One-Shot · ${isOneShotView && oneShotPagesCount > 0 ? `${oneShotPagesCount} 页 · ` : ''}${esc(isOneShotView ? oneShotSize : detail.totalSize)}` : `共 ${books.length} 册 · ${esc(detail.totalSize)}`}</span>
+            ${oneShotReadBadgeHTML}
+            ${isOneShotView && oneShotEncrypted
+              ? `<span class="badge ${oneShotUnlocked ? 'badge-success' : 'badge-warn'}" id="oneshot-encrypt-badge">${oneShotUnlocked ? '加密归档 · 已解锁' : '加密归档 · 未解锁'}</span>`
+              : ''}
             ${fileBackedOneShot ? `<span class="badge badge-accent" title="来自全单篇书库或单篇子目录配置（只读）">文件型单篇</span>` : ''}
             ${!fileBackedOneShot && oneShotOverride ? `<span class="badge badge-accent">手工单篇</span>` : ''}
             <span class="badge badge-accent">${esc(meta.status || 'ONGOING')}</span>
             ${rawMeta.isNsfw ? `<span class="badge badge-danger">NSFW</span>` : ''}
             ${meta.publisher ? `<a href="/libraries?publisher=${encodeURIComponent(meta.publisher)}" data-nav class="badge">${esc(meta.publisher)}</a>` : ''}
+            ${isOneShotView && oneShotCiMeta && oneShotRawBookMeta.comicInfoStatus
+              ? `<span class="badge ${oneShotCiMeta.cls}">${esc(oneShotCiMeta.label)}</span>`
+              : ''}
+            ${isOneShotView && oneShotRawBookMeta.seriesGroup ? `<span class="badge" title="来自 ComicInfo SeriesGroup">分组：${esc(oneShotRawBookMeta.seriesGroup)}</span>` : ''}
+            ${isOneShotView && oneShotRawBookMeta.storyArc ? `<span class="badge" title="来自 ComicInfo StoryArc">故事线：${esc(oneShotRawBookMeta.storyArc)}${oneShotRawBookMeta.storyArcNumber ? ` #${esc(oneShotRawBookMeta.storyArcNumber)}` : ''}</span>` : ''}
             ${bgmID > 0
               ? `<a href="https://bgm.tv/subject/${bgmID}" target="_blank" rel="noopener noreferrer" class="badge badge-bgm" title="若打开提示“数据库中没有查询您所指定的条目”，说明该条目在 Bangumi 网页端受登录保护，请先在浏览器登录 bgm.tv 账号后再访问">Bangumi #${bgmID}${bgmScore ? ` · ★ ${bgmScore}` : ''} ↗</a>`
+              : ''}
+            ${isOneShotView && oneShotBookBgmID > 0 && oneShotBookBgmID !== bgmID
+              ? `<a href="https://bgm.tv/subject/${oneShotBookBgmID}" target="_blank" rel="noopener noreferrer" class="badge badge-bgm" title="单卷独立 Bangumi 条目 #${oneShotBookBgmID}">单卷 Bangumi #${oneShotBookBgmID} ↗</a>`
               : ''}
             ${hasExtBind
               ? `<span class="badge badge-accent" title="已绑定扩展数据源 ${esc(extSourceName)} · 条目 #${esc(extEntryID)}${rawMeta.matchOrigin ? ` · 来源：${esc(rawMeta.matchOrigin)}` : ''}">扩展源：${esc(extSourceName)} #${esc(extEntryID)}</span>`
               : ''}
-            ${bgmID <= 0 && !hasExtBind
+            ${isOneShotView && oneShotBookExtSrcID && oneShotBookExtEntryID && (oneShotBookExtSrcID !== extSourceID || oneShotBookExtEntryID !== extEntryID)
+              ? `<span class="badge badge-accent" title="单卷扩展数据源 ${esc(oneShotBookExtSrcName)} · 条目 #${esc(oneShotBookExtEntryID)}">单卷扩展源：${esc(oneShotBookExtSrcName)} #${esc(oneShotBookExtEntryID)}</span>`
+              : ''}
+            ${!hasAnyMatchBadge
               ? `<span class="badge">${rawMeta.scrapeStatus === 'unmatched' ? '元数据未命中' : '尚未匹配元数据'}</span>`
               : ''}
             ${bgmID > 0 ? renderSeriesTrackerBadge(detail.tracker) : ''}
@@ -2496,20 +2807,35 @@
           <h1>${esc(title)}</h1>
           <div class="detail-orig">
             ${detail.originalName !== title ? `<div>原始目录名：<strong>${esc(detail.originalName)}</strong></div>` : ''}
+            ${isOneShotView && oneShotBookObj?.name && oneShotBookObj.name !== title && oneShotBookObj.name !== detail.originalName
+              ? `<div>原始文件名：<strong>${esc(oneShotBookObj.name)}</strong></div>`
+              : ''}
             <div>所属书库：<strong>${esc(lib.name || '书库')}</strong>（${esc(providerLabel(lib.providerType, lib.webdavAccountName))}）</div>
-            <div>相对路径：${esc(detail.relativePath)}</div>
-            ${Array.isArray(detail.unionSeriesSources) && detail.unionSeriesSources.length > 0
+            <div>相对路径：${esc(isOneShotView && oneShotBookDetail?.relativePath ? oneShotBookDetail.relativePath : detail.relativePath)}</div>
+            ${!oneShotUnionHTML && Array.isArray(detail.unionSeriesSources) && detail.unionSeriesSources.length > 0
               ? `<div>联合库来源层（按优先级）：${detail.unionSeriesSources.map((src, i) => `<strong>#${i + 1} ${esc(src.sourceLibraryName)}</strong> (${esc(providerLabel(src.providerType, src.webdavAccountName))})`).join(' → ')}</div>`
               : ''}
-            ${bgmID > 0 ? `<div style="margin-top:2px">提示：部分带受限标签的条目在未登录 <code>bgm.tv</code> 时网页会提示“没有查询您所指定的条目”，登录 Bangumi 账号后即可正常打开。</div>` : ''}
+            ${(bgmID > 0 || oneShotBookBgmID > 0) ? `<div style="margin-top:2px">提示：部分带受限标签的条目在未登录 <code>bgm.tv</code> 时网页会提示“没有查询您所指定的条目”，登录 Bangumi 账号后即可正常打开。</div>` : ''}
           </div>
+
+          ${oneShotFactsHTML}
+          ${oneShotUnionHTML}
+          ${isOneShotView && oneShotEncrypted && !oneShotUnlocked ? `
+            <div class="oneshot-encrypt-notice" id="oneshot-encrypt-notice" role="status">
+              <span>该单篇归档已加密且尚未解锁，点击下方「解锁加密归档」输入解压密码后即可流式阅读并建立页索引。</span>
+            </div>` : ''}
 
           <div id="series-versions"></div>
           <div class="detail-cta" id="series-actions">${renderSeriesActions()}</div>
 
-          ${meta.summary ? `<p class="detail-summary">${esc(meta.summary)}</p>` : ''}
+          ${seriesSummaryText
+            ? `<p class="detail-summary">${esc(meta.summary)}</p>`
+            : useBookSummaryFallback
+              ? `<div class="detail-summary-fallback" id="series-summary-fallback"><p class="detail-summary">${esc(fallbackBookSummary)}</p><div class="detail-summary-source">${esc(fallbackSummarySourceLabel)}</div></div>`
+              : ''}
 
           <div id="series-collections-bar" class="chip-group" style="display:none"></div>
+          ${isOneShotView ? '<div id="book-readlists-bar" class="chip-group" style="display:none"></div>' : ''}
 
           ${authors.length > 0 ? `
             <div class="chip-group">
@@ -2523,10 +2849,18 @@
               ${genres.map((g) => `<a href="/libraries?genre=${encodeURIComponent(g)}" data-nav class="chip">${esc(g)}</a>`).join('')}
             </div>` : ''}
 
-          ${tags.length > 0 ? `
-            <div class="chip-group">
+          ${mergedTags.length > 0 ? `
+            <div class="chip-group" id="series-tags-group">
               <span style="font-size:12px;color:var(--text-muted)">标签：</span>
-              ${tags.map((t) => `<a href="/libraries?tag=${encodeURIComponent(t)}" data-nav class="chip"># ${esc(t)}</a>`).join('')}
+              ${mergedTags.map((t) => (t.fromBooks
+                ? `<a href="/libraries?tag=${encodeURIComponent(t.value)}" data-nav class="chip chip-book-agg" title="聚合自分卷标签"># ${esc(t.value)}</a>`
+                : `<a href="/libraries?tag=${encodeURIComponent(t.value)}" data-nav class="chip"># ${esc(t.value)}</a>`)).join('')}
+            </div>` : ''}
+
+          ${oneShotSafeLinks.length > 0 ? `
+            <div class="chip-group">
+              <span style="font-size:12px;color:var(--text-muted)">链接：</span>
+              ${oneShotSafeLinks.map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer" class="chip">${esc(l.label)} ↗</a>`).join('')}
             </div>` : ''}
 
           ${altTitles.length > 0 ? `
@@ -2542,12 +2876,12 @@
         <div style="margin-top:14px;display:grid;gap:10px;font-size:13px">
           <div><strong>Mihon / Komga 同步进度：</strong>已读 ${s.booksReadCount} / ${s.booksCount} 本${s.booksInProgressCount > 0 ? `（阅读中 ${s.booksInProgressCount} 本）` : ''}</div>
           ${detail.inferred ? `<div><strong>页面流推断进度：</strong>最近 ${esc(detail.inferred.last)} · 最大 ${esc(detail.inferred.max)}</div>` : ''}
-          <div><strong>归档索引统计：</strong>${esc(detail.indexSummary)}</div>
+          <div><strong>归档索引统计：</strong>${esc(isOneShotView && oneShotBookDetail?.indexStatus ? `${oneShotBookDetail.indexStatus}${oneShotBookDetail.indexDuration ? ` (${oneShotBookDetail.indexDuration})` : ''}` : detail.indexSummary)}</div>
           <div><strong>系列封面统计：</strong>${esc(detail.coverSummary)}</div>
-          <div><strong>真实 Range 下载统计：</strong>${esc(detail.downloadStat)}</div>
+          <div><strong>真实 Range 下载统计：</strong>${esc(isOneShotView && oneShotBookDetail?.downloadSpeed ? `${oneShotBookDetail.downloadSpeed}${oneShotBookDetail.downloadBytes ? ` · ${oneShotBookDetail.downloadBytes}` : ''}` : detail.downloadStat)}</div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">
-            <button type="button" class="btn btn-sm" data-maint="series_index" data-force="false">生成全部缺失索引</button>
-            <button type="button" class="btn btn-sm" data-maint="series_index" data-force="true">强制重建全部索引</button>
+            <button type="button" class="btn btn-sm" data-maint="series_index" data-force="false">${isOneShotView ? '生成归档索引' : '生成全部缺失索引'}</button>
+            <button type="button" class="btn btn-sm" data-maint="series_index" data-force="true">${isOneShotView ? '强制重建归档索引' : '强制重建全部索引'}</button>
             <button type="button" class="btn btn-sm" data-maint="series_thumbnail" data-force="false">生成本地首卷封面</button>
             <button type="button" class="btn btn-sm" data-maint="series_thumbnail" data-force="true">强制重建本地封面</button>
           </div>
@@ -2555,6 +2889,7 @@
         </div>
       </details>` : ''}
 
+      ${isOneShotView ? '' : `
       <section class="card" id="series-books-section">
         <div class="series-books-head">
           <div class="section-head" style="margin-bottom:0">
@@ -2569,7 +2904,7 @@
           </div>
         </div>
         <div id="series-books-body"></div>
-      </section>
+      </section>`}
     `;
 
     const booksBody = document.getElementById('series-books-body');
@@ -2890,10 +3225,14 @@
             method: 'PATCH',
             body: { coverSource: src },
           });
-          state.coverVer = Date.now();
+          if (!onCurrentSeries()) return;
+          state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
           toast('封面来源已切换');
           renderSeriesDetail(seriesID);
-        } catch (err) { toast(err.message, 'error'); }
+        } catch (err) {
+          if (!onCurrentSeries()) return;
+          toast(err.message, 'error');
+        }
       };
     });
 
@@ -2904,6 +3243,7 @@
         targetId: seriesID,
         targetName: title,
         onStarted: () => {
+          if (!onCurrentSeries()) return;
           const panel = document.getElementById('series-maint-panel');
           if (panel) panel.open = true;
           pollSeriesMaint(seriesID);
@@ -2922,10 +3262,12 @@
               method: 'PATCH',
               body: { oneShotOverride: nextVal },
             });
+            if (!onCurrentSeries()) return;
             toast(nextVal ? '已标记为单篇 (One-shot)' : '已取消单篇标记');
             renderSeriesDetail(seriesID);
           } catch (err) {
-            oneshotToggle.disabled = false;
+            if (!onCurrentSeries()) return;
+            if (oneshotToggle.isConnected) oneshotToggle.disabled = false;
             toast(err.message, 'error');
           }
         };
@@ -2940,6 +3282,129 @@
       const btnEditMeta = document.getElementById('btn-edit-meta');
       if (btnEditMeta) btnEditMeta.onclick = () => openMetadataEditModal(seriesID, detail);
 
+      if (isOneShotView && oneShotBook) {
+        const readlistBtn = document.getElementById('btn-oneshot-readlist');
+        if (readlistBtn) {
+          readlistBtn.onclick = () => {
+            if (typeof openAddBookToReadListModal === 'function') {
+              openAddBookToReadListModal(oneShotBook.id, oneShotBookTitle, () => {
+                if (!onCurrentSeries()) return;
+                if (typeof loadBookReadListsBar === 'function') loadBookReadListsBar(oneShotBook.id);
+              });
+            }
+          };
+        }
+        const unlockBtn = document.getElementById('btn-oneshot-unlock-archive');
+        if (unlockBtn) {
+          unlockBtn.onclick = () => {
+            if (typeof openBookUnlockModal === 'function') {
+              openBookUnlockModal(oneShotBook.id, oneShotBookTitle, {
+                unlocked: oneShotUnlocked,
+                onUnlocked: () => {
+                  if (onCurrentSeries()) renderSeriesDetail(seriesID);
+                },
+              });
+            }
+          };
+        }
+        const bindBookBgmBtn = document.getElementById('btn-oneshot-bind-bangumi');
+        if (bindBookBgmBtn) {
+          bindBookBgmBtn.onclick = () => {
+            if (typeof openBookBangumiModal === 'function') {
+              openBookBangumiModal(
+                oneShotBook.id,
+                Boolean(oneShotBookDetail?.seriesBangumiBound || bgmID > 0),
+                oneShotBookBgmID,
+                { onSaved: (boundNSFW) => (onCurrentSeries() ? renderSeriesDetail(seriesID, { boundNSFW }) : false) },
+              );
+            }
+          };
+        }
+        const manageCoverBtn = document.getElementById('btn-oneshot-manage-cover');
+        if (manageCoverBtn) {
+          manageCoverBtn.onclick = () => {
+            if (typeof openBookCoverModal === 'function') {
+              openBookCoverModal(
+                oneShotBook.id,
+                oneShotBookTitle,
+                oneShotRawBookMeta,
+                document.getElementById('series-cover-img'),
+                manageCoverBtn,
+                {
+                  coverSrcFor: (ver) => `/api/v1/series/${encodeURIComponent(seriesID)}/thumbnail?v=${ver}`,
+                  onCustomSaved: async () => {
+                    if (!onCurrentSeries()) return;
+                    if ((rawMeta.coverSource || 'auto') === 'bangumi') {
+                      await api(`/api/v1/series/${encodeURIComponent(seriesID)}/metadata`, {
+                        method: 'PATCH',
+                        body: { coverSource: 'auto' },
+                      });
+                      if (!onCurrentSeries()) return;
+                      rawMeta.coverSource = 'auto';
+                      content.querySelectorAll('button[data-cover-src]').forEach((b) => {
+                        if (b.classList) b.classList.toggle('active', b.getAttribute('data-cover-src') === 'auto');
+                      });
+                    }
+                  },
+                },
+              );
+            }
+          };
+        }
+        const refreshCiBtn = document.getElementById('btn-oneshot-refresh-comicinfo');
+        if (refreshCiBtn) {
+          refreshCiBtn.onclick = async () => {
+            refreshCiBtn.disabled = true;
+            refreshCiBtn.textContent = '读取中…';
+            try {
+              const res = await api(`/admin/api/books/${encodeURIComponent(oneShotBook.id)}/comicinfo/refresh`, {
+                method: 'POST',
+                body: { force: true },
+              });
+              if (!onCurrentSeries()) return;
+              const status = res && res.status;
+              const msgMap = {
+                parsed: '已从归档解析 ComicInfo.xml',
+                absent: '归档内未找到 ComicInfo.xml',
+                skipped_solid: '固实 RAR 归档已跳过 ComicInfo 解析',
+                skipped_encrypted: '加密归档已跳过 ComicInfo 解析',
+                skipped_unsupported: '当前归档格式暂不支持 ComicInfo 解析',
+              };
+              toast(msgMap[status] || 'ComicInfo 刷新完成');
+              renderSeriesDetail(seriesID);
+            } catch (err) {
+              if (!onCurrentSeries()) return;
+              if (refreshCiBtn.isConnected) {
+                refreshCiBtn.disabled = false;
+                refreshCiBtn.textContent = '读取 ComicInfo.xml';
+              }
+              toast(err.message, 'error');
+            }
+          };
+        }
+        const rebuildIdxBtn = document.getElementById('btn-oneshot-rebuild-index');
+        if (rebuildIdxBtn) {
+          rebuildIdxBtn.onclick = async () => {
+            rebuildIdxBtn.disabled = true;
+            try {
+              await api('/admin/api/maintenance-jobs', {
+                method: 'POST',
+                body: { operation: 'series_index', seriesId: seriesID, force: true },
+              });
+              if (!onCurrentSeries()) return;
+              const panel = document.getElementById('series-maint-panel');
+              if (panel) panel.open = true;
+              toast('归档索引重建任务已加入队列');
+              pollSeriesMaint(seriesID);
+            } catch (err) {
+              if (!onCurrentSeries()) return;
+              if (rebuildIdxBtn.isConnected) rebuildIdxBtn.disabled = false;
+              toast(err.message, 'error');
+            }
+          };
+        }
+      }
+
       const retryTrackerBtn = document.getElementById('btn-retry-bgm-tracker');
       if (retryTrackerBtn) {
         retryTrackerBtn.onclick = async () => {
@@ -2947,41 +3412,57 @@
           retryTrackerBtn.textContent = '同步中…';
           try {
             await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/tracker/retry`, { method: 'POST' });
+            if (!onCurrentSeries()) return;
             toast('已同步至 Bangumi');
           } catch (err) {
+            if (!onCurrentSeries()) return;
             toast(err.message || 'Bangumi 同步失败', 'error');
           }
+          if (!onCurrentSeries()) return;
           renderSeriesDetail(seriesID);
         };
       }
 
-      document.getElementById('btn-series-collections').onclick = () => openAddSeriesToCollectionModal(seriesID, title, () => loadSeriesCollectionsBar(seriesID));
+      document.getElementById('btn-series-collections').onclick = () => openAddSeriesToCollectionModal(seriesID, title, () => {
+        if (onCurrentSeries()) loadSeriesCollectionsBar(seriesID);
+      });
       const markSeriesReadBtn = document.getElementById('btn-mark-series-read');
       if (markSeriesReadBtn) {
         markSeriesReadBtn.onclick = async () => {
           try {
             await api(`/api/v1/series/${encodeURIComponent(seriesID)}/read-progress`, { method: 'POST' });
-            toast('已将整部作品标记为已读');
+            if (!onCurrentSeries()) return;
+            toast(isOneShotView ? '已标记为已读' : '已将整部作品标记为已读');
             renderSeriesDetail(seriesID);
-          } catch (err) { toast(err.message, 'error'); }
+          } catch (err) {
+            if (!onCurrentSeries()) return;
+            toast(err.message, 'error');
+          }
         };
       }
       const resetSeriesReadBtn = document.getElementById('btn-reset-series-read');
       if (resetSeriesReadBtn) {
         resetSeriesReadBtn.onclick = async () => {
-          if (!(await confirmModal('确认清空整部作品的阅读进度？', { title: '清空阅读进度', confirmText: '确认清空' }))) return;
-          if (!resetSeriesReadBtn.isConnected) return;
+          if (!(await confirmModal(isOneShotView ? '确认清空该单篇的阅读进度？' : '确认清空整部作品的阅读进度？', { title: '清空阅读进度', confirmText: '确认清空' }))) return;
+          if (!onCurrentSeries() || !resetSeriesReadBtn.isConnected) return;
           try {
             await api(`/api/v1/series/${encodeURIComponent(seriesID)}/read-progress`, { method: 'DELETE' });
+            if (!onCurrentSeries()) return;
             toast('阅读进度已重置');
             renderSeriesDetail(seriesID);
-          } catch (err) { toast(err.message, 'error'); }
+          } catch (err) {
+            if (!onCurrentSeries()) return;
+            toast(err.message, 'error');
+          }
         };
       }
     }
     bindSeriesActions();
     loadSeriesVersions(seriesID, bgmID);
     loadSeriesCollectionsBar(seriesID);
+    if (isOneShotView && oneShotBook && typeof loadBookReadListsBar === 'function') {
+      loadBookReadListsBar(oneShotBook.id);
+    }
 
     content.querySelectorAll('button[data-maint]').forEach((btn) => {
       btn.onclick = async () => {
@@ -2993,12 +3474,13 @@
             method: 'POST',
             body: { operation, seriesId: seriesID, force },
           });
-          if (!btn.isConnected) return;
+          if (!onCurrentSeries() || !btn.isConnected) return;
           const panel = document.getElementById('series-maint-panel');
           if (panel) panel.open = true;
           toast(operation === 'series_thumbnail' ? '首卷封面任务已加入队列' : '维护任务已加入队列');
           pollSeriesMaint(seriesID);
         } catch (err) {
+          if (!onCurrentSeries()) return;
           if (btn.isConnected) btn.disabled = false;
           toast(err.message, 'error');
         }
@@ -3126,7 +3608,7 @@
           <span style="color:var(--text-secondary);margin-left:8px">${j.processedItems ?? 0}/${j.totalItems ?? 0} · 成功 ${j.succeededItems ?? j.generatedCount ?? 0} · 跳过 ${j.skippedItems ?? j.skippedCount ?? 0} · 失败 ${j.failedItems ?? j.failedCount ?? 0}</span>
           ${Array.isArray(j.errors) && j.errors.length ? `<ul style="color:var(--danger);margin:4px 0 0;padding-inline-start:20px">${j.errors.map((err) => `<li>${esc(err)}</li>`).join('')}</ul>` : ''}
         </div>
-        ${(j.status === 'queued' || j.status === 'running') ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-maint="${esc(j.id)}">取消</button>` : ''}
+        ${(j.status === 'queued' || j.status === 'running') ? `<button type="button" class="btn btn-sm" data-cancel-maint="${esc(j.id)}">取消</button>` : ''}
       </div>`;
     }).join('')}</div>`;
   }
@@ -3180,12 +3662,12 @@
             <option value="bangumi" selected>Bangumi（内置在线 + 离线索引）</option>
           </select>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-          <input type="text" id="bgm-search-q" value="${esc(detail.originalName)}" placeholder="输入漫画标题关键词、Bangumi 条目 ID 或 bgm.tv 链接" style="flex:1 1 200px;min-width:0;height:38px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+          <input type="text" id="bgm-search-q" value="${esc(detail.originalName)}" placeholder="输入漫画标题关键词、Bangumi 条目 ID 或 bgm.tv 链接" style="flex:1 1 200px;min-width:0;height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
           <button type="button" class="btn btn-primary" id="bgm-search-btn">搜索候选</button>
-          <button type="button" class="btn btn-bgm" id="bgm-auto-btn">自动清洗匹配</button>
-          ${rawMeta.bgmSubjectId ? `<button type="button" class="btn btn-danger" id="bgm-clear-btn">解除绑定 (#${rawMeta.bgmSubjectId})</button>` : ''}
-          ${hasExtBind ? `<button type="button" class="btn btn-danger" id="extmeta-clear-btn">解除扩展源绑定</button>` : ''}
+          <button type="button" class="btn" id="bgm-auto-btn">自动清洗匹配</button>
+          ${rawMeta.bgmSubjectId ? `<button type="button" class="btn" id="bgm-clear-btn">解除绑定 (#${rawMeta.bgmSubjectId})</button>` : ''}
+          ${hasExtBind ? `<button type="button" class="btn" id="extmeta-clear-btn">解除扩展源绑定</button>` : ''}
         </div>
         <div id="bgm-parsed-hint" class="bgm-parsed-hint">${defaultHint}</div>
       `,
@@ -3521,6 +4003,11 @@
   // --- Metadata Edit Modal ---
 
   function openMetadataEditModal(seriesID, detail) {
+    const isOneShot = Boolean(detail && (detail.effectiveOneShot ?? detail.series?.oneshot))
+      && Array.isArray(detail.books) && detail.books.length === 1;
+    if (isOneShot) {
+      return openOneShotMetadataEditModal(seriesID, detail);
+    }
     const m = detail.rawMeta || {};
     const genresStr = (m.genres || []).join(', ');
     const tagsStr = (m.tags || []).join(', ');
@@ -3621,11 +4108,362 @@
               body: patch,
             });
             state.taxonomies.loaded = false;
-            toast('元数据已保存');
             closeModal();
-            renderSeriesDetail(seriesID);
+            const visible = await renderSeriesDetail(seriesID, {
+              nsfwHiddenNotice: patch.isNsfw === true
+                ? '元数据已保存。该作品已标记为 NSFW，在当前显示设置下已隐藏。'
+                : '',
+            });
+            if (visible !== false) toast('元数据已保存');
           } catch (err) { toast(err.message, 'error'); }
         };
+      },
+    });
+  }
+
+  function openOneShotMetadataEditModal(seriesID, detail) {
+    const m = detail.rawMeta || {};
+    const oneShotDetail = detail.oneShotBookDetail || {};
+    const book = oneShotDetail.book || (detail.books && detail.books[0]) || {};
+    const bm = book.metadata || {};
+    const rawBook = oneShotDetail.rawBookMeta || (detail.bookExtras && detail.bookExtras[book.id]) || {};
+    const fileName = book.name || '';
+    const fileTitle = fileName.replace(/\.[^.]*$/, '');
+    const displayBookTitle = (bm.title || '').trim();
+    const fallbackBookTitle = displayBookTitle === fileName || displayBookTitle === fileTitle ? '' : displayBookTitle;
+    const customBookTitle = rawBook.title == null ? fallbackBookTitle : String(rawBook.title).trim();
+
+    const formatAuthors = (arr) => (Array.isArray(arr) ? arr : [])
+      .map((a) => (a && a.name ? (a.role && a.role !== 'writer' ? `${a.name} | ${a.role}` : a.name) : ''))
+      .filter(Boolean)
+      .join('\n');
+    const genresStr = (m.genres || []).join(', ');
+    const tagsStr = (m.tags || []).join(', ');
+    const seriesAuthorsText = formatAuthors(m.authors);
+    const bookAuthorsText = formatAuthors(Array.isArray(rawBook.authors) ? rawBook.authors : []);
+    const bookTagsText = (Array.isArray(rawBook.tags) ? rawBook.tags : (Array.isArray(bm.tags) ? bm.tags : [])).join('\n');
+    const bookLinksText = (Array.isArray(rawBook.links) ? rawBook.links : (Array.isArray(bm.links) ? bm.links : []))
+      .map((l) => (l && l.url ? (l.label ? `${l.label} | ${l.url}` : l.url) : ''))
+      .filter(Boolean)
+      .join('\n');
+    const bookNumberInit = rawBook.number != null ? String(rawBook.number) : String(bm.number || '');
+    const bookNumSortInit = rawBook.numberSort != null
+      ? String(rawBook.numberSort)
+      : (bm.numberSort != null ? String(bm.numberSort) : '');
+    const bookReleaseDateInit = rawBook.releaseDate != null ? String(rawBook.releaseDate) : String(bm.releaseDate || '');
+    const bookIsbnInit = rawBook.isbn != null ? String(rawBook.isbn) : String(bm.isbn || '');
+    const bookSummaryInit = rawBook.summary != null ? String(rawBook.summary) : String(bm.summary || '');
+    const bookLock = (key) => Boolean(rawBook[key] ?? bm[key]);
+
+    openModal({
+      title: '编辑单篇元数据（作品与单卷分组 · 同事务保存）',
+      maxWidth: '720px',
+      bodyHTML: `
+        <section class="oneshot-meta-group" id="os-meta-group-series">
+          <div class="oneshot-meta-group-head">
+            <h4>作品（系列）元数据</h4>
+            <button type="button" class="btn btn-sm" id="em-unlock-series">解除本组锁定</button>
+          </div>
+          <p class="oneshot-meta-group-hint">用于书架展示、分类筛选、NSFW 分级与系列级锁定；未修改字段不会覆盖已有锁定值。</p>
+          <div class="grid-2">
+            <div class="field">
+              <div class="field-label-row"><label for="em-title">显示标题</label><label class="check-row"><input type="checkbox" id="em-title-lock" ${m.titleLock ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="em-title" value="${esc(m.title || detail.originalName)}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-sort">排序标题</label><label class="check-row"><input type="checkbox" id="em-sort-lock" ${m.titleSortLock ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="em-sort" value="${esc(m.titleSort || m.title || detail.originalName)}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-status">连载状态</label><label class="check-row"><input type="checkbox" id="em-status-lock" ${m.statusLock ? 'checked' : ''}>锁定</label></div>
+              <select id="em-status">
+                <option value="ONGOING" ${m.status === 'ONGOING' ? 'selected' : ''}>ONGOING（连载中）</option>
+                <option value="ENDED" ${m.status === 'ENDED' ? 'selected' : ''}>ENDED（已完结）</option>
+                <option value="HIATUS" ${m.status === 'HIATUS' ? 'selected' : ''}>HIATUS（休刊）</option>
+                <option value="ABANDONED" ${m.status === 'ABANDONED' ? 'selected' : ''}>ABANDONED（中止）</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-dir">阅读方向</label><label class="check-row"><input type="checkbox" id="em-dir-lock" ${m.readingDirectionLock ? 'checked' : ''}>锁定</label></div>
+              <select id="em-dir">
+                <option value="RIGHT_TO_LEFT" ${m.readingDirection === 'RIGHT_TO_LEFT' ? 'selected' : ''}>右翻日漫 (RIGHT_TO_LEFT)</option>
+                <option value="LEFT_TO_RIGHT" ${m.readingDirection === 'LEFT_TO_RIGHT' ? 'selected' : ''}>左翻国漫/美漫 (LEFT_TO_RIGHT)</option>
+                <option value="VERTICAL" ${m.readingDirection === 'VERTICAL' ? 'selected' : ''}>上下条漫 (VERTICAL)</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-pub">出版社</label><label class="check-row"><input type="checkbox" id="em-pub-lock" ${m.publisherLock ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="em-pub" value="${esc(m.publisher || '')}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-date">发售日期</label><label class="check-row"><input type="checkbox" id="em-date-lock" ${m.releaseDateLock ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="em-date" placeholder="YYYY-MM-DD" value="${esc(m.releaseDate || '')}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-nsfw">NSFW 分级标记</label><label class="check-row"><input type="checkbox" id="em-nsfw-lock" ${m.nsfwLock ? 'checked' : ''}>锁定</label></div>
+              <select id="em-nsfw">
+                <option value="false" ${!m.isNsfw ? 'selected' : ''}>普通作品（非 NSFW）</option>
+                <option value="true" ${m.isNsfw ? 'selected' : ''}>NSFW（受后台显示开关控制）</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-authors">作品作者（每行一位，格式：<code>姓名 | 角色</code>）</label><label class="check-row"><input type="checkbox" id="em-authors-lock" ${m.authorsLock ? 'checked' : ''}>锁定</label></div>
+            <textarea id="em-authors" placeholder="例如：藤本树 | writer">${esc(seriesAuthorsText)}</textarea>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-genres">分类 Genres（英文逗号分隔）</label><label class="check-row"><input type="checkbox" id="em-genres-lock" ${m.genresLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="em-genres" value="${esc(genresStr)}">
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-tags">作品标签 Tags（英文逗号分隔）</label><label class="check-row"><input type="checkbox" id="em-tags-lock" ${m.tagsLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="em-tags" value="${esc(tagsStr)}">
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <div class="field-label-row"><label for="em-sum">作品简介 Summary</label><label class="check-row"><input type="checkbox" id="em-sum-lock" ${m.summaryLock ? 'checked' : ''}>锁定</label></div>
+            <textarea id="em-sum">${esc(m.summary || '')}</textarea>
+          </div>
+        </section>
+
+        <section class="oneshot-meta-group" id="os-meta-group-book">
+          <div class="oneshot-meta-group-head">
+            <h4>单篇（文件 / 单卷）元数据</h4>
+            <button type="button" class="btn btn-sm" id="em-unlock-book">解除本组锁定</button>
+          </div>
+          <p class="oneshot-meta-group-hint">作用于唯一单卷文件（${esc(fileName || book.id || '单卷')}），支持独立 9 字段锁定与清空，与上方作品字段同事务原子保存。</p>
+          <div class="grid-2">
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-title">单卷标题</label><label class="check-row"><input type="checkbox" id="bm-edit-title-lock" ${bookLock('titleLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="bm-edit-title" value="${esc(customBookTitle)}"${customBookTitle ? '' : ` placeholder="留空默认显示文件名：${esc(fileName)}"`}>
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-number">单卷编号 (number)</label><label class="check-row"><input type="checkbox" id="bm-edit-number-lock" ${bookLock('numberLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="bm-edit-number" value="${esc(bookNumberInit)}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-numberSort">排序值 (numberSort)</label><label class="check-row"><input type="checkbox" id="bm-edit-numberSort-lock" ${bookLock('numberSortLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="number" step="any" id="bm-edit-numberSort" value="${esc(bookNumSortInit)}">
+              <label class="check-row" style="margin-top:4px"><input type="checkbox" id="bm-edit-clear-numberSort"><span>清除自定义排序（恢复按文件名排序${rawBook.numberSortExplicit ? ' · 当前已覆盖' : ''}）</span></label>
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-releaseDate">单卷发售日期</label><label class="check-row"><input type="checkbox" id="bm-edit-releaseDate-lock" ${bookLock('releaseDateLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="bm-edit-releaseDate" placeholder="YYYY-MM-DD" value="${esc(bookReleaseDateInit)}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-isbn">ISBN</label><label class="check-row"><input type="checkbox" id="bm-edit-isbn-lock" ${bookLock('isbnLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="bm-edit-isbn" value="${esc(bookIsbnInit)}">
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-authors">单卷作者（每行一位，格式：<code>姓名 | 角色</code>）</label><label class="check-row"><input type="checkbox" id="bm-edit-authors-lock" ${bookLock('authorsLock') ? 'checked' : ''}>锁定</label></div>
+            <textarea id="bm-edit-authors" placeholder="留空表示继承作品作者">${esc(bookAuthorsText)}</textarea>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-tags">单卷标签 Tags（每行一个，保留标签内的逗号）</label><label class="check-row"><input type="checkbox" id="bm-edit-tags-lock" ${bookLock('tagsLock') ? 'checked' : ''}>锁定</label></div>
+            <textarea id="bm-edit-tags" placeholder="每行一个标签，将自动聚合至作品详情与标签筛选">${esc(bookTagsText)}</textarea>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-links">外部链接（每行一条，格式：<code>标签 | URL</code> 或直接填 URL）</label><label class="check-row"><input type="checkbox" id="bm-edit-links-lock" ${bookLock('linksLock') ? 'checked' : ''}>锁定</label></div>
+            <textarea id="bm-edit-links" placeholder="例如：Bangumi | https://bgm.tv/subject/...">${esc(bookLinksText)}</textarea>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <div class="field-label-row"><label for="bm-edit-summary">单卷简介 Summary</label><label class="check-row"><input type="checkbox" id="bm-edit-summary-lock" ${bookLock('summaryLock') ? 'checked' : ''}>锁定</label></div>
+            <textarea id="bm-edit-summary" placeholder="作品简介留空时将自动回退展示此简介">${esc(bookSummaryInit)}</textarea>
+          </div>
+        </section>
+      `,
+      footHTML: `
+        <button type="button" class="btn" id="em-unlock-all">全部解除锁定</button>
+        <button type="button" class="btn btn-primary" id="em-save">保存元数据</button>
+      `,
+      onMount: () => {
+        const lines = (value) => value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        const splitCSV = (value) => value.split(',').map((x) => x.trim()).filter(Boolean);
+        const parseAuthors = (value) => lines(value).map((line) => {
+          const pipe = line.indexOf('|');
+          return pipe < 0
+            ? { name: line, role: 'writer' }
+            : { name: line.slice(0, pipe).trim(), role: line.slice(pipe + 1).trim() || 'writer' };
+        }).filter((author) => author.name);
+        const parseLinks = (value) => lines(value).map((line) => {
+          const pipe = line.indexOf('|');
+          return pipe < 0
+            ? { label: 'Link', url: line }
+            : { label: line.slice(0, pipe).trim() || 'Link', url: line.slice(pipe + 1).trim() };
+        }).filter((link) => link.url);
+
+        const seriesFieldDefs = [
+          { key: 'title', lockKey: 'titleLock', inputId: 'em-title', lockId: 'em-title-lock' },
+          { key: 'titleSort', lockKey: 'titleSortLock', inputId: 'em-sort', lockId: 'em-sort-lock' },
+          { key: 'status', lockKey: 'statusLock', inputId: 'em-status', lockId: 'em-status-lock' },
+          { key: 'readingDirection', lockKey: 'readingDirectionLock', inputId: 'em-dir', lockId: 'em-dir-lock' },
+          { key: 'publisher', lockKey: 'publisherLock', inputId: 'em-pub', lockId: 'em-pub-lock' },
+          { key: 'releaseDate', lockKey: 'releaseDateLock', inputId: 'em-date', lockId: 'em-date-lock' },
+          { key: 'isNsfw', lockKey: 'nsfwLock', inputId: 'em-nsfw', lockId: 'em-nsfw-lock', parse: (v) => v === 'true' },
+          { key: 'authors', lockKey: 'authorsLock', inputId: 'em-authors', lockId: 'em-authors-lock', parse: parseAuthors },
+          { key: 'genres', lockKey: 'genresLock', inputId: 'em-genres', lockId: 'em-genres-lock', parse: splitCSV },
+          { key: 'tags', lockKey: 'tagsLock', inputId: 'em-tags', lockId: 'em-tags-lock', parse: splitCSV },
+          { key: 'summary', lockKey: 'summaryLock', inputId: 'em-sum', lockId: 'em-sum-lock' },
+        ].map((def) => {
+          const input = document.getElementById(def.inputId);
+          const lock = document.getElementById(def.lockId);
+          return { ...def, input, lock, initialValue: input.value.trim(), initialLock: lock.checked };
+        });
+
+        const bookFields = ['title', 'number', 'numberSort', 'releaseDate', 'isbn', 'authors', 'tags', 'links', 'summary']
+          .map((key) => {
+            const input = document.getElementById('bm-edit-' + key);
+            const lock = document.getElementById('bm-edit-' + key + '-lock');
+            return { key, input, lock, initialValue: input.value.trim(), initialLock: lock.checked };
+          });
+
+        const numSortEl = bookFields.find(({ key }) => key === 'numberSort').input;
+        const clearNumSortEl = document.getElementById('bm-edit-clear-numberSort');
+        if (clearNumSortEl && numSortEl) {
+          clearNumSortEl.onchange = () => {
+            numSortEl.disabled = Boolean(clearNumSortEl.checked);
+          };
+        }
+        const unlockSeriesBtn = document.getElementById('em-unlock-series');
+        if (unlockSeriesBtn) {
+          unlockSeriesBtn.onclick = () => {
+            seriesFieldDefs.forEach(({ lock }) => { lock.checked = false; });
+          };
+        }
+        const unlockBookBtn = document.getElementById('em-unlock-book');
+        if (unlockBookBtn) {
+          unlockBookBtn.onclick = () => {
+            bookFields.forEach(({ lock }) => { lock.checked = false; });
+          };
+        }
+        const unlockAllBtn = document.getElementById('em-unlock-all');
+        if (unlockAllBtn) {
+          unlockAllBtn.onclick = () => {
+            seriesFieldDefs.forEach(({ lock }) => { lock.checked = false; });
+            bookFields.forEach(({ lock }) => { lock.checked = false; });
+          };
+        }
+
+        const saveBtn = document.getElementById('em-save');
+        if (saveBtn) {
+          saveBtn.onclick = async () => {
+            if (saveBtn.disabled) return;
+            const seriesPatch = {};
+            for (const f of seriesFieldDefs) {
+              if (f.lock.checked !== f.initialLock) seriesPatch[f.lockKey] = f.lock.checked;
+              const val = f.input.value.trim();
+              if (val !== f.initialValue) {
+                seriesPatch[f.key] = f.parse ? f.parse(val) : val;
+              }
+            }
+
+            const bookParsers = { authors: parseAuthors, tags: lines, links: parseLinks };
+            const bookPatch = { bookId: book.id };
+            for (const { key, input, lock, initialValue, initialLock } of bookFields) {
+              if (lock.checked !== initialLock) bookPatch[key + 'Lock'] = lock.checked;
+              const value = input.value.trim();
+              if (key !== 'numberSort') {
+                if (value !== initialValue) bookPatch[key] = bookParsers[key] ? bookParsers[key](value) : value;
+                continue;
+              }
+              if (clearNumSortEl && clearNumSortEl.checked) {
+                bookPatch.clearNumberSort = true;
+              } else if (input.validity?.badInput || (value && !Number.isFinite(Number(value)))) {
+                toast('排序值 (numberSort) 必须是有效数字', 'error');
+                return;
+              } else if (value && value !== initialValue && (!initialValue || Number(value) !== Number(initialValue))) {
+                bookPatch.numberSort = Number(value);
+              }
+            }
+
+            if (Object.keys(seriesPatch).length === 0 && Object.keys(bookPatch).length === 1) {
+              closeModal();
+              return;
+            }
+
+            saveBtn.disabled = true;
+            try {
+              await api(`/admin/api/series/${encodeURIComponent(seriesID)}/oneshot-metadata`, {
+                method: 'PATCH',
+                body: { ...seriesPatch, bookPatch },
+              });
+              if (!saveBtn.isConnected) return;
+              state.taxonomies.loaded = false;
+              closeModal();
+              const visible = await renderSeriesDetail(seriesID, {
+                nsfwHiddenNotice: seriesPatch.isNsfw === true
+                  ? '元数据已保存。该作品已标记为 NSFW，在当前显示设置下已隐藏。'
+                  : '',
+              });
+              if (visible !== false) toast('单篇元数据已保存');
+            } catch (err) {
+              if (saveBtn.isConnected) saveBtn.disabled = false;
+              toast(err.message, 'error');
+            }
+          };
+        }
+      },
+    });
+  }
+
+  function openBookUnlockModal(bookID, bookTitle, { unlocked = false, onUnlocked } = {}) {
+    openModal({
+      title: `解锁加密归档 · ${bookTitle}`,
+      maxWidth: '460px',
+      bodyHTML: `
+        <p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">
+          ${unlocked
+            ? '当前归档已绑定有效解压密码。若压缩包密码已更换，可在此输入新密码重新验证并更新绑定。'
+            : '输入压缩包解压密码后将立即流式校验并建立页数索引；成功后同目录加密归档也会自动复用密码。'}
+        </p>
+        <form id="unlock-archive-form">
+          <div class="field" style="margin-bottom:0">
+            <label for="unlock-archive-password">解压密码</label>
+            <input type="password" id="unlock-archive-password" autocomplete="off" placeholder="请输入压缩包密码" required>
+          </div>
+        </form>
+      `,
+      footHTML: `
+        <button type="button" class="btn" id="unlock-archive-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="unlock-archive-submit">验证并解锁</button>
+      `,
+      onMount: () => {
+        const form = document.getElementById('unlock-archive-form');
+        const pwInput = document.getElementById('unlock-archive-password');
+        const cancelBtn = document.getElementById('unlock-archive-cancel');
+        const submitBtn = document.getElementById('unlock-archive-submit');
+        if (typeof focusIfDesktop === 'function' && pwInput) focusIfDesktop(pwInput);
+        if (cancelBtn) cancelBtn.onclick = () => closeModal();
+        const doUnlock = async () => {
+          if (!submitBtn || submitBtn.disabled) return;
+          const password = pwInput ? pwInput.value : '';
+          if (!password) {
+            toast('请输入解压密码', 'error');
+            return;
+          }
+          submitBtn.disabled = true;
+          try {
+            const res = await api(`/admin/api/books/${encodeURIComponent(bookID)}/unlock`, {
+              method: 'POST',
+              body: { password },
+            });
+            if (!submitBtn.isConnected) return;
+            state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+            toast(res && Number(res.pageCount) > 0 ? `加密归档已解锁（共 ${res.pageCount} 页）` : '加密归档已解锁');
+            closeModal();
+            if (typeof onUnlocked === 'function') onUnlocked(res);
+          } catch (err) {
+            if (submitBtn.isConnected) submitBtn.disabled = false;
+            toast(err.message || '解压密码错误或解锁失败', 'error');
+          }
+        };
+        if (submitBtn) submitBtn.onclick = doUnlock;
+        if (form) {
+          form.onsubmit = (e) => {
+            e.preventDefault();
+            doUnlock();
+          };
+        }
       },
     });
   }
@@ -3648,7 +4486,7 @@
     return /^https?:\/\/\S+$/i.test(val) ? val : '';
   }
 
-  function openBookCoverModal(bookID, bookTitle, rawBookMeta, coverImage, manageButton) {
+  function openBookCoverModal(bookID, bookTitle, rawBookMeta, coverImage, manageButton, opts = {}) {
     const coverURL = `/admin/api/books/${encodeURIComponent(bookID)}/cover`;
     const userId = currentUserId();
     const headers = { 'X-FK115-User-Id': userId };
@@ -3700,7 +4538,7 @@
           </div>
           <div class="book-cover-actions">
             <button type="button" class="btn btn-primary btn-sm" id="bkc-submit">保存封面</button>
-            <button type="button" class="btn btn-danger btn-sm" id="bkc-clear" hidden>清除自定义封面</button>
+            <button type="button" class="btn btn-sm" id="bkc-clear" hidden>清除自定义封面</button>
           </div>
         </section>
         <section class="modal-form-section">
@@ -3743,16 +4581,24 @@
             btn.setAttribute('aria-pressed', String(btn.getAttribute('data-book-cover-src') === selected));
           });
         };
-        const updateCover = async (request, message) => {
+        const updateCover = async (request, message, { customSaved = false } = {}) => {
           if (!active() || submitBtn.disabled) return;
           setBusy(true);
-          manageButton.disabled = true;
+          if (manageButton) manageButton.disabled = true;
           try {
             const res = await request();
             if (currentUserId() !== userId) return;
             Object.assign(rawBookMeta, res);
+            if (customSaved && typeof opts.onCustomSaved === 'function') {
+              await opts.onCustomSaved(res);
+              if (currentUserId() !== userId) return;
+            }
             state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
-            if (coverImage.isConnected) coverImage.src = `/api/v1/books/${encodeURIComponent(bookID)}/thumbnail?v=${state.coverVer}`;
+            if (coverImage && coverImage.isConnected) {
+              coverImage.src = typeof opts.coverSrcFor === 'function'
+                ? opts.coverSrcFor(state.coverVer)
+                : `/api/v1/books/${encodeURIComponent(bookID)}/thumbnail?v=${state.coverVer}`;
+            }
             if (!active()) return;
             if (Object.hasOwn(res, 'customCoverUrl')) urlInput.value = rawBookMeta.customCoverUrl || '';
             paint();
@@ -3761,7 +4607,7 @@
             if (active()) toast(err.message, 'error');
           } finally {
             progWrap.style.display = 'none';
-            manageButton.disabled = false;
+            if (manageButton) manageButton.disabled = false;
             if (active()) setBusy(false);
           }
         };
@@ -3801,14 +4647,14 @@
                   ? `正在上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）`
                   : `正在上传：${fmtBytes(loaded)}…`;
               },
-            }), '单卷自定义封面已上传');
+            }), '单卷自定义封面已上传', { customSaved: true });
           }
           const url = urlInput.value.trim();
           if (!bookSafeHttpURL(url)) {
             toast('请输入有效的 http / https 图片地址', 'error');
             return;
           }
-          return updateCover(() => api(coverURL, { method: 'POST', headers, body: { url } }), '单卷自定义封面已保存');
+          return updateCover(() => api(coverURL, { method: 'POST', headers, body: { url } }), '单卷自定义封面已保存', { customSaved: true });
         };
         clearBtn.onclick = async () => {
           if (!active() || clearBtn.disabled || clearBtn.hidden) return;
@@ -3981,7 +4827,7 @@
     });
   }
 
-  function openBookBangumiModal(bookID, seriesBangumiBound, selectedID) {
+  function openBookBangumiModal(bookID, seriesBangumiBound, selectedID, opts = {}) {
     const seq = routeSeq;
     const uid = currentUserId();
     const base = `/admin/api/books/${encodeURIComponent(bookID)}/bangumi`;
@@ -4034,9 +4880,10 @@
             if (!isCurrent()) return;
             if (active()) closeModal();
             state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
-            const visible = await renderBookDetail(bookID, {
-              boundNSFW: Boolean(subjectID && (result?.isNsfw ?? candidate?.isNsfw)),
-            });
+            const boundNSFW = Boolean(subjectID && (result?.isNsfw ?? candidate?.isNsfw));
+            const visible = typeof opts.onSaved === 'function'
+              ? await opts.onSaved(boundNSFW)
+              : await renderBookDetail(bookID, { boundNSFW });
             if (visible && isCurrent()) toast(subjectID ? '已更新单卷 Bangumi 匹配' : '已清除当前卷匹配');
           } catch (err) {
             if (active()) {
@@ -4128,28 +4975,40 @@
     });
   }
 
-  async function renderBookDetail(bookID, { boundNSFW = false } = {}) {
+  async function renderBookDetail(bookID, { boundNSFW = false, silent = false } = {}) {
     const seq = routeSeq;
+    const reqSeq = (state.bookDetailReqSeq = (state.bookDetailReqSeq || 0) + 1);
     const uid = state.auth.userId || '';
-    renderShell('libraries', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在读取单册详情…</p></div>`);
+    const pathname = location.pathname;
+    const prevScrollX = silent && typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = silent && typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    if (!silent) {
+      renderShell('libraries', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在读取单册详情…</p></div>`);
+    }
+    const opts = uid ? { headers: { 'X-FK115-User-Id': uid } } : {};
     try {
       const [detail, jobs] = await Promise.all([
-        api(`/admin/api/books/${encodeURIComponent(bookID)}/detail`),
+        api(`/admin/api/books/${encodeURIComponent(bookID)}/detail`, opts),
         isAdminUser()
-          ? api(`/admin/api/maintenance-jobs?targetType=book&targetId=${encodeURIComponent(bookID)}&limit=6`).catch(() => [])
+          ? api(`/admin/api/maintenance-jobs?targetType=book&targetId=${encodeURIComponent(bookID)}&limit=6`, opts).catch(() => [])
           : Promise.resolve([]),
       ]);
-      if (seq !== routeSeq || (state.auth.userId || '') !== uid) return;
+      if (reqSeq !== state.bookDetailReqSeq || seq !== routeSeq || (state.auth.userId || '') !== uid) return false;
+      if (silent && location.pathname !== pathname) return false;
       paintBookDetail(bookID, detail, jobs || []);
+      if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
+      }
       return true;
     } catch (err) {
-      if (seq !== routeSeq || (state.auth.userId || '') !== uid) return;
+      if (reqSeq !== state.bookDetailReqSeq || seq !== routeSeq || (state.auth.userId || '') !== uid) return false;
       if (boundNSFW && !state.auth.showNsfw && (err.status === 404 || err.code === 'NOT_FOUND')) {
         toast('已绑定 Bangumi。所属系列已标记为 NSFW，在当前显示设置下已隐藏。');
         navigate('/libraries');
-        return;
+        return false;
       }
-      toast(err.message, 'error');
+      if (!silent) toast(err.message, 'error');
+      return false;
     }
   }
 
@@ -4178,7 +5037,7 @@
 
     content.innerHTML = `
       <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted);overflow-wrap:anywhere;word-break:break-word">
-        <a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav style="color:var(--accent)">← 返回系列：${esc(detail.seriesTitle || detail.originalSeries)}</a>
+        <a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav style="color:var(--accent)">← ${b.oneshot ? '返回作品' : '返回系列'}：${esc(detail.seriesTitle || detail.originalSeries)}</a>
       </div>
 
       <section class="detail-hero">
@@ -4199,6 +5058,9 @@
               : rp && rp.page > 0
                 ? `<span class="badge badge-accent">阅读中 · 第 ${rp.page}${pgCount > 0 ? ` / ${pgCount}` : ''} 页</span>`
                 : `<span class="badge">未读</span>`}
+            ${detail.encrypted
+              ? `<span class="badge ${detail.unlocked ? 'badge-success' : 'badge-warn'}">${detail.unlocked ? '加密归档 · 已解锁' : '加密归档 · 未解锁'}</span>`
+              : ''}
             <span class="badge ${ciMeta.cls}">${esc(ciMeta.label)}</span>
             ${rawBookMeta.seriesGroup ? `<span class="badge" title="来自 ComicInfo SeriesGroup">分组：${esc(rawBookMeta.seriesGroup)}</span>` : ''}
             ${rawBookMeta.storyArc ? `<span class="badge" title="来自 ComicInfo StoryArc">故事线：${esc(rawBookMeta.storyArc)}${rawBookMeta.storyArcNumber ? ` #${esc(rawBookMeta.storyArcNumber)}` : ''}</span>` : ''}
@@ -4209,7 +5071,7 @@
           <h1>${esc(bookTitle)}</h1>
           <div class="detail-orig">
             ${b.name && b.name !== bookTitle ? `<div>原始文件名：<strong>${esc(b.name)}</strong></div>` : ''}
-            <div>所属系列：<a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav style="color:var(--accent)">${esc(detail.seriesTitle || detail.originalSeries || '')}</a></div>
+            <div>${b.oneshot ? '所属作品' : '所属系列'}：<a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav style="color:var(--accent)">${esc(detail.seriesTitle || detail.originalSeries || '')}</a></div>
             <div>所属书库：<strong>${esc(detail.libraryName)}</strong>（${esc(providerLabel(detail.providerType, detail.webdavAccountName))}）</div>
             <div>相对路径：${esc(detail.relativePath)}</div>
           </div>
@@ -4236,24 +5098,28 @@
           ${Array.isArray(detail.unionSources) && detail.unionSources.length > 0 ? `
             <div class="union-source-box">
               <div style="font-weight:600">联合库多副本来源（读取失败时按优先级自动回退）</div>
-              ${detail.unionSources.map((src, idx) => `
+              ${detail.unionSources.map((src, idx) => {
+                const isActiveLayer = src.active !== undefined ? Boolean(src.active) : idx === 0;
+                return `
                 <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
-                  <span class="badge ${idx === 0 ? 'badge-success' : ''}">${idx === 0 ? '生效层 #1' : `备用层 #${idx + 1}`}</span>
+                  <span class="badge ${isActiveLayer ? 'badge-success' : ''}">${isActiveLayer ? `生效层 #${idx + 1}` : `备用层 #${idx + 1}`}</span>
                   <strong>${esc(src.sourceLibraryName)}</strong>
                   <span style="color:var(--text-muted)">${esc(providerLabel(src.providerType, src.webdavAccountName))} · ${fmtBytes(src.sourceSize)}</span>
-                </div>`).join('')}
+                </div>`;
+              }).join('')}
             </div>` : ''}
 
           <div class="detail-cta" style="margin-top:16px">
-            <a href="/reader/series/${encodeURIComponent(detail.seriesId)}/book/${encodeURIComponent(bookID)}?page=${startPg}" class="btn btn-primary btn-lg">
+            <a href="/reader/series/${encodeURIComponent(detail.seriesId)}/book/${encodeURIComponent(bookID)}?page=${startPg}" class="btn btn-primary">
               ▶ ${inProgress ? `继续阅读（第 ${rp.page} 页）` : '立即在线阅读'}
             </a>
             ${detail.previousBookId ? `<a href="/book/${encodeURIComponent(detail.previousBookId)}" data-nav class="btn">← 上一卷</a>` : ''}
             ${detail.nextBookId ? `<a href="/book/${encodeURIComponent(detail.nextBookId)}" data-nav class="btn">下一卷 →</a>` : ''}
-            <button type="button" class="btn btn-sm" id="bk-add-readlist">+ 阅读列表</button>
+            <button type="button" class="btn" id="bk-add-readlist">+ 阅读列表</button>
+            ${detail.encrypted ? `<button type="button" class="btn" id="bk-unlock-archive">${detail.unlocked ? '重新解锁归档' : '解锁加密归档'}</button>` : ''}
             ${rp?.completed
-              ? '<button type="button" class="btn btn-sm" id="bk-mark-unread">标为未读</button>'
-              : '<button type="button" class="btn btn-sm" id="bk-mark-read">标为已读</button>'}
+              ? '<button type="button" class="btn" id="bk-mark-unread">标为未读</button>'
+              : '<button type="button" class="btn" id="bk-mark-read">标为已读</button>'}
             ${admin ? renderActionMenu('管理 ▾', `
               <div class="action-menu-group-label">元数据</div>
               ${actionMenuItem('编辑卷元数据', 'id="bk-edit-meta"')}
@@ -4266,7 +5132,7 @@
               ${actionMenuItem('生成归档索引', 'id="bk-idx-build"')}
               ${actionMenuItem('强制重建归档索引', 'id="bk-idx-force"')}
               ${resetAction ? `<div class="action-menu-divider"></div>${resetAction}` : ''}
-            `) : resetAction ? renderActionMenu('⋯', resetAction, '阅读状态操作') : ''}
+            `, '管理', '') : resetAction ? renderActionMenu('⋯', resetAction, '阅读状态操作', '') : ''}
           </div>
           <div id="book-readlists-bar" class="chip-group" style="display:none;margin-top:12px"></div>
 
@@ -4306,6 +5172,17 @@
       openAddBookToReadListModal(bookID, bookTitle, () => loadBookReadListsBar(bookID));
     };
     loadBookReadListsBar(bookID);
+    const unlockBookBtn = document.getElementById('bk-unlock-archive');
+    if (unlockBookBtn) {
+      unlockBookBtn.onclick = () => {
+        if (typeof openBookUnlockModal === 'function') {
+          openBookUnlockModal(bookID, bookTitle, {
+            unlocked: Boolean(detail.unlocked),
+            onUnlocked: () => renderBookDetail(bookID),
+          });
+        }
+      };
+    }
     const markBookReadBtn = document.getElementById('bk-mark-read');
     if (markBookReadBtn) markBookReadBtn.onclick = async () => {
       try {
@@ -4708,7 +5585,7 @@
                     <td><div class="table-actions">
                       <button type="button" class="btn btn-sm" data-wd-test="${esc(w.id)}">测试</button>
                       <button type="button" class="btn btn-sm" data-wd-edit='${esc(JSON.stringify(w))}'>编辑</button>
-                      <button type="button" class="btn btn-sm btn-danger" data-wd-del="${esc(w.id)}">删除</button>
+                      <button type="button" class="btn btn-sm" data-wd-del="${esc(w.id)}">删除</button>
                     </div></td>
                   </tr>`).join('')}
               </tbody>
@@ -5004,13 +5881,13 @@
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px">
             ${isSub ? `
-              <button type="button" class="btn btn-primary btn-sm" data-lib-scan="${id}" ${l.enabled ? '' : 'disabled'}>独立扫描</button>
+              <button type="button" class="btn btn-sm" data-lib-scan="${id}" ${l.enabled ? '' : 'disabled'}>独立扫描</button>
               ${scheduleButton}
               ${editButton}
-              <button type="button" class="btn btn-sm btn-danger" disabled title="请先从所属联合库中移出后再删除">删除</button>
+              <button type="button" class="btn btn-sm" disabled title="请先从所属联合库中移出后再删除">删除</button>
             ` : l.enabled ? `
-              ${!isUnion ? `<button type="button" class="btn btn-primary btn-sm" data-lib-scan="${id}">扫描</button>` : ''}
-              <button type="button" class="btn btn-bgm btn-sm" data-lib-bgm="${id}"${batchSubmitting ? ' disabled' : ''}>刮削元数据</button>
+              ${!isUnion ? `<button type="button" class="btn btn-sm" data-lib-scan="${id}">扫描</button>` : ''}
+              <button type="button" class="btn btn-sm" data-lib-bgm="${id}"${batchSubmitting ? ' disabled' : ''}>刮削元数据</button>
               ${l.metadataChainNeedsRematch ? `<button type="button" class="btn btn-sm" data-lib-rematch="${id}"${batchSubmitting ? ' disabled' : ''}>按新链重匹配</button>` : ''}
               ${scheduleButton}
               ${renderActionMenu('更多 ▾', `
@@ -5026,9 +5903,9 @@
                 ${actionMenuItem('删除', deleteAttrs, true)}
               `)}
             ` : `
-              <button type="button" class="btn btn-primary btn-sm" ${hideAttrs} data-lib-next-enabled="true">取消隐藏</button>
+              <button type="button" class="btn btn-sm" ${hideAttrs} data-lib-next-enabled="true">取消隐藏</button>
               ${editButton}
-              <button type="button" class="btn btn-sm btn-danger" ${deleteAttrs}>删除</button>
+              <button type="button" class="btn btn-sm" ${deleteAttrs}>删除</button>
             `}
           </div>
         </div>
@@ -5045,102 +5922,28 @@
     if (activeActionMenu && body.contains(activeActionMenu.trigger)) closeActionMenu();
     body.innerHTML = `
       <div class="card">
-        <h3>新增书库</h3>
-        <div class="grid-2">
-          <div class="field">
-            <label>存储源类型</label>
-            <select id="nl-provider">
-              <option value="115">115 网盘目录</option>
-              <option value="local">服务器本地 / SMB 挂载目录</option>
-              <option value="webdav">WebDAV 远程目录（CloudDrive2 / OpenList / NAS）</option>
-              <option value="union">联合库（多物理库按优先级分层叠加）</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>书库显示名称</label>
-            <input type="text" id="nl-name" placeholder="例如：日漫连载 / 本地珍藏 / 漫画联合库">
-          </div>
-        </div>
-
-        <div id="nl-115-box">
-          <div class="field">
-            <label>115 目录 CID <button type="button" class="btn btn-sm" id="nl-browse-115" style="margin-left:8px">浏览 115 文件夹</button></label>
-            <input type="text" id="nl-cid" placeholder="输入 115 文件夹 CID 或点击上方浏览选择">
-          </div>
-        </div>
-
-        <div id="nl-local-box" style="display:none">
-          <div class="field">
-            <label>服务器本地或 SMB 挂载绝对路径 <button type="button" class="btn btn-sm" id="nl-browse-local" style="margin-left:8px">浏览目录</button></label>
-            <input type="text" id="nl-local-path" placeholder="例如：/share/manga、/mnt/smb/comics 或 Z:\\Manga">
-          </div>
-        </div>
-
-        <div id="nl-webdav-box" style="display:none">
-          <div class="grid-2">
-            <div class="field">
-              <label>选择 WebDAV 账号</label>
-              <select id="nl-wd-account">
-                ${(webdavs || []).map((w) => `<option value="${esc(w.id)}">${esc(w.name)} (${esc(w.baseUrl)})</option>`).join('') || '<option value="">请先在「存储源」中添加 WebDAV 账号</option>'}
-              </select>
-            </div>
-            <div class="field">
-              <label>WebDAV 子目录路径 <button type="button" class="btn btn-sm" id="nl-browse-wd" style="margin-left:8px">浏览远程目录</button></label>
-              <input type="text" id="nl-wd-path" value="/" placeholder="/comics">
-            </div>
-          </div>
-        </div>
-
-        <div id="nl-union-box" style="display:none;margin-bottom:12px">
-          <div class="field" style="margin-bottom:6px">
-            <label>选择要纳入的物理书库并调整层优先级（#1 优先级最高，同名文件上层覆盖下层，读取失败自动回退下层）</label>
-            <p style="margin:4px 0 8px;font-size:12px;color:var(--text-secondary)">
-              物理库纳入联合库后自动成为子库（对前台书架与 Komga 隐藏，保留后台独立扫描）。所选物理子库的 One-Shots 模式与单篇目录名必须一致。
-            </p>
-            ${eligibleForNewUnion.length === 0
-              ? `<div class="empty-box" style="padding:12px">暂无可纳入联合库的空闲物理书库，请先添加物理书库。</div>`
-              : `<div id="nl-union-picker" class="union-layer-list"></div>
-                 <p id="nl-union-rule-warning" class="union-rule-warning" role="alert" hidden></p>`}
-          </div>
-        </div>
-
-        <div id="nl-browser-drawer" style="display:none;margin-bottom:14px"></div>
-
-        <div id="nl-oneshots-dir-wrap" class="field" style="margin-bottom:12px">
-          <div class="field-label-row">
-            <label for="nl-oneshots-dir">单篇目录名 (oneshotsDirectory，可选)</label>
-            <button type="button" class="btn btn-sm" id="nl-oneshots-fill">填入 _oneshots</button>
-          </div>
-          <input type="text" id="nl-oneshots-dir" placeholder="留空表示不启用；例如：_oneshots">
-          <div class="field-hint" id="nl-oneshots-dir-hint">普通连载库中位于该子目录下的漫画文件将自动独立识别为单篇 (One-shot)。</div>
-        </div>
-
-        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
-          <label class="check-row" id="nl-oneshot-wrap">
-            <input type="checkbox" id="nl-oneshot">
-            <span>单本漫画库（One-Shots 模式：每个压缩包独立成为一部作品）</span>
-          </label>
-          <button type="button" class="btn btn-primary" id="nl-create-btn">创建书库</button>
-        </div>
-      </div>
-
-      <div class="card">
         <div class="section-head">
           <h3>已配置书库（${topLibs.length}${subLibCount > 0 ? ` · 含 ${subLibCount} 个联合子库` : ''}${hiddenLibCount > 0 ? ` · 已隐藏 ${hiddenLibCount}` : ''}）</h3>
         </div>
         ${topLibs.length ? `
           <div class="lib-batch-bar" role="group" aria-label="批量操作已选书库">
-            <div class="series-books-batch-actions">
-              <span id="lib-batch-count" role="status">已选 0 个</span>
-              <button type="button" class="btn btn-sm" id="lib-batch-select-all">全选</button>
-              <button type="button" class="btn btn-sm" id="lib-batch-clear" disabled>清空选择</button>
-              <button type="button" class="btn btn-sm btn-primary" id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled>批量扫描 (0)</button>
-              <button type="button" class="btn btn-sm btn-bgm" id="lib-batch-scrape" aria-describedby="lib-batch-hint" disabled>批量刮削元数据 (0)</button>
+            <div class="lib-batch-row">
+              <div class="series-books-batch-actions">
+                <span id="lib-batch-count" role="status">已选 0 个</span>
+                <button type="button" class="btn btn-sm" id="lib-batch-select-all">全选</button>
+                <button type="button" class="btn btn-sm" id="lib-batch-clear" disabled>清空选择</button>
+                <button type="button" class="btn btn-sm" id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled>批量扫描 (0)</button>
+                <button type="button" class="btn btn-sm" id="lib-batch-scrape" aria-describedby="lib-batch-hint" disabled>批量刮削元数据 (0)</button>
+                <button type="button" class="btn btn-sm btn-primary lib-create-trigger" id="lib-create-open-btn">+ 新增书库</button>
+              </div>
             </div>
             <div class="field-hint" id="lib-batch-hint">勾选书库后可批量扫描或刮削元数据。</div>
           </div>` : ''}
         ${topLibs.length === 0
-          ? `<div class="empty-box">暂无书库。</div>`
+          ? `<div class="empty-box lib-empty-box">
+              <p style="margin:0 0 12px">暂无书库。点击下方按钮添加你的第一个本地 / SMB、115 网盘、WebDAV 或联合书库。</p>
+              <button type="button" class="btn btn-primary" id="lib-create-open-btn">+ 新增书库</button>
+            </div>`
           : `<div style="display:grid;gap:12px">
               ${topLibs.map((l) => {
                 const isUnion = l.providerType === 'union';
@@ -5160,8 +5963,7 @@
       </div>
     `;
 
-    // Interactive union layer picker for new union library
-    let newUnionSelected = [];
+    // Interactive union layer picker (shared by create modal & edit union modal)
     const renderUnionPicker = (containerEl, candidates, selectedIDs, onChange) => {
       if (!containerEl) return;
       const byID = new Map(candidates.map((c) => [c.id, c]));
@@ -5213,121 +6015,221 @@
       });
     };
 
-    const checkNewUnionRules = () => {
-      const warning = document.getElementById('nl-union-rule-warning');
-      const rules = newUnionSelected.map((id) => oneshotRule(libByID.get(id)));
-      const mismatch = rules.some((rule) => !sameOneshotRule(rule, rules[0]));
-      if (warning) {
-        warning.textContent = mismatch ? '所选物理子库的 One-Shots 模式与单篇目录名必须一致，请调整成员选择。' : '';
-        warning.hidden = !mismatch;
-      }
-      return !mismatch;
-    };
+    const openCreateLibraryModal = () => {
+      let newUnionSelected = [];
+      openModal({
+        title: '新增书库',
+        maxWidth: '640px',
+        bodyHTML: `
+          <div class="grid-2">
+            <div class="field">
+              <label for="nl-provider">存储源类型</label>
+              <select id="nl-provider">
+                <option value="115">115 网盘目录</option>
+                <option value="local">服务器本地 / SMB 挂载目录</option>
+                <option value="webdav">WebDAV 远程目录（CloudDrive2 / OpenList / NAS）</option>
+                <option value="union">联合库（多物理库按优先级分层叠加）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="nl-name">书库显示名称</label>
+              <input type="text" id="nl-name" placeholder="例如：日漫连载 / 本地珍藏 / 漫画联合库">
+            </div>
+          </div>
 
-    const refreshNewUnionPicker = () => {
-      renderUnionPicker(document.getElementById('nl-union-picker'), eligibleForNewUnion, newUnionSelected, (next) => {
-        newUnionSelected = next;
-        refreshNewUnionPicker();
+          <div id="nl-115-box">
+            <div class="field">
+              <div class="field-label-row">
+                <label for="nl-cid">115 目录 CID</label>
+                <button type="button" class="btn btn-sm" id="nl-browse-115">浏览 115 文件夹</button>
+              </div>
+              <input type="text" id="nl-cid" placeholder="输入 115 文件夹 CID 或点击上方浏览选择">
+            </div>
+          </div>
+
+          <div id="nl-local-box" style="display:none">
+            <div class="field">
+              <div class="field-label-row">
+                <label for="nl-local-path">服务器本地或 SMB 挂载绝对路径</label>
+                <button type="button" class="btn btn-sm" id="nl-browse-local">浏览目录</button>
+              </div>
+              <input type="text" id="nl-local-path" placeholder="例如：/share/manga、/mnt/smb/comics 或 Z:\\Manga">
+            </div>
+          </div>
+
+          <div id="nl-webdav-box" style="display:none">
+            <div class="grid-2">
+              <div class="field">
+                <label for="nl-wd-account">选择 WebDAV 账号</label>
+                <select id="nl-wd-account">
+                  ${(webdavs || []).map((w) => `<option value="${esc(w.id)}">${esc(w.name)} (${esc(w.baseUrl)})</option>`).join('') || '<option value="">请先在「存储源」中添加 WebDAV 账号</option>'}
+                </select>
+              </div>
+              <div class="field">
+                <div class="field-label-row">
+                  <label for="nl-wd-path">WebDAV 子目录路径</label>
+                  <button type="button" class="btn btn-sm" id="nl-browse-wd">浏览远程目录</button>
+                </div>
+                <input type="text" id="nl-wd-path" value="/" placeholder="/comics">
+              </div>
+            </div>
+          </div>
+
+          <div id="nl-union-box" style="display:none;margin-bottom:12px">
+            <div class="field" style="margin-bottom:6px">
+              <label>选择要纳入的物理书库并调整层优先级（#1 优先级最高，同名文件上层覆盖下层，读取失败自动回退下层）</label>
+              <p style="margin:4px 0 8px;font-size:12px;color:var(--text-secondary)">
+                物理库纳入联合库后自动成为子库（对前台书架与 Komga 隐藏，保留后台独立扫描）。所选物理子库的 One-Shots 模式与单篇目录名必须一致。
+              </p>
+              ${eligibleForNewUnion.length === 0
+                ? `<div class="empty-box" style="padding:12px">暂无可纳入联合库的空闲物理书库，请先添加物理书库。</div>`
+                : `<div id="nl-union-picker" class="union-layer-list"></div>
+                   <p id="nl-union-rule-warning" class="union-rule-warning" role="alert" hidden></p>`}
+            </div>
+          </div>
+
+          <div id="nl-browser-drawer" style="display:none;margin-bottom:14px"></div>
+
+          <div id="nl-oneshots-dir-wrap" class="field" style="margin-bottom:12px">
+            <div class="field-label-row">
+              <label for="nl-oneshots-dir">单篇目录名 (oneshotsDirectory，可选)</label>
+              <button type="button" class="btn btn-sm" id="nl-oneshots-fill">填入 _oneshots</button>
+            </div>
+            <input type="text" id="nl-oneshots-dir" placeholder="留空表示不启用；例如：_oneshots">
+            <div class="field-hint" id="nl-oneshots-dir-hint">普通连载库中位于该子目录下的漫画文件将自动独立识别为单篇 (One-shot)。</div>
+          </div>
+
+          <label class="check-row" id="nl-oneshot-wrap">
+            <input type="checkbox" id="nl-oneshot">
+            <span>单本漫画库（One-Shots 模式：每个压缩包独立成为一部作品）</span>
+          </label>
+        `,
+        footHTML: `<button type="button" class="btn btn-primary" id="nl-create-btn">创建书库</button>`,
+        onMount: () => {
+          const checkNewUnionRules = () => {
+            const warning = document.getElementById('nl-union-rule-warning');
+            const rules = newUnionSelected.map((id) => oneshotRule(libByID.get(id)));
+            const mismatch = rules.some((rule) => !sameOneshotRule(rule, rules[0]));
+            if (warning) {
+              warning.textContent = mismatch ? '所选物理子库的 One-Shots 模式与单篇目录名必须一致，请调整成员选择。' : '';
+              warning.hidden = !mismatch;
+            }
+            return !mismatch;
+          };
+
+          const refreshNewUnionPicker = () => {
+            renderUnionPicker(document.getElementById('nl-union-picker'), eligibleForNewUnion, newUnionSelected, (next) => {
+              newUnionSelected = next;
+              refreshNewUnionPicker();
+            });
+            checkNewUnionRules();
+          };
+          refreshNewUnionPicker();
+
+          const provSel = document.getElementById('nl-provider');
+          provSel.onchange = () => {
+            const v = provSel.value;
+            document.getElementById('nl-115-box').style.display = v === '115' ? '' : 'none';
+            document.getElementById('nl-local-box').style.display = v === 'local' ? '' : 'none';
+            document.getElementById('nl-webdav-box').style.display = v === 'webdav' ? '' : 'none';
+            document.getElementById('nl-union-box').style.display = v === 'union' ? '' : 'none';
+            document.getElementById('nl-oneshot-wrap').style.display = v === 'union' ? 'none' : '';
+            const oneshotsDirWrap = document.getElementById('nl-oneshots-dir-wrap');
+            if (oneshotsDirWrap) oneshotsDirWrap.style.display = v === 'union' ? 'none' : '';
+            const drawer = document.getElementById('nl-browser-drawer');
+            if (drawer) {
+              drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1;
+              drawer.style.display = 'none';
+              drawer.innerHTML = '';
+            }
+          };
+
+          const nlOneshotsFill = document.getElementById('nl-oneshots-fill');
+          const nlOneshotsInput = document.getElementById('nl-oneshots-dir');
+          const nlOneshotsHint = document.getElementById('nl-oneshots-dir-hint');
+          const nlOneshotCb = document.getElementById('nl-oneshot');
+          if (nlOneshotsFill && nlOneshotsInput) {
+            nlOneshotsFill.onclick = () => {
+              nlOneshotsInput.value = '_oneshots';
+            };
+          }
+          if (nlOneshotCb && nlOneshotsHint) {
+            nlOneshotCb.onchange = () => {
+              nlOneshotsHint.textContent = nlOneshotCb.checked
+                ? '已勾选全库单篇（One-Shots）模式：全库所有压缩包已作为单篇处理，此处可留空。'
+                : '普通连载库中位于该子目录下的漫画文件将自动独立识别为单篇 (One-shot)。';
+            };
+          }
+
+          document.getElementById('nl-browse-115').onclick = () => browse115Drawer('0', [{ cid: '0', name: '115 根目录' }]);
+          const localPath = document.getElementById('nl-local-path');
+          const browseLocal = document.getElementById('nl-browse-local');
+          if (navigator.userAgent.includes('FK115Android/')) {
+            localPath.readOnly = true;
+            localPath.placeholder = '使用 Android 系统选择器授予目录读取权限';
+            const picker = document.createElement('a');
+            picker.className = browseLocal.className;
+            picker.style.cssText = browseLocal.style.cssText;
+            picker.href = '/__android/pick-folder';
+            picker.textContent = '选择手机目录';
+            browseLocal.replaceWith(picker);
+          } else {
+            browseLocal.onclick = () => browseLocalDrawer(localPath.value.trim() || '/');
+          }
+          document.getElementById('nl-browse-wd').onclick = () => {
+            const acc = document.getElementById('nl-wd-account').value;
+            if (!acc) { toast('请先选择 WebDAV 账号', 'error'); return; }
+            browseWebDAVDrawer(acc, document.getElementById('nl-wd-path').value.trim() || '/');
+          };
+
+          const createBtn = document.getElementById('nl-create-btn');
+          createBtn.onclick = async (ev) => {
+            const btn = (ev && ev.currentTarget) || createBtn;
+            if (btn.disabled) return;
+            const providerType = provSel.value;
+            const name = document.getElementById('nl-name').value.trim();
+            const oneShot = document.getElementById('nl-oneshot').checked;
+            if (!name) { toast('请输入书库名称', 'error'); return; }
+            const payload = { name, providerType, oneShot, enabled: true };
+            if (providerType !== 'union') {
+              payload.oneshotsDirectory = (document.getElementById('nl-oneshots-dir')?.value || '').trim();
+            }
+            if (providerType === '115') payload.rootCid = document.getElementById('nl-cid').value.trim();
+            else if (providerType === 'local') payload.rootPath = document.getElementById('nl-local-path').value.trim();
+            else if (providerType === 'webdav') {
+              payload.webdavAccountId = document.getElementById('nl-wd-account').value;
+              payload.rootPath = document.getElementById('nl-wd-path').value.trim() || '/';
+            } else if (providerType === 'union') {
+              if (newUnionSelected.length === 0) { toast('请至少选择一个物理书库加入联合库', 'error'); return; }
+              if (!checkNewUnionRules()) return;
+              Object.assign(payload, oneshotRule(libByID.get(newUnionSelected[0])));
+              payload.memberLibraryIds = newUnionSelected;
+            }
+            const origText = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = providerType === 'union' ? '创建并合并中…' : '创建中…';
+            try {
+              const res = await api('/admin/api/libraries', { method: 'POST', body: payload });
+              state.libraries = [];
+              if (providerType === 'union' && res && res.stats) {
+                toast(`联合库已创建并完成合并（${res.stats.seriesCount} 部 / ${res.stats.booksCount} 册）`);
+              } else {
+                toast('书库已创建');
+              }
+              closeModal();
+              renderAdminLibraries(body);
+            } catch (err) {
+              btn.disabled = false;
+              btn.textContent = origText;
+              toast(err.message, 'error');
+            }
+          };
+        },
       });
-      checkNewUnionRules();
-    };
-    refreshNewUnionPicker();
-
-    const provSel = document.getElementById('nl-provider');
-    provSel.onchange = () => {
-      const v = provSel.value;
-      document.getElementById('nl-115-box').style.display = v === '115' ? '' : 'none';
-      document.getElementById('nl-local-box').style.display = v === 'local' ? '' : 'none';
-      document.getElementById('nl-webdav-box').style.display = v === 'webdav' ? '' : 'none';
-      document.getElementById('nl-union-box').style.display = v === 'union' ? '' : 'none';
-      document.getElementById('nl-oneshot-wrap').style.display = v === 'union' ? 'none' : '';
-      const oneshotsDirWrap = document.getElementById('nl-oneshots-dir-wrap');
-      if (oneshotsDirWrap) oneshotsDirWrap.style.display = v === 'union' ? 'none' : '';
-      const drawer = document.getElementById('nl-browser-drawer');
-      if (drawer) {
-        drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1;
-        drawer.style.display = 'none';
-        drawer.innerHTML = '';
-      }
     };
 
-    const nlOneshotsFill = document.getElementById('nl-oneshots-fill');
-    const nlOneshotsInput = document.getElementById('nl-oneshots-dir');
-    const nlOneshotsHint = document.getElementById('nl-oneshots-dir-hint');
-    const nlOneshotCb = document.getElementById('nl-oneshot');
-    if (nlOneshotsFill && nlOneshotsInput) {
-      nlOneshotsFill.onclick = () => {
-        nlOneshotsInput.value = '_oneshots';
-      };
-    }
-    if (nlOneshotCb && nlOneshotsHint) {
-      nlOneshotCb.onchange = () => {
-        nlOneshotsHint.textContent = nlOneshotCb.checked
-          ? '已勾选全库单篇（One-Shots）模式：全库所有压缩包已作为单篇处理，此处可留空。'
-          : '普通连载库中位于该子目录下的漫画文件将自动独立识别为单篇 (One-shot)。';
-      };
-    }
-
-    document.getElementById('nl-browse-115').onclick = () => browse115Drawer('0', [{ cid: '0', name: '115 根目录' }]);
-    const localPath = document.getElementById('nl-local-path');
-    const browseLocal = document.getElementById('nl-browse-local');
-    if (navigator.userAgent.includes('FK115Android/')) {
-      localPath.readOnly = true;
-      localPath.placeholder = '使用 Android 系统选择器授予目录读取权限';
-      const picker = document.createElement('a');
-      picker.className = browseLocal.className;
-      picker.style.cssText = browseLocal.style.cssText;
-      picker.href = '/__android/pick-folder';
-      picker.textContent = '选择手机目录';
-      browseLocal.replaceWith(picker);
-    } else {
-      browseLocal.onclick = () => browseLocalDrawer(localPath.value.trim() || '/');
-    }
-    document.getElementById('nl-browse-wd').onclick = () => {
-      const acc = document.getElementById('nl-wd-account').value;
-      if (!acc) { toast('请先选择 WebDAV 账号', 'error'); return; }
-      browseWebDAVDrawer(acc, document.getElementById('nl-wd-path').value.trim() || '/');
-    };
-
-    document.getElementById('nl-create-btn').onclick = async (ev) => {
-      const btn = ev.currentTarget;
-      const providerType = provSel.value;
-      const name = document.getElementById('nl-name').value.trim();
-      const oneShot = document.getElementById('nl-oneshot').checked;
-      if (!name) { toast('请输入书库名称', 'error'); return; }
-      const payload = { name, providerType, oneShot, enabled: true };
-      if (providerType !== 'union') {
-        payload.oneshotsDirectory = (document.getElementById('nl-oneshots-dir')?.value || '').trim();
-      }
-      if (providerType === '115') payload.rootCid = document.getElementById('nl-cid').value.trim();
-      else if (providerType === 'local') payload.rootPath = document.getElementById('nl-local-path').value.trim();
-      else if (providerType === 'webdav') {
-        payload.webdavAccountId = document.getElementById('nl-wd-account').value;
-        payload.rootPath = document.getElementById('nl-wd-path').value.trim() || '/';
-      } else if (providerType === 'union') {
-        if (newUnionSelected.length === 0) { toast('请至少选择一个物理书库加入联合库', 'error'); return; }
-        if (!checkNewUnionRules()) return;
-        Object.assign(payload, oneshotRule(libByID.get(newUnionSelected[0])));
-        payload.memberLibraryIds = newUnionSelected;
-      }
-      const origText = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = providerType === 'union' ? '创建并合并中…' : '创建中…';
-      try {
-        const res = await api('/admin/api/libraries', { method: 'POST', body: payload });
-        state.libraries = [];
-        if (providerType === 'union' && res && res.stats) {
-          toast(`联合库已创建并完成合并（${res.stats.seriesCount} 部 / ${res.stats.booksCount} 册）`);
-        } else {
-          toast('书库已创建');
-        }
-        renderAdminLibraries(body);
-      } catch (err) {
-        btn.disabled = false;
-        btn.textContent = origText;
-        toast(err.message, 'error');
-      }
-    };
+    const openCreateBtn = document.getElementById('lib-create-open-btn');
+    if (openCreateBtn) openCreateBtn.onclick = openCreateLibraryModal;
 
     body.querySelectorAll('button[data-union-toggle]').forEach((btn) => {
       btn.onclick = () => {
@@ -5700,7 +6602,7 @@
       }
       if (active()) {
         toast(okMsg);
-        navigate('/admin?tab=bangumi');
+        navigate('/admin?tab=jobs');
       }
     };
     if (batchScrape) batchScrape.onclick = () => {
@@ -5733,7 +6635,7 @@
             const all = document.getElementById('cover-all');
             const limit = document.getElementById('cover-limit');
             const start = document.getElementById('cover-start');
-            all.onchange = () => { limit.disabled = all.checked; start.classList.toggle('btn-danger', all.checked); };
+            all.onchange = () => { limit.disabled = all.checked; };
             all.onchange();
             start.onclick = async () => {
               if (start.disabled) return;
@@ -6837,18 +7739,16 @@
   }
 
   async function renderAdminBangumi(body) {
-    const [st, runs, libs, tracker, extOverview, extScrapeRuns] = await Promise.all([
+    const [st, libs, tracker, extOverview] = await Promise.all([
       api('/admin/api/bangumi/status'),
-      api('/admin/api/bangumi/runs?limit=20'),
       api('/admin/api/libraries'),
       api('/admin/api/bangumi/tracker?limit=0').catch(() => ({})),
       api('/admin/api/metadata/overview').catch(() => ({})),
-      api('/admin/api/metadata/scrape-runs').catch(() => []),
     ]);
-    paintAdminBangumi(body, st, runs || [], libs || [], tracker || {}, extOverview || {}, extScrapeRuns || []);
+    paintAdminBangumi(body, st, libs || [], tracker || {}, extOverview || {});
   }
 
-  function paintAdminBangumi(body, st, runs, libs, tracker, extOverview = {}, extScrapeRuns = []) {
+  function paintAdminBangumi(body, st, libs = [], tracker = {}, extOverview = {}) {
     const arch = st.archive || {};
     const archSrc = st.archiveSource || { source: 'zh_cn', customUrl: '', metaUrl: '' };
     const defaultDowForSrc = archSrc.source === 'official' ? 3 : 4;
@@ -6867,7 +7767,6 @@
     );
     const activeSyncs = Array.isArray(ov.syncs) ? ov.syncs : (Array.isArray(ov.activeSyncs) ? ov.activeSyncs : []);
     const onlineEnrich = ov.onlineEnrich || ov.onlineEnrichStatus || null;
-    const scrapeRuns = Array.isArray(extScrapeRuns) ? extScrapeRuns : ((extScrapeRuns && Array.isArray(extScrapeRuns.runs)) ? extScrapeRuns.runs : (Array.isArray(ov.scrapeRuns) ? ov.scrapeRuns : []));
 
     if (typeof state === 'object' && state) {
       const nameMap = Object.assign({}, state.extSourceNames || {});
@@ -6901,33 +7800,6 @@
       return Boolean(lib.metadataChainNeedsRematch);
     };
     const rematchLibsCount = topLevelLibs.filter(chainNeedsRematchForLib).length;
-    const mergedRuns = [];
-    const seenRunIDs = new Set();
-    const pushUnifiedRun = (raw, engine) => {
-      if (!raw || typeof raw !== 'object') return;
-      const rid = String(raw.id || raw.runId || '').trim();
-      if (rid) {
-        if (seenRunIDs.has(rid)) return;
-        seenRunIDs.add(rid);
-      }
-      mergedRuns.push(Object.assign({}, raw, { _engine: engine }));
-    };
-    scrapeRuns.forEach((r) => pushUnifiedRun(r, 'extmeta'));
-    (Array.isArray(runs) ? runs : []).forEach((r) => pushUnifiedRun(r, 'bangumi'));
-    const runSortTime = (r) => {
-      const raw = String((r && (r.startedAt || r.createdAt)) || '').trim();
-      if (!raw) return 0;
-      const ts = Date.parse(raw);
-      if (!Number.isNaN(ts)) return ts;
-      const normalized = Date.parse(raw.replace(' ', 'T') + (/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw) ? '' : 'Z'));
-      return Number.isNaN(normalized) ? 0 : normalized;
-    };
-    mergedRuns.sort((a, b) => {
-      const tb = runSortTime(b);
-      const ta = runSortTime(a);
-      if (tb !== ta) return tb - ta;
-      return String((b && (b.startedAt || b.createdAt)) || '').localeCompare(String((a && (a.startedAt || a.createdAt)) || ''));
-    });
     const onlineEnrichRunning = Boolean(onlineEnrich && (onlineEnrich.running || onlineEnrich.status === 'running'));
     const onlineEnrichCooldown = Boolean(onlineEnrich && (onlineEnrich.circuitOpen || onlineEnrich.status === 'cooldown'));
     const onlineTotal = Number((onlineEnrich && onlineEnrich.total) || 0);
@@ -7054,7 +7926,7 @@
     }[r] || r || '');
 
     body.innerHTML = `
-      <div class="stat-grid">
+      <div class="stat-grid stat-grid-4">
         <div class="stat-box"><div class="k">总系列数</div><div class="v">${Number(st.totalSeries || 0).toLocaleString()}${(!st.showNsfw && st.nsfwCount > 0) ? `<span class="stat-note">已隐藏 NSFW ${Number(st.nsfwCount).toLocaleString()} 部</span>` : ''}</div></div>
         <div class="stat-box"><div class="k">已匹配</div><div class="v" style="color:var(--success)">${Number(st.matchedCount || 0).toLocaleString()}</div></div>
         <div class="stat-box"><div class="k">待刮削</div><div class="v">${Number(st.pendingCount || 0).toLocaleString()}</div></div>
@@ -7106,7 +7978,7 @@
           <input type="text" id="bgm-proxy-url" value="${esc(proxyInputVal)}" placeholder="留空直连；支持 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
           <button type="button" class="btn btn-primary" id="bgm-proxy-save">保存代理</button>
           <button type="button" class="btn" id="bgm-proxy-test">测试连通性与延迟</button>
-          ${st.proxyUrl ? `<button type="button" class="btn btn-danger" id="bgm-proxy-clear">清空改回直连</button>` : ''}
+          ${st.proxyUrl ? `<button type="button" class="btn" id="bgm-proxy-clear">清空改回直连</button>` : ''}
         </div>
         <div id="bgm-proxy-probe-result" style="margin-top:10px;font-size:12.5px">${state.bgmProxyProbeHTML || ''}</div>
       </div>
@@ -7120,15 +7992,15 @@
           <form id="bgm-arch-source-form" style="margin:10px 0 12px;padding:10px 12px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border)">
             <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">离线快照数据源</div>
             <div class="inline-action-bar">
-              <select id="bgm-arch-source" style="height:34px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
+              <select id="bgm-arch-source" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
                 <option value="zh_cn" ${srcState.source === 'zh_cn' ? 'selected' : ''}>中文简介增强镜像（默认 · xJogger/bangumi-archive-zh）</option>
                 <option value="official" ${srcState.source === 'official' ? 'selected' : ''}>Bangumi 官方原版（bangumi/Archive）</option>
                 <option value="custom" ${srcState.source === 'custom' ? 'selected' : ''}>自定义兼容源（aux/latest.json）</option>
               </select>
-              <button type="submit" class="btn btn-sm btn-primary" ${arch.updating ? 'disabled' : ''}>保存源</button>
+              <button type="submit" class="btn btn-sm" ${arch.updating ? 'disabled' : ''}>保存源</button>
             </div>
             <div id="bgm-arch-custom-wrap" style="margin-top:8px;display:${srcState.source === 'custom' ? '' : 'none'}">
-              <input type="url" id="bgm-arch-custom-url" value="${esc(srcState.customUrl)}" placeholder="https://raw.githubusercontent.com/.../aux/latest.json" style="width:100%;height:34px;padding:0 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
+              <input type="url" id="bgm-arch-custom-url" value="${esc(srcState.customUrl)}" placeholder="https://raw.githubusercontent.com/.../aux/latest.json" style="width:100%;height:30px;padding:0 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
             </div>
             ${archSrc.metaUrl ? `<div style="margin-top:6px;font-size:11.5px;color:var(--text-muted);word-break:break-all">当前元数据地址：<code>${esc(archSrc.metaUrl)}</code></div>` : ''}
           </form>
@@ -7151,11 +8023,11 @@
               <strong>⚠ 需要重新导入：</strong>
               <span>当前 Bangumi 离线库版本早于 v6。重新导入后即可使用完整书籍关联，并自动补匹配番外、画集和第 0 卷。</span>
             </div>
-            <button type="button" class="btn btn-sm btn-primary" id="bgm-arch-reimport-tankobon-btn" ${arch.updating ? 'disabled' : ''}>重新导入离线库</button>
+            <button type="button" class="btn btn-sm" id="bgm-arch-reimport-tankobon-btn" ${arch.updating ? 'disabled' : ''}>重新导入离线库</button>
           </div>` : ''}
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn btn-primary" id="bgm-arch-update" ${arch.updating ? 'disabled' : ''}>${archReady ? '检查并更新离线索引库' : '一键下载并构建离线索引库'}</button>
-            ${arch.updating ? `<button type="button" class="btn btn-danger" id="bgm-arch-cancel">取消下载</button>` : ''}
+            ${arch.updating ? `<button type="button" class="btn" id="bgm-arch-cancel">取消下载</button>` : ''}
           </div>
 
           <form id="bgm-arch-sched-form" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
@@ -7167,18 +8039,18 @@
               </label>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-              <select id="bgm-arch-sched-freq" style="height:34px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+              <select id="bgm-arch-sched-freq" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
                 <option value="weekly" ${schedState.frequency === 'weekly' ? 'selected' : ''}>每周</option>
                 <option value="monthly" ${schedState.frequency === 'monthly' ? 'selected' : ''}>每月</option>
               </select>
-              <select id="bgm-arch-sched-dow" style="height:34px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'weekly' ? '' : 'none'}">
+              <select id="bgm-arch-sched-dow" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'weekly' ? '' : 'none'}">
                 ${weekdays.map((lbl, idx) => `<option value="${idx}" ${schedState.dayOfWeek === idx ? 'selected' : ''}>${lbl}</option>`).join('')}
               </select>
-              <select id="bgm-arch-sched-dom" style="height:34px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'monthly' ? '' : 'none'}">
+              <select id="bgm-arch-sched-dom" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'monthly' ? '' : 'none'}">
                 ${Array.from({ length: 28 }, (_, i) => i + 1).map((d) => `<option value="${d}" ${schedState.dayOfMonth === d ? 'selected' : ''}>每月 ${d} 日</option>`).join('')}
               </select>
-              <input type="time" id="bgm-arch-sched-time" value="${esc(schedState.timeOfDay)}" style="height:34px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
-              <button type="submit" class="btn btn-sm btn-primary">保存定时</button>
+              <input type="time" id="bgm-arch-sched-time" value="${esc(schedState.timeOfDay)}" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+              <button type="submit" class="btn btn-sm">保存定时</button>
             </div>
             <div style="margin-top:6px;font-size:11.5px;color:var(--text-muted);line-height:1.5">
               ${sched.enabled && sched.nextRunAt ? `下次计划检查：<strong>${fmtTime(sched.nextRunAt)}</strong> · ` : ''}${archSrc.source === 'official'
@@ -7222,12 +8094,12 @@
             <div class="field-hint">默认关闭（纯离线极速匹配）；仅当开启后，对离线未命中作品才调用已启用在线 API 的数据源，单线程限速并在 403/429/503 时自动熔断冷却。</div>
           </div>` : ''}
           <div class="extmeta-batch-actions">
-            <button type="button" class="btn btn-primary" id="extmeta-batch-start-incremental" data-extmeta-batch-mode="incremental" ${(batchSubmitting || selectedBatchLibIDs.length === 0) ? 'disabled' : ''}>增量匹配</button>
+            <button type="button" class="btn" id="extmeta-batch-start-incremental" data-extmeta-batch-mode="incremental" ${(batchSubmitting || selectedBatchLibIDs.length === 0) ? 'disabled' : ''}>增量匹配</button>
             <button type="button" class="btn" id="extmeta-batch-start-retry" data-extmeta-batch-mode="retry_unmatched" ${(batchSubmitting || selectedBatchLibIDs.length === 0) ? 'disabled' : ''}>重试未命中</button>
             <button type="button" class="btn" id="extmeta-batch-start-force" data-extmeta-batch-mode="force" ${(batchSubmitting || selectedBatchLibIDs.length === 0) ? 'disabled' : ''}>全量重匹配</button>
           </div>
           <div class="field-hint" style="margin-top:8px">
-            增量匹配仅处理尚未匹配的新作品；重试未命中额外重查之前未匹配的作品；全量重匹配对所选书库全部作品按当前顺延链重新合并（保留手动绑定与锁定字段）。
+            增量匹配仅处理尚未匹配的新作品；重试未命中额外重查之前未匹配的作品；全量重匹配对所选书库全部作品按当前顺延链重新合并（保留手动绑定与锁定字段）。任务进度请在「后台任务」页签查看。
           </div>
           ${showOnlineEnrichBanner ? `
             <div class="extmeta-enrich-banner">
@@ -7245,7 +8117,7 @@
       <div class="card" id="extmeta-market-card">
         <div class="section-head" style="margin-bottom:8px">
           <h3>元数据市场与源管理</h3>
-          <button type="button" class="btn btn-sm btn-primary" id="extmeta-source-add-btn">+ 手动添加自定义源</button>
+          <button type="button" class="btn btn-sm" id="extmeta-source-add-btn">+ 手动添加自定义源</button>
         </div>
         <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 10px">
           通过标准 <code>mangaalpha-repo-v1</code> 仓库清单订阅社区离线图库、标签翻译词典与脱敏映射包，也可手动接入服务器本地 SQLite 文件或兼容在线 API。
@@ -7284,7 +8156,7 @@
                       </div>
                       <div class="extmeta-repo-actions">
                         <button type="button" class="btn btn-sm" data-extmeta-repo-refresh="${esc(r.id)}">刷新</button>
-                        <button type="button" class="btn btn-sm btn-danger" data-extmeta-repo-del="${esc(r.id)}" data-extmeta-repo-name="${esc(r.name || r.url)}">删除</button>
+                        <button type="button" class="btn btn-sm" data-extmeta-repo-del="${esc(r.id)}" data-extmeta-repo-name="${esc(r.name || r.url)}">删除</button>
                       </div>
                     </div>`;
                 }).join('')}
@@ -7361,10 +8233,10 @@
                             <input type="checkbox" data-extmeta-src-toggle="${esc(s.id)}" ${s.enabled ? 'checked' : ''}>
                             <span>启用</span>
                           </label>
-                          <button type="button" class="btn btn-sm btn-primary" data-extmeta-src-sync="${esc(s.id)}" data-force="false" ${syncJob ? 'disabled' : ''}>${s.ready ? '检查更新' : '立即下载'}</button>
+                          <button type="button" class="btn btn-sm" data-extmeta-src-sync="${esc(s.id)}" data-force="false" ${syncJob ? 'disabled' : ''}>${s.ready ? '检查更新' : '立即下载'}</button>
                           <button type="button" class="btn btn-sm" data-extmeta-src-sync="${esc(s.id)}" data-force="true" ${syncJob ? 'disabled' : ''}>强制重下</button>
                           <button type="button" class="btn btn-sm" data-extmeta-src-edit="${esc(s.id)}">配置</button>
-                          <button type="button" class="btn btn-sm btn-danger" data-extmeta-src-del="${esc(s.id)}" data-extmeta-src-name="${esc(s.name)}">删除</button>
+                          <button type="button" class="btn btn-sm" data-extmeta-src-del="${esc(s.id)}" data-extmeta-src-name="${esc(s.name)}">删除</button>
                         </div>
                       </div>
                     </div>`;
@@ -7413,66 +8285,12 @@
                       </div>
                     </div>
                     <div class="extmeta-chain-actions">
-                      ${needsRematch ? `<button type="button" class="btn btn-sm btn-primary" data-extmeta-chain-rematch="${esc(l.id)}"${l.enabled === false ? ' data-lib-hidden="true" title="书库已隐藏，取消隐藏后可执行重匹配"' : ''}${(l.enabled === false || batchSubmitting) ? ' disabled' : ''}>按新顺延链重匹配</button>` : ''}
+                      ${needsRematch ? `<button type="button" class="btn btn-sm" data-extmeta-chain-rematch="${esc(l.id)}"${l.enabled === false ? ' data-lib-hidden="true" title="书库已隐藏，取消隐藏后可执行重匹配"' : ''}${(l.enabled === false || batchSubmitting) ? ' disabled' : ''}>按新顺延链重匹配</button>` : ''}
                       <button type="button" class="btn btn-sm" data-extmeta-chain-edit="${esc(l.id)}">调整顺延链</button>
                     </div>
                   </div>`;
               }).join('')}
             </div>`}
-      </div>
-
-      <div class="card" id="extmeta-runs-card">
-        <div class="section-head">
-          <h3>刮削任务记录</h3>
-          <button type="button" class="btn btn-sm" id="extmeta-runs-refresh">刷新</button>
-        </div>
-        ${mergedRuns.length === 0
-          ? `<div class="empty-box">暂无刮削任务记录。</div>`
-          : `<div class="table-wrap"><table class="data-table">
-              <thead><tr><th>目标</th><th>模式 / 引擎</th><th>状态</th><th>进度</th><th>命中 / 未匹配 / 跳过</th><th>当前处理 / 开始时间</th><th>操作</th></tr></thead>
-              <tbody>
-                ${mergedRuns.map((r) => {
-                  const rid = r.id || r.runId || '';
-                  const total = Number(r.totalSeries || 0);
-                  const proc = Number(r.processedSeries || 0);
-                  const pct = total > 0 ? Math.min(100, Math.round((proc / total) * 100)) : 0;
-                  const active = r.status === 'queued' || r.status === 'running';
-                  const errText = r.error || (Array.isArray(r.errors) && r.errors[0]) || '';
-                  const targetName = r.libraryName
-                    || (Array.isArray(r.libraryIds) && r.libraryIds.length > 0
-                      ? r.libraryIds.map((id) => (libMap.get(id) && libMap.get(id).name) || id).join('、')
-                      : '')
-                    || (r.libraryId && libMap.get(r.libraryId) && libMap.get(r.libraryId).name)
-                    || r.libraryId
-                    || '全部未隐藏书库';
-                  const engineBadge = r._engine === 'bangumi'
-                    ? `<span class="badge badge-bgm">Bangumi</span>`
-                    : (r.allowOnline
-                      ? `<span class="badge badge-warn">多源 · 含在线补全</span>`
-                      : `<span class="badge">多源 · 纯离线</span>`);
-                  const cancelAttr = r._engine === 'bangumi' ? 'data-cancel-bgm-run' : 'data-cancel-extmeta-run';
-                  return `
-                    <tr>
-                      <td><strong>${esc(targetName)}</strong></td>
-                      <td>
-                        <span class="badge">${esc(r.mode || 'incremental')}</span>
-                        ${engineBadge}
-                      </td>
-                      <td><span class="badge ${(r.status === 'completed' || r.status === 'success') ? 'badge-success' : r.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(r.status)}</span></td>
-                      <td style="min-width:140px">
-                        <div style="font-size:12px">${proc} / ${total} (${pct}%)</div>
-                        <div class="progress-track" style="margin-top:3px"><span style="width:${pct}%"></span></div>
-                      </td>
-                      <td><span style="color:var(--success)">${Number(r.matchedCount || 0)}</span> / <span style="color:var(--warn)">${Number(r.unmatchedCount || 0)}</span> / ${Number(r.skippedCount || 0)}</td>
-                      <td class="cell-wrap" style="font-size:12px;color:var(--text-muted)">
-                        <div>${esc(r.currentSeries || fmtTime(r.startedAt || r.createdAt))}</div>
-                        ${errText ? `<div style="color:var(--danger)">${esc(errText)}</div>` : ''}
-                      </td>
-                      <td>${active && rid ? `<button type="button" class="btn btn-sm btn-danger" ${cancelAttr}="${esc(rid)}">取消</button>` : ''}</td>
-                    </tr>`;
-                }).join('')}
-              </tbody>
-            </table></div>`}
       </div>
 
       <div class="card" id="extmeta-export-card">
@@ -7557,10 +8375,10 @@
           </div>
           <div class="inline-action-bar">
             <input type="text" id="bgm-tracker-oauth-cid" value="${esc(trackerCustomIDDraft)}" placeholder="自定义 App ID（例如 bgm...）"
-              style="height:34px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
+              style="height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
             <input type="password" id="bgm-tracker-oauth-csec" autocomplete="off" value="${esc(trackerCustomSecDraft)}"
               placeholder="${tr.hasCustomOAuthSecret ? '已保存自定义 App Secret（留空保持不变）' : '自定义 App Secret'}"
-              style="height:34px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
+              style="height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
             <button type="button" class="btn btn-sm" id="bgm-tracker-oauth-app-save">保存自定义 App</button>
             ${tr.usingCustomOAuthApp ? `<button type="button" class="btn btn-sm" id="bgm-tracker-oauth-app-reset">恢复默认内置 App</button>` : ''}
           </div>
@@ -7819,7 +8637,7 @@
           syncLiveScrapeActionButtons();
         }
       }
-      if (started) renderAdminBangumi(body);
+      if (started) navigate('/admin?tab=jobs');
     };
 
     chainRematchBtns.forEach((btn) => {
@@ -7866,23 +8684,6 @@
           allowOnline,
         };
         await submitMetadataScrape(payload, '多源批量匹配任务已启动');
-      };
-    });
-
-    const extRunsRefreshBtn = document.getElementById('extmeta-runs-refresh');
-    if (extRunsRefreshBtn) extRunsRefreshBtn.onclick = () => renderAdminBangumi(body);
-    body.querySelectorAll('button[data-cancel-extmeta-run]').forEach((btn) => {
-      btn.onclick = async () => {
-        const rid = btn.getAttribute('data-cancel-extmeta-run');
-        btn.disabled = true;
-        try {
-          await api(`/admin/api/metadata/scrape-runs/${encodeURIComponent(rid)}/cancel`, { method: 'POST' });
-          toast('已发送取消请求');
-          renderAdminBangumi(body);
-        } catch (err) {
-          btn.disabled = false;
-          toast(err.message, 'error');
-        }
       };
     });
 
@@ -8134,25 +8935,8 @@
       };
     }
 
-    body.querySelectorAll('button[data-cancel-bgm-run]').forEach((btn) => {
-      btn.onclick = async () => {
-        const rid = btn.getAttribute('data-cancel-bgm-run');
-        btn.disabled = true;
-        try {
-          await api(`/admin/api/bangumi/runs/${encodeURIComponent(rid)}/cancel`, { method: 'POST' });
-          toast('已发送取消请求');
-          renderAdminBangumi(body);
-        } catch (err) {
-          btn.disabled = false;
-          toast(err.message, 'error');
-        }
-      };
-    });
-
     const hasActive = Boolean(arch.updating)
-      || runs.some((r) => r.status === 'queued' || r.status === 'running')
       || activeSyncs.some((j) => j.status === 'queued' || j.status === 'running')
-      || scrapeRuns.some((r) => r.status === 'queued' || r.status === 'running')
       || Boolean(onlineEnrich && (onlineEnrich.running || onlineEnrich.status === 'running' || onlineEnrich.status === 'cooldown'));
     if (hasActive) {
       schedulePoll(async () => {
@@ -8167,20 +8951,91 @@
   // --- Admin Jobs Tab (Adaptive Polling ONLY when active!) ---
 
   async function renderAdminJobs(body) {
-    const [pipelines, scans, covers, maints] = await Promise.all([
+    const [pipelines, scans, bgmRuns, extScrapeRes, covers, maints, libs] = await Promise.all([
       api('/admin/api/pipelines?limit=20').catch(() => []),
       api('/admin/api/scans?limit=25'),
+      api('/admin/api/bangumi/runs?limit=20').catch(() => []),
+      api('/admin/api/metadata/scrape-runs').catch(() => []),
       api('/admin/api/cover-jobs?limit=20'),
       api('/admin/api/maintenance-jobs?limit=20'),
+      api('/admin/api/libraries').catch(() => []),
     ]);
-    paintAdminJobs(body, pipelines || [], scans || [], covers || [], maints || []);
+    const extRuns = Array.isArray(extScrapeRes)
+      ? extScrapeRes
+      : ((extScrapeRes && Array.isArray(extScrapeRes.runs)) ? extScrapeRes.runs : []);
+    paintAdminJobs(
+      body,
+      pipelines || [],
+      scans || [],
+      covers || [],
+      maints || [],
+      bgmRuns || [],
+      extRuns,
+      Array.isArray(libs) ? libs : [],
+    );
   }
 
-  function paintAdminJobs(body, pipelines, scans, covers, maints) {
-    const isActive = (r) => r.status === 'queued' || r.status === 'running';
-    const anyActive = pipelines.some(isActive) || scans.some(isActive) || covers.some(isActive) || maints.some(isActive);
+  function paintAdminJobs(body, pipelines = [], scans = [], covers = [], maints = [], bgmRuns = [], extScrapeRuns = [], libs = []) {
+    const pipelineList = Array.isArray(pipelines) ? pipelines : [];
+    const scanList = Array.isArray(scans) ? scans : [];
+    const coverList = Array.isArray(covers) ? covers : [];
+    const maintList = Array.isArray(maints) ? maints : [];
+    const isActive = (r) => r && (r.status === 'queued' || r.status === 'running');
+    const scrapeRunsList = Array.isArray(extScrapeRuns)
+      ? extScrapeRuns
+      : ((extScrapeRuns && Array.isArray(extScrapeRuns.runs)) ? extScrapeRuns.runs : []);
+    const bgmRunsList = Array.isArray(bgmRuns) ? bgmRuns : [];
+    const libMap = new Map((Array.isArray(libs) ? libs : []).map((l) => [l.id, l]));
+    const mergedScrapes = [];
+    const seenScrapeIDs = new Set();
+    const pushScrapeRun = (raw, engine) => {
+      if (!raw || typeof raw !== 'object') return;
+      const rid = String(raw.id || raw.runId || '').trim();
+      if (rid) {
+        if (seenScrapeIDs.has(rid)) return;
+        seenScrapeIDs.add(rid);
+      }
+      mergedScrapes.push(Object.assign({}, raw, { _engine: engine }));
+    };
+    scrapeRunsList.forEach((r) => pushScrapeRun(r, 'extmeta'));
+    bgmRunsList.forEach((r) => pushScrapeRun(r, 'bangumi'));
+    const runSortTime = (r) => {
+      const raw = String((r && (r.startedAt || r.createdAt)) || '').trim();
+      if (!raw) return 0;
+      const ts = Date.parse(raw);
+      if (!Number.isNaN(ts)) return ts;
+      const normalized = Date.parse(raw.replace(' ', 'T') + (/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw) ? '' : 'Z'));
+      return Number.isNaN(normalized) ? 0 : normalized;
+    };
+    mergedScrapes.sort((a, b) => {
+      const tb = runSortTime(b);
+      const ta = runSortTime(a);
+      if (tb !== ta) return tb - ta;
+      return String((b && (b.startedAt || b.createdAt)) || '').localeCompare(String((a && (a.startedAt || a.createdAt)) || ''));
+    });
+
+    const anyActive = pipelineList.some(isActive)
+      || scanList.some(isActive)
+      || mergedScrapes.some(isActive)
+      || coverList.some(isActive)
+      || maintList.some(isActive);
     const jobLibrary = (r) => `<strong>${esc(r.libraryName || r.libraryId)}</strong>
       ${r.providerType ? `<span class="badge">${esc(providerLabel(r.providerType, r.webdavAccountName))}</span>` : ''}`;
+    const scrapeTargetCell = (r) => {
+      const ids = Array.isArray(r.libraryIds) ? r.libraryIds.filter(Boolean) : [];
+      const isMulti = ids.length > 1;
+      const singleLibID = !isMulti ? String(r.libraryId || (ids.length === 1 ? ids[0] : '') || '').trim() : '';
+      const isSingle = Boolean(singleLibID);
+      const libObj = isSingle ? libMap.get(singleLibID) : null;
+      const targetName = r.libraryName
+        || (ids.length > 0 ? ids.map((id) => (libMap.get(id) && libMap.get(id).name) || id).join('、') : '')
+        || (libObj && libObj.name)
+        || singleLibID
+        || '全部未隐藏书库';
+      const provType = isSingle ? (r.providerType || (libObj && libObj.providerType) || '') : '';
+      const wdName = isSingle ? (r.webdavAccountName || (r.providerType ? '' : (libObj && libObj.webdavAccountName)) || '') : '';
+      return `<strong>${esc(targetName)}</strong>${provType ? ` <span class="badge">${esc(providerLabel(provType, wdName))}</span>` : ''}`;
+    };
 
     body.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
@@ -8190,13 +9045,13 @@
         <button type="button" class="btn btn-sm" id="jobs-refresh-btn">手动刷新</button>
       </div>
 
-      <div class="card">
+      <div class="card" id="jobs-pipeline-card">
         <h3>自动化流水线任务（定时 / 手动）</h3>
-        ${pipelines.length === 0 ? `<div class="empty-box">暂无流水线运行记录。</div>` : `
+        ${pipelineList.length === 0 ? `<div class="empty-box">暂无流水线运行记录。</div>` : `
           <div class="table-wrap"><table class="data-table">
             <thead><tr><th>书库</th><th>触发</th><th>阶段</th><th>状态</th><th>摘要 / 错误</th><th>开始时间</th><th>操作</th></tr></thead>
             <tbody>
-              ${pipelines.map((p) => `
+              ${pipelineList.map((p) => `
                 <tr>
                   <td>${jobLibrary(p)}</td>
                   <td><span class="badge">${esc(p.triggerType === 'scheduled' ? '定时' : '手动')}</span></td>
@@ -8207,19 +9062,19 @@
                     ${p.error ? `<div style="color:var(--danger)">${esc(p.error)}</div>` : ''}
                   </td>
                   <td>${fmtTime(p.startedAt || p.createdAt)}</td>
-                  <td>${isActive(p) ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-pipeline="${esc(p.id)}">取消</button>` : ''}</td>
+                  <td>${isActive(p) ? `<button type="button" class="btn btn-sm" data-cancel-pipeline="${esc(p.id)}">取消</button>` : ''}</td>
                 </tr>`).join('')}
             </tbody>
           </table></div>`}
       </div>
 
-      <div class="card">
+      <div class="card" id="jobs-scan-card">
         <h3>书库扫描任务</h3>
-        ${scans.length === 0 ? `<div class="empty-box">暂无扫描记录。</div>` : `
+        ${scanList.length === 0 ? `<div class="empty-box">暂无扫描记录。</div>` : `
           <div class="table-wrap"><table class="data-table">
             <thead><tr><th>书库</th><th>状态</th><th>统计</th><th>开始时间</th><th>错误信息</th><th>操作</th></tr></thead>
             <tbody>
-              ${scans.map((s) => `
+              ${scanList.map((s) => `
                 <tr>
                   <td>${jobLibrary(s)} ${s.triggerType === 'union_refresh' ? '<span class="badge badge-accent">合并刷新</span>' : ''}</td>
                   <td><span class="badge ${(s.status === 'completed' || s.status === 'success') ? 'badge-success' : s.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(s.status)}</span></td>
@@ -8228,34 +9083,77 @@
                     : `目录 ${s.directoriesSeen ?? s.directoriesScanned ?? 0} · 系列 ${s.seriesSeen ?? s.seriesFound ?? 0} · 单册 ${s.booksSeen ?? s.booksFound ?? 0}`}</td>
                   <td>${fmtTime(s.startedAt)}</td>
                   <td class="cell-wrap" style="color:var(--danger);font-size:12px">${esc(s.error || '')}</td>
-                  <td>${isActive(s) ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-scan="${esc(s.id)}">取消</button>` : ''}</td>
+                  <td>${isActive(s) ? `<button type="button" class="btn btn-sm" data-cancel-scan="${esc(s.id)}">取消</button>` : ''}</td>
                 </tr>`).join('')}
             </tbody>
           </table></div>`}
       </div>
 
-      <div class="card">
+      <div class="card" id="jobs-scrape-card">
+        <h3>元数据刮削任务</h3>
+        ${mergedScrapes.length === 0 ? `<div class="empty-box">暂无元数据刮削任务记录。</div>` : `
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>目标</th><th>模式 / 引擎</th><th>状态</th><th>进度</th><th>命中 / 未匹配 / 跳过</th><th>当前处理 / 开始时间</th><th>操作</th></tr></thead>
+            <tbody>
+              ${mergedScrapes.map((r) => {
+                const rid = r.id || r.runId || '';
+                const total = Number(r.totalSeries || 0);
+                const proc = Number(r.processedSeries || 0);
+                const pct = total > 0 ? Math.min(100, Math.round((proc / total) * 100)) : 0;
+                const active = isActive(r);
+                const errText = r.error || (Array.isArray(r.errors) && r.errors[0]) || '';
+                const engineBadge = r._engine === 'bangumi'
+                  ? `<span class="badge badge-bgm">Bangumi</span>`
+                  : (r.allowOnline
+                    ? `<span class="badge badge-warn">多源 · 含在线补全</span>`
+                    : `<span class="badge">多源 · 纯离线</span>`);
+                const cancelAttr = r._engine === 'bangumi' ? 'data-cancel-bgm-run' : 'data-cancel-extmeta-run';
+                return `
+                  <tr>
+                    <td>${scrapeTargetCell(r)}</td>
+                    <td>
+                      <span class="badge">${esc(r.mode || 'incremental')}</span>
+                      ${engineBadge}
+                    </td>
+                    <td><span class="badge ${(r.status === 'completed' || r.status === 'success') ? 'badge-success' : r.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(r.status)}</span></td>
+                    <td style="min-width:140px">
+                      <div style="font-size:12px">${proc} / ${total} (${pct}%)</div>
+                      <div class="progress-track" style="margin-top:3px"><span style="width:${pct}%"></span></div>
+                    </td>
+                    <td><span style="color:var(--success)">${Number(r.matchedCount || 0)}</span> / <span style="color:var(--warn)">${Number(r.unmatchedCount || 0)}</span> / ${Number(r.skippedCount || 0)}</td>
+                    <td class="cell-wrap" style="font-size:12px;color:var(--text-muted)">
+                      <div>${esc(r.currentSeries || fmtTime(r.startedAt || r.createdAt))}</div>
+                      ${errText ? `<div style="color:var(--danger)">${esc(errText)}</div>` : ''}
+                    </td>
+                    <td>${active && rid ? `<button type="button" class="btn btn-sm" ${cancelAttr}="${esc(rid)}">取消</button>` : ''}</td>
+                  </tr>`;
+              }).join('')}
+            </tbody>
+          </table></div>`}
+      </div>
+
+      <div class="card" id="jobs-cover-card">
         <h3>批量封面生成任务</h3>
-        ${covers.length === 0 ? `<div class="empty-box">暂无批量封面任务记录。</div>` : `
+        ${coverList.length === 0 ? `<div class="empty-box">暂无批量封面任务记录。</div>` : `
           <div class="table-wrap"><table class="data-table">
             <thead><tr><th>书库</th><th>状态</th><th>进度</th><th>生成 / 跳过 / 失败</th><th>当前处理</th><th>操作</th></tr></thead>
             <tbody>
-              ${covers.map((c) => `
+              ${coverList.map((c) => `
                 <tr>
                   <td>${jobLibrary(c)}</td>
                   <td><span class="badge ${(c.status === 'completed' || c.status === 'success') ? 'badge-success' : c.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(c.status)}</span></td>
                   <td>${c.processedSeries || 0} / ${c.totalSeries || 0}</td>
                   <td>${c.generatedCount || 0} / ${c.skippedCount || 0} / ${c.failedCount || 0}</td>
                   <td class="cell-wrap" style="font-size:12px;color:var(--text-muted)">${esc(c.currentSeries || fmtTime(c.startedAt))}</td>
-                  <td>${isActive(c) ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-cover="${esc(c.id)}">取消</button>` : ''}</td>
+                  <td>${isActive(c) ? `<button type="button" class="btn btn-sm" data-cancel-cover="${esc(c.id)}">取消</button>` : ''}</td>
                 </tr>`).join('')}
             </tbody>
           </table></div>`}
       </div>
 
-      <div class="card">
+      <div class="card" id="jobs-maint-card">
         <h3>归档索引与单部维护任务</h3>
-        ${maints.length === 0 ? `<div class="empty-box">暂无维护任务记录。</div>` : renderMaintJobRows(maints)}
+        ${maintList.length === 0 ? `<div class="empty-box">暂无维护任务记录。</div>` : renderMaintJobRows(maintList)}
       </div>
     `;
 
@@ -8270,6 +9168,34 @@
       btn.onclick = async () => {
         try { await api(`/admin/api/scans/${encodeURIComponent(btn.getAttribute('data-cancel-scan'))}/cancel`, { method: 'POST' }); renderAdminJobs(body); }
         catch (err) { toast(err.message, 'error'); }
+      };
+    });
+    body.querySelectorAll('button[data-cancel-extmeta-run]').forEach((btn) => {
+      btn.onclick = async () => {
+        const rid = btn.getAttribute('data-cancel-extmeta-run');
+        btn.disabled = true;
+        try {
+          await api(`/admin/api/metadata/scrape-runs/${encodeURIComponent(rid)}/cancel`, { method: 'POST' });
+          toast('已发送取消请求');
+          renderAdminJobs(body);
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message, 'error');
+        }
+      };
+    });
+    body.querySelectorAll('button[data-cancel-bgm-run]').forEach((btn) => {
+      btn.onclick = async () => {
+        const rid = btn.getAttribute('data-cancel-bgm-run');
+        btn.disabled = true;
+        try {
+          await api(`/admin/api/bangumi/runs/${encodeURIComponent(rid)}/cancel`, { method: 'POST' });
+          toast('已发送取消请求');
+          renderAdminJobs(body);
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message, 'error');
+        }
       };
     });
     body.querySelectorAll('button[data-cancel-cover]').forEach((btn) => {
@@ -8707,7 +9633,7 @@
             <button type="button" class="btn btn-sm btn-primary" id="upd-copy-docker">复制拉取命令</button>
           </div>` : ''}
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-          <button type="button" class="btn btn-sm btn-primary" id="upd-check-now" ${upd.checking || selfUpdateBusy ? 'disabled' : ''}>${upd.checking ? '检查中…' : '立即检查更新'}</button>
+          <button type="button" class="btn btn-sm${(canSelfUpdate || (isAndroidUA && upd.hasUpdate) || (!isAndroidUA && !upd.inDocker && upd.hasUpdate && upd.assetUrl)) ? '' : ' btn-primary'}" id="upd-check-now" ${upd.checking || selfUpdateBusy ? 'disabled' : ''}>${upd.checking ? '检查中…' : '立即检查更新'}</button>
           ${isAndroidUA && upd.hasUpdate ? `<a class="btn btn-sm btn-primary" href="/__android/settings">打开手机端下载并校验安装</a>` : ''}
           ${canSelfUpdate ? `<button type="button" class="btn btn-sm btn-primary" id="upd-apply-btn" ${selfUpdateBusy ? 'disabled' : ''}>${selfUpdateBusy ? '升级进行中…' : '一键下载并升级'}</button>` : ''}
           ${!isAndroidUA && !upd.inDocker && upd.hasUpdate && upd.assetUrl ? `<a class="btn btn-sm ${canSelfUpdate ? '' : 'btn-primary'}" href="${esc(upd.assetUrl)}" target="_blank" rel="noopener noreferrer">${canSelfUpdate ? '手动下载 ' : '下载 '}${esc(upd.assetName)}${upd.assetSize ? ` (${fmtBytes(upd.assetSize)})` : ''}</a>` : ''}
@@ -8722,7 +9648,7 @@
       <div class="card">
         <div class="section-head">
           <h3>磁盘与数据库缓存统计</h3>
-          <button type="button" class="btn btn-sm btn-danger" data-clear-cache="all">清空全部缓存</button>
+          <button type="button" class="btn btn-sm" data-clear-cache="all">清空全部缓存</button>
         </div>
         <div class="stat-grid">
           <div class="stat-box">
@@ -8776,7 +9702,7 @@
       <div class="card">
         <div class="section-head" style="margin-bottom:8px">
           <h3 style="margin:0">已记住的压缩包密码（全服共享 · ${apwGroups.length} 组 · ${apwTotalBindings} 本）</h3>
-          ${apwGroups.length > 0 ? `<button type="button" class="btn btn-sm btn-danger" id="apw-clear-all">全部清空</button>` : ''}
+          ${apwGroups.length > 0 ? `<button type="button" class="btn btn-sm" id="apw-clear-all">全部清空</button>` : ''}
         </div>
         <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0">在网页阅读器打开加密 ZIP / RAR 并输入正确密码后会自动记住并绑定对应漫画，同文件夹其它文件也会自动尝试复用。删除或清空密码后将同步清理对应解密页缓存，下次打开会重新提示输入密码。</p>
         ${apwGroups.length === 0 ? `<div class="empty-box" style="padding:18px">暂未记住任何压缩包密码。</div>` : `
@@ -8787,10 +9713,10 @@
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                     <span class="badge">密码 #${idx + 1}</span>
                     <code data-apw-text="${esc(g.id)}" data-apw-shown="0" style="font-size:13px;padding:2px 8px;border-radius:6px;background:var(--bg-input)">••••••••</code>
-                    <button type="button" class="btn btn-sm btn-ghost" data-apw-toggle="${esc(g.id)}">显示</button>
+                    <button type="button" class="btn btn-sm" data-apw-toggle="${esc(g.id)}">显示</button>
                     <span style="font-size:12px;color:var(--text-muted)">绑定 ${(g.bindings || []).length} 本 · 更新于 ${fmtTime(g.updatedAt)}</span>
                   </div>
-                  <button type="button" class="btn btn-sm btn-danger" data-apw-del-group="${esc(g.id)}">删除此密码</button>
+                  <button type="button" class="btn btn-sm" data-apw-del-group="${esc(g.id)}">删除此密码</button>
                 </div>
                 ${(g.bindings || []).length === 0 ? `<div style="font-size:12px;color:var(--text-muted)">暂无可见绑定条目</div>` : `
                   <div class="table-wrap"><table class="data-table">
@@ -8802,7 +9728,7 @@
                           <td style="font-size:12.5px">${esc(b.bookName)}</td>
                           <td style="font-size:12px;color:var(--text-secondary)">${esc(b.libraryName || '—')}</td>
                           <td style="font-size:12px;color:var(--text-muted)">${fmtTime(b.updatedAt)}</td>
-                          <td><button type="button" class="btn btn-sm btn-ghost" data-apw-del-binding="${esc(b.bookId)}">解绑</button></td>
+                          <td><button type="button" class="btn btn-sm" data-apw-del-binding="${esc(b.bookId)}">解绑</button></td>
                         </tr>`).join('')}
                     </tbody>
                   </table></div>`}
@@ -8831,7 +9757,7 @@
           ${isAndroidUA
             ? `<a class="btn btn-sm btn-primary" href="/__android/settings">前往手机端设置导出 (.txt)</a>`
             : `<a class="btn btn-sm btn-primary" href="/admin/api/diagnostics/export" download>导出诊断报告 (.txt)</a>`}
-          <button type="button" class="btn btn-sm btn-danger" id="diag-clear-btn">清空日志</button>
+          <button type="button" class="btn btn-sm" id="diag-clear-btn">清空日志</button>
         </div>
         <pre class="diag-log-view" id="diag-log-preview">${esc(formatDiagLines(diagEvents))}</pre>
       </div>
@@ -9126,7 +10052,7 @@
                           <button type="button" class="btn btn-sm" data-usr-reset="${esc(u.id)}">重置密码</button>
                           <button type="button" class="btn btn-sm" data-usr-toggle="${esc(u.id)}" data-usr-enabled="${u.enabled ? '1' : '0'}">${u.enabled ? '停用' : '启用'}</button>
                           <button type="button" class="btn btn-sm" data-usr-kick="${esc(u.id)}">下线</button>
-                          <button type="button" class="btn btn-sm btn-danger" data-usr-del="${esc(u.id)}">删除</button>
+                          <button type="button" class="btn btn-sm" data-usr-del="${esc(u.id)}">删除</button>
                         </div>`}
                   </td>
                 </tr>`;
@@ -9804,8 +10730,8 @@
             </div>
             <h1 style="margin:6px 0 10px;font-size:22px">${esc(col.name)}</h1>
             <div class="detail-cta">
-              <button type="button" class="btn btn-sm" id="btn-edit-col">编辑收藏夹</button>
-              <button type="button" class="btn btn-sm btn-danger" id="btn-delete-col">删除收藏夹</button>
+              <button type="button" class="btn" id="btn-edit-col">编辑收藏夹</button>
+              <button type="button" class="btn" id="btn-delete-col">删除收藏夹</button>
             </div>
           </div>
         </section>
@@ -9815,22 +10741,31 @@
               ${items.map((s, idx) => {
                 const meta = s.metadata || {};
                 const title = meta.title || s.name || '未命名';
+                const origDiff = s.name && s.name !== title ? s.name : '';
+                const isOneShot = Boolean(s.oneshot);
                 const total = Number(s.booksCount || 0);
                 const unread = Number(s.booksUnreadCount || 0);
                 const read = Number(s.booksReadCount || 0);
                 const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
+                const subText = isOneShot
+                  ? (origDiff ? `单篇 · ${origDiff}` : '单篇')
+                  : (origDiff || `共 ${total} 册`);
+                const subTooltip = isOneShot
+                  ? subText
+                  : (origDiff && total > 0 ? `${origDiff} · 共 ${total} 册` : subText);
                 return `
-                  <div class="poster-card org-member-card">
+                  <div class="poster-card org-member-card" data-series-id="${esc(s.id)}"${isOneShot ? ' data-oneshot="1"' : ''}>
                     <a href="/series/${encodeURIComponent(s.id)}" data-nav style="display:flex;flex-direction:column;flex:1">
                       <div class="poster-thumb">
                         <img loading="lazy" src="/api/v1/series/${encodeURIComponent(s.id)}/thumbnail?v=${state.coverVer}" alt="${esc(title)}">
                         ${col.ordered ? `<span class="poster-badge-top-left">#${idx + 1}</span>` : ''}
-                        ${unread > 0 ? `<span class="poster-badge-top-right">${unread}</span>` : ''}
-                        ${read > 0 ? `<div class="poster-progress-bar"><span style="width:${pct}%"></span></div>` : ''}
+                        ${unread > 0 ? `<span class="poster-badge-top-right" title="${unread} 册未读">${unread}</span>` : ''}
+                        ${isOneShot ? `<span class="poster-badge-bottom-left" title="单篇 (One-shot)">单篇</span>` : ''}
+                        ${read > 0 ? `<div class="poster-progress-bar" title="已读 ${read} / ${total} 册"><span style="width:${pct}%"></span></div>` : ''}
                       </div>
                       <div class="poster-body">
                         <div class="poster-title" title="${esc(title)}">${esc(title)}</div>
-                        <div class="poster-sub">${s.oneshot ? '单本' : `共 ${total} 册`}</div>
+                        <div class="poster-sub" title="${esc(subTooltip)}">${esc(subText)}</div>
                         ${librarySourceText(s.libraryId) ? `<div class="poster-source" title="${esc(librarySourceText(s.libraryId))}">${esc(librarySourceText(s.libraryId))}</div>` : ''}
                       </div>
                     </a>
@@ -9993,8 +10928,8 @@
             <h1 style="margin:6px 0 8px;font-size:22px">${esc(rl.name)}</h1>
             ${rl.summary ? `<p class="detail-summary" style="margin:0 0 12px">${esc(rl.summary)}</p>` : ''}
             <div class="detail-cta">
-              <button type="button" class="btn btn-sm" id="btn-edit-rl">编辑阅读列表</button>
-              <button type="button" class="btn btn-sm btn-danger" id="btn-delete-rl">删除阅读列表</button>
+              <button type="button" class="btn" id="btn-edit-rl">编辑阅读列表</button>
+              <button type="button" class="btn" id="btn-delete-rl">删除阅读列表</button>
             </div>
           </div>
         </section>
@@ -10551,7 +11486,7 @@
                       <td><strong>${esc(k.name)}</strong></td>
                       <td><code>${esc(k.keyPrefix)}…</code></td>
                       <td style="font-size:12px;color:var(--text-muted)">${fmtTime(k.lastUsedAt || k.createdAt)}</td>
-                      <td><button type="button" class="btn btn-sm btn-danger" data-acc-del-ak="${esc(k.id)}">吊销</button></td>
+                      <td><button type="button" class="btn btn-sm" data-acc-del-ak="${esc(k.id)}">吊销</button></td>
                     </tr>`).join('')}
                 </tbody>
               </table></div>`}
@@ -10571,7 +11506,7 @@
             </div>
           </div>
           <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.65">
-            绑定你自己的 Bangumi 账号后，你在本站的新增阅读进度会自动单向同步到你的 Bangumi 收藏（与其他用户的进度和 Bangumi 账号完全隔离）。
+            绑定你自己的 Bangumi 账号后，至少读完一卷或一话（标为已读）时会自动将卷 / 话进度单向同步到你的 Bangumi 收藏（仅翻页未读完不会触发同步，且与其他用户的进度和账号完全隔离）。
           </p>
           ${tr.hasToken ? `
             <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:10px;padding:8px 10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);font-size:12px;color:var(--text-secondary)">
@@ -10581,10 +11516,10 @@
               ${tr.lastRefreshError ? `<span style="color:var(--danger)">最近刷新失败：${esc(tr.lastRefreshError)}</span>` : ''}
             </div>` : ''}
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px">
-            <button type="button" class="btn btn-bgm" id="acc-bgm-oauth-start">${tr.hasToken && tr.autoRefresh ? '重新进行 Bangumi OAuth 授权' : '使用 Bangumi OAuth 一键授权（推荐）'}</button>
+            <button type="button" class="btn btn-sm" id="acc-bgm-oauth-start">${tr.hasToken && tr.autoRefresh ? '重新进行 Bangumi OAuth 授权' : '使用 Bangumi OAuth 一键授权（推荐）'}</button>
             ${tr.hasToken && tr.autoRefresh ? `<button type="button" class="btn btn-sm" id="acc-bgm-oauth-refresh">立即刷新授权</button>` : ''}
             ${tr.hasToken ? `<button type="button" class="btn btn-sm" id="acc-bgm-test">测试连接</button>` : ''}
-            ${tr.hasToken ? `<button type="button" class="btn btn-sm btn-danger" id="acc-bgm-clear">解绑清空</button>` : ''}
+            ${tr.hasToken ? `<button type="button" class="btn btn-sm" id="acc-bgm-clear">解绑清空</button>` : ''}
           </div>
           <form id="acc-bgm-form" style="display:grid;gap:10px">
             <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center">
@@ -10594,7 +11529,7 @@
               </label>
               <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary)">
                 <span>NSFW 策略：</span>
-                <select id="acc-bgm-nsfw-mode" style="height:32px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+                <select id="acc-bgm-nsfw-mode" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
                   <option value="skip" ${(tr.nsfwMode || 'skip') === 'skip' ? 'selected' : ''}>跳过 NSFW 作品不同步（默认）</option>
                   <option value="private" ${tr.nsfwMode === 'private' ? 'selected' : ''}>以私密收藏（private）同步 NSFW</option>
                 </select>
@@ -10611,15 +11546,15 @@
                 <div>
                   <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">Personal Access Token（<a href="https://next.bgm.tv/demo/access-token" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">前往获取 ↗</a>）：</div>
                   <div class="inline-action-bar">
-                    <input type="password" id="acc-bgm-token" autocomplete="off" placeholder="粘贴 Bangumi Personal Access Token" style="height:34px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
-                    <button type="submit" class="btn btn-sm btn-primary">验证并保存 PAT</button>
+                    <input type="password" id="acc-bgm-token" autocomplete="off" placeholder="粘贴 Bangumi Personal Access Token" style="height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
+                    <button type="submit" class="btn btn-sm">验证并保存 PAT</button>
                     <button type="button" class="btn btn-sm" id="acc-bgm-pat-test">测试输入 Token</button>
                   </div>
                 </div>
                 <div>
                   <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">若 OAuth 弹窗被拦截，可手动粘贴回调 URL 或授权码 code：</div>
                   <div class="inline-action-bar">
-                    <input type="text" id="acc-bgm-oauth-manual-code" placeholder="粘贴回调链接（含 ?code=...）或纯 code" style="height:34px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
+                    <input type="text" id="acc-bgm-oauth-manual-code" placeholder="粘贴回调链接（含 ?code=...）或纯 code" style="height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
                     <button type="button" class="btn btn-sm" id="acc-bgm-oauth-manual-submit">提交完成授权</button>
                   </div>
                 </div>
@@ -10642,7 +11577,8 @@
                     const progParts = [];
                     const tLbl = fmtBgmCollectionType(rec.remoteType);
                     if (tLbl) progParts.push(tLbl);
-                    if (rec.remoteVolStatus > 0) progParts.push(`第 ${rec.remoteVolStatus} 卷`);
+                    if (Number(rec.remoteVolStatus) > 0) progParts.push(`第 ${Number(rec.remoteVolStatus)} 卷`);
+                    if (Number(rec.remoteEpStatus) > 0) progParts.push(`第 ${Number(rec.remoteEpStatus)} 话`);
                     if (rec.remotePrivate) progParts.push('私密');
                     return `
                       <tr>
@@ -10673,7 +11609,7 @@
                     <td style="font-size:12px;color:var(--text-secondary);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.userAgent || '—')}</td>
                     <td>${fmtTime(s.lastSeenAt)}</td>
                     <td>${esc(expTxt)}</td>
-                    <td>${!s.current && sid ? `<button type="button" class="btn btn-sm btn-danger" data-acc-del-sess="${esc(sid)}">强制下线</button>` : ''}</td>
+                    <td>${!s.current && sid ? `<button type="button" class="btn btn-sm" data-acc-del-sess="${esc(sid)}">强制下线</button>` : ''}</td>
                   </tr>`;
               }).join('')}
             </tbody>
@@ -11108,7 +12044,7 @@
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
               <button type="button" class="btn btn-primary" id="agent-auth-approve">批准授权并签发 API Key</button>
-              <button type="button" class="btn btn-danger" id="agent-auth-reject">拒绝请求</button>
+              <button type="button" class="btn" id="agent-auth-reject">拒绝请求</button>
               <a href="/admin?tab=bangumi" data-nav class="btn">返回管理后台</a>
             </div>
           ` : `
@@ -11215,6 +12151,264 @@
       renderAdminBangumi(target);
     }
   });
+
+  // --- Reader Return Silent Refresh ---
+
+  let readerReturnSeq = 0;
+
+  function patchSeriesCardProgress(cardEl, seriesObj) {
+    if (!cardEl || !seriesObj) return;
+    const thumb = cardEl.querySelector('.poster-thumb');
+    if (!thumb) return;
+    const removeEl = (el) => {
+      if (!el) return;
+      if (el.parentNode && typeof el.parentNode.removeChild === 'function') {
+        el.parentNode.removeChild(el);
+      } else if (typeof el.remove === 'function') {
+        el.remove();
+      }
+    };
+    const unread = Number(seriesObj.booksUnreadCount || 0);
+    const total = Number(seriesObj.booksCount || 0);
+    const read = Number(seriesObj.booksReadCount || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
+
+    let unreadBadge = thumb.querySelector('.poster-badge-top-right');
+    if (unread > 0) {
+      if (!unreadBadge) {
+        unreadBadge = document.createElement('span');
+        unreadBadge.className = 'poster-badge-top-right';
+        thumb.appendChild(unreadBadge);
+      }
+      unreadBadge.textContent = String(unread);
+      unreadBadge.setAttribute('title', `${unread} 册未读`);
+    } else if (unreadBadge) {
+      removeEl(unreadBadge);
+    }
+
+    let progressBar = thumb.querySelector('.poster-progress-bar');
+    if (read > 0) {
+      if (!progressBar) {
+        progressBar = document.createElement('div');
+        progressBar.className = 'poster-progress-bar';
+        const fill = document.createElement('span');
+        progressBar.appendChild(fill);
+        thumb.appendChild(progressBar);
+      }
+      progressBar.setAttribute('title', `已读 ${read} / ${total} 册`);
+      let fill = progressBar.querySelector('span');
+      if (!fill) {
+        fill = document.createElement('span');
+        progressBar.appendChild(fill);
+      }
+      fill.style.width = `${pct}%`;
+    } else if (progressBar) {
+      removeEl(progressBar);
+    }
+  }
+
+  function applyOptimisticOneShotProgress(detail) {
+    const hero = document.querySelector('.detail-hero[data-oneshot-detail="1"]');
+    if (!hero) return;
+    const bookId = hero.getAttribute('data-oneshot-book-id') || '';
+    const entries = Array.isArray(detail?.progress) ? detail.progress : [];
+    const entry = entries.find((p) => p && String(p.bookId) === bookId)
+      || (detail && String(detail.bookId || '') === bookId ? { bookId, page: Number(detail.page || 0), total: Number(detail.total || 0) } : null);
+    if (!entry || !(Number(entry.page) > 0)) return;
+    const page = Number(entry.page);
+    const total = Number(entry.total || 0);
+    const completed = total > 0 && page >= total;
+    const link = hero.querySelector('[data-oneshot-read-link]');
+    if (link) {
+      const label = completed ? '重新阅读' : `继续阅读（第 ${page} 页）`;
+      link.setAttribute('title', label);
+      link.innerHTML = `<span class="btn-part-fixed">▶\u00a0${esc(label)}</span>`;
+      const href = link.getAttribute('href') || '';
+      if (href) {
+        link.setAttribute('href', href.replace(/([?&])page=\d+/, `$1page=${completed ? 1 : page}`));
+      }
+    }
+    const badge = hero.querySelector('[data-oneshot-read-badge]');
+    if (badge) {
+      badge.className = completed ? 'badge badge-success' : 'badge badge-accent';
+      badge.textContent = completed ? '已读完' : `阅读中 · 第 ${page}${total > 0 ? ` / ${total}` : ''} 页`;
+    }
+  }
+
+  async function handleReaderReturn(detail) {
+    const uid = currentUserId();
+    if (!uid) return;
+    const payload = detail && typeof detail === 'object' ? detail : {};
+    if (payload.userId && String(payload.userId) !== uid) return;
+
+    const rrSeq = ++readerReturnSeq;
+    const seq = routeSeq;
+    const pathname = location.pathname;
+    const isStillCurrent = () => rrSeq === readerReturnSeq && seq === routeSeq && currentUserId() === uid && location.pathname === pathname;
+    const opts = { headers: { 'X-FK115-User-Id': uid } };
+    const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    const restoreScroll = () => {
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
+      }
+    };
+    const findSeriesCards = (sid) => {
+      if (!sid) return [];
+      return Array.from(document.querySelectorAll('[data-series-id]'))
+        .filter((el) => el.getAttribute('data-series-id') === sid);
+    };
+    const resolveTargetSeriesId = async () => {
+      if (payload.seriesId) return String(payload.seriesId);
+      const bookId = payload.bookId || (Array.isArray(payload.progress) && payload.progress[0]?.bookId) || '';
+      if (!bookId) return '';
+      try {
+        const book = await api(`/api/v1/books/${encodeURIComponent(bookId)}`, opts);
+        return book && book.seriesId ? String(book.seriesId) : '';
+      } catch (_) {
+        return '';
+      }
+    };
+
+    try {
+      // 1. Home (/): silently refresh Continue Reading + matching poster cards without resetting scroll
+      if (pathname === '/' || pathname === '') {
+        const tasks = [];
+        const continueSize = displayPref('homeContinueSize');
+        const contEl = document.getElementById('home-continue');
+        if (continueSize > 0 && contEl) {
+          tasks.push(
+            api(`/admin/api/bookshelf/continue-reading?size=${continueSize}&merge_bangumi=${mergedWorks() ? '1' : '0'}`, opts)
+              .then((res) => {
+                if (!isStillCurrent()) return;
+                const slot = document.getElementById('home-continue');
+                if (slot) slot.innerHTML = renderHomeContinueHTML(res);
+              })
+              .catch(() => {}),
+          );
+        }
+        tasks.push(
+          resolveTargetSeriesId().then(async (targetSid) => {
+            if (!targetSid || !isStillCurrent()) return;
+            const cards = findSeriesCards(targetSid);
+            if (cards.length === 0) return;
+            const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
+            if (!isStillCurrent() || !updatedSeries) return;
+            findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
+          }).catch(() => {}),
+        );
+        await Promise.all(tasks);
+        if (isStillCurrent()) restoreScroll();
+        return;
+      }
+
+      // 2. Series / One-Shot Detail (/series/:id): silent in-place refresh keeping scroll & list state
+      const seriesMatch = pathname.match(/^\/series\/([^/]+)$/);
+      if (seriesMatch) {
+        const currentSeriesID = decodeURIComponent(seriesMatch[1]);
+        const expectedReqSeq = (state.seriesDetailReqSeq || 0) + 1;
+        const refreshed = await renderSeriesDetail(currentSeriesID, { silent: true });
+        if (!refreshed && isStillCurrent() && state.seriesDetailReqSeq === expectedReqSeq) {
+          applyOptimisticOneShotProgress(payload);
+          restoreScroll();
+        }
+        return;
+      }
+
+      // 3. Book Detail (/book/:id or /books/:id): silent in-place refresh keeping scroll
+      const bookMatch = pathname.match(/^\/books?\/([^/]+)$/);
+      if (bookMatch) {
+        const currentBookID = decodeURIComponent(bookMatch[1]);
+        await renderBookDetail(currentBookID, { silent: true });
+        return;
+      }
+
+      // 4. Libraries Browse (/libraries or /libraries/:id): patch matching card(s) or silently refresh filtered grid
+      if (pathname === '/libraries' || pathname.startsWith('/libraries/')) {
+        const libraryID = pathname.startsWith('/libraries/') ? decodeURIComponent(pathname.slice('/libraries/'.length)) : '';
+        const sp = new URLSearchParams(location.search);
+        const hasReadStatusFilter = Boolean((sp.get('read_status') || '').trim());
+        const targetSid = await resolveTargetSeriesId();
+        if (!isStillCurrent()) return;
+        const matchedCards = targetSid ? findSeriesCards(targetSid) : [];
+        if (!hasReadStatusFilter && matchedCards.length > 0) {
+          const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
+          if (!isStillCurrent() || !updatedSeries) return;
+          findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
+          restoreScroll();
+          return;
+        }
+        const grid = document.getElementById('library-cards');
+        const hasShelfView = Boolean(grid || (typeof document.querySelector === 'function' && document.querySelector('.shelf-empty-box')));
+        if (!hasShelfView || (!hasReadStatusFilter && !mergedWorks())) return;
+        const sort = sp.get('sort') || 'lastModifiedDate,desc';
+        const isRandomSort = sort.trim().toLowerCase().includes('random');
+        const infinite = Boolean(displayPref('shelfInfiniteScroll')) && !isRandomSort;
+        if (typeof renderLibraries === 'function' && infinite) {
+          await renderLibraries(libraryID, { silent: true });
+          return;
+        }
+        const rawPage = Math.max(0, parseInt(sp.get('page') || '0', 10) || 0);
+        const page = infinite ? 0 : rawPage;
+        const size = displayPref('shelfPageSize');
+        const apiParams = new URLSearchParams();
+        apiParams.set('page', String(page));
+        apiParams.set('size', String(size));
+        apiParams.set('sort', sort);
+        if (libraryID) apiParams.set('library_id', libraryID);
+        if (sp.get('q')) apiParams.set('search', sp.get('q'));
+        if (sp.get('read_status')) apiParams.set('read_status', sp.get('read_status'));
+        if (sp.get('scrape_status')) apiParams.set('scrape_status', sp.get('scrape_status'));
+        if (sp.get('oneshot') !== null && sp.get('oneshot') !== '') apiParams.set('oneshot', sp.get('oneshot'));
+        if (sp.get('status')) apiParams.set('status', sp.get('status'));
+        if (sp.get('genre')) apiParams.set('genre', sp.get('genre'));
+        if (sp.get('tag')) apiParams.set('tag', sp.get('tag'));
+        if (sp.get('publisher')) apiParams.set('publisher', sp.get('publisher'));
+        if (sp.get('author')) apiParams.set('author', sp.get('author'));
+        const seriesPath = mergedWorks() ? '/admin/api/bookshelf/series' : '/api/v1/series';
+        if (mergedWorks()) apiParams.set('merge_bangumi', '1');
+        const res = await api(`${seriesPath}?${apiParams.toString()}`, opts);
+        if (!isStillCurrent()) return;
+        const items = (res && res.content) || [];
+        if (typeof renderLibraries === 'function') {
+          await renderLibraries(libraryID, { silent: true, prefetchedRes: res });
+          return;
+        }
+        const liveGrid = document.getElementById('library-cards');
+        if (liveGrid) {
+          liveGrid.innerHTML = items.map((item) => seriesCardHTML(item, libraryID)).join('');
+        }
+        const countChip = document.getElementById('shelf-count');
+        if (countChip && res && typeof res.totalElements === 'number') {
+          countChip.innerHTML = `共 <strong>${res.totalElements.toLocaleString()}</strong> 部作品`;
+        }
+        restoreScroll();
+        return;
+      }
+
+      // 5. Collection Detail (/collections/:id): patch matching series cards in-place
+      if (pathname.startsWith('/collections/')) {
+        const targetSid = await resolveTargetSeriesId();
+        if (!targetSid || !isStillCurrent()) return;
+        if (findSeriesCards(targetSid).length === 0) return;
+        const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
+        if (!isStillCurrent() || !updatedSeries) return;
+        findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
+        restoreScroll();
+      }
+    } catch (_) {
+      // Silent refresh must never disrupt reading flow with error toasts.
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('mangaalpha:reader-return', (event) => {
+        handleReaderReturn(event && event.detail ? event.detail : {});
+      });
+    }
+    window.__mangaalphaOnReaderReturn = (detail) => handleReaderReturn(detail || {});
+  }
 
   // --- Router ---
 

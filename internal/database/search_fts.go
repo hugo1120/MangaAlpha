@@ -93,6 +93,8 @@ DROP TRIGGER IF EXISTS trg_sfts_meta_au;
 DROP TRIGGER IF EXISTS trg_sfts_meta_ad;
 DROP TRIGGER IF EXISTS trg_sfts_tags_ai;
 DROP TRIGGER IF EXISTS trg_sfts_tags_ad;
+DROP TRIGGER IF EXISTS trg_sfts_book_tags_ai;
+DROP TRIGGER IF EXISTS trg_sfts_book_tags_ad;
 DROP TRIGGER IF EXISTS trg_sfts_genres_ai;
 DROP TRIGGER IF EXISTS trg_sfts_genres_ad;
 DROP TRIGGER IF EXISTS trg_sfts_authors_ai;
@@ -714,6 +716,26 @@ func (s *Store) attachSeriesFTSTaxonomies(ctx context.Context, batch []seriesFTS
 			return err
 		}
 		tRows.Close()
+
+		btRows, err := s.db.QueryContext(ctx, `SELECT series_id, tag FROM series_book_tags WHERE series_id IN `+ph, args...)
+		if err != nil {
+			return err
+		}
+		for btRows.Next() {
+			var sid, val string
+			if err := btRows.Scan(&sid, &val); err != nil {
+				btRows.Close()
+				return err
+			}
+			if idx, ok := idxByID[sid]; ok {
+				batch[idx].tags = append(batch[idx].tags, val)
+			}
+		}
+		if err := btRows.Err(); err != nil {
+			btRows.Close()
+			return err
+		}
+		btRows.Close()
 
 		gRows, err := s.db.QueryContext(ctx, `SELECT series_id, genre FROM series_genres WHERE series_id IN `+ph, args...)
 		if err != nil {

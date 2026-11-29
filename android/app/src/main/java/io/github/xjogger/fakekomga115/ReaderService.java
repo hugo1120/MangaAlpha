@@ -143,7 +143,7 @@ public final class ReaderService extends Service {
         }
 
         void startIfStopped() {
-            if (server == null && !starting) {
+            if (isLocalMode() && server == null && !starting) {
                 stopping = false;
                 startEngine();
             }
@@ -226,10 +226,20 @@ public final class ReaderService extends Service {
         return getSharedPreferences(PREFS, MODE_PRIVATE);
     }
 
-    @Override public IBinder onBind(Intent intent) { return binder; }
+    private boolean isLocalMode() {
+        return new AppBootstrapPrefs(this).mode() == AppBootstrapPrefs.Mode.LOCAL;
+    }
+
+    @Override public IBinder onBind(Intent intent) {
+        return isLocalMode() ? binder : null;
+    }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && STOP.equals(intent.getAction())) {
+            stopEngine("本机书库已停止");
+            return START_NOT_STICKY;
+        }
+        if (!isLocalMode()) {
             stopEngine("本机书库已停止");
             return START_NOT_STICKY;
         }
@@ -245,7 +255,7 @@ public final class ReaderService extends Service {
         startForeground(1, buildNotification());
         DiagnosticsLog.append(this, "info", "android_service", "start", "STARTING", "foreground service started");
         ENGINE.execute(() -> {
-            if (stopping) {
+            if (stopping || !isLocalMode()) {
                 starting = false;
                 return;
             }
@@ -257,9 +267,10 @@ public final class ReaderService extends Service {
                 try {
                     server = Mobile.start(dataDir, cacheDir, documents, port);
                 } catch (Exception e) {
-                    if (port == 0 || stopping) throw e;
+                    if (port == 0 || stopping || !isLocalMode()) throw e;
                     server = Mobile.start(dataDir, cacheDir, documents, 0);
                 }
+                if (stopping || !isLocalMode()) return;
                 prefs().edit().putInt(KEY_PORT, Uri.parse(server.origin()).getPort()).apply();
                 String appVersion = resolveAppVersionTag();
                 if (!appVersion.isEmpty()) {

@@ -1,0 +1,143 @@
+package io.github.xjogger.fakekomga115;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.net.Uri;
+import android.webkit.WebView;
+
+import org.json.JSONException;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.List;
+
+final class ReaderLaunchInterceptor {
+    static final int REQUEST_CODE = 13;
+    static final String SPA_PROMPT = "mangaalpha:open-reader";
+    private static NativeReaderLauncher launcher;
+    private Request active;
+    private String activeSessionKey;
+
+    static final class Request {
+        final String origin;
+        final boolean local;
+        final String sessionKey;
+        final String seriesId;
+        final String bookId;
+        final int page;
+        final boolean incognito;
+
+        Request(ReaderPreferences.Session session, String seriesId, String bookId, int page, boolean incognito) {
+            this.origin = session.origin.url;
+            this.local = session.local;
+            this.sessionKey = session.key;
+            this.seriesId = seriesId;
+            this.bookId = bookId;
+            this.page = page;
+            this.incognito = incognito;
+        }
+    }
+
+    static void register(NativeReaderLauncher value) {
+        launcher = value;
+    }
+
+    static boolean available() {
+        return launcher != null;
+    }
+
+    boolean open(Activity host, ServerOrigin origin, Uri uri, boolean local) {
+        if (launcher == null || origin == null || !origin.contains(uri)) return false;
+        ReaderPreferences.Session session = new ReaderPreferences.Session(origin, local);
+        Request request = parse(session, uri);
+        if (request == null) return false;
+        if (!request.incognito && ReaderPreferences.useWebReader(session)) return false;
+        if (active != null) return true;
+        try {
+            if (!launcher.launch(host, REQUEST_CODE, request)) return false;
+            active = request;
+            activeSessionKey = session.key;
+            return true;
+        } catch (ActivityNotFoundException ignored) {
+            return false;
+        }
+    }
+
+    private static Request parse(ReaderPreferences.Session session, Uri uri) {
+        List<String> parts = uri.getPathSegments();
+        if (parts.size() != 5 || !"reader".equals(parts.get(0)) || !"series".equals(parts.get(1))
+                || !"book".equals(parts.get(3)) || !parts.get(2).matches("[A-Za-z0-9_-]+")
+                || !parts.get(4).matches("[A-Za-z0-9_-]+")) return null;
+        int page = 0;
+        try { page = Math.max(1, Integer.parseInt(uri.getQueryParameter("page"))); }
+        catch (NumberFormatException ignored) {}
+        String privateMode = uri.getQueryParameter("incognito");
+        return new Request(session, parts.get(2), parts.get(4), page,
+                "1".equals(privateMode) || "true".equalsIgnoreCase(privateMode));
+    }
+
+    Uri dispatchReturn(ServerOrigin origin, WebView web, boolean local, int result, Intent data) {
+        Request request = active;
+        String sessionKey = activeSessionKey;
+        clear();
+        if (request == null || origin == null || web == null || !origin.url.equals(request.origin)
+                || !origin.contains(web.getUrl()) || result != Activity.RESULT_OK || data == null) return null;
+        ReaderPreferences.Session session = new ReaderPreferences.Session(origin, local);
+        if (!session.key.equals(sessionKey)) return null;
+        try {
+            String progress = data.getStringExtra("progress");
+            String userId = data.getStringExtra("userId");
+            if (progress != null && userId != null && !request.incognito) {
+                JSONObject detail = new JSONObject().put("seriesId", request.seriesId)
+                        .put("bookId", data.getStringExtra("bookId"))
+                        .put("page", data.getIntExtra("page", request.page))
+                        .put("userId", userId).put("progress", new JSONArray(progress));
+                web.evaluateJavascript("window.dispatchEvent(new CustomEvent('mangaalpha:reader-return',{detail:"
+                        + detail + "}));", null);
+            }
+        } catch (JSONException ignored) {}
+        Uri destination = data.getData();
+        if (destination != null && origin.contains(destination)) {
+            Request target = parse(session, destination);
+            if (target != null && target.seriesId.equals(request.seriesId)) return destination;
+        }
+        return null;
+    }
+
+    void clear() {
+        active = null;
+        activeSessionKey = null;
+    }
+
+    static final String SPA_SCRIPT = """
+        (() => {
+          if (window.__mangaAlphaReaderBridge) return;
+          window.__mangaAlphaReaderBridge = true;
+          const open = (target) => {
+            try {
+              const url = new URL(target, location.href);
+              return url.origin === location.origin &&
+                /^\\/reader\\/series\\/[^/]+\\/book\\/[^/]+\\/?$/.test(url.pathname) &&
+                window.prompt('mangaalpha:open-reader', url.href) === 'handled';
+            } catch (_) { return false; }
+          };
+          document.addEventListener('click', (event) => {
+            if (event.defaultPrevented || event.button !== 0 || event.ctrlKey ||
+                event.metaKey || event.altKey || event.shiftKey) return;
+            const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+            if (link && open(link.href)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          }, true);
+          for (const method of ['pushState', 'replaceState']) {
+            const original = history[method];
+            history[method] = function (...args) {
+              if (args[2] != null && open(args[2])) return;
+              return original.apply(this, args);
+            };
+          }
+        })();
+        """;
+}

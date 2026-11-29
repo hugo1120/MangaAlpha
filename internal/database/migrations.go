@@ -124,6 +124,9 @@ func applyMigrations(db *sql.DB) error {
 		{"series_metadata", "is_nsfw", "INTEGER NOT NULL DEFAULT 0"},
 		{"series_metadata", "bgm_rank", "INTEGER"},
 		{"series_metadata", "nsfw_lock", "INTEGER NOT NULL DEFAULT 0"},
+		{"series_metadata", "total_episode_count", "INTEGER"},
+		{"bangumi_tracker_records", "remote_ep_status", "INTEGER NOT NULL DEFAULT 0"},
+		{"bangumi_tracker_records", "last_local_ep", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, migration := range migrations {
 		if err := addColumnIfMissing(db, migration.table, migration.column, migration.definition); err != nil {
@@ -154,7 +157,10 @@ func applyMigrations(db *sql.DB) error {
 	if err := createShelfRevisions(db); err != nil {
 		return err
 	}
-	return clearLegacyBangumiBookTitles(db)
+	if err := clearLegacyBangumiBookTitles(db); err != nil {
+		return err
+	}
+	return ensureSeriesBooksMetadata(db)
 }
 
 const clearBangumiBookTitlesMigrationKey = "migration_v35_clear_bgm_book_titles_done"
@@ -1511,6 +1517,95 @@ CREATE TRIGGER IF NOT EXISTS trg_union_book_metadata_%[1]s AFTER %[1]s ON book_m
  SELECT b.library_id,b.id FROM books b WHERE b.id=%[2]s.book_id
  AND EXISTS (SELECT 1 FROM union_book_sources WHERE union_book_id=b.id) ON CONFLICT DO NOTHING;
 END;`, op.name, op.record)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+const (
+	seriesBooksMetadataMigrationKey = "migration_v36_series_books_metadata"
+	seriesBookTagsFTSMigrationKey   = "migration_v36_series_book_tags_fts"
+)
+
+func ensureSeriesBooksMetadata(db *sql.DB) error {
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, ddl := range []string{seriesBooksMetadataSchema, seriesBooksMetadataProjectionTrigger} {
+		if _, err := tx.ExecContext(ctx, ddl); err != nil {
+			return err
+		}
+	}
+	for _, op := range []struct{ name, target, record, when string }{
+		{"insert", "INSERT", "NEW", ""},
+		{"delete", "DELETE", "OLD", ""},
+		{"update", "UPDATE OF summary,number,release_date,authors_json,tags_json", "NEW",
+			"WHEN " + metadataTupleDiff("OLD", "NEW", "summary,number,release_date,authors_json,tags_json")},
+	} {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+CREATE TRIGGER IF NOT EXISTS trg_series_books_metadata_%s AFTER %s ON book_metadata %s BEGIN
+ INSERT INTO series_books_metadata_dirty(series_id)
+ SELECT series_id FROM books WHERE id=%s.book_id ON CONFLICT DO NOTHING;
+ DELETE FROM series_books_metadata_dirty
+ WHERE series_id=(SELECT series_id FROM books WHERE id=%s.book_id) AND deferred=0
+   AND (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0;
+END;`, op.name, op.target, op.when, op.record, op.record)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+CREATE TRIGGER IF NOT EXISTS trg_series_books_metadata_book_id
+AFTER UPDATE OF book_id ON book_metadata
+WHEN NEW.book_id IS NOT OLD.book_id BEGIN
+ INSERT INTO series_books_metadata_dirty(series_id)
+ SELECT DISTINCT series_id FROM books WHERE id IN (OLD.book_id, NEW.book_id)
+ ON CONFLICT DO NOTHING;
+ DELETE FROM series_books_metadata_dirty
+ WHERE series_id IN (SELECT series_id FROM books WHERE id IN (OLD.book_id, NEW.book_id))
+   AND deferred=0
+   AND (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0;
+END;`); err != nil {
+		return err
+	}
+	var done bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?)", seriesBooksMetadataMigrationKey).Scan(&done); err != nil {
+		return err
+	}
+	if !done {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO series_books_metadata_dirty(series_id)
+SELECT DISTINCT b.series_id FROM book_metadata m CROSS JOIN books b ON b.id=m.book_id WHERE true
+ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+		if err := recomputeSeriesBooksMetadataTx(ctx, tx); err != nil {
+			return err
+		}
+		now := nowText()
+		if err := upsertSetting(ctx, tx, seriesBooksMetadataMigrationKey, now, now); err != nil {
+			return err
+		}
+	}
+	var ftsDone bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?)", seriesBookTagsFTSMigrationKey).Scan(&ftsDone); err != nil {
+		return err
+	}
+	if !ftsDone {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO search_fts_dirty(kind, row_id, gen)
+SELECT DISTINCT 's', s.rowid, 1
+FROM series_book_tags t JOIN series s ON s.id=t.series_id
+WHERE true
+ON CONFLICT(kind, row_id) DO UPDATE SET gen = gen + 1`); err != nil {
+			return err
+		}
+		now := nowText()
+		if err := upsertSetting(ctx, tx, seriesBookTagsFTSMigrationKey, now, now); err != nil {
 			return err
 		}
 	}

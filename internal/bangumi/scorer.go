@@ -30,6 +30,7 @@ type SubjectCandidate struct {
 	Status          string                    `json:"status"`
 	ReleaseDate     string                    `json:"releaseDate"`
 	TotalVolumes    *int                      `json:"totalVolumes,omitempty"`
+	TotalEpisodes   *int                      `json:"totalEpisodes,omitempty"`
 	Score           *float64                  `json:"score,omitempty"`
 	Rank            int                       `json:"rank,omitempty"`
 	CoverURL        string                    `json:"coverUrl"`
@@ -444,22 +445,23 @@ func ToScrapedMetadataWithQuery(seriesName string, parsed ParsedQuery, cand Subj
 	}
 	status := cand.Status
 	return database.ScrapedMetadata{
-		SubjectID:       cand.ID,
-		Confidence:      cand.Confidence,
-		CoverURL:        coverURL,
-		Score:           cand.Score,
-		Rank:            cand.Rank,
-		Status:          status,
-		Title:           displayTitle,
-		TitleSort:       displayTitle,
-		Summary:         strings.TrimSpace(cand.Summary),
-		Publisher:       strings.TrimSpace(cand.Publisher),
-		TotalBookCount:  cand.TotalVolumes,
-		ReleaseDate:     cand.ReleaseDate,
-		Genres:          cand.Genres,
-		Tags:            cand.Tags,
-		Authors:         cand.Authors,
-		AlternateTitles: altTitles,
+		SubjectID:         cand.ID,
+		Confidence:        cand.Confidence,
+		CoverURL:          coverURL,
+		Score:             cand.Score,
+		Rank:              cand.Rank,
+		Status:            status,
+		Title:             displayTitle,
+		TitleSort:         displayTitle,
+		Summary:           strings.TrimSpace(cand.Summary),
+		Publisher:         strings.TrimSpace(cand.Publisher),
+		TotalBookCount:    cand.TotalVolumes,
+		TotalEpisodeCount: cand.TotalEpisodes,
+		ReleaseDate:       cand.ReleaseDate,
+		Genres:            cand.Genres,
+		Tags:              cand.Tags,
+		Authors:           cand.Authors,
+		AlternateTitles:   altTitles,
 		Links: []database.WebLink{
 			{Label: "Bangumi", URL: SubjectWebURL(cand.ID)},
 		},

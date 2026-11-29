@@ -264,7 +264,7 @@ CREATE TABLE bangumi_tracker_records (
 		t.Fatalf("legacy bangumi tracker config lost: err=%v cfg=%+v", err, trCfg)
 	}
 	trRec, found, err := store.BangumiTrackerRecordBySubject(adminCtx, 1234)
-	if err != nil || !found || trRec.Status != "synced" || trRec.RemoteVolStatus != 1 {
+	if err != nil || !found || trRec.Status != "synced" || trRec.RemoteVolStatus != 1 || trRec.RemoteEpStatus != 0 || trRec.LastLocalEp != 0 {
 		t.Fatalf("legacy bangumi tracker record lost: found=%v err=%v rec=%+v", found, err, trRec)
 	}
 }

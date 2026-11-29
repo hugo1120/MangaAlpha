@@ -1,10 +1,12 @@
 plugins {
     id 'com.android.application' version '8.7.3'
+    id 'org.jetbrains.kotlin.android' version '2.3.21'
 }
 
 android {
     namespace 'io.github.xjogger.fakekomga115'
     compileSdk 35
+    ndkVersion '28.2.13676358'
     defaultConfig {
         applicationId 'io.github.xjogger.mangaalpha'
         minSdk 26
@@ -14,10 +16,38 @@ android {
         ndk { abiFilters 'arm64-v8a' }
     }
     sourceSets { main.assets.srcDir("../../docs/licenses") }
+    packaging { jniLibs.useLegacyPackaging = false }
+    buildTypes {
+        release {
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
 }
 
-dependencies { implementation files('libs/fk115.aar') }
+kotlin {
+    jvmToolchain(17)
+    compilerOptions {
+        // Kotlin 2.3.21 reads 2.3.0 metadata from mihonapp/image-decoder while
+        // emitting 2.1.0 metadata compatible with AGP 8.7.3's bundled D8/R8.
+        languageVersion = org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_1
+        apiVersion = org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_1
+    }
+}
+
+dependencies {
+    implementation files('libs/fk115.aar')
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.recyclerview:recyclerview:1.4.0'
+    implementation 'androidx.viewpager2:viewpager2:1.1.0'
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.github.mihonapp:image-decoder:e03b81e18a'
+    implementation('com.github.tachiyomiorg:subsampling-scale-image-view:66e0db195d') {
+        exclude group: 'com.github.tachiyomiorg', module: 'image-decoder'
+    }
+}

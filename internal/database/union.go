@@ -424,7 +424,8 @@ type unionBookChange struct {
 
 const (
 	unionIncrementalThreshold = 1000
-	unionWriteChunkSize       = 500
+	// Bound the WAL write-lock window, including any book metadata aggregation at commit.
+	unionWriteChunkSize       = 128
 	unionBulkCacheBoostOps    = 5000
 	unionBulkCacheSizePragmas = -131072 // 128 MiB temporary page cache during large union writes
 	unionSeriesBatchRows      = 50
@@ -1687,7 +1688,7 @@ INSERT INTO series_metadata(
  status,status_lock,title,title_lock,title_sort,title_sort_lock,
  summary,summary_lock,reading_direction,reading_direction_lock,
  publisher,publisher_lock,age_rating,age_rating_lock,
- language,language_lock,total_book_count,total_book_count_lock,
+ language,language_lock,total_book_count,total_book_count_lock,total_episode_count,
  release_date,release_date_lock,genres_json,genres_lock,
  tags_json,tags_lock,authors_json,authors_lock,
  alternate_titles_json,alternate_titles_lock,links_json,links_lock,
@@ -1700,7 +1701,7 @@ SELECT
  sm.status,sm.status_lock,sm.title,sm.title_lock,sm.title_sort,sm.title_sort_lock,
  sm.summary,sm.summary_lock,sm.reading_direction,sm.reading_direction_lock,
  sm.publisher,sm.publisher_lock,sm.age_rating,sm.age_rating_lock,
- sm.language,sm.language_lock,sm.total_book_count,sm.total_book_count_lock,
+ sm.language,sm.language_lock,sm.total_book_count,sm.total_book_count_lock,sm.total_episode_count,
  sm.release_date,sm.release_date_lock,sm.genres_json,sm.genres_lock,
  sm.tags_json,sm.tags_lock,sm.authors_json,sm.authors_lock,
  sm.alternate_titles_json,sm.alternate_titles_lock,sm.links_json,sm.links_lock,

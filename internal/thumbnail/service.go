@@ -280,11 +280,20 @@ func (s *Service) Get(ctx context.Context, seriesID string) (Data, bool, error) 
 		return Data{}, false, err
 	}
 	seriesID = series.ID
-	if preferred := s.getPreferredCover(ctx, seriesID); len(preferred.Bytes) > 0 {
+	preferred, oneShotCustomChecked := s.getPreferredCover(ctx, series)
+	if len(preferred.Bytes) > 0 {
 		if _, err := s.store.SeriesByID(ctx, seriesID); err != nil {
 			return Data{}, false, err
 		}
 		return preferred, true, nil
+	}
+	if !oneShotCustomChecked {
+		if custom := s.getOneShotBookCustomCover(ctx, series, false); len(custom.Bytes) > 0 {
+			if _, err := s.store.SeriesByID(ctx, seriesID); err != nil {
+				return Data{}, false, err
+			}
+			return custom, true, nil
+		}
 	}
 
 	return s.getBookCover(ctx, seriesID)
@@ -598,7 +607,46 @@ func (s *Service) coverRatingAllowed(ctx context.Context, nsfw, known bool) bool
 	return s.store.ShowNSFW(ctx) || (known && !nsfw)
 }
 
-func (s *Service) getPreferredCover(ctx context.Context, seriesID string) Data {
+func (s *Service) getOneShotBookCustomCover(ctx context.Context, series database.Series, onlyExplicit bool) Data {
+	if !series.EffectiveOneShot() || series.BooksCount != 1 {
+		return Data{}
+	}
+	first, err := s.store.FirstBookInSeries(ctx, series.ID)
+	if err != nil {
+		return Data{}
+	}
+	if _, scoped := database.UserScopeFromContext(ctx); !scoped {
+		ctx = database.WithUserScope(ctx, database.UserScope{
+			UserID: database.PrimaryAdminUserID, IsAdmin: true, AllowNSFW: true, ShowNSFW: s.store.ShowNSFW(ctx),
+		})
+	}
+	candidates, err := s.bookCoverCandidates(ctx, first)
+	if err != nil {
+		return Data{}
+	}
+	s.externalMu.RLock()
+	external := s.bookExternalFetcher
+	s.externalMu.RUnlock()
+	resolver := bookCoverResolver{Service: s, external: external}
+	for _, item := range candidates {
+		if !item.allowed {
+			continue
+		}
+		if item.meta.CustomCoverPath == "" && item.meta.CustomCoverURL == "" {
+			continue
+		}
+		if onlyExplicit && item.meta.CoverSource != "custom" {
+			continue
+		}
+		if hit := resolver.fetchBookUserCover(ctx, item.book, item.meta, "custom"); len(hit.Bytes) > 0 {
+			return hit.Data
+		}
+	}
+	return Data{}
+}
+
+func (s *Service) getPreferredCover(ctx context.Context, series database.Series) (Data, bool) {
+	seriesID := series.ID
 	var bgmID sql.NullInt64
 	var mode, coverPath, sourceID, entryID, coverURL string
 	var nsfw bool
@@ -606,14 +654,14 @@ func (s *Service) getPreferredCover(ctx context.Context, seriesID string) Data {
 SELECT bgm_subject_id,cover_source,bgm_cover_path,ext_source_id,ext_entry_id,ext_cover_url,is_nsfw
 FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPath, &sourceID, &entryID, &coverURL, &nsfw)
 	if err != nil {
-		return Data{}
+		return Data{}, false
 	}
 	if _, scoped := database.UserScopeFromContext(ctx); !scoped {
 		ctx = database.WithUserScope(ctx, database.UserScope{UserID: database.PrimaryAdminUserID, IsAdmin: true, AllowNSFW: true, ShowNSFW: s.store.ShowNSFW(ctx)})
 	}
 	candidates, err := s.store.ListSeriesCoverCandidates(ctx, seriesID)
 	if err != nil {
-		return Data{}
+		return Data{}, false
 	}
 	s.externalMu.RLock()
 	fetch := s.externalFetcher
@@ -655,12 +703,20 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 	for _, candidate := range candidates {
 		if candidate.SourceID == database.CoverCandidateSourceManual {
 			if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-				return data
+				return data, false
 			}
 		}
 	}
+	oneShotCustomChecked := false
+	if series.EffectiveOneShot() && series.BooksCount == 1 {
+		preferBookCustom := mode == "" || mode == database.CoverSourceAuto || mode == database.CoverSourceBook
+		if custom := s.getOneShotBookCustomCover(ctx, series, !preferBookCustom); len(custom.Bytes) > 0 {
+			return custom, true
+		}
+		oneShotCustomChecked = preferBookCustom
+	}
 	if mode == database.CoverSourceBook {
-		return Data{}
+		return Data{}, oneShotCustomChecked
 	}
 	preferred := func(c database.SeriesCoverCandidate) bool {
 		switch mode {
@@ -675,7 +731,7 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 	for _, candidate := range candidates {
 		if candidate.SourceID != database.CoverCandidateSourceManual && preferred(candidate) {
 			if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-				return data
+				return data, oneShotCustomChecked
 			}
 		}
 	}
@@ -683,29 +739,29 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 	if mode == database.CoverSourceBangumi && bgmID.Int64 > 0 &&
 		!slices.ContainsFunc(candidates, func(c database.SeriesCoverCandidate) bool { return c.CoverKind == database.CoverKindBangumi }) {
 		if data := fetchBangumi(bgmID.Int64, nsfw); len(data.Bytes) > 0 {
-			return data
+			return data, oneShotCustomChecked
 		}
 	}
 	for _, candidate := range candidates {
 		if candidate.SourceID != database.CoverCandidateSourceManual && !preferred(candidate) {
 			if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-				return data
+				return data, oneShotCustomChecked
 			}
 		}
 	}
 	if len(candidates) == 0 {
 		if mode != database.CoverSourceBangumi {
 			if data := fetchExternal(sourceID, entryID, coverURL); len(data.Bytes) > 0 {
-				return data
+				return data, oneShotCustomChecked
 			}
 			if bgmID.Int64 > 0 {
 				if data := fetchBangumi(bgmID.Int64, nsfw); len(data.Bytes) > 0 {
-					return data
+					return data, oneShotCustomChecked
 				}
 			}
 		} else if coverURL != "" {
 			if data := fetchExternal(sourceID, entryID, coverURL); len(data.Bytes) > 0 {
-				return data
+				return data, oneShotCustomChecked
 			}
 		}
 	}
@@ -713,11 +769,11 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 		raw, mediaType, err := fallback(ctx, seriesID)
 		if err == nil {
 			if _, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
-				return Data{Bytes: raw, MediaType: mediaType}
+				return Data{Bytes: raw, MediaType: mediaType}, oneShotCustomChecked
 			}
 		}
 	}
-	return Data{}
+	return Data{}, oneShotCustomChecked
 }
 
 func (s *Service) BangumiStats(ctx context.Context) (Stats, error) {

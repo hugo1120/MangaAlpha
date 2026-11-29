@@ -454,7 +454,9 @@ func (s *Server) recordOPDSReadProgress(ctx context.Context, book database.Book,
 		"bookId": book.ID,
 		"userId": userID,
 	})
-	s.notifyBangumiTracker(ctx, book.SeriesID)
+	if completed {
+		s.notifyBangumiTracker(ctx, book.SeriesID)
+	}
 }
 
 // ============================================================================

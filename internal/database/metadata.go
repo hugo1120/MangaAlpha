@@ -11,33 +11,34 @@ import (
 )
 
 type ScrapedMetadata struct {
-	SubjectID        int64
-	ExtSourceID      string
-	ExtEntryID       string
-	ExtCoverURL      string
-	ExtCoverPath     string
-	MatchOrigin      string
-	Confidence       float64
-	CoverURL         string
-	Score            *float64
-	Rank             int
-	Status           string
-	Title            string
-	TitleSort        string
-	Summary          string
-	Publisher        string
-	Language         string
-	ReadingDirection string
-	AgeRating        *int
-	SharingLabels    []string
-	TotalBookCount   *int
-	ReleaseDate      string
-	Genres           []string
-	Tags             []string
-	Authors          []Author
-	AlternateTitles  []AlternateTitle
-	Links            []Link
-	IsNSFW           bool
+	SubjectID         int64
+	ExtSourceID       string
+	ExtEntryID        string
+	ExtCoverURL       string
+	ExtCoverPath      string
+	MatchOrigin       string
+	Confidence        float64
+	CoverURL          string
+	Score             *float64
+	Rank              int
+	Status            string
+	Title             string
+	TitleSort         string
+	Summary           string
+	Publisher         string
+	Language          string
+	ReadingDirection  string
+	AgeRating         *int
+	SharingLabels     []string
+	TotalBookCount    *int
+	TotalEpisodeCount *int
+	ReleaseDate       string
+	Genres            []string
+	Tags              []string
+	Authors           []Author
+	AlternateTitles   []AlternateTitle
+	Links             []Link
+	IsNSFW            bool
 }
 
 type SeriesMetadataPatch struct {
@@ -110,7 +111,7 @@ cover_source,bgm_cover_url,bgm_cover_path,bgm_score,bgm_rank,
 status,status_lock,title,title_lock,title_sort,title_sort_lock,
 summary,summary_lock,reading_direction,reading_direction_lock,
 publisher,publisher_lock,age_rating,age_rating_lock,
-language,language_lock,total_book_count,total_book_count_lock,
+language,language_lock,total_book_count,total_book_count_lock,total_episode_count,
 release_date,release_date_lock,
 genres_json,genres_lock,tags_json,tags_lock,
 authors_json,authors_lock,alternate_titles_json,alternate_titles_lock,
@@ -138,6 +139,7 @@ func scanRawSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMe
 		bgmRank            sql.NullInt64
 		ageRating          sql.NullInt64
 		totalBooks         sql.NullInt64
+		totalEpisodes      sql.NullInt64
 		statusLock         int
 		titleLock          int
 		titleSortLock      int
@@ -171,7 +173,7 @@ func scanRawSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMe
 		&m.Status, &statusLock, &m.Title, &titleLock, &m.TitleSort, &titleSortLock,
 		&m.Summary, &summaryLock, &m.ReadingDirection, &readingDirLock,
 		&m.Publisher, &publisherLock, &ageRating, &ageRatingLock,
-		&m.Language, &languageLock, &totalBooks, &totalBookCountLock,
+		&m.Language, &languageLock, &totalBooks, &totalBookCountLock, &totalEpisodes,
 		&m.ReleaseDate, &releaseDateLock,
 		&genresJSON, &genresLock, &tagsJSON, &tagsLock,
 		&authorsJSON, &authorsLock, &altTitlesJSON, &altTitlesLock,
@@ -203,6 +205,10 @@ func scanRawSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMe
 	if totalBooks.Valid {
 		val := int(totalBooks.Int64)
 		m.TotalBookCount = &val
+	}
+	if totalEpisodes.Valid {
+		v := int(totalEpisodes.Int64)
+		m.TotalEpisodeCount = &v
 	}
 	m.StatusLock = statusLock != 0
 	m.TitleLock = titleLock != 0
@@ -415,6 +421,7 @@ func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series S
 	wasNSFW := current.IsNSFW
 	if !externalOnly && prevSubjectID != incoming.SubjectID {
 		current.BgmCoverURL, current.BgmCoverPath = "", ""
+		current.TotalEpisodeCount = nil
 		if prevSubjectID > 0 {
 			booksChanged, err = clearSparseSeriesBangumiBinding(ctx, tx, series.ID)
 			if err != nil {
@@ -579,6 +586,9 @@ func applySeriesFields(m *SeriesMetadata, incoming ScrapedMetadata, onlyEmpty bo
 	if incoming.TotalBookCount != nil && !m.TotalBookCountLock && (!onlyEmpty || m.TotalBookCount == nil) {
 		m.TotalBookCount, changed = incoming.TotalBookCount, true
 	}
+	if incoming.SubjectID > 0 && incoming.TotalEpisodeCount != nil && *incoming.TotalEpisodeCount > 0 && (!onlyEmpty || m.TotalEpisodeCount == nil) {
+		m.TotalEpisodeCount, changed = incoming.TotalEpisodeCount, true
+	}
 	if incoming.AgeRating != nil && !m.AgeRatingLock && (!onlyEmpty || m.AgeRating == nil) {
 		m.AgeRating, changed = incoming.AgeRating, true
 	}
@@ -657,6 +667,7 @@ func (s *Store) ClearSeriesBangumiBinding(ctx context.Context, series Series) (S
 		return SeriesMetadata{}, err
 	}
 	current.BgmSubjectID = nil
+	current.TotalEpisodeCount = nil
 	current.ScrapeStatus = ScrapeStatusNone
 	current.ScrapeConfidence = 0
 	current.BgmCoverURL = ""
@@ -699,11 +710,34 @@ func (s *Store) PatchSeriesMetadata(
 	series Series,
 	patch SeriesMetadataPatch,
 ) (SeriesMetadata, error) {
+	return s.patchSeriesMetadata(ctx, series, patch, nil)
+}
+
+type OneShotBookMetadataPatch struct {
+	BookID string `json:"bookId"`
+	BookMetadataPatch
+}
+
+var ErrInvalidOneShotBook = errors.New("bookId must identify the sole book of an effective one-shot series")
+
+// PatchOneShotMetadata applies the series and sole book edits in one transaction.
+func (s *Store) PatchOneShotMetadata(ctx context.Context, series Series, patch SeriesMetadataPatch, bookPatch OneShotBookMetadataPatch) (SeriesMetadata, error) {
+	return s.patchSeriesMetadata(ctx, series, patch, &bookPatch)
+}
+
+func (s *Store) patchSeriesMetadata(
+	ctx context.Context, series Series, patch SeriesMetadataPatch, bookPatch *OneShotBookMetadataPatch,
+) (SeriesMetadata, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return SeriesMetadata{}, err
 	}
 	defer tx.Rollback()
+	if bookPatch != nil {
+		if err := validateOneShotBookPatch(ctx, tx, series.ID, bookPatch.BookID); err != nil {
+			return SeriesMetadata{}, err
+		}
+	}
 	current, err := readSeriesMetadata(ctx, tx, series)
 	if err != nil {
 		return SeriesMetadata{}, err
@@ -878,13 +912,47 @@ func (s *Store) PatchSeriesMetadata(
 			return SeriesMetadata{}, err
 		}
 	}
+	if bookPatch != nil {
+		changed, err := updateBookMetadataTx(ctx, tx, bookPatch.BookID, applyBookMetadataPatch(bookPatch.BookMetadataPatch))
+		if err != nil {
+			return SeriesMetadata{}, err
+		}
+		booksChanged = booksChanged || changed
+	}
+	saved, err := readSeriesMetadata(ctx, tx, series)
+	if err != nil {
+		return SeriesMetadata{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return SeriesMetadata{}, err
 	}
 	if booksChanged {
 		s.NotifyBookSearchDirty()
 	}
-	return s.SeriesMetadataByID(ctx, series)
+	return saved, nil
+}
+
+func validateOneShotBookPatch(ctx context.Context, tx *sql.Tx, seriesID, bookID string) error {
+	var libraryID string
+	var nsfw, valid bool
+	err := tx.QueryRowContext(ctx, `
+SELECT s.library_id,coalesce(m.is_nsfw,0),`+effectiveOneShotSQL+`
+ AND EXISTS (SELECT 1 FROM books WHERE series_id=s.id AND id=?)
+ AND NOT EXISTS (SELECT 1 FROM books WHERE series_id=s.id AND id<>?)
+FROM series s JOIN libraries l ON l.id=s.library_id AND l.enabled=1
+LEFT JOIN series_metadata m ON m.series_id=s.id
+WHERE s.id=? AND NOT EXISTS (SELECT 1 FROM union_layers WHERE member_library_id=l.id)`, bookID, bookID, seriesID).
+		Scan(&libraryID, &nsfw, &valid)
+	if err != nil {
+		return err
+	}
+	if scope, ok := UserScopeFromContext(ctx); ok && (!scope.AllowsLibrary(libraryID) || (nsfw && !scope.EffectiveShowNSFW())) {
+		return sql.ErrNoRows
+	}
+	if !valid {
+		return ErrInvalidOneShotBook
+	}
+	return nil
 }
 
 func (s *Store) SetSeriesBgmCoverPath(ctx context.Context, seriesID string, subjectID int64, fileName string) error {
@@ -1114,7 +1182,7 @@ INSERT INTO series_metadata(
  ?,?,?,?,?,?,
  ?,?,?,?,
  ?,?,?,?,
- ?,?,?,?,
+ ?,?,?,?,?,
  ?,?,
  ?,?,?,?,
  ?,?,?,?,
@@ -1144,6 +1212,7 @@ ON CONFLICT(series_id) DO UPDATE SET
  age_rating=excluded.age_rating,age_rating_lock=excluded.age_rating_lock,
  language=excluded.language,language_lock=excluded.language_lock,
  total_book_count=excluded.total_book_count,total_book_count_lock=excluded.total_book_count_lock,
+ total_episode_count=excluded.total_episode_count,
  release_date=excluded.release_date,release_date_lock=excluded.release_date_lock,
  genres_json=excluded.genres_json,genres_lock=excluded.genres_lock,
  tags_json=excluded.tags_json,tags_lock=excluded.tags_lock,
@@ -1162,7 +1231,7 @@ WHERE `+seriesMetadataChangedSQL,
 		m.Status, boolInt(m.StatusLock), m.Title, boolInt(m.TitleLock), m.TitleSort, boolInt(m.TitleSortLock),
 		m.Summary, boolInt(m.SummaryLock), m.ReadingDirection, boolInt(m.ReadingDirLock),
 		m.Publisher, boolInt(m.PublisherLock), nullableIntPtr(m.AgeRating), boolInt(m.AgeRatingLock),
-		m.Language, boolInt(m.LanguageLock), nullableIntPtr(m.TotalBookCount), boolInt(m.TotalBookCountLock),
+		m.Language, boolInt(m.LanguageLock), nullableIntPtr(m.TotalBookCount), boolInt(m.TotalBookCountLock), nullableIntPtr(m.TotalEpisodeCount),
 		m.ReleaseDate, boolInt(m.ReleaseDateLock),
 		string(genresJSON), boolInt(m.GenresLock), string(tagsJSON), boolInt(m.TagsLock),
 		string(authorsJSON), boolInt(m.AuthorsLock), string(altTitlesJSON), boolInt(m.AlternateTitlesLock),
@@ -1259,10 +1328,10 @@ func (s *Store) Genres(ctx context.Context, libraryIDs []string) ([]string, erro
 func (s *Store) Tags(ctx context.Context, libraryIDs []string) ([]string, error) {
 	if len(libraryIDs) == 0 {
 		return shelfCached(ctx, s, "taxonomy:tag", false, func(ctx context.Context) ([]string, error) {
-			return s.distinctSeriesValues(ctx, "series_tags", "tag", nil)
+			return s.distinctSeriesValues(ctx, "series_tags", "tag", nil, "series_book_tags")
 		})
 	}
-	return s.distinctSeriesValues(ctx, "series_tags", "tag", libraryIDs)
+	return s.distinctSeriesValues(ctx, "series_tags", "tag", libraryIDs, "series_book_tags")
 }
 
 func (s *Store) Publishers(ctx context.Context, libraryIDs []string) ([]string, error) {
@@ -1598,6 +1667,7 @@ func (s *Store) distinctSeriesValues(
 	ctx context.Context,
 	table, column string,
 	libraryIDs []string,
+	additionalTables ...string,
 ) ([]string, error) {
 	enabledLibs, err := s.enabledLibraryIDs(ctx)
 	if err != nil {
@@ -1607,19 +1677,22 @@ func (s *Store) distinctSeriesValues(
 	if empty {
 		return []string{}, nil
 	}
-	query := `
-SELECT DISTINCT t.` + column + `
-FROM series s
-JOIN ` + table + ` t ON t.series_id=s.id
-WHERE s.library_id IN ` + Placeholders(len(libs)) + ` AND t.` + column + `<>''`
+	predicate := "s.library_id IN " + Placeholders(len(libs))
 	if !s.ShowNSFW(ctx) {
-		query += ` AND s.id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)`
+		predicate += " AND s.id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)"
 	}
+	var branches []string
+	for _, source := range append([]string{table}, additionalTables...) {
+		branches = append(branches, "SELECT t."+column+" FROM visible_series s JOIN "+source+
+			" t ON t.series_id=s.id WHERE t."+column+"<>''")
+	}
+	query := "WITH visible_series AS (SELECT s.id FROM series s WHERE " + predicate + ") " +
+		"SELECT DISTINCT " + column + " FROM (" + strings.Join(branches, " UNION ALL ") + ")" +
+		" ORDER BY " + column + " COLLATE NOCASE, " + column
 	args := make([]any, 0, len(libs))
 	for _, id := range libs {
 		args = append(args, id)
 	}
-	query += ` ORDER BY t.` + column + ` COLLATE NOCASE ASC`
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

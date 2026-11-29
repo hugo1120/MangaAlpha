@@ -56,6 +56,20 @@ public final class SettingsActivity extends Activity {
     private static final int COLOR_DARK_BG = 0xFF0F1117;
 
     private ScrollView rootScroll;
+    private AppBootstrapPrefs bootstrap;
+    private AppBootstrapPrefs.Mode mode;
+    private String remoteAddress;
+    private TextView modeStatus;
+    private EditText remoteInput;
+    private LinearLayout serviceCard;
+    private LinearLayout lanCard;
+    private Switch webReaderSwitch;
+    private TextView readerStatus;
+    private ReaderPreferences.Session preferenceSession;
+    private String preferenceUserId;
+    private int preferenceSequence;
+    private GitHubApkUpdater.Release remoteRelease;
+    private int updateSequence;
     private TextView serviceStatusView;
     private Switch lanSwitch;
     private EditText lanPortInput;
@@ -73,6 +87,9 @@ public final class SettingsActivity extends Activity {
 
     private final ExecutorService diagExecutor = Executors.newSingleThreadExecutor();
     private final AtomicInteger diagSeq = new AtomicInteger();
+    private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService preferenceExecutor = Executors.newSingleThreadExecutor();
+    private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> applyMode();
 
     private ReaderService.LocalBinder service;
     private boolean bound;
@@ -87,24 +104,30 @@ public final class SettingsActivity extends Activity {
     private File pendingInstallApk;
     private boolean pendingDownloadAfterPerm;
 
-    private final ReaderService.Observer observer = (instance, message) -> runOnUiThread(this::refreshUi);
+    private final ReaderService.Observer observer = (instance, message) -> {
+        refreshUi();
+        refreshReaderPreference(false);
+        if (instance != null && !updateCheckedOnConnect) {
+            updateCheckedOnConnect = true;
+            requestUpdateStatus(false);
+        }
+    };
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (!isLocal() || !bound) return;
             service = (ReaderService.LocalBinder) binder;
             service.watch(observer);
-            if (!updateCheckedOnConnect) {
-                updateCheckedOnConnect = true;
-                requestUpdateStatus(false);
-            }
         }
         @Override public void onServiceDisconnected(ComponentName name) {
             service = null;
             refreshUi();
+            refreshReaderPreference(false);
         }
     };
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        bootstrap = new AppBootstrapPrefs(this);
         boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         int bgColor = dark ? COLOR_DARK_BG : COLOR_LIGHT_BG;
@@ -129,23 +152,62 @@ public final class SettingsActivity extends Activity {
         container.setPadding(dp(16), dp(16), dp(16), dp(28));
         rootScroll.addView(container);
 
-        // Header
-        TextView title = new TextView(this);
-        title.setText("MangaAlpha · 手机端设置");
-        title.setTextSize(20f);
-        title.setTypeface(null, Typeface.BOLD);
-        title.setTextColor(textColor);
+        TextView title = makeSectionTitle("手机端设置", textColor);
+        title.setTextSize(22f);
+        title.setPadding(0, 0, 0, dp(14));
         container.addView(title);
 
-        TextView subtitle = new TextView(this);
-        subtitle.setText("即使网页白屏或本机服务异常，仍可在此查看状态、控制局域网服务与导出脱敏诊断日志。提示：在小米等系统通知栏中，下拉或长按常驻通知可展开「手机端设置 / 停止」快捷按钮。");
-        subtitle.setTextSize(12.5f);
-        subtitle.setTextColor(mutedColor);
-        subtitle.setPadding(0, dp(4), 0, dp(14));
-        container.addView(subtitle);
+        LinearLayout modeCard = makeCard(cardColor);
+        modeCard.addView(makeSectionTitle("运行模式与服务器", textColor));
+        modeStatus = new TextView(this);
+        modeStatus.setTextColor(mutedColor);
+        modeStatus.setPadding(0, dp(6), 0, dp(4));
+        modeCard.addView(modeStatus);
+        remoteInput = new EditText(this);
+        remoteInput.setSingleLine(true);
+        remoteInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        remoteInput.setHint("https://manga.example.com");
+        modeCard.addView(remoteInput);
 
-        // Card 1: Service Status
-        LinearLayout serviceCard = makeCard(cardColor);
+        Button useRemote = makeRowButton("连接远端服务器");
+        useRemote.setOnClickListener(v -> {
+            try {
+                bootstrap.useRemote(remoteInput.getText().toString());
+                remoteInput.clearFocus();
+                remoteInput.setText(bootstrap.remoteUrl());
+                openViewer();
+            } catch (IllegalArgumentException e) {
+                remoteInput.setError(e.getMessage());
+            }
+        });
+        Button useLocal = makeRowButton("使用本机服务端");
+        useLocal.setOnClickListener(v -> {
+            bootstrap.useLocal();
+            openViewer();
+        });
+        LinearLayout modeActions = makeButtonRow();
+        addRowButtons(modeActions, useRemote, useLocal);
+        modeCard.addView(modeActions);
+        container.addView(modeCard);
+
+        LinearLayout preferenceCard = makeCard(cardColor);
+        preferenceCard.addView(makeSectionTitle("阅读器偏好", textColor));
+        webReaderSwitch = new Switch(this);
+        webReaderSwitch.setText("使用网页内置阅读器（备用开关）");
+        webReaderSwitch.setTextColor(textColor);
+        webReaderSwitch.setEnabled(false);
+        webReaderSwitch.setOnCheckedChangeListener((view, checked) -> {
+            if (!updatingUi) saveReaderPreference(checked);
+        });
+        preferenceCard.addView(webReaderSwitch);
+        readerStatus = new TextView(this);
+        readerStatus.setTextColor(mutedColor);
+        readerStatus.setTextSize(12.5f);
+        readerStatus.setPadding(0, dp(6), 0, 0);
+        preferenceCard.addView(readerStatus);
+        container.addView(preferenceCard);
+
+        serviceCard = makeCard(cardColor);
         serviceCard.addView(makeSectionTitle("本机服务状态", textColor));
         serviceStatusView = new TextView(this);
         serviceStatusView.setTextSize(13.5f);
@@ -155,11 +217,13 @@ public final class SettingsActivity extends Activity {
 
         LinearLayout serviceActions = makeButtonRow();
         Button backBtn = makeRowButton("返回书架");
-        backBtn.setOnClickListener(v -> finish());
+        backBtn.setOnClickListener(v -> openViewer());
         Button startBtn = makeRowButton("启动服务");
         startBtn.setOnClickListener(v -> {
+            if (!isLocal()) return;
             try {
                 startForegroundService(new Intent(this, ReaderService.class));
+                if (!bound) connectLocal();
                 if (service != null) service.startIfStopped();
             } catch (Throwable t) {
                 DiagnosticsLog.append(this, "error", "android_service", "manual_start",
@@ -170,9 +234,10 @@ public final class SettingsActivity extends Activity {
         });
         Button stopBtn = makeRowButton("停止服务");
         stopBtn.setOnClickListener(v -> {
+            if (!isLocal()) return;
             try {
                 if (service != null) service.stopNow();
-                else startService(new Intent(this, ReaderService.class).setAction(ReaderService.STOP));
+                else stopService(new Intent(this, ReaderService.class));
             } catch (Throwable t) {
                 DiagnosticsLog.append(this, "error", "android_service", "manual_stop",
                         t.getClass().getSimpleName(), t.getMessage());
@@ -229,7 +294,7 @@ public final class SettingsActivity extends Activity {
         container.addView(updateCard);
 
         // Card 2: LAN Server
-        LinearLayout lanCard = makeCard(cardColor);
+        lanCard = makeCard(cardColor);
         lanCard.addView(makeSectionTitle("手机充当局域网服务器（默认关闭）", textColor));
         TextView lanDesc = new TextView(this);
         lanDesc.setText("开启后额外监听 0.0.0.0:<端口>，局域网浏览器及 Komga / Mihon / Koharia 客户端可按账号密码或 API Key 访问。本机 WebView 仍独立走回环地址保护；重启应用会记住此开关与端口。");
@@ -357,8 +422,112 @@ public final class SettingsActivity extends Activity {
 
         setContentView(rootScroll);
         applySystemBars(bgColor, !dark);
-        bound = bindService(new Intent(this, ReaderService.class), connection, Context.BIND_AUTO_CREATE);
+        bootstrap.listen(bootstrapListener);
+        applyMode();
+    }
+
+    private boolean isLocal() {
+        return mode == AppBootstrapPrefs.Mode.LOCAL;
+    }
+
+    private void applyMode() {
+        AppBootstrapPrefs.Mode next = bootstrap.mode();
+        String address = bootstrap.remoteUrl();
+        if (mode == next && address.equals(remoteAddress)) return;
+        if (isLocal() && next != AppBootstrapPrefs.Mode.LOCAL) {
+            if (service != null) service.stopNow();
+            else stopService(new Intent(this, ReaderService.class));
+            disconnectLocal();
+        }
+        mode = next;
+        remoteAddress = address;
+        modeStatus.setText(isLocal() ? "当前在手机本机运行"
+                : mode == AppBootstrapPrefs.Mode.REMOTE ? "当前连接远端服务器" : "请选择运行模式");
+        remoteInput.setText(address);
+        serviceCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
+        lanCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
+        verboseSwitch.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
+        resetUpdateStatus();
+        if (isLocal()) connectLocal();
         refreshUi();
+        refreshReaderPreference(true);
+    }
+
+    private void openViewer() {
+        startActivity(new Intent(this, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        finish();
+    }
+
+    private void connectLocal() {
+        if (isLocal() && !bound) {
+            bound = bindService(new Intent(this, ReaderService.class), connection, 0);
+        }
+    }
+
+    private void disconnectLocal() {
+        if (service != null) service.unwatch(observer);
+        service = null;
+        if (bound) unbindService(connection);
+        bound = false;
+    }
+
+    private ReaderPreferences.Session readerSession() {
+        ServerOrigin target = null;
+        try {
+            if (mode == AppBootstrapPrefs.Mode.REMOTE) target = ServerOrigin.parse(remoteAddress);
+            else if (isLocal() && service != null && service.getInstance() != null) {
+                target = ServerOrigin.parse(service.getInstance().origin());
+            }
+        } catch (IllegalArgumentException ignored) {}
+        return new ReaderPreferences.Session(target, isLocal());
+    }
+
+    private void refreshReaderPreference(boolean force) {
+        ReaderPreferences.Session session = readerSession();
+        if (!force && preferenceSession != null && session.key.equals(preferenceSession.key)
+                && sameTarget(session.origin, preferenceSession.origin)) return;
+        preferenceSession = session;
+        preferenceUserId = null;
+        int sequence = ++preferenceSequence;
+        readerStatus.setText("正在读取阅读器偏好…");
+        webReaderSwitch.setEnabled(false);
+        preferenceExecutor.execute(() -> {
+            ReaderPreferences.State state = ReaderPreferences.load(session);
+            runOnUiThread(() -> applyReaderPreference(sequence, session, state));
+        });
+    }
+
+    private static boolean sameTarget(ServerOrigin left, ServerOrigin right) {
+        return left == null ? right == null : right != null && left.url.equals(right.url);
+    }
+
+    private void saveReaderPreference(boolean value) {
+        ReaderPreferences.Session session = preferenceSession;
+        if (session == null) return;
+        String userId = preferenceUserId;
+        int sequence = ++preferenceSequence;
+        readerStatus.setText("正在保存…");
+        webReaderSwitch.setEnabled(false);
+        preferenceExecutor.execute(() -> {
+            ReaderPreferences.State state = ReaderPreferences.save(session, userId, value);
+            runOnUiThread(() -> applyReaderPreference(sequence, session, state));
+        });
+    }
+
+    private void applyReaderPreference(int sequence, ReaderPreferences.Session session, ReaderPreferences.State state) {
+        if (isFinishing() || isDestroyed() || sequence != preferenceSequence) return;
+        if (state == null || !session.current()) {
+            refreshReaderPreference(true);
+            return;
+        }
+        preferenceUserId = state.userId;
+        updatingUi = true;
+        webReaderSwitch.setChecked(state.useWebReader);
+        webReaderSwitch.setEnabled(true);
+        updatingUi = false;
+        readerStatus.setText(state.synced ? "与当前账号同步"
+                : "仅在本次运行中生效。请检查登录状态、网络或服务端版本。");
     }
 
     @SuppressWarnings("deprecation")
@@ -392,6 +561,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private void applyLanFromControls(boolean enabled) {
+        if (!isLocal()) return;
         int port = ReaderService.DEFAULT_LAN_PORT;
         try {
             port = Integer.parseInt(lanPortInput.getText().toString().trim());
@@ -415,6 +585,10 @@ public final class SettingsActivity extends Activity {
 
     private void refreshUi() {
         if (isFinishing() || isDestroyed()) return;
+        if (!isLocal()) {
+            refreshDiagnosticsPreview();
+            return;
+        }
         updatingUi = true;
         try {
             SharedPreferences prefs = getSharedPreferences(ReaderService.PREFS, MODE_PRIVATE);
@@ -654,6 +828,9 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        applyMode();
+        if (isLocal()) connectLocal();
+        if (preferenceSession != null && !preferenceSession.current()) refreshReaderPreference(true);
         if (pendingInstallApk != null && UpdateInstaller.canInstallPackages(this)) {
             File apk = pendingInstallApk;
             pendingInstallApk = null;
@@ -664,8 +841,78 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void resetUpdateStatus() {
+        updateSequence++;
+        updateBusy = false;
+        updateCheckedOnConnect = false;
+        updateHasNew = false;
+        updateLatestVersion = "";
+        updateAssetUrl = "";
+        remoteRelease = null;
+        pendingDownloadAfterPerm = false;
+        if (pendingInstallApk != null) pendingInstallApk.delete();
+        pendingInstallApk = null;
+        checkUpdateBtn.setEnabled(true);
+        installUpdateBtn.setEnabled(true);
+        installUpdateBtn.setVisibility(View.GONE);
+        updateNotesView.setVisibility(View.GONE);
+        updateProgressBar.setVisibility(View.GONE);
+        updateProgressText.setVisibility(View.GONE);
+        String current = GitHubApkUpdater.currentVersion(this);
+        updateStatusView.setText("当前版本：" + (current.isEmpty() ? "未知" : current));
+    }
+
+    private void checkGitHub() {
+        int sequence = ++updateSequence;
+        updateBusy = true;
+        checkUpdateBtn.setEnabled(false);
+        installUpdateBtn.setVisibility(View.GONE);
+        updateNotesView.setVisibility(View.GONE);
+        String installed = GitHubApkUpdater.currentVersion(this);
+        updateStatusView.setText("正在检查 GitHub 最新版本…");
+        updateExecutor.execute(() -> {
+            try {
+                GitHubApkUpdater.Release release = GitHubApkUpdater.latest();
+                runOnUiThread(() -> {
+                    if (!updateIsCurrent(sequence)) return;
+                    updateBusy = false;
+                    checkUpdateBtn.setEnabled(true);
+                    remoteRelease = release;
+                    updateHasNew = GitHubApkUpdater.newer(release.version, installed);
+                    updateLatestVersion = release.version;
+                    boolean installable = updateHasNew && release.apk != null && release.checksums != null;
+                    String detail = updateHasNew ? "发现新版本 " + release.version : "最新版本 " + release.version;
+                    if (updateHasNew && !installable) detail += "（缺少 ARM64 APK 或校验文件）";
+                    else if (installable && release.apkSize > 0) detail += " · " + formatMiB(release.apkSize);
+                    updateStatusView.setText("当前版本：" + installed + "\n" + detail);
+                    if (updateHasNew && !release.notes.isEmpty()) {
+                        updateNotesView.setText(release.notes.substring(0, Math.min(600, release.notes.length())));
+                        updateNotesView.setVisibility(View.VISIBLE);
+                    }
+                    installUpdateBtn.setText("下载并安装 " + release.version);
+                    installUpdateBtn.setVisibility(installable ? View.VISIBLE : View.GONE);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!updateIsCurrent(sequence)) return;
+                    updateBusy = false;
+                    checkUpdateBtn.setEnabled(true);
+                    updateStatusView.setText("无法检查 GitHub 更新，请稍后重试。");
+                });
+            }
+        });
+    }
+
+    private boolean updateIsCurrent(int sequence) {
+        return sequence == updateSequence && !isFinishing() && !isDestroyed();
+    }
+
     private void requestUpdateStatus(boolean force) {
         if (updateBusy) return;
+        if (!isLocal()) {
+            checkGitHub();
+            return;
+        }
         if (service == null || !service.isRunning()) {
             String cur = service != null ? service.getAppVersionName() : "";
             updateStatusView.setText((cur.isEmpty() ? "" : "当前版本：" + cur + " · ") + "本机服务启动后可检查更新");
@@ -677,8 +924,9 @@ public final class SettingsActivity extends Activity {
         if (force) {
             updateStatusView.setText("正在检查 GitHub 最新版本（自动复用 Bangumi 网络代理配置）…");
         }
+        int sequence = ++updateSequence;
         service.checkUpdate(force, (json, error) -> {
-            if (isFinishing() || isDestroyed()) return;
+            if (!updateIsCurrent(sequence)) return;
             updateBusy = false;
             checkUpdateBtn.setEnabled(true);
             installUpdateBtn.setEnabled(true);
@@ -738,8 +986,12 @@ public final class SettingsActivity extends Activity {
     }
 
     private void startDownloadAndInstallUpdate() {
-        if (updateBusy || !updateHasNew || updateAssetUrl.isEmpty()) return;
-        if (service == null || !service.isRunning()) {
+        if (updateBusy || !updateHasNew) return;
+        final boolean local = isLocal();
+        final GitHubApkUpdater.Release release = remoteRelease;
+        if (local && updateAssetUrl.isEmpty()) return;
+        if (!local && (release == null || release.apk == null || release.checksums == null)) return;
+        if (local && (service == null || !service.isRunning())) {
             Toast.makeText(this, "请先启动本机书库服务", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -763,8 +1015,9 @@ public final class SettingsActivity extends Activity {
         updateProgressText.setVisibility(View.VISIBLE);
         updateProgressText.setText("正在获取 SHA256SUMS 并准备下载 " + updateLatestVersion + "…");
 
-        service.downloadVerifiedUpdate((downloaded, total) -> {
-            if (isFinishing() || isDestroyed()) return;
+        int sequence = ++updateSequence;
+        ReaderService.UpdateProgressListener onProgress = (downloaded, total) -> {
+            if (!updateIsCurrent(sequence)) return;
             if (total > 0) {
                 int pct = (int) Math.min(100, Math.max(0, (downloaded * 100L) / total));
                 updateProgressBar.setIndeterminate(false);
@@ -774,8 +1027,12 @@ public final class SettingsActivity extends Activity {
                 updateProgressBar.setIndeterminate(true);
                 updateProgressText.setText("正在下载更新包：已接收 " + formatMiB(downloaded));
             }
-        }, (apkFile, error) -> {
-            if (isFinishing() || isDestroyed()) return;
+        };
+        ReaderService.UpdateDownloadCallback onComplete = (apkFile, error) -> {
+            if (!updateIsCurrent(sequence)) {
+                if (apkFile != null) apkFile.delete();
+                return;
+            }
             updateBusy = false;
             checkUpdateBtn.setEnabled(true);
             installUpdateBtn.setEnabled(true);
@@ -789,7 +1046,22 @@ public final class SettingsActivity extends Activity {
             updateProgressBar.setProgress(100);
             updateProgressText.setText("SHA256 校验通过，正在拉起系统安装界面…");
             launchApkInstaller(apkFile);
-        });
+        };
+        if (local) {
+            service.downloadVerifiedUpdate(onProgress, onComplete);
+        } else {
+            updateExecutor.execute(() -> {
+                try {
+                    File apk = GitHubApkUpdater.download(this, release,
+                            (done, total) -> runOnUiThread(() -> onProgress.onProgress(done, total)));
+                    runOnUiThread(() -> onComplete.onResult(apk, null));
+                } catch (Exception e) {
+                    String error = e instanceof java.io.IOException
+                            ? DiagnosticsLog.sanitize(e.getMessage()) : "无法获取 GitHub 安装包";
+                    runOnUiThread(() -> onComplete.onResult(null, error));
+                }
+            });
+        }
     }
 
     private void launchApkInstaller(File apkFile) {
@@ -799,14 +1071,30 @@ public final class SettingsActivity extends Activity {
             try { UpdateInstaller.openInstallPermissionSettings(this); } catch (Throwable ignored) {}
             return;
         }
-        try {
-            UpdateInstaller.installApk(this, apkFile);
-        } catch (Throwable t) {
-            DiagnosticsLog.append(this, "error", "android_update", "commit_session",
-                    t.getClass().getSimpleName(), t.getMessage());
-            updateProgressText.setText("启动系统安装失败：" + t.getMessage());
-            Toast.makeText(this, "启动安装失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
-        }
+        int sequence = updateSequence;
+        updateBusy = true;
+        checkUpdateBtn.setEnabled(false);
+        installUpdateBtn.setEnabled(false);
+        updateExecutor.execute(() -> {
+            String error = null;
+            try {
+                UpdateInstaller.installApk(getApplicationContext(), apkFile);
+            } catch (Exception e) {
+                error = DiagnosticsLog.sanitize(e.getMessage());
+                DiagnosticsLog.append(this, "error", "android_update", "commit_session",
+                        e.getClass().getSimpleName(), error);
+            } finally {
+                apkFile.delete();
+            }
+            String failure = error;
+            runOnUiThread(() -> {
+                if (!updateIsCurrent(sequence)) return;
+                updateBusy = false;
+                checkUpdateBtn.setEnabled(true);
+                installUpdateBtn.setEnabled(true);
+                if (failure != null) updateProgressText.setText("启动系统安装失败：" + failure);
+            });
+        });
     }
 
     private static String formatMiB(long bytes) {
@@ -817,9 +1105,12 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        bootstrap.unlisten(bootstrapListener);
         diagExecutor.shutdownNow();
-        if (service != null) service.unwatch(observer);
-        if (bound) unbindService(connection);
+        updateExecutor.shutdownNow();
+        preferenceExecutor.shutdownNow();
+        if (pendingInstallApk != null) pendingInstallApk.delete();
+        disconnectLocal();
         super.onDestroy();
     }
 }

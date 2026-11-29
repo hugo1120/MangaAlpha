@@ -31,24 +31,26 @@ const (
 )
 
 type ScrapeRun struct {
-	ID            string   `json:"id"`
-	LibraryID     string   `json:"libraryId"`
-	LibraryIDs    []string `json:"libraryIds,omitempty"`
-	LibraryName   string   `json:"libraryName,omitempty"`
-	CurrentSeries string   `json:"currentSeries,omitempty"`
-	Mode          string   `json:"mode"`
-	Status        string   `json:"status"`
-	AllowOnline   bool     `json:"allowOnline"`
-	StartedAt     string   `json:"startedAt"`
-	CompletedAt   string   `json:"completedAt,omitempty"`
-	TotalSeries   int      `json:"totalSeries"`
-	Processed     int      `json:"processedSeries"`
-	Matched       int      `json:"matchedCount"`
-	Mapped        int      `json:"mappingCount"`
-	Unmatched     int      `json:"unmatchedCount"`
-	Skipped       int      `json:"skippedCount"`
-	Failed        int      `json:"failedCount"`
-	Error         string   `json:"error,omitempty"`
+	ID                string   `json:"id"`
+	LibraryID         string   `json:"libraryId"`
+	LibraryIDs        []string `json:"libraryIds,omitempty"`
+	LibraryName       string   `json:"libraryName,omitempty"`
+	ProviderType      string   `json:"providerType,omitempty"`
+	WebDAVAccountName string   `json:"webdavAccountName,omitempty"`
+	CurrentSeries     string   `json:"currentSeries,omitempty"`
+	Mode              string   `json:"mode"`
+	Status            string   `json:"status"`
+	AllowOnline       bool     `json:"allowOnline"`
+	StartedAt         string   `json:"startedAt"`
+	CompletedAt       string   `json:"completedAt,omitempty"`
+	TotalSeries       int      `json:"totalSeries"`
+	Processed         int      `json:"processedSeries"`
+	Matched           int      `json:"matchedCount"`
+	Mapped            int      `json:"mappingCount"`
+	Unmatched         int      `json:"unmatchedCount"`
+	Skipped           int      `json:"skippedCount"`
+	Failed            int      `json:"failedCount"`
+	Error             string   `json:"error,omitempty"`
 }
 
 type scrapeSeries struct {
@@ -142,10 +144,16 @@ func (m *Manager) HasReadySourcesForLibraries(ctx context.Context, ids []string,
 	return !hasLibraries && (bgmReady || len(plan.readySidecars) > 0 || (allowOnline && len(plan.online) > 0)), nil
 }
 
-type scrapeLibrary struct{ id, name string }
+type scrapeLibrary struct {
+	id, name, providerType, webdavAccountName string
+}
 
 func (m *Manager) topLevelLibraries(ctx context.Context) ([]scrapeLibrary, error) {
-	rows, err := m.store.DB().QueryContext(ctx, "SELECT l.id,l.name FROM libraries l WHERE "+topLevelLibraryFilter+" ORDER BY l.id")
+	rows, err := m.store.DB().QueryContext(ctx, `
+SELECT l.id,l.name,coalesce(l.provider_type,''),coalesce(w.name,'')
+FROM libraries l
+LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+WHERE `+topLevelLibraryFilter+` ORDER BY l.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +161,7 @@ func (m *Manager) topLevelLibraries(ctx context.Context) ([]scrapeLibrary, error
 	var libs []scrapeLibrary
 	for rows.Next() {
 		var lib scrapeLibrary
-		if err := rows.Scan(&lib.id, &lib.name); err != nil {
+		if err := rows.Scan(&lib.id, &lib.name, &lib.providerType, &lib.webdavAccountName); err != nil {
 			return nil, err
 		}
 		libs = append(libs, lib)
@@ -207,8 +215,10 @@ func (m *Manager) StartMultiScrape(ctx context.Context, libraryID, mode string, 
 		return ScrapeRun{}, err
 	}
 	names := make(map[string]string, len(eligible))
+	byID := make(map[string]scrapeLibrary, len(eligible))
 	for _, lib := range eligible {
 		names[lib.id] = lib.name
+		byID[lib.id] = lib
 	}
 	selected := make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
@@ -251,8 +261,14 @@ func (m *Manager) StartMultiScrape(ctx context.Context, libraryID, mode string, 
 		storedIDs = nil
 	}
 	libraryID = ""
+	providerType := ""
+	webdavAccountName := ""
 	if len(storedIDs) == 1 {
 		libraryID = storedIDs[0]
+		if lib, ok := byID[libraryID]; ok {
+			providerType = lib.providerType
+			webdavAccountName = lib.webdavAccountName
+		}
 	}
 	libraryName := scrapeLibraryLabel(storedIDs, names)
 	idsJSON := ""
@@ -269,7 +285,9 @@ func (m *Manager) StartMultiScrape(ctx context.Context, libraryID, mode string, 
 		return ScrapeRun{}, ErrBusy
 	}
 	run := ScrapeRun{
-		ID: "ext_" + newRunID(), LibraryID: libraryID, LibraryName: libraryName, LibraryIDs: storedIDs, Mode: mode, AllowOnline: allowOnline,
+		ID: "ext_" + newRunID(), LibraryID: libraryID, LibraryName: libraryName, LibraryIDs: storedIDs,
+		ProviderType: providerType, WebDAVAccountName: webdavAccountName,
+		Mode: mode, AllowOnline: allowOnline,
 		Status: "running", StartedAt: timestamp(),
 	}
 	storedMode := mode
@@ -399,16 +417,18 @@ SELECT r.id,coalesce(r.library_id,''),r.library_ids_json,coalesce((
  CASE WHEN r.library_ids_json<>'' THEN r.library_ids_json
       WHEN r.library_id IS NOT NULL THEN json_array(r.library_id) ELSE '[]' END
  ) x LEFT JOIN libraries l ON l.id=x.value
-),'[]'),r.mode,r.status,
+),'[]'),coalesce(sl.provider_type,''),coalesce(sw.name,''),r.mode,r.status,
  coalesce(r.started_at,''),coalesce(r.completed_at,''),r.total_series,r.processed_series,
  r.matched_count,r.unmatched_count,r.skipped_count,r.failed_count,r.current_series,r.errors_json
 FROM bangumi_scrape_runs r
+LEFT JOIN libraries sl ON sl.id=r.library_id
+LEFT JOIN webdav_accounts sw ON sw.id=sl.webdav_account_id
 WHERE r.id LIKE 'ext_%'`
 
 func scanStoredScrapeRun(row interface{ Scan(...any) error }) (ScrapeRun, error) {
 	var run ScrapeRun
 	var errorsJSON, idsJSON, namesJSON string
-	if err := row.Scan(&run.ID, &run.LibraryID, &idsJSON, &namesJSON, &run.Mode, &run.Status, &run.StartedAt,
+	if err := row.Scan(&run.ID, &run.LibraryID, &idsJSON, &namesJSON, &run.ProviderType, &run.WebDAVAccountName, &run.Mode, &run.Status, &run.StartedAt,
 		&run.CompletedAt, &run.TotalSeries, &run.Processed, &run.Matched, &run.Unmatched, &run.Skipped,
 		&run.Failed, &run.CurrentSeries, &errorsJSON); err != nil {
 		return ScrapeRun{}, err
@@ -416,6 +436,10 @@ func scanStoredScrapeRun(row interface{ Scan(...any) error }) (ScrapeRun, error)
 	_ = json.Unmarshal([]byte(idsJSON), &run.LibraryIDs)
 	if len(run.LibraryIDs) == 0 && run.LibraryID != "" {
 		run.LibraryIDs = []string{run.LibraryID}
+	}
+	if run.LibraryID == "" || len(run.LibraryIDs) > 1 {
+		run.ProviderType = ""
+		run.WebDAVAccountName = ""
 	}
 	var names []string
 	_ = json.Unmarshal([]byte(namesJSON), &names)
@@ -434,6 +458,13 @@ func (m *Manager) mergeScrapeProgress(run ScrapeRun) ScrapeRun {
 	for _, live := range m.scrapes {
 		if live.ID == run.ID {
 			live.LibraryName = run.LibraryName
+			if run.LibraryID != "" && len(run.LibraryIDs) <= 1 && run.ProviderType != "" {
+				live.ProviderType = run.ProviderType
+				live.WebDAVAccountName = run.WebDAVAccountName
+			} else if run.LibraryID == "" || len(run.LibraryIDs) > 1 {
+				live.ProviderType = ""
+				live.WebDAVAccountName = ""
+			}
 			live.LibraryIDs = slices.Clone(live.LibraryIDs)
 			return live
 		}

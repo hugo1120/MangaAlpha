@@ -238,6 +238,18 @@ func (s *Service) NotifyProgressForUser(userID, seriesID string) {
 	s.tracker.NotifyProgressForUser(userID, seriesID)
 }
 
+func (s *Service) NotifySeriesMarkedCompletedForUser(userID, seriesID string) {
+	if s != nil && s.tracker != nil {
+		s.tracker.NotifySeriesMarkedCompletedForUser(userID, seriesID)
+	}
+}
+
+func (s *Service) ClearSeriesMarkedCompletedForUser(userID, seriesID string) {
+	if s != nil && s.tracker != nil {
+		s.tracker.ClearSeriesMarkedCompletedForUser(userID, seriesID)
+	}
+}
+
 func (s *Service) SyncSeriesTrackerNow(ctx context.Context, seriesID string) (database.BangumiTrackerRecord, error) {
 	if s == nil || s.tracker == nil {
 		return database.BangumiTrackerRecord{}, errors.New("Bangumi tracker is not initialized")

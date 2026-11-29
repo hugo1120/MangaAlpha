@@ -1,13 +1,17 @@
 package httpserver
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
@@ -15,7 +19,14 @@ import (
 const (
 	maxClientSettingKeyLength   = 256
 	maxClientSettingValueLength = 8192
+	androidReaderGlobalKey      = "android.reader.global"
 )
+
+var androidReaderSeriesKey = regexp.MustCompile(`^android\.reader\.series\.[a-zA-Z0-9_-]+$`)
+
+func isAndroidReaderSetting(key string) bool {
+	return key == androidReaderGlobalKey || androidReaderSeriesKey.MatchString(key)
+}
 
 // webUIClientSettingRanges keeps the built-in web UI's display preferences
 // inside sane bounds; arbitrary webui.* keys remain free-form for the reader.
@@ -99,49 +110,93 @@ func (s *Server) komgaClientSettings(w http.ResponseWriter, r *http.Request) {
 	for key, item := range settings {
 		out[key] = map[string]any{
 			"value":                item.Value,
-			"allowUnauthenticated": item.AllowUnauthenticated,
+			"allowUnauthenticated": item.AllowUnauthenticated && !isAndroidReaderSetting(key),
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
+type clientSettingPatch struct {
+	Value                json.RawMessage            `json:"value"`
+	AllowUnauthenticated bool                       `json:"allowUnauthenticated"`
+	Changes              map[string]json.RawMessage `json:"changes"`
+}
+
 func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request) {
-	var request map[string]struct {
-		Value                *string            `json:"value"`
-		AllowUnauthenticated bool               `json:"allowUnauthenticated"`
-		Changes              map[string]*string `json:"changes"`
-	}
+	var request map[string]clientSettingPatch
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
+	type validatedPatch struct {
+		value      *string
+		webChanges map[string]*string
+	}
+	patches := make(map[string]validatedPatch, len(request))
 	for key, update := range request {
-		if update.Changes != nil && (update.Value != nil || update.AllowUnauthenticated ||
-			(key != "webui.reader.globalMeta" && !strings.HasPrefix(key, "webui.reader.series."))) {
-			writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Field changes are only supported for private reader metadata.")
-			return
+		android := isAndroidReaderSetting(key)
+		var patch validatedPatch
+		if len(update.Value) != 0 && string(update.Value) != "null" {
+			var value string
+			err := json.Unmarshal(update.Value, &value)
+			if err != nil && android {
+				value = string(update.Value)
+			} else if err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+				return
+			}
+			patch.value = &value
 		}
-		if err := validateClientSetting(key, update.Value); err != nil {
+		if err := validateClientSetting(key, patch.value); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", err.Error())
 			return
 		}
-	}
-	for key, update := range request {
-		var err error
+		if android && patch.value != nil {
+			var object map[string]json.RawMessage
+			if json.Unmarshal([]byte(*patch.value), &object) != nil || object == nil {
+				writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Android reader settings require a JSON object.")
+				return
+			}
+		}
 		if update.Changes != nil {
-			err = s.store.MergeReaderClientSetting(r.Context(), key, update.Changes, maxClientSettingValueLength)
-		} else if update.Value == nil {
+			webReader := key == "webui.reader.globalMeta" || strings.HasPrefix(key, "webui.reader.series.")
+			if patch.value != nil || (!android && (!webReader || update.AllowUnauthenticated)) {
+				writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Field changes are only supported for private reader metadata.")
+				return
+			}
+			if !android {
+				patch.webChanges = make(map[string]*string, len(update.Changes))
+				for field, raw := range update.Changes {
+					var value *string
+					if err := json.Unmarshal(raw, &value); err != nil {
+						writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+						return
+					}
+					patch.webChanges[field] = value
+				}
+			}
+		}
+		patches[key] = patch
+	}
+	for key, patch := range patches {
+		update := request[key]
+		android := isAndroidReaderSetting(key)
+		var err error
+		switch {
+		case android && update.Changes != nil:
+			err = s.mergeAndroidReaderSetting(r.Context(), key, update.Changes)
+		case patch.webChanges != nil:
+			err = s.store.MergeReaderClientSetting(r.Context(), key, patch.webChanges, maxClientSettingValueLength)
+		case patch.value == nil:
 			err = s.store.DeleteClientSetting(r.Context(), key)
-		} else {
-			value := *update.Value
+		default:
+			value := *patch.value
 			if _, enum := webUIClientSettingEnums[strings.TrimSpace(key)]; enum {
 				value = strings.TrimSpace(value)
 			}
-			err = s.store.UpsertClientSetting(
-				r.Context(), key, value, update.AllowUnauthenticated,
-			)
+			err = s.store.UpsertClientSetting(r.Context(), key, value, update.AllowUnauthenticated && !android)
 		}
 		if err != nil {
 			if errors.Is(err, database.ErrClientSettingTooLarge) {
@@ -155,15 +210,61 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// Android reader preferences preserve JSON field types. The legacy WebUI merge
+// uses string fields. Read and write the Android value in the same SQLite transaction.
+func (s *Server) mergeAndroidReaderSetting(ctx context.Context, key string, changes map[string]json.RawMessage) error {
+	tx, err := s.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	userID := database.UserIDFromContext(ctx)
+	var current string
+	err = tx.QueryRowContext(ctx, "SELECT value FROM client_settings WHERE user_id=? AND key=?", userID, key).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(current), &fields) != nil || fields == nil {
+		fields = make(map[string]json.RawMessage)
+	}
+	for field, value := range changes {
+		if string(value) == "null" {
+			delete(fields, field)
+		} else {
+			fields[field] = value
+		}
+	}
+	value, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	if len(value) > maxClientSettingValueLength {
+		return database.ErrClientSettingTooLarge
+	}
+	_, err = tx.ExecContext(ctx, `
+INSERT INTO client_settings(user_id,key,value,allow_unauthenticated,updated_at) VALUES(?,?,?,0,?)
+ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value,allow_unauthenticated=0,updated_at=excluded.updated_at`,
+		userID, key, string(value), time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func validateClientSetting(key string, value *string) error {
+	rawKey := key
 	key = strings.TrimSpace(key)
 	switch {
 	case key == "":
 		return errors.New("client setting key cannot be empty")
 	case len(key) > maxClientSettingKeyLength:
 		return errors.New("client setting key is too long")
-	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui."):
-		return errors.New("client setting key must start with koharia. or webui.")
+	case strings.HasPrefix(key, "android.") && !isAndroidReaderSetting(rawKey):
+		return errors.New("Android reader setting key must be android.reader.global or android.reader.series.<seriesId>")
+	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui.") && !isAndroidReaderSetting(rawKey):
+		return errors.New("client setting key must start with koharia., webui. or android.reader.")
 	}
 	lowerKey := strings.ToLower(key)
 	for _, marker := range []string{"token", "authorization", "cookie", "password"} {

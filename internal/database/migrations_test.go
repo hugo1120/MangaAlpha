@@ -419,6 +419,7 @@ func TestOpenMigratesSparseBookMetadataAndOneShots(t *testing.T) {
 	if err := old.DB().QueryRowContext(ctx, `SELECT rowid FROM collections WHERE id=?`, collection.ID).Scan(&collectionRowID); err != nil {
 		t.Fatal(err)
 	}
+	dropSeriesBooksMetadataFixture(t, old)
 	if _, err := old.DB().ExecContext(ctx, `
 DROP INDEX idx_series_effective_oneshot;
 DROP TRIGGER trg_union_book_metadata_mapping_insert;
@@ -463,5 +464,72 @@ SELECT (SELECT count(*) FROM book_thumbnails), (SELECT count(*) FROM sqlite_mast
 		if err := store.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestTrackerEpisodeColumnsUpgradeAndReopen(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "tracker-upgrade.db")
+	open := func() *Store {
+		t.Helper()
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+
+	s := open()
+	r1aLibrary(t, s, "catalog", true)
+	seedV33Book(t, s, "catalog", "work", "book")
+	r1aExec(t, s, `INSERT INTO series_metadata(series_id,bgm_subject_id,updated_at) VALUES('work',101,?)`, nowText())
+	if err := s.UpsertBangumiTrackerRecord(ctx, BangumiTrackerRecord{BgmSubjectID: 101, SeriesID: "work", Status: "synced", RemoteVolStatus: 2}); err != nil {
+		t.Fatal(err)
+	}
+	r1aExec(t, s, `ALTER TABLE bangumi_tracker_records DROP COLUMN remote_ep_status`)
+	r1aExec(t, s, `ALTER TABLE bangumi_tracker_records DROP COLUMN last_local_ep`)
+	r1aExec(t, s, `ALTER TABLE series_metadata DROP COLUMN total_episode_count`)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = open()
+	rec, ok, err := s.BangumiTrackerRecordBySubject(ctx, 101)
+	if err != nil || !ok || rec.RemoteVolStatus != 2 || rec.RemoteEpStatus != 0 || rec.LastLocalEp != 0 {
+		t.Fatalf("upgraded legacy tracker record = %+v, %v, %v", rec, ok, err)
+	}
+	series, err := s.SeriesByID(ctx, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := s.SeriesMetadataByID(ctx, series)
+	if err != nil || meta.TotalEpisodeCount != nil {
+		t.Fatalf("upgraded legacy episode count = %v, %v", meta.TotalEpisodeCount, err)
+	}
+
+	rec.RemoteEpStatus, rec.LastLocalEp = 22, 20
+	if err := s.UpsertBangumiTrackerRecord(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	count := 50
+	if _, err := s.ApplyScrapedMetadata(ctx, series, ScrapedMetadata{SubjectID: 101, TotalEpisodeCount: &count}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyScrapedMetadata(ctx, series, ScrapedMetadata{SubjectID: 101, Summary: "Refresh without chapter count"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = open()
+	rec, ok, err = s.BangumiTrackerRecordBySubject(ctx, 101)
+	if err != nil || !ok || rec.RemoteVolStatus != 2 || rec.RemoteEpStatus != 22 || rec.LastLocalEp != 20 {
+		t.Fatalf("tracker record after reopening = %+v, %v, %v", rec, ok, err)
+	}
+	meta, err = s.SeriesMetadataByID(ctx, series)
+	if err != nil || meta.TotalEpisodeCount == nil || *meta.TotalEpisodeCount != count {
+		t.Fatalf("episode count after partial refresh and reopening = %+v, %v", meta, err)
 	}
 }

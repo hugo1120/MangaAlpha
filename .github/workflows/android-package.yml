@@ -87,9 +87,27 @@ jobs:
           set -euo pipefail
           gradle -p android --no-daemon :app:assembleRelease
           apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
-          unzip -p "${apk}" lib/arm64-v8a/libgojni.so > "${RUNNER_TEMP}/libgojni.so"
-          "${ANDROID_HOME}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump" -p "${RUNNER_TEMP}/libgojni.so" |
-            awk '/^[[:space:]]*LOAD/ { n++; if ($NF !~ /^2\*\*(1[4-9]|[2-9][0-9])$/) bad=1 } END { exit !n || bad }'
+          libraries=$(unzip -Z1 "${apk}" 'lib/*/*.so')
+          objdump="${ANDROID_HOME}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          saw_go=false
+          saw_decoder=false
+          while IFS= read -r library; do
+            case "${library}" in
+              lib/arm64-v8a/libgojni.so) saw_go=true ;;
+              lib/arm64-v8a/libimagedecoder.so) saw_decoder=true ;;
+              *) echo "::error::Unexpected native library ${library}"; exit 1 ;;
+            esac
+            unzip -p "${apk}" "${library}" > "${RUNNER_TEMP}/android-alignment.so"
+            if ! "${objdump}" -p "${RUNNER_TEMP}/android-alignment.so" |
+              awk '/^[[:space:]]*LOAD[[:space:]]/ { n++; if ($NF !~ /^2\*\*[0-9]+$/ || substr($NF, 4) + 0 < 14) bad=1 } END { exit !n || bad }'; then
+              echo "::error::${library} has a missing or misaligned ELF LOAD segment"
+              exit 1
+            fi
+          done <<< "${libraries}"
+          if ! "${saw_go}" || ! "${saw_decoder}"; then
+            echo '::error::APK must contain both arm64-v8a/libgojni.so and arm64-v8a/libimagedecoder.so'
+            exit 1
+          fi
           tools="${ANDROID_HOME}/build-tools/35.0.0"
           "${tools}/zipalign" -P 16 -f 4 "${apk}" "${RUNNER_TEMP}/mangaalpha-arm64-unsigned.apk"
           "${tools}/zipalign" -c -P 16 4 "${RUNNER_TEMP}/mangaalpha-arm64-unsigned.apk"

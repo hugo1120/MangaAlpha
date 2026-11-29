@@ -229,7 +229,12 @@ func (s *Server) komgaSeriesByID(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, seriesDTOFull(item, progress, meta))
+	booksMeta, err := s.store.SeriesBooksMetadataByID(r.Context(), item.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, 200, seriesDTOFull(item, progress, meta, booksMeta))
 }
 
 func (s *Server) patchKomgaSeriesMetadata(w http.ResponseWriter, r *http.Request) {
@@ -273,7 +278,9 @@ func (s *Server) markKomgaSeriesRead(w http.ResponseWriter, r *http.Request) {
 		"seriesId": series.ID,
 		"userId":   userID,
 	})
-	s.notifyBangumiTracker(r.Context(), series.ID)
+	if s.bangumi != nil {
+		s.bangumi.NotifySeriesMarkedCompletedForUser(userID, series.ID)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -288,6 +295,9 @@ func (s *Server) deleteKomgaSeriesReadProgress(w http.ResponseWriter, r *http.Re
 		return
 	}
 	userID := database.UserIDFromContext(r.Context())
+	if s.bangumi != nil {
+		s.bangumi.ClearSeriesMarkedCompletedForUser(userID, series.ID)
+	}
 	s.sse.PublishForUser(userID, "ReadProgressSeriesDeleted", map[string]any{
 		"seriesId": series.ID,
 		"userId":   userID,
@@ -458,10 +468,14 @@ func (s *Server) seriesDTOs(r *http.Request, items []database.Series) ([]any, er
 	if err != nil {
 		return nil, err
 	}
+	booksMeta, err := s.store.SeriesBooksMetadataMap(r.Context(), ids)
+	if err != nil {
+		return nil, err
+	}
 	for _, item := range items {
 		progress := progressMap[item.ID]
 		meta := metaMap[item.ID]
-		out = append(out, seriesDTOFull(item, progress, meta))
+		out = append(out, seriesDTOFull(item, progress, meta, booksMeta[item.ID]))
 	}
 	return out, nil
 }
@@ -635,7 +649,21 @@ func (s *Server) patchKomgaBookReadProgress(w http.ResponseWriter, r *http.Reque
 		"bookId": book.ID,
 		"userId": userID,
 	})
-	s.notifyBangumiTracker(ctx, book.SeriesID)
+	if s.bangumi != nil {
+		var completed bool
+		if request.Completed != nil {
+			completed = *request.Completed
+		} else {
+			var err error
+			completed, err = s.store.BookReadCompleted(ctx, book.ID)
+			if err != nil {
+				s.logger.Warn("read completion for Bangumi tracker", "error", err, "book_id", book.ID)
+			}
+		}
+		if completed {
+			s.notifyBangumiTracker(ctx, book.SeriesID)
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -884,13 +912,14 @@ func seriesDTOWithProgress(
 		AlternateTitles:  []database.AlternateTitle{},
 		Links:            []database.WebLink{},
 		SharingLabels:    []string{},
-	})
+	}, database.SeriesBooksMetadata{})
 }
 
 func seriesDTOFull(
 	item database.Series,
 	progress database.SeriesReadProgress,
 	meta database.SeriesMetadata,
+	booksMeta database.SeriesBooksMetadata,
 ) map[string]any {
 	created, updated := item.CreatedAt.UTC().Format(time.RFC3339), item.UpdatedAt.UTC().Format(time.RFC3339)
 	fileModified := updated
@@ -921,9 +950,13 @@ func seriesDTOFull(
 	if tags == nil {
 		tags = []string{}
 	}
-	authors := meta.Authors
-	if authors == nil {
-		authors = []database.Author{}
+	bookAuthors := booksMeta.Authors
+	if bookAuthors == nil {
+		bookAuthors = []database.Author{}
+	}
+	bookTags := booksMeta.Tags
+	if bookTags == nil {
+		bookTags = []string{}
 	}
 	links := meta.Links
 	if links == nil {
@@ -938,8 +971,8 @@ func seriesDTOFull(
 		sharing = []string{}
 	}
 	var releaseDate any
-	if meta.ReleaseDate != "" {
-		releaseDate = meta.ReleaseDate
+	if booksMeta.ReleaseDate != "" {
+		releaseDate = booksMeta.ReleaseDate
 	}
 	var ageRating any
 	if meta.AgeRating != nil {
@@ -982,8 +1015,9 @@ func seriesDTOFull(
 			"isNsfw": meta.IsNSFW, "nsfwLock": meta.NSFWLock,
 		},
 		"booksMetadata": map[string]any{
-			"authors": authors, "tags": tags, "releaseDate": releaseDate,
-			"summary": meta.Summary, "summaryNumber": "", "created": created, "lastModified": updated,
+			"authors": bookAuthors, "tags": bookTags, "releaseDate": releaseDate,
+			"summary": booksMeta.Summary, "summaryNumber": booksMeta.SummaryNumber,
+			"created": created, "lastModified": updated,
 		},
 		"deleted": false, "oneshot": item.EffectiveOneShot(),
 	}

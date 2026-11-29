@@ -1,0 +1,72 @@
+package io.github.xjogger.fakekomga115;
+
+import android.webkit.CookieManager;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+
+final class ServerHttp {
+    static final String GUARD = "fk115_mobile_guard";
+    static final String LOOPBACK = "http://127.0.0.1";
+
+    private ServerHttp() {}
+
+    static HttpURLConnection open(String address) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(address).openConnection();
+        conn.setInstanceFollowRedirects(false);
+        conn.setUseCaches(false);
+        conn.setConnectTimeout(10_000);
+        conn.setReadTimeout(20_000);
+        return conn;
+    }
+
+    static HttpURLConnection open(ServerOrigin origin, String address) throws IOException {
+        if (!origin.contains(address)) throw new IOException("服务器地址与当前连接不一致");
+        return open(address);
+    }
+
+    static String cookies(String address, boolean local) {
+        String header = CookieManager.getInstance().getCookie(address);
+        if (header == null) return "";
+        if (local) return header;
+        StringBuilder filtered = new StringBuilder();
+        for (String item : header.split(";")) {
+            String cookie = item.trim();
+            if (cookie.isEmpty() || cookie.startsWith(GUARD + "=")) continue;
+            if (filtered.length() != 0) filtered.append("; ");
+            filtered.append(cookie);
+        }
+        return filtered.toString();
+    }
+
+    static void acceptCookies(String address, boolean local, Map<String, List<String>> headers) {
+        for (Map.Entry<String, List<String>> header : headers.entrySet()) {
+            if (!"Set-Cookie".equalsIgnoreCase(header.getKey())) continue;
+            List<String> values = header.getValue();
+            for (int i = values.size() - 1; i >= 0; i--) {
+                String value = values.get(i);
+                if (local || !value.trim().startsWith(GUARD + "=")) {
+                    CookieManager.getInstance().setCookie(address, value);
+                }
+            }
+        }
+    }
+
+    static String readText(InputStream source, int maxBytes) throws IOException {
+        try (InputStream in = source; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                if (out.size() + read > maxBytes) throw new IOException("服务器响应过大");
+                out.write(buffer, 0, read);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+}

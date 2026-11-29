@@ -44,6 +44,7 @@ final class UpdateInstaller {
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams params =
                 new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(context.getPackageName());
         params.setSize(apkFile.length());
         int sessionId = installer.createSession(params);
         PackageInstaller.Session session = null;

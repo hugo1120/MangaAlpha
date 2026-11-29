@@ -40,6 +40,7 @@ type storedSeriesMetaRow struct {
 	PublisherLock       bool
 	TotalBookCount      sql.NullInt64
 	TotalBookCountLock  bool
+	TotalEpisodeCount   sql.NullInt64
 	ReleaseDate         string
 	ReleaseDateLock     bool
 	GenresJSON          string
@@ -67,7 +68,7 @@ type storedSeriesMetaRow struct {
 func (s *Service) syncOfflineMetadata(ctx context.Context, force bool) (int, error) {
 	a := s.archive
 	a.mu.RLock()
-	db := a.db
+	db, hasTotalEpisodes := a.db, a.hasTotalEpisodesCol
 	status := a.status
 	a.mu.RUnlock()
 	if db == nil || !status.Ready {
@@ -91,7 +92,7 @@ SELECT sm.series_id, s.name, s.relative_path, sm.bgm_subject_id,
  sm.title_sort, sm.title_sort_lock,
  sm.summary, sm.summary_lock,
  sm.publisher, sm.publisher_lock,
- sm.total_book_count, sm.total_book_count_lock,
+ sm.total_book_count, sm.total_book_count_lock, sm.total_episode_count,
  sm.release_date, sm.release_date_lock,
  sm.genres_json, sm.genres_lock,
  sm.tags_json, sm.tags_lock,
@@ -133,7 +134,7 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 			&r.TitleSort, &titleSortLock,
 			&r.Summary, &summaryLock,
 			&r.Publisher, &pubLock,
-			&r.TotalBookCount, &volsLock,
+			&r.TotalBookCount, &volsLock, &r.TotalEpisodeCount,
 			&r.ReleaseDate, &relLock,
 			&r.GenresJSON, &genresLock,
 			&r.TagsJSON, &tagsLock,
@@ -175,7 +176,7 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 			return updatedSeries, err
 		}
 		chunk := subjectIDs[start:min(start+250, len(subjectIDs))]
-		subjects, err := loadArchiveSubjectsBatch(ctx, db, chunk)
+		subjects, err := loadArchiveSubjectsBatch(ctx, db, hasTotalEpisodes, chunk)
 		if err != nil {
 			return updatedSeries, err
 		}
@@ -232,15 +233,13 @@ func archiveDumpSignature(st ArchiveStatus) string {
 	return st.DumpName + "|" + st.DumpCreatedAt + "|" + st.DumpDigest
 }
 
-func loadArchiveSubjectsBatch(ctx context.Context, db *sql.DB, ids []int64) (map[int64]SubjectCandidate, error) {
+func loadArchiveSubjectsBatch(ctx context.Context, db *sql.DB, hasTotalEpisodes bool, ids []int64) (map[int64]SubjectCandidate, error) {
 	args := make([]any, len(ids))
 	for i, id := range ids {
 		args[i] = id
 	}
 	rows, err := db.QueryContext(ctx, `
-SELECT id,platform,is_series,is_nsfw,name,name_cn,summary,publisher,status,release_date,
- total_volumes,score,rank,genres_json,tags_json,authors_json,aliases_json
-FROM bgm_subjects WHERE id IN `+database.Placeholders(len(ids)), args...)
+SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN `+database.Placeholders(len(ids)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -268,6 +267,7 @@ type pendingMetaUpdate struct {
 	summary             string
 	publisher           string
 	totalBookCount      any
+	totalEpisodeCount   any
 	releaseDate         string
 	genresJSON          string
 	tagsJSON            string
@@ -316,7 +316,7 @@ func (s *Service) applyOfflineMetadataBatch(
 UPDATE series_metadata SET
  bgm_score=?,bgm_rank=?,
  status=?,title=?,title_sort=?,summary=?,publisher=?,
- total_book_count=?,release_date=?,
+ total_book_count=?,total_episode_count=?,release_date=?,
  genres_json=?,tags_json=?,authors_json=?,alternate_titles_json=?,links_json=?,
  is_nsfw=CASE WHEN ?=1 OR (is_nsfw=1 AND EXISTS(
   SELECT 1 FROM books b CROSS JOIN book_metadata bm ON bm.book_id=b.id
@@ -369,7 +369,7 @@ WHERE series_id=? AND updated_at=? AND bgm_subject_id=? AND match_origin NOT IN 
 		result, err := stmt.ExecContext(ctx,
 			u.bgmScore, u.bgmRank,
 			u.status, u.title, u.titleSort, u.summary, u.publisher,
-			u.totalBookCount, u.releaseDate,
+			u.totalBookCount, u.totalEpisodeCount, u.releaseDate,
 			u.genresJSON, u.tagsJSON, u.authorsJSON, u.alternateTitlesJSON, u.linksJSON,
 			u.isNSFW, now, u.seriesID, u.expectedUpdatedAt, u.subjectID,
 		)
@@ -439,6 +439,7 @@ func diffOfflineMetadataRow(cur storedSeriesMetaRow, cand SubjectCandidate) (pen
 		summary:             cur.Summary,
 		publisher:           cur.Publisher,
 		totalBookCount:      nullIntToAny(cur.TotalBookCount),
+		totalEpisodeCount:   nullIntToAny(cur.TotalEpisodeCount),
 		releaseDate:         cur.ReleaseDate,
 		genresJSON:          cur.GenresJSON,
 		tagsJSON:            cur.TagsJSON,
@@ -510,6 +511,11 @@ func diffOfflineMetadataRow(cur storedSeriesMetaRow, cand SubjectCandidate) (pen
 			upd.totalBookCount = *inc.TotalBookCount
 			changed = true
 		}
+	}
+	if inc.TotalEpisodeCount != nil && *inc.TotalEpisodeCount > 0 &&
+		(!cur.TotalEpisodeCount.Valid || int(cur.TotalEpisodeCount.Int64) != *inc.TotalEpisodeCount) {
+		upd.totalEpisodeCount = *inc.TotalEpisodeCount
+		changed = true
 	}
 	if !cur.ReleaseDateLock {
 		if nextRel := strings.TrimSpace(inc.ReleaseDate); nextRel != "" && nextRel != cur.ReleaseDate {

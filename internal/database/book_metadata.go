@@ -230,7 +230,11 @@ func patchBookOverride[T any](dst, src *T, overrides *int, field int) {
 }
 
 func (s *Store) PatchBookMetadata(ctx context.Context, bookID string, patch BookMetadataPatch) error {
-	return s.updateBookMetadata(ctx, bookID, func(m *BookMetadata) error {
+	return s.updateBookMetadata(ctx, bookID, applyBookMetadataPatch(patch))
+}
+
+func applyBookMetadataPatch(patch BookMetadataPatch) func(*BookMetadata) error {
+	return func(m *BookMetadata) error {
 		patchBookOverride(&m.Title, patch.Title, &m.explicitEmpty, bookTitleOverride)
 		patchBookOverride(&m.Summary, patch.Summary, &m.explicitEmpty, bookSummaryOverride)
 		patchBookOverride(&m.Number, patch.Number, &m.explicitEmpty, bookNumberOverride)
@@ -254,7 +258,7 @@ func (s *Store) PatchBookMetadata(ctx context.Context, bookID string, patch Book
 		patchBookField(&m.TagsLock, patch.TagsLock)
 		patchBookField(&m.LinksLock, patch.LinksLock)
 		return nil
-	})
+	}
 }
 
 func (s *Store) UpsertBookScrapedMetadata(ctx context.Context, bookID string, meta BookScrapedMetadata) error {
@@ -407,6 +411,18 @@ func (s *Store) updateBookMetadata(ctx context.Context, bookID string, update fu
 		return err
 	}
 	defer tx.Rollback()
+	changed, err := updateBookMetadataTx(ctx, tx, bookID, update)
+	if err != nil || !changed {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.NotifyBookSearchDirty()
+	return nil
+}
+
+func updateBookMetadataTx(ctx context.Context, tx *sql.Tx, bookID string, update func(*BookMetadata) error) (bool, error) {
 	m, err := scanBookMetadata(tx.QueryRowContext(ctx,
 		`SELECT `+bookMetadataColumns+` FROM book_metadata WHERE book_id=?`, bookID))
 	hasMetadata := !errors.Is(err, sql.ErrNoRows)
@@ -414,17 +430,17 @@ func (s *Store) updateBookMetadata(ctx context.Context, bookID string, update fu
 		m = BookMetadata{BookID: bookID, CoverSource: CoverSourceAuto}
 		var exists int
 		if err := tx.QueryRowContext(ctx, "SELECT 1 FROM books WHERE id=?", bookID).Scan(&exists); err != nil {
-			return err
+			return false, err
 		}
 	} else if err != nil {
-		return err
+		return false, err
 	}
 	before := m
 	if err := update(&m); err != nil {
-		return err
+		return false, err
 	}
 	if m.NumberSort != nil && (math.IsInf(*m.NumberSort, 0) || math.IsNaN(*m.NumberSort)) {
-		return errors.New("book number sort must be finite")
+		return false, errors.New("book number sort must be finite")
 	}
 	m.Authors = preserveMetadataSet(before.Authors, m.Authors, cleanAuthors)
 	m.Tags = preserveMetadataSet(before.Tags, m.Tags, cleanStringSlice)
@@ -434,21 +450,17 @@ func (s *Store) updateBookMetadata(ctx context.Context, bookID string, update fu
 		m.Links = cleanWebLinks(m.Links)
 	}
 	if hasMetadata && reflect.DeepEqual(before, m) {
-		return nil
+		return false, nil
 	}
 	stmt, err := tx.PrepareContext(ctx, upsertBookMetadataSQL)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer stmt.Close()
 	if err := execBookMetadataUpsert(ctx, stmt, m, nowText()); err != nil {
-		return err
+		return false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.NotifyBookSearchDirty()
-	return nil
+	return true, nil
 }
 
 const upsertBookMetadataSQL = `

@@ -265,6 +265,7 @@ CREATE TABLE IF NOT EXISTS series_metadata (
   language TEXT NOT NULL DEFAULT '',
   language_lock INTEGER NOT NULL DEFAULT 0,
   total_book_count INTEGER,
+  total_episode_count INTEGER,
   total_book_count_lock INTEGER NOT NULL DEFAULT 0,
   release_date TEXT NOT NULL DEFAULT '',
   release_date_lock INTEGER NOT NULL DEFAULT 0,
@@ -611,8 +612,10 @@ CREATE TABLE IF NOT EXISTS bangumi_tracker_records (
   status TEXT NOT NULL DEFAULT 'pending',
   remote_type INTEGER NOT NULL DEFAULT 0,
   remote_vol_status INTEGER NOT NULL DEFAULT 0,
+  remote_ep_status INTEGER NOT NULL DEFAULT 0,
   remote_private INTEGER NOT NULL DEFAULT 0,
   last_local_vol INTEGER NOT NULL DEFAULT 0,
+  last_local_ep INTEGER NOT NULL DEFAULT 0,
   last_error TEXT NOT NULL DEFAULT '',
   last_synced_at TEXT,
   updated_at TEXT NOT NULL,
@@ -736,6 +739,29 @@ CREATE TRIGGER IF NOT EXISTS trg_book_number_override_delete AFTER DELETE ON boo
 WHEN OLD.number_sort IS NOT NULL BEGIN
  UPDATE books SET number_sort_override=NULL WHERE id=OLD.book_id;
 END;
+`
+
+const seriesBooksMetadataSchema = `
+CREATE TABLE IF NOT EXISTS series_books_metadata (
+ series_id TEXT PRIMARY KEY REFERENCES series(id) ON DELETE CASCADE,
+ summary TEXT NOT NULL DEFAULT '',
+ summary_number TEXT NOT NULL DEFAULT '',
+ release_date TEXT NOT NULL DEFAULT '',
+ authors_json TEXT NOT NULL DEFAULT '[]',
+ tags_json TEXT NOT NULL DEFAULT '[]',
+ updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS series_book_tags (
+ series_id TEXT NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+ tag TEXT NOT NULL,
+ PRIMARY KEY(series_id,tag)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_series_book_tags_tag_series ON series_book_tags(tag,series_id);
+CREATE INDEX IF NOT EXISTS idx_series_book_tags_nocase ON series_book_tags(tag COLLATE NOCASE,series_id);
+CREATE TABLE IF NOT EXISTS series_books_metadata_dirty (
+ series_id TEXT PRIMARY KEY,
+ deferred INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
 `
 
 const bookMetadataSchema = `

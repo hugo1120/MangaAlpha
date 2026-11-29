@@ -1,4 +1,8 @@
 <resources>
+    <style name="NativeReaderTheme" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
     <style name="ReaderTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">#FFF4F6FA</item>
         <item name="android:statusBarColor">#FFF4F6FA</item>

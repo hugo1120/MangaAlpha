@@ -627,7 +627,7 @@ test('applied filter chips use the multi-source match wording', () => {
 
 test('shelf merge toggle keeps the mainline hint and tooltip', () => {
   assert.match(source, /title="仅网页书架生效，第三方客户端仍独立展示，不改卷列表与阅读进度"/);
-  assert.match(source, /（仅网页书架生效，第三方客户端仍独立展示）/);
+  assert.match(source, /合并相同 Bangumi ID/);
   assert.match(source, /<option value="unmatched"[^>]*>未匹配<\/option>/);
 });
 
@@ -815,18 +815,18 @@ test('filter chips never render inherited prototype values as function source', 
   assert.doesNotMatch(html, /\[native code\]/);
 });
 
-test('inline merge toggle keeps a transparent hover background and compact hint', () => {
+test('inline merge toggle keeps a transparent hover background and compact label', () => {
   // Strip comments so the `(0,2,0)` notes cannot be mistaken for selector commas.
   const css = readFileSync('internal/httpserver/static/ui/app.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   let hoverBlock = null;
   for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     const selectors = m[1].split(',').map((s) => s.trim());
-    if (selectors.includes('.filter-foot .pref-toggle-inline:hover')) {
+    if (selectors.includes('.filter-panel .pref-toggle-inline:hover')) {
       hoverBlock = m[2];
       break;
     }
   }
-  assert.ok(hoverBlock, 'missing .filter-foot .pref-toggle-inline:hover override');
+  assert.ok(hoverBlock, 'missing .filter-panel .pref-toggle-inline:hover override');
   assert.match(hoverBlock, /background:\s*transparent/);
   assert.match(hoverBlock, /border-color:\s*transparent/);
 
@@ -834,9 +834,6 @@ test('inline merge toggle keeps a transparent hover background and compact hint'
   const genericHover = css.match(/(^|\n)\s*\.pref-toggle:hover\s*\{([^}]*)\}/);
   assert.ok(genericHover);
   assert.match(genericHover[2], /background:\s*var\(--bg-elevated\)/);
-
-  const hintRules = [...css.matchAll(/\.filter-foot \.pref-toggle-inline \.filter-merge-hint\s*\{([^}]*)\}/g)];
-  assert.ok(hintRules.some((m) => /line-height:\s*1\.4/.test(m[1])), 'hint line-height must beat .pref-toggle-text span');
 
   const posterSource = css.match(/\.poster-source\s*\{([^}]*)\}/);
   assert.ok(posterSource);

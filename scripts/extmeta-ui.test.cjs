@@ -279,8 +279,8 @@ function flushMicrotasks() {
 
 function loadAdminScraperContext({ apiImpl, confirmResult = true, stateInit = {} } = {}) {
   const start = appSource.indexOf('  // --- Admin Bangumi Scraper Center ---');
-  const end = appSource.indexOf('  // --- Admin Jobs Tab (Adaptive Polling ONLY when active!) ---', start);
-  assert.ok(start >= 0 && end > start, 'expected Admin Bangumi Scraper Center boundaries');
+  const end = appSource.indexOf('  // --- Admin Cache & Settings Tab ---', start);
+  assert.ok(start >= 0 && end > start, 'expected Admin Bangumi Scraper Center + Jobs boundaries');
 
   const { doc, makeContainer, createdAnchors } = createFakeDOM();
   const body = makeContainer('admin-tab-body');
@@ -294,6 +294,7 @@ function loadAdminScraperContext({ apiImpl, confirmResult = true, stateInit = {}
   const toasts = [];
   const confirmCalls = [];
   const blobDownloads = [];
+  const navigated = [];
 
   class FakeBlob {
     constructor(parts, opts) {
@@ -326,8 +327,12 @@ function loadAdminScraperContext({ apiImpl, confirmResult = true, stateInit = {}
       .replace(/'/g, '&#39;')),
     fmtBytes: (n) => `${Number(n || 0)} B`,
     fmtTime: (t) => t || '—',
-    providerLabel: (p) => p || 'local',
+    providerLabel: (p, wd = '') => (p === 'webdav' && wd ? `WebDAV · ${wd}` : (p === 'local' ? '本地 / SMB' : (p === 'union' ? '联合库' : (p === '115' ? '115 网盘' : (p || 'local'))))),
+    pipelineStageLabel: (s) => String(s || ''),
+    renderMaintJobRows: () => '',
+    bindMaintCancelButtons: () => {},
     toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+    navigate: (path) => navigated.push(path),
     confirmModal: async (msg, opts) => {
       confirmCalls.push({ msg, opts });
       return confirmResult;
@@ -359,7 +364,7 @@ function loadAdminScraperContext({ apiImpl, confirmResult = true, stateInit = {}
   });
 
   const exports = vm.runInContext(
-    appSource.slice(start, end) + '\n({ renderAdminBangumi, paintAdminBangumi, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
+    appSource.slice(start, end) + '\n({ renderAdminBangumi, paintAdminBangumi, renderAdminJobs, paintAdminJobs, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
     ctx,
   );
   return {
@@ -376,6 +381,7 @@ function loadAdminScraperContext({ apiImpl, confirmResult = true, stateInit = {}
     confirmCalls,
     blobDownloads,
     createdAnchors,
+    navigated,
   };
 }
 
@@ -497,12 +503,16 @@ test('recommended repo pre-fill populates input without auto-submitting, then su
       if (url === '/admin/api/libraries') return sampleLibraries;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return sampleOverview({ repos: [] });
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
   });
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, sampleOverview({ repos: [] }), []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, sampleOverview({ repos: [] }));
   assert.equal(h.pollCalls.length, 0, 'idle page must not schedule polling');
   assert.ok(h.getStopPollCalls() >= 1, 'idle page must call stopPolling');
 
@@ -536,12 +546,16 @@ test('source config modal, custom source creation, and sync invoke exact API con
       if (url === '/admin/api/libraries') return sampleLibraries;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return sampleOverview();
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
   });
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, sampleOverview(), []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, sampleOverview());
 
   // 1. Edit existing source config
   const editBtns = h.body.querySelectorAll('button[data-extmeta-src-edit="src-sqlite-1"]');
@@ -652,7 +666,7 @@ test('source config modal, custom source creation, and sync invoke exact API con
   const autoOverview = sampleOverview();
   const autoSource = autoOverview.sources.find((source) => source.id === 'src-sqlite-1');
   Object.assign(autoSource, { schemaType: 'auto', importCoversAuto: true });
-  const paintAuto = () => h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, autoOverview, []);
+  const paintAuto = () => h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, autoOverview);
   const editAuto = () => h.body.querySelector('button[data-extmeta-src-edit="src-sqlite-1"]').onclick();
   paintAuto();
   editAuto();
@@ -688,12 +702,16 @@ test('library priority chain modal reorders sources and saves ordered sourceIds'
       if (url === '/admin/api/libraries') return sampleLibraries;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return sampleOverview();
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
   });
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, sampleOverview(), []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, sampleOverview());
 
   // Top-level libraries (including union library and hidden top-level libraries) appear in chains & export;
   // union member libraries (unionParentId set) must NOT appear.
@@ -754,6 +772,10 @@ test('multi-source batch scrape defaults allowOnline=false and polls ONLY while 
       if (url === '/admin/api/libraries') return sampleLibraries;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return sampleOverview();
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
@@ -772,7 +794,7 @@ test('multi-source batch scrape defaults allowOnline=false and polls ONLY while 
       error: '',
     }],
   });
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, runningOverview, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, runningOverview);
   assert.equal(h.pollCalls.length, 1, 'active sync must schedule polling');
   assert.match(h.body.innerHTML, /building_sidecar/);
   assert.match(h.body.innerHTML, /50%/);
@@ -803,7 +825,7 @@ test('multi-source batch scrape defaults allowOnline=false and polls ONLY while 
 
   // Idle state cancels polling and preserves user's partial checkbox selection across repaints
   const stopBefore = h.getStopPollCalls();
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, sampleOverview(), []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, sampleOverview());
   assert.equal(h.pollCalls.length, 1, 'idle repaint must not add new poll timer');
   assert.ok(h.getStopPollCalls() > stopBefore, 'idle repaint must stop polling');
   assert.match(h.body.innerHTML, /已选 1 \/ 3/);
@@ -856,7 +878,7 @@ test('paintAdminBangumi aligns with backend ov.syncs, indexed, ov.onlineEnrich c
       startedAt: '2026-11-25T10:00:00Z',
     }],
   };
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, cooldownOverview, runsPayload);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, cooldownOverview);
   assert.equal(h.pollCalls.length, 1, 'canonical syncs & onlineEnrich cooldown must trigger polling');
   assert.equal(h.pollCalls[0].ms, 2200);
   assert.match(h.body.innerHTML, /建索引中/);
@@ -867,7 +889,11 @@ test('paintAdminBangumi aligns with backend ov.syncs, indexed, ov.onlineEnrich c
   assert.match(h.body.innerHTML, /HTTP 429/);
   assert.match(h.body.innerHTML, /冷却至：2026-11-25T10:30:00Z/);
   assert.match(h.body.innerHTML, /HTTP 429 Too Many Requests/);
-  assert.match(h.body.innerHTML, /<td><strong>联合书库<\/strong><\/td>/);
+  assert.equal(h.doc.getElementById('extmeta-runs-card'), null, 'scrape runs card moved to background jobs tab');
+
+  // Scrape run target names now render on paintAdminJobs
+  h.paintAdminJobs(h.body, [], [], [], [], [], runsPayload, sampleLibraries);
+  assert.match(h.body.innerHTML, /<strong>联合书库<\/strong>\s*<span class="badge">联合库<\/span>/);
 
   // 2. Pure backend OnlineStatus cooldown (only status === 'cooldown', no circuitOpen/running/matched/failed) + syncing without phase
   const pureBackendCooldown = sampleOverview({
@@ -889,7 +915,7 @@ test('paintAdminBangumi aligns with backend ov.syncs, indexed, ov.onlineEnrich c
       cooldownUntil: '2026-11-25T10:35:00Z',
     },
   });
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, pureBackendCooldown, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, pureBackendCooldown);
   assert.equal(h.pollCalls.length, 2, 'pure backend onlineEnrich cooldown must trigger polling');
   assert.match(h.body.innerHTML, /同步状态：同步中/);
   assert.match(h.body.innerHTML, /在线补全已熔断保护/);
@@ -897,12 +923,12 @@ test('paintAdminBangumi aligns with backend ov.syncs, indexed, ov.onlineEnrich c
 
   // 3. Pure idle backend overview must not render enrich banner or poll
   const stopBefore = h.getStopPollCalls();
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, sampleOverview({
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, sampleOverview({
     activeSyncs: undefined,
     onlineEnrichStatus: undefined,
     syncs: [],
     onlineEnrich: { status: 'idle', total: 0, processed: 0 },
-  }), []);
+  }));
   assert.equal(h.pollCalls.length, 2, 'idle canonical overview must not schedule polling');
   assert.ok(h.getStopPollCalls() > stopBefore, 'idle canonical overview must stop polling');
   assert.doesNotMatch(h.body.innerHTML, /extmeta-enrich-banner/);
@@ -947,7 +973,7 @@ test('sanitized mapping export defaults includeNsfw=false and invokes preview:tr
     },
   });
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, sampleOverview(), []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, sampleOverview());
 
   const includeNsfwCb = h.doc.getElementById('extmeta-export-include-nsfw');
   assert.equal(includeNsfwCb.checked, false, 'includeNsfw must default to unchecked');
@@ -1196,7 +1222,7 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
     apiImpl: async () => ({}),
   });
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, sampleOverview(), []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, sampleOverview());
   const html = h.body.innerHTML;
 
   // Forbidden legacy strings
@@ -1222,8 +1248,8 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
   const readmeText = readFileSync('README.md', 'utf8');
   assert.match(readmeText, /https:\/\/mihon\.app\//);
 
-  // Strict card order
-  const posStats = html.indexOf('总系列数');
+  // Strict card order (scrape runs card moved to Background Jobs tab)
+  const posStats = html.indexOf('class="stat-grid stat-grid-4"');
   const posGuide = html.indexOf('id="extmeta-guide-details"');
   const posNsfw = html.indexOf('id="bgm-nsfw-info-card"');
   const posProxy = html.indexOf('网络代理设置');
@@ -1231,7 +1257,6 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
   const posBatch = html.indexOf('id="extmeta-batch-card"');
   const posMarket = html.indexOf('id="extmeta-market-card"');
   const posChains = html.indexOf('id="extmeta-chains-card"');
-  const posRuns = html.indexOf('id="extmeta-runs-card"');
   const posExport = html.indexOf('id="extmeta-export-card"');
   const posAgent = html.indexOf('使用 AI Agent 协助匹配未命中作品');
   const posTracker = html.indexOf('id="bgm-oauth-app-box"');
@@ -1241,12 +1266,13 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
   assert.ok(html.includes('/admin?tab=users') && html.includes('/account'));
   assert.equal(h.doc.getElementById('bgm-show-nsfw'), null);
   assert.ok(posBgmArch > posProxy && posBatch > posBgmArch && posMarket > posBatch);
-  assert.ok(posChains > posMarket && posRuns > posChains && posExport > posRuns);
+  assert.ok(posChains > posMarket && posExport > posChains);
+  assert.equal(html.indexOf('id="extmeta-runs-card"'), -1, 'scrape runs card must be moved out of metadata tab');
   assert.ok(posAgent > posExport && posTracker > posAgent);
 
-  // Unique batch scrape card with 3 direct mode buttons and unique runs table
+  // Unique batch scrape card with 3 direct mode buttons (no runs table on metadata tab)
   assert.equal((html.match(/<h3>启动批量自动刮削<\/h3>/g) || []).length, 1);
-  assert.equal((html.match(/<h3>刮削任务记录<\/h3>/g) || []).length, 1);
+  assert.equal((html.match(/<h3>刮削任务记录<\/h3>/g) || []).length, 0);
   assert.equal(h.doc.getElementById('bgm-batch-start'), null);
   assert.equal(h.doc.getElementById('bgm-refresh-btn'), null);
   assert.equal(h.doc.getElementById('extmeta-batch-lib'), null);
@@ -1285,7 +1311,7 @@ test('market hides duplicate bangumi_archive sources and chain modal collapses B
     ],
   });
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, twoBgmOverview, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, twoBgmOverview);
 
   const marketCardHTML = h.doc.getElementById('extmeta-market-card')
     ? h.body.innerHTML.slice(
@@ -1325,6 +1351,10 @@ test('unified scrape runs table merges, deduplicates, sorts descending, and canc
       if (url === '/admin/api/libraries') return sampleLibraries;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return sampleOverview();
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
@@ -1401,16 +1431,24 @@ test('unified scrape runs table merges, deduplicates, sorts descending, and canc
     },
   ];
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), bgmRuns, sampleLibraries, {}, sampleOverview(), extRuns);
+  h.paintAdminJobs(h.body, [], [], [], [], bgmRuns, extRuns, sampleLibraries);
 
-  const runsHTML = h.body.innerHTML.slice(
-    h.body.innerHTML.indexOf('id="extmeta-runs-card"'),
-    h.body.innerHTML.indexOf('id="extmeta-export-card"'),
+  const posPipelines = h.body.innerHTML.indexOf('id="jobs-pipeline-card"');
+  const posScans = h.body.innerHTML.indexOf('id="jobs-scan-card"');
+  const posScrapes = h.body.innerHTML.indexOf('id="jobs-scrape-card"');
+  const posCovers = h.body.innerHTML.indexOf('id="jobs-cover-card"');
+  const posMaints = h.body.innerHTML.indexOf('id="jobs-maint-card"');
+  assert.ok(
+    posPipelines >= 0 && posScans > posPipelines && posScrapes > posScans && posCovers > posScrapes && posMaints > posCovers,
+    'background jobs cards must follow strict 5-card order with metadata scrape runs in 3rd position',
   );
+
+  const runsHTML = h.body.innerHTML.slice(posScrapes, posCovers);
 
   // Deduplicated by id (4 unique runs total, extmeta wins on dup-run-id)
   assert.equal((runsHTML.match(/<tr>/g) || []).length, 5); // 1 header + 4 rows
   assert.doesNotMatch(runsHTML, /badge-danger">failed</);
+  assert.doesNotMatch(runsHTML, /btn-danger/, 'cancel buttons in jobs table must be neutral');
 
   // Sorted descending by startedAt || createdAt:
   // ext-run-online (11:00) -> bgm-run-active (10:00) -> dup-run-id (09:00) -> bgm-run-queued (08:00)
@@ -1424,6 +1462,10 @@ test('unified scrape runs table merges, deduplicates, sorts descending, and canc
   assert.match(runsHTML, /多源 · 含在线补全/);
   assert.match(runsHTML, /多源 · 纯离线/);
   assert.match(runsHTML, /<span class="badge badge-bgm">Bangumi<\/span>/);
+
+  // Active scrape runs schedule 2400ms live poll on Background Jobs tab
+  assert.equal(h.pollCalls.length, 1);
+  assert.equal(h.pollCalls[0].ms, 2400);
 
   // Cancel buttons trigger corresponding endpoints
   const extCancelBtn = h.body.querySelector('button[data-cancel-extmeta-run="ext-run-online"]');
@@ -1545,7 +1587,7 @@ test('library cards group batch actions, offer metadata scraping, and run from t
     { msg: '已启动本库元数据刮削', kind: 'ok' },
     { msg: '已启动本库元数据刮削', kind: 'ok' },
   ]);
-  assert.deepEqual(navigated, ['/admin?tab=bangumi', '/admin?tab=bangumi']);
+  assert.deepEqual(navigated, ['/admin?tab=jobs', '/admin?tab=jobs']);
 
   // Rematch shortcut button sends mode='force'
   requests.length = 0;
@@ -1615,6 +1657,10 @@ test('extmeta-batch-online is hidden unless an enabled offline_sqlite source has
       if (url === '/admin/api/libraries') return sampleLibraries;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return activeOverview;
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
@@ -1649,7 +1695,7 @@ test('extmeta-batch-online is hidden unless an enabled offline_sqlite source has
       },
     ],
   });
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, activeOverview, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, activeOverview);
   assert.equal(h.doc.getElementById('extmeta-batch-online'), null);
   await h.doc.getElementById('extmeta-batch-start-incremental').onclick();
   await flushMicrotasks();
@@ -1674,7 +1720,7 @@ test('extmeta-batch-online is hidden unless an enabled offline_sqlite source has
       },
     ],
   });
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, activeOverview, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, activeOverview);
   const cb = h.doc.getElementById('extmeta-batch-online');
   assert.ok(cb, 'expected extmeta-batch-online checkbox when enabled offline_sqlite has onlineApiUrl');
   assert.equal(cb.checked, false);
@@ -1692,7 +1738,7 @@ test('extmeta-batch-online is hidden unless an enabled offline_sqlite source has
   // 3. Removing onlineApiUrl hides checkbox again and resets stale draft allowOnline back to false
   requests.length = 0;
   activeOverview = sampleOverview();
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, activeOverview, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, activeOverview);
   assert.equal(h.doc.getElementById('extmeta-batch-online'), null);
   await h.doc.getElementById('extmeta-batch-start-incremental').onclick();
   await flushMicrotasks();
@@ -1793,10 +1839,10 @@ test('library chain card and modal display 已停用（不生效） badge for di
     },
   });
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, ov, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, ov);
   const chainsHTML = h.body.innerHTML.slice(
     h.body.innerHTML.indexOf('id="extmeta-chains-card"'),
-    h.body.innerHTML.indexOf('id="extmeta-runs-card"'),
+    h.body.innerHTML.indexOf('id="extmeta-export-card"'),
   );
   assert.match(chainsHTML, /#1 已停用离线源<\/span><span class="badge badge-warn">已停用（不生效）<\/span>/);
   assert.doesNotMatch(chainsHTML, /#1 已启用离线源<\/span><span class="badge badge-warn">已停用（不生效）<\/span>/);
@@ -1843,6 +1889,10 @@ test('batch multi-select checkboxes toggle all, disable buttons at 0 selected, p
       if (url === '/admin/api/libraries') return sampleLibraries;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return sampleOverview();
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
@@ -1876,11 +1926,12 @@ test('batch multi-select checkboxes toggle all, disable buttons at 0 selected, p
     },
   ];
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, sampleOverview(), extRuns);
+  // ScrapeRun displays r.libraryName and falls back to mapping r.libraryIds via libMap on Background Jobs tab (no single-source badge for multi-library runs)
+  h.paintAdminJobs(h.body, [], [], [], [], [], extRuns, sampleLibraries);
+  assert.match(h.body.innerHTML, /<strong>本地漫画库、WebDAV 书库<\/strong><\/td>/);
+  assert.match(h.body.innerHTML, /<strong>WebDAV 书库、联合书库<\/strong><\/td>/);
 
-  // ScrapeRun displays r.libraryName and falls back to mapping r.libraryIds via libMap
-  assert.match(h.body.innerHTML, /<strong>本地漫画库、WebDAV 书库<\/strong>/);
-  assert.match(h.body.innerHTML, /<strong>WebDAV 书库、联合书库<\/strong>/);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, sampleOverview());
 
   // Initial state: all 3 selectableLibs checked (excludes hidden lib-hidden and member lib-member)
   const libCbs = h.body.querySelectorAll('input[data-extmeta-batch-lib]');
@@ -1908,7 +1959,7 @@ test('batch multi-select checkboxes toggle all, disable buttons at 0 selected, p
   assert.equal(emptyHint.style.display, '');
 
   // Repaint on fresh container (simulating poll/tab switch) preserves empty [] without resetting to select-all
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, sampleOverview(), extRuns);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, sampleOverview());
   assert.equal(h.doc.getElementById('extmeta-batch-select-all').checked, false);
   assert.match(h.body.innerHTML, /已选 0 \/ 3/);
   assert.equal(h.doc.getElementById('extmeta-batch-start-force').disabled, true);
@@ -1955,11 +2006,15 @@ test('batch multi-select checkboxes toggle all, disable buttons at 0 selected, p
       if (url === '/admin/api/libraries') return singleLibOnly;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return sampleOverview();
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
   });
-  hSingle.paintAdminBangumi(hSingle.body, sampleBangumiStatus(), [], singleLibOnly, {}, sampleOverview(), []);
+  hSingle.paintAdminBangumi(hSingle.body, sampleBangumiStatus(), singleLibOnly, {}, sampleOverview());
   await hSingle.doc.getElementById('extmeta-batch-start-retry').onclick();
   await flushMicrotasks();
   assert.deepEqual(requests[0], [
@@ -1995,12 +2050,16 @@ test('chain change warning banner, rematch shortcut, Bangumi tankobon reimport b
       if (url === '/admin/api/libraries') return sampleLibraries;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return ov;
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
   });
 
-  h.paintAdminBangumi(h.body, bgmStatus, [], sampleLibraries, {}, ov, []);
+  h.paintAdminBangumi(h.body, bgmStatus, sampleLibraries, {}, ov);
 
   const html = h.body.innerHTML;
   assert.doesNotMatch(html, /原图不压缩/);
@@ -2128,12 +2187,16 @@ test('batch scrape submission keeps state.extMetaBatchSubmitting lock across rep
       if (url === '/admin/api/libraries') return libsWithRematch;
       if (url.startsWith('/admin/api/bangumi/tracker')) return {};
       if (url === '/admin/api/metadata/overview') return ov;
+      if (url.startsWith('/admin/api/pipelines')) return [];
+      if (url.startsWith('/admin/api/scans')) return [];
+      if (url.startsWith('/admin/api/cover-jobs')) return [];
+      if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       if (url === '/admin/api/metadata/scrape-runs') return [];
       return {};
     },
   });
 
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], libsWithRematch, {}, ov, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), libsWithRematch, {}, ov);
   const hiddenRematch = h.body.querySelector('button[data-extmeta-chain-rematch="lib-hidden"]');
   assert.equal(hiddenRematch.disabled, true);
 
@@ -2160,7 +2223,7 @@ test('batch scrape submission keeps state.extMetaBatchSubmitting lock across rep
   assert.equal(h.doc.getElementById('extmeta-batch-start-force').disabled, true);
 
   // Polling repaint while in-flight preserves disabled state on newly created DOM buttons
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], libsWithRematch, {}, ov, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), libsWithRematch, {}, ov);
   assert.equal(h.doc.getElementById('extmeta-batch-start-incremental').disabled, true);
   assert.equal(h.doc.getElementById('extmeta-batch-start-retry').disabled, true);
   assert.equal(h.doc.getElementById('extmeta-batch-start-force').disabled, true);
@@ -2274,14 +2337,14 @@ test('explicit empty [] batch selection draft survives empty-library repaints an
   const h = loadAdminScraperContext({ apiImpl: async () => ({}) });
 
   // 1. User initializes with libraries and explicitly unchecks all -> draft.libraryIds === []
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, onlineCapableOverview, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, onlineCapableOverview);
   const selectAll = h.doc.getElementById('extmeta-batch-select-all');
   selectAll.checked = false;
   selectAll.onchange();
   assert.deepEqual(JSON.parse(JSON.stringify(h.ctx.state.extMetaBatchDraft.libraryIds)), []);
 
   // 2. Repaint when selectable libraries temporarily become empty, then toggle #extmeta-batch-online
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], [], {}, onlineCapableOverview, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], {}, onlineCapableOverview);
   assert.deepEqual(JSON.parse(JSON.stringify(h.ctx.state.extMetaBatchDraft.libraryIds)), []);
   const onlineCb = h.doc.getElementById('extmeta-batch-online');
   assert.ok(onlineCb);
@@ -2291,7 +2354,7 @@ test('explicit empty [] batch selection draft survives empty-library repaints an
   assert.equal(h.ctx.state.extMetaBatchDraft.allowOnline, true);
 
   // 3. When libraries reappear, explicit [] zero-selection and allowOnline=true are both preserved
-  h.paintAdminBangumi(h.body, sampleBangumiStatus(), [], sampleLibraries, {}, onlineCapableOverview, []);
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), sampleLibraries, {}, onlineCapableOverview);
   assert.deepEqual(JSON.parse(JSON.stringify(h.ctx.state.extMetaBatchDraft.libraryIds)), []);
   assert.match(h.body.innerHTML, /已选 0 \/ 3/);
   assert.equal(h.doc.getElementById('extmeta-batch-online').checked, true);
@@ -2299,11 +2362,11 @@ test('explicit empty [] batch selection draft survives empty-library repaints an
 
   // 4. Uninitialized null draft remains null while libraries are empty, then selects all on first arrival
   const hFresh = loadAdminScraperContext({ apiImpl: async () => ({}) });
-  hFresh.paintAdminBangumi(hFresh.body, sampleBangumiStatus(), [], [], {}, onlineCapableOverview, []);
+  hFresh.paintAdminBangumi(hFresh.body, sampleBangumiStatus(), [], {}, onlineCapableOverview);
   assert.equal(hFresh.ctx.state.extMetaBatchDraft.libraryIds, null);
   hFresh.doc.getElementById('extmeta-batch-online').checked = true;
   hFresh.doc.getElementById('extmeta-batch-online').onchange();
   assert.equal(hFresh.ctx.state.extMetaBatchDraft.libraryIds, null);
-  hFresh.paintAdminBangumi(hFresh.body, sampleBangumiStatus(), [], sampleLibraries, {}, onlineCapableOverview, []);
+  hFresh.paintAdminBangumi(hFresh.body, sampleBangumiStatus(), sampleLibraries, {}, onlineCapableOverview);
   assert.match(hFresh.body.innerHTML, /已选 3 \/ 3/);
 });

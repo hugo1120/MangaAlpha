@@ -94,13 +94,14 @@ final class DiagnosticsLog {
           .append(" abi=").append(Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown")
           .append('\n');
 
+        boolean local = new AppBootstrapPrefs(context).mode() == AppBootstrapPrefs.Mode.LOCAL;
         String coreReport = null;
-        if (instance != null) {
+        if (local && instance != null) {
             try {
                 coreReport = instance.exportDiagnostics();
             } catch (Throwable ignored) {}
         }
-        if (coreReport == null) {
+        if (local && coreReport == null) {
             try {
                 coreReport = Mobile.exportDiagnosticsFromDir(dataDir(context).getAbsolutePath());
             } catch (Throwable ignored) {}
@@ -113,11 +114,11 @@ final class DiagnosticsLog {
         // Pure-Java fallback when Go runtime is unavailable (e.g. startup/LinkageError).
         File dir = diagDir(context);
         List<String> coreLines = new ArrayList<>();
-        readTail(new File(dir, "events.jsonl.1"), coreLines, 200);
-        readTail(new File(dir, "events.jsonl"), coreLines, 300);
-        sb.append("\n## Core Events (").append(coreLines.size()).append(")\n");
-        for (String line : coreLines) {
-            sb.append(sanitize(line)).append('\n');
+        if (local) {
+            readTail(new File(dir, "events.jsonl.1"), coreLines, 200);
+            readTail(new File(dir, "events.jsonl"), coreLines, 300);
+            sb.append("\n## Core Events (").append(coreLines.size()).append(")\n");
+            for (String line : coreLines) sb.append(sanitize(line)).append('\n');
         }
         List<String> androidLines = new ArrayList<>();
         readTail(new File(dir, "android-events.jsonl"), androidLines, 300);
@@ -129,12 +130,15 @@ final class DiagnosticsLog {
     }
 
     static void clearAll(Context context, Instance instance) {
-        if (instance != null) {
+        boolean local = new AppBootstrapPrefs(context).mode() == AppBootstrapPrefs.Mode.LOCAL;
+        if (local && instance != null) {
             try { instance.clearDiagnostics(); } catch (Throwable ignored) {}
         }
         synchronized (LOCK) {
             File dir = diagDir(context);
-            String[] names = { "events.jsonl", "events.jsonl.1", "android-events.jsonl", "android-events.jsonl.1" };
+            String[] names = local
+                    ? new String[] { "events.jsonl", "events.jsonl.1", "android-events.jsonl", "android-events.jsonl.1" }
+                    : new String[] { "android-events.jsonl", "android-events.jsonl.1" };
             for (String n : names) {
                 File f = new File(dir, n);
                 if (f.exists()) f.delete();

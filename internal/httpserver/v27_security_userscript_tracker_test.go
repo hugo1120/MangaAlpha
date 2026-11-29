@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/cache"
@@ -454,28 +456,47 @@ func TestV27UserscriptKeylessLatestAndPairKeyRotation(t *testing.T) {
 }
 
 func TestV27BangumiTrackerHTTPIntegration(t *testing.T) {
-	_, store, bgmSvc, ts := setupV27TestServer(t, "")
+	srv, store, bgmSvc, ts := setupV27TestServer(t, "")
 	ctx := context.Background()
 	if _, err := store.ClaimAdmin(ctx, "owner", "SuperStrongPass123!"); err != nil {
 		t.Fatal(err)
 	}
 
 	const pat = "pat-e2e-secret"
-	var pushed atomic.Int32
+	var requests, remoteType, remoteEpisode atomic.Int32
 	mockBgm := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+pat {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		requests.Add(1)
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/me":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"id":42,"username":"reader1","nickname":"书虫"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/users/reader1/collections/54321":
-			http.NotFound(w, r)
-		case r.Method == http.MethodPost && r.URL.Path == "/v0/users/-/collections/54321":
-			pushed.Add(1)
-			w.WriteHeader(http.StatusAccepted)
+			if remoteType.Load() == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]int32{"type": remoteType.Load(), "ep_status": remoteEpisode.Load()})
+		case (r.Method == http.MethodPost || r.Method == http.MethodPatch) && r.URL.Path == "/v0/users/-/collections/54321":
+			var payload struct {
+				Type    *int32 `json:"type"`
+				Episode *int32 `json:"ep_status"`
+				Volume  *int32 `json:"vol_status"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Volume != nil {
+				http.Error(w, "invalid chapter progress payload", http.StatusBadRequest)
+				return
+			}
+			if payload.Episode != nil {
+				remoteEpisode.Store(*payload.Episode)
+			}
+			if payload.Type != nil {
+				remoteType.Store(*payload.Type)
+			}
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
 		}
@@ -490,9 +511,15 @@ func TestV27BangumiTrackerHTTPIntegration(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, _ = store.DB().ExecContext(ctx, `INSERT INTO libraries(id,name,provider_type,root_cid,enabled,created_at,updated_at) VALUES('l1','主库','local','local:/tmp',1,?,?)`, now, now)
 	_, _ = store.DB().ExecContext(ctx, `INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES('s1','l1','c1','Test','Test',2,?,?,'sc')`, now, now)
-	_, _ = store.DB().ExecContext(ctx, `INSERT INTO series_metadata(series_id,bgm_subject_id,scrape_status,status,title,total_book_count,is_nsfw,updated_at) VALUES('s1',54321,'matched','ENDED','测试漫画',2,0,?)`, now)
-	_, _ = store.DB().ExecContext(ctx, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES('b1','s1','l1','f1','c1','01.cbz',100,'p',1,?,?,'sc')`, now, now)
-	_, _ = store.DB().ExecContext(ctx, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES('b2','s1','l1','f2','c1','02.cbz',100,'p',2,?,?,'sc')`, now, now)
+	_, _ = store.DB().ExecContext(ctx, `INSERT INTO series_metadata(series_id,bgm_subject_id,scrape_status,status,title,total_book_count,is_nsfw,updated_at) VALUES('s1',54321,'matched','ENDED','测试漫画',6,0,?)`, now)
+	_, _ = store.DB().ExecContext(ctx, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES('b1','s1','l1','f1','c1','第01话.cbz',100,'p',1,?,?,'sc')`, now, now)
+	_, _ = store.DB().ExecContext(ctx, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES('b2','s1','l1','f2','c1','第02话.cbz',100,'p',2,?,?,'sc')`, now, now)
+
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
+VALUES('b1','fixture',5,'[]',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
 
 	jar, _ := cookiejar.New(nil)
 	sessionClient := &http.Client{Jar: jar}
@@ -520,32 +547,109 @@ func TestV27BangumiTrackerHTTPIntegration(t *testing.T) {
 		t.Fatal("/admin/api/settings leaked bangumi_tracker_token")
 	}
 
-	// Mark book 1 read via standard Komga endpoint -> triggers async tracker push
-	progResp := requestJSONWithClient(t, sessionClient, http.MethodPatch, ts.URL+"/api/v1/books/b1/read-progress", map[string]any{
-		"completed": true,
-	})
-	progResp.Body.Close()
-	if progResp.StatusCode != http.StatusNoContent {
-		t.Fatalf("patch progress status=%d", progResp.StatusCode)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if pushed.Load() >= 1 {
-			break
+	progressRequest := func(method, path string, payload map[string]any) {
+		t.Helper()
+		response := requestJSONWithClient(t, sessionClient, method, ts.URL+path, payload)
+		response.Body.Close()
+		if response.StatusCode != http.StatusNoContent {
+			t.Fatalf("%s %s status = %d", method, path, response.StatusCode)
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
-	if pushed.Load() == 0 {
-		t.Fatal("expected Komga progress update to trigger Bangumi tracker POST")
+	waitForProgress := func(wantType, wantEpisode int) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			record, ok, err := store.BangumiTrackerRecordBySubject(ctx, 54321)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok && record.Status == "synced" && record.RemoteType == wantType && record.RemoteEpStatus == wantEpisode {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for tracker type %d, chapter %d", wantType, wantEpisode)
 	}
 
-	// Verify series detail exposes read-only tracker badge summary
+	// Keep a completed chapter pending so any accidental enqueue from the partial PATCH is observable.
+	chapter2, err := store.BookByID(ctx, "b2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	completed := true
+	if err := store.UpdateBookReadProgress(ctx, chapter2, &completed, nil); err != nil {
+		t.Fatal(err)
+	}
+	beforePartial := requests.Load()
+	progressRequest(http.MethodPatch, "/api/v1/books/b1/read-progress", map[string]any{"page": 2, "completed": false})
+	chapter1, err := store.BookByID(ctx, "b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.recordOPDSReadProgress(ctx, chapter1, 2, 5)
+	time.Sleep(120 * time.Millisecond)
+	if got := requests.Load(); got != beforePartial {
+		t.Fatalf("partial progress caused %d Bangumi requests", got-beforePartial)
+	}
+	if err := store.DeleteBookReadProgress(ctx, chapter2.ID); err != nil {
+		t.Fatal(err)
+	}
+	progressRequest(http.MethodPatch, "/api/v1/books/b1/read-progress", map[string]any{"page": 5})
+	waitForProgress(bangumi.CollectionTypeDoing, 1)
+	progressRequest(http.MethodPatch, "/api/v1/books/b2/read-progress", map[string]any{"completed": true})
+	waitForProgress(bangumi.CollectionTypeDoing, 2)
+	progressRequest(http.MethodPost, "/api/v1/series/s1/read-progress", nil)
+	bgmSvc.NotifyProgress("s1")
+	waitForProgress(bangumi.CollectionTypeCollect, 2)
+
 	var detail struct {
 		Tracker *bangumi.SeriesTrackerSummary `json:"tracker"`
 	}
 	getJSONWithClient(t, sessionClient, ts.URL+"/admin/api/series/s1/detail", &detail)
-	if detail.Tracker == nil || detail.Tracker.Status != "synced" || detail.Tracker.RemoteVolStatus != 1 {
-		t.Fatalf("expected synced tracker summary in series detail, got %+v", detail.Tracker)
+	if detail.Tracker == nil || detail.Tracker.Status != "synced" || detail.Tracker.RemoteType != bangumi.CollectionTypeCollect ||
+		detail.Tracker.RemoteEpStatus != 2 || detail.Tracker.RemoteVolStatus != 0 {
+		t.Fatalf("expected synced chapter tracker summary in series detail, got %+v", detail.Tracker)
+	}
+}
+
+func TestKomgaSeriesReadProgressWithoutBangumiService(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.UpsertLibrary(ctx, database.Library{ID: "library", RootCID: "root", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('series','library','root','Series','Series',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('book','series','library','file','root','Vol. 1.cbz',100,'',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'scan');`); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{store: store, sse: newSSEHub(), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	routes := chi.NewRouter()
+	const path = "/api/v1/series/{seriesID}/read-progress"
+	routes.Post(path, srv.markKomgaSeriesRead)
+	routes.Delete(path, srv.deleteKomgaSeriesReadProgress)
+	for _, tc := range []struct {
+		method    string
+		completed bool
+	}{
+		{method: http.MethodPost, completed: true},
+		{method: http.MethodDelete, completed: false},
+	} {
+		response := httptest.NewRecorder()
+		routes.ServeHTTP(response, httptest.NewRequestWithContext(ctx, tc.method, "/api/v1/series/series/read-progress", nil))
+		if response.Code != http.StatusNoContent {
+			t.Fatalf("%s status = %d, body %s", tc.method, response.Code, response.Body.String())
+		}
+		got, found, err := store.BookReadProgress(ctx, "book")
+		if err != nil || found != tc.completed || got.Completed != tc.completed {
+			t.Fatalf("%s progress = %+v, found = %v, err = %v", tc.method, got, found, err)
+		}
 	}
 }

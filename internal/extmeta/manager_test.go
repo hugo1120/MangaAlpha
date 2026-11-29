@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -808,4 +809,126 @@ func TestDisabledSourceStaysDisabledAcrossURLChangeRebuild(t *testing.T) {
 	if err != nil || got.Enabled || !got.Ready {
 		t.Fatalf("rebuilt disabled source unexpectedly changed enabled=%v ready=%v, err=%v", got.Enabled, got.Ready, err)
 	}
+}
+
+func TestScrapeRunProviderMetadata(t *testing.T) {
+	ctx := t.Context()
+	store, m, root := newTestManager(t, ManagerOptions{})
+
+	account, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "Fixture DAV", BaseURL: "https://dav.example.invalid"},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []database.Library{
+		{ID: "lib-dav", Name: "WebDAV Lib", ProviderType: database.ProviderWebDAV, WebDAVAccountID: account.ID, RootCID: "dav:/comics", RootPath: "/comics", Enabled: true},
+		{ID: "lib-local", Name: "Local Lib", ProviderType: database.ProviderLocal, RootCID: "local:/comics", RootPath: "/comics", Enabled: true},
+		{ID: "lib-115", Name: "115 Lib", ProviderType: database.Provider115, RootCID: "12345", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sqlitePath := filepath.Join(t.TempDir(), "meta.sqlite")
+	createManagerGallery(t, sqlitePath, "Sample Work")
+	src, err := m.AddCustomSource(ctx, database.MetadataSource{
+		Name: "Fixture Meta", Kind: KindOfflineSQLite, Enabled: true, LocalPath: sqlitePath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncManagerFixture(t, m, src, false, "success")
+	for _, id := range []string{"lib-dav", "lib-local", "lib-115"} {
+		if _, err := m.SetLibrarySources(ctx, id, []string{src.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runAndWait := func(libraryID string, ids []string) ScrapeRun {
+		t.Helper()
+		started, err := m.StartMultiScrape(ctx, libraryID, bangumi.ScrapeModeIncremental, false, ids)
+		if err != nil {
+			t.Fatalf("StartMultiScrape(%q, %v): %v", libraryID, ids, err)
+		}
+		waitForManager(t, func() bool {
+			r, err := m.ScrapeRunByID(ctx, started.ID)
+			return err == nil && r.CompletedAt != ""
+		})
+		return started
+	}
+
+	davRun := runAndWait("lib-dav", nil)
+	if davRun.ProviderType != database.ProviderWebDAV || davRun.WebDAVAccountName != "Fixture DAV" {
+		t.Fatalf("single webdav started run = %+v", davRun)
+	}
+	localRun := runAndWait("lib-local", nil)
+	if localRun.ProviderType != database.ProviderLocal || localRun.WebDAVAccountName != "" {
+		t.Fatalf("single local started run = %+v", localRun)
+	}
+	multiRun := runAndWait("", []string{"lib-dav", "lib-local"})
+	if multiRun.ProviderType != "" || multiRun.WebDAVAccountName != "" {
+		t.Fatalf("multi-library started run must not carry single provider: %+v", multiRun)
+	}
+	allRun := runAndWait("", nil)
+	if allRun.ProviderType != "" || allRun.WebDAVAccountName != "" {
+		t.Fatalf("all-library started run must not carry single provider: %+v", allRun)
+	}
+
+	checkRuns := func(mgr *Manager, label string) {
+		t.Helper()
+		byID := make(map[string]ScrapeRun)
+		for _, r := range mgr.ScrapeRuns() {
+			byID[r.ID] = r
+		}
+		for _, tc := range []struct {
+			id, wantProvider, wantWD string
+		}{
+			{davRun.ID, database.ProviderWebDAV, "Fixture DAV"},
+			{localRun.ID, database.ProviderLocal, ""},
+			{multiRun.ID, "", ""},
+			{allRun.ID, "", ""},
+		} {
+			got, ok := byID[tc.id]
+			if !ok {
+				t.Fatalf("%s: missing run %s", label, tc.id)
+			}
+			if got.ProviderType != tc.wantProvider || got.WebDAVAccountName != tc.wantWD {
+				t.Fatalf("%s: run %s got provider=%q wd=%q, want %q / %q", label, tc.id, got.ProviderType, got.WebDAVAccountName, tc.wantProvider, tc.wantWD)
+			}
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantProvider == "" {
+				if _, exists := payload["providerType"]; exists {
+					t.Fatalf("%s: run %s unexpectedly serialized providerType: %s", label, tc.id, string(raw))
+				}
+			} else if payload["providerType"] != tc.wantProvider {
+				t.Fatalf("%s: run %s json providerType = %v, want %q", label, tc.id, payload["providerType"], tc.wantProvider)
+			}
+			if tc.wantWD == "" {
+				if _, exists := payload["webdavAccountName"]; exists {
+					t.Fatalf("%s: run %s unexpectedly serialized webdavAccountName: %s", label, tc.id, string(raw))
+				}
+			} else if payload["webdavAccountName"] != tc.wantWD {
+				t.Fatalf("%s: run %s json webdavAccountName = %v, want %q", label, tc.id, payload["webdavAccountName"], tc.wantWD)
+			}
+		}
+	}
+
+	checkRuns(m, "in-process")
+	m.Close()
+
+	reopened, err := NewManager(store, nil, nil, root, nil, ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	checkRuns(reopened, "reopened")
 }

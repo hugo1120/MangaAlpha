@@ -1,0 +1,830 @@
+package httpserver
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/extmeta"
+)
+
+var (
+	agentGalleryTokenPathRe = regexp.MustCompile(`(?i)(?:^|/)g/[0-9]+/[A-Za-z0-9_-]+(?:/|$)`)
+	agentSensitiveQueryKeys = map[string]bool{
+		"token":         true,
+		"access_token":  true,
+		"refresh_token": true,
+		"auth":          true,
+		"apikey":        true,
+		"api_key":       true,
+		"key":           true,
+		"secret":        true,
+		"password":      true,
+		"passwd":        true,
+		"pass":          true,
+		"sig":           true,
+		"signature":     true,
+		"session":       true,
+		"cookie":        true,
+	}
+)
+
+func (s *Server) registerAgentExtMetaRoutes(ar chi.Router) {
+	// Read-only series sparse binding query works even when extmeta manager is nil.
+	ar.Get("/series/{seriesID}/metadata/bindings", s.agentGetSeriesMetadataBindings)
+
+	// External metadata & multi-source scrape routes (read-only discovery + binding + scrape lifecycle).
+	// Intentionally excludes source/repo CRUD and library chain mutation endpoints.
+	ar.Group(func(mr chi.Router) {
+		mr.Use(s.requireMetadata)
+
+		mr.Get("/metadata/sources", s.agentListMetadataSources)
+		mr.Get("/libraries/{libraryID}/metadata-sources", s.agentGetLibraryMetadataSources)
+
+		mr.Get("/series/{seriesID}/metadata/candidates", s.agentSearchSeriesMetadataCandidates)
+		mr.Put("/series/{seriesID}/metadata/binding", s.agentBindSeriesMetadata)
+		mr.Delete("/series/{seriesID}/metadata/binding", s.agentClearSeriesMetadata)
+
+		mr.Post("/metadata/scrape", s.agentStartMetadataScrape)
+		mr.Get("/metadata/scrape-runs", s.agentListMetadataScrapeRuns)
+		mr.Get("/metadata/scrape-runs/{runID}", s.agentGetMetadataScrapeRun)
+	})
+}
+
+// agentMetadataSourceDTO is a strict whitelist representation of a metadata source.
+// It intentionally omits server filesystem paths (localPath/sidecarPath/dbPath),
+// upstream URLs (downloadUrl/manifestUrl/releaseApiUrl/onlineApiUrl), and raw error strings.
+type agentMetadataSourceDTO struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Kind            string `json:"kind"`
+	SchemaType      string `json:"schemaType,omitempty"`
+	SchemaFormat    string `json:"schemaFormat,omitempty"`
+	Description     string `json:"description,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	Ready           bool   `json:"ready"`
+	EntryCount      int64  `json:"entryCount"`
+	FileSize        int64  `json:"fileSize,omitempty"`
+	Version         string `json:"version,omitempty"`
+	LastUpdatedAt   string `json:"lastUpdatedAt,omitempty"`
+	LastCheckedAt   string `json:"lastCheckedAt,omitempty"`
+	TagDictSourceID string `json:"tagDictSourceId,omitempty"`
+	TagDisplayMode  string `json:"tagDisplayMode,omitempty"`
+	NSFWRule        string `json:"nsfwRule,omitempty"`
+	AutoUpdate      string `json:"autoUpdate,omitempty"`
+	OnlineEnabled   bool   `json:"onlineEnabled"`
+	ImportCovers    bool   `json:"importCovers"`
+	WALWarning      bool   `json:"walWarning"`
+	HasError        bool   `json:"hasError"`
+	Builtin         bool   `json:"builtin,omitempty"`
+}
+
+type agentLibraryMetadataSourceDTO struct {
+	Priority      int    `json:"priority"`
+	SourceID      string `json:"sourceId"`
+	Enabled       bool   `json:"enabled"`
+	Name          string `json:"name"`
+	Kind          string `json:"kind,omitempty"`
+	SchemaFormat  string `json:"schemaFormat,omitempty"`
+	SourceEnabled bool   `json:"sourceEnabled"`
+	SourceReady   bool   `json:"sourceReady"`
+	Ready         bool   `json:"ready"`
+}
+
+// agentExtMetaCandidateDTO is a strict whitelist representation of an external metadata candidate.
+// It strips gallery tokens, raw upstream cover/source URLs, and rawFields (such as Komga local paths).
+type agentExtMetaCandidateDTO struct {
+	SourceID         string             `json:"sourceId"`
+	EntryID          string             `json:"entryId"`
+	Title            string             `json:"title"`
+	TitleAlt         string             `json:"titleAlt,omitempty"`
+	Authors          []string           `json:"authors,omitempty"`
+	Category         string             `json:"category,omitempty"`
+	Genres           []string           `json:"genres,omitempty"`
+	Tags             []string           `json:"tags,omitempty"`
+	Summary          string             `json:"summary,omitempty"`
+	Rating           float64            `json:"rating,omitempty"`
+	PostedAt         int64              `json:"postedAt,omitempty"`
+	IsNSFW           bool               `json:"isNsfw"`
+	Status           string             `json:"status,omitempty"`
+	TitleSort        string             `json:"titleSort,omitempty"`
+	Publisher        string             `json:"publisher,omitempty"`
+	Language         string             `json:"language,omitempty"`
+	ReleaseDate      string             `json:"releaseDate,omitempty"`
+	TotalBookCount   *int               `json:"totalBookCount,omitempty"`
+	AgeRating        *int               `json:"ageRating,omitempty"`
+	ReadingDirection string             `json:"readingDirection,omitempty"`
+	SharingLabels    []string           `json:"sharingLabels,omitempty"`
+	HasCover         bool               `json:"hasCover"`
+	Links            []extmeta.OpenLink `json:"links,omitempty"`
+}
+
+type agentSeriesSourceBindingDTO struct {
+	SourceID    string  `json:"sourceId"`
+	SourceName  string  `json:"sourceName,omitempty"`
+	SourceKind  string  `json:"sourceKind,omitempty"`
+	EntryID     string  `json:"entryId"`
+	MatchOrigin string  `json:"matchOrigin"`
+	Confidence  float64 `json:"confidence"`
+	UpdatedAt   string  `json:"updatedAt,omitempty"`
+}
+
+type agentMetadataScrapeRunDetailDTO struct {
+	extmeta.ScrapeRun
+	OnlineEnrich extmeta.OnlineStatus `json:"onlineEnrich"`
+}
+
+func agentSourceVersionSummary(src database.MetadataSource) string {
+	if v := strings.TrimSpace(src.RemoteUpdatedAt); v != "" {
+		return v
+	}
+	if sha := strings.TrimSpace(src.LocalSHA256); sha != "" {
+		if len(sha) > 12 {
+			sha = sha[:12]
+		}
+		return "sha256:" + sha
+	}
+	return strings.TrimSpace(src.LastUpdatedAt)
+}
+
+func toAgentMetadataSourceDTO(view extmeta.SourceView, bangumiReady bool) agentMetadataSourceDTO {
+	src := view.MetadataSource
+	schemaType := strings.TrimSpace(src.SchemaType)
+	if strings.EqualFold(schemaType, "auto") {
+		schemaType = strings.TrimSpace(view.SchemaFormat)
+	}
+	ready := src.Ready
+	if src.Kind == extmeta.KindBangumiArchive {
+		ready = src.Ready && bangumiReady
+	}
+	return agentMetadataSourceDTO{
+		ID:              src.ID,
+		Name:            src.Name,
+		Kind:            src.Kind,
+		SchemaType:      schemaType,
+		SchemaFormat:    strings.TrimSpace(view.SchemaFormat),
+		Description:     src.Description,
+		Enabled:         src.Enabled,
+		Ready:           ready,
+		EntryCount:      src.EntryCount,
+		FileSize:        src.FileSize,
+		Version:         agentSourceVersionSummary(src),
+		LastUpdatedAt:   src.LastUpdatedAt,
+		LastCheckedAt:   src.LastCheckedAt,
+		TagDictSourceID: src.TagDictSourceID,
+		TagDisplayMode:  src.TagDisplayMode,
+		NSFWRule:        src.NSFWRule,
+		AutoUpdate:      src.AutoUpdate,
+		OnlineEnabled:   src.OnlineEnabled,
+		ImportCovers:    src.ImportCovers,
+		WALWarning:      view.WALWarning,
+		HasError:        strings.TrimSpace(src.LastError) != "",
+	}
+}
+
+func (s *Server) agentBuiltinBangumiSourceDTO(allSources []database.MetadataSource) agentMetadataSourceDTO {
+	enabled := true
+	name := "Bangumi (内置离线库)"
+	for _, src := range allSources {
+		if src.ID == extmeta.TargetSourceBangumi {
+			enabled = src.Enabled
+			if strings.TrimSpace(src.Name) != "" {
+				name = src.Name
+			}
+			break
+		}
+	}
+	var arch bangumi.ArchiveStatus
+	if s.bangumi != nil {
+		arch = s.bangumi.ArchiveStatus()
+	}
+	version := strings.TrimSpace(arch.DumpName)
+	if version == "" {
+		version = strings.TrimSpace(arch.DumpCreatedAt)
+	}
+	return agentMetadataSourceDTO{
+		ID:            extmeta.TargetSourceBangumi,
+		Name:          name,
+		Kind:          extmeta.KindBangumiArchive,
+		Enabled:       enabled,
+		Ready:         enabled && arch.Ready,
+		EntryCount:    arch.SubjectCount,
+		Version:       version,
+		LastUpdatedAt: strings.TrimSpace(arch.ImportedAt),
+		LastCheckedAt: strings.TrimSpace(arch.LastCheckAt),
+		HasError:      strings.TrimSpace(arch.LastError) != "",
+		Builtin:       true,
+	}
+}
+
+func (s *Server) agentListMetadataSources(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	sources, err := s.store.ListMetadataSources(ctx, kind)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	allSources := sources
+	if kind != "" {
+		if all, aErr := s.store.ListMetadataSources(ctx, ""); aErr == nil {
+			allSources = all
+		}
+	}
+	bangumiReady := s.bangumi != nil && s.bangumi.ArchiveStatus().Ready
+	views := s.metadata.SourceViews(ctx, sources)
+	items := make([]agentMetadataSourceDTO, 0, len(views))
+	for _, v := range views {
+		items = append(items, toAgentMetadataSourceDTO(v, bangumiReady))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sources":        items,
+		"builtinBangumi": s.agentBuiltinBangumiSourceDTO(allSources),
+	})
+}
+
+func (s *Server) agentGetLibraryMetadataSources(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	libraryID := strings.TrimSpace(chi.URLParam(r, "libraryID"))
+	lib, err := s.store.LibraryBasic(ctx, libraryID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	if r.URL.Query().Get("include_hidden") == "false" && !lib.Enabled {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+		return
+	}
+
+	configured, err := s.store.ListLibraryMetadataSources(ctx, lib.ID)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	chainState, err := s.store.GetLibraryMetadataChainState(ctx, lib.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.metadataError(w, err)
+		return
+	}
+	allSources, err := s.store.ListMetadataSources(ctx, "")
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	bangumiReady := s.bangumi != nil && s.bangumi.ArchiveStatus().Ready
+	builtinBgm := s.agentBuiltinBangumiSourceDTO(allSources)
+	views := s.metadata.SourceViews(ctx, allSources)
+	byID := make(map[string]agentMetadataSourceDTO, len(views))
+	for _, view := range views {
+		dto := toAgentMetadataSourceDTO(view, bangumiReady)
+		byID[dto.ID] = dto
+	}
+
+	isDefault := len(configured) == 0
+	chain := make([]agentLibraryMetadataSourceDTO, 0, max(1, len(configured)))
+	hasReadySource := false
+
+	if isDefault {
+		ready := builtinBgm.Enabled && builtinBgm.Ready
+		if ready {
+			hasReadySource = true
+		}
+		chain = append(chain, agentLibraryMetadataSourceDTO{
+			Priority:      1,
+			SourceID:      extmeta.TargetSourceBangumi,
+			Enabled:       true,
+			Name:          builtinBgm.Name,
+			Kind:          builtinBgm.Kind,
+			SourceEnabled: builtinBgm.Enabled,
+			SourceReady:   builtinBgm.Ready,
+			Ready:         ready,
+		})
+	} else {
+		for _, link := range configured {
+			item := agentLibraryMetadataSourceDTO{
+				Priority: link.Priority,
+				SourceID: link.SourceID,
+				Enabled:  link.Enabled,
+			}
+			switch {
+			case link.SourceID == extmeta.TargetSourceBangumi:
+				item.Name = builtinBgm.Name
+				item.Kind = builtinBgm.Kind
+				item.SourceEnabled = builtinBgm.Enabled
+				item.SourceReady = builtinBgm.Ready
+				item.Ready = link.Enabled && builtinBgm.Enabled && builtinBgm.Ready
+			default:
+				if src, ok := byID[link.SourceID]; ok {
+					item.Name = src.Name
+					item.Kind = src.Kind
+					item.SchemaFormat = src.SchemaFormat
+					item.SourceEnabled = src.Enabled
+					item.SourceReady = src.Ready
+					item.Ready = link.Enabled && src.Enabled && src.Ready
+				} else {
+					item.Name = link.SourceName
+					item.Kind = link.SourceKind
+					item.SourceEnabled = link.SourceEnabled
+					item.SourceReady = link.SourceReady
+					item.Ready = false
+				}
+			}
+			if item.Ready {
+				hasReadySource = true
+			}
+			chain = append(chain, item)
+		}
+	}
+
+	resp := map[string]any{
+		"libraryId":      lib.ID,
+		"libraryName":    lib.Name,
+		"enabled":        lib.Enabled,
+		"hidden":         !lib.Enabled,
+		"isDefault":      isDefault,
+		"hasReadySource": hasReadySource,
+		"chainState":     chainState,
+		"sources":        chain,
+	}
+	if lib.UnionParentID != "" {
+		resp["unionParentId"] = lib.UnionParentID
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) agentSearchSeriesMetadataCandidates(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	seriesID := strings.TrimSpace(chi.URLParam(r, "seriesID"))
+	query := r.URL.Query()
+	sourceID := strings.TrimSpace(query.Get("sourceId"))
+	if sourceID == "" {
+		sourceID = extmeta.TargetSourceBangumi
+	}
+	res, err := s.metadata.SearchCandidates(ctx, seriesID, sourceID, query.Get("q"))
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+
+	var sanitized any
+	switch typed := res.Candidates.(type) {
+	case []*extmeta.Entry:
+		out := make([]agentExtMetaCandidateDTO, 0, len(typed))
+		for _, entry := range typed {
+			if entry == nil {
+				continue
+			}
+			out = append(out, sanitizeAgentExtMetaCandidate(sourceID, entry))
+		}
+		sanitized = out
+	case []bangumi.SubjectCandidate:
+		out := make([]bangumi.SubjectCandidate, len(typed))
+		for i, c := range typed {
+			c.CoverURL = sanitizeAgentSafeURL(c.CoverURL)
+			out[i] = c
+		}
+		sanitized = out
+	default:
+		sanitized = []agentExtMetaCandidateDTO{}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"seriesId":   seriesID,
+		"sourceId":   res.SourceID,
+		"parsed":     res.Parsed,
+		"candidates": sanitized,
+	})
+}
+
+func sanitizeAgentExtMetaCandidate(fallbackSourceID string, entry *extmeta.Entry) agentExtMetaCandidateDTO {
+	sourceID := strings.TrimSpace(entry.SourceID)
+	if sourceID == "" {
+		sourceID = fallbackSourceID
+	}
+	var genres []string
+	if rawGenres, ok := entry.RawFields["genres"].([]string); ok && len(rawGenres) > 0 {
+		genres = append([]string(nil), rawGenres...)
+	}
+	var links []extmeta.OpenLink
+	if len(entry.Links) > 0 {
+		links = make([]extmeta.OpenLink, 0, len(entry.Links))
+		for _, lk := range entry.Links {
+			if safe := sanitizeAgentSafeURL(lk.URL); safe != "" {
+				links = append(links, extmeta.OpenLink{
+					Label: strings.TrimSpace(lk.Label),
+					URL:   safe,
+				})
+			}
+		}
+		if len(links) == 0 {
+			links = nil
+		}
+	}
+	return agentExtMetaCandidateDTO{
+		SourceID:         sourceID,
+		EntryID:          strings.TrimSpace(entry.EntryID),
+		Title:            strings.TrimSpace(entry.Title),
+		TitleAlt:         strings.TrimSpace(entry.TitleAlt),
+		Authors:          append([]string(nil), entry.Authors...),
+		Category:         strings.TrimSpace(entry.Category),
+		Genres:           genres,
+		Tags:             append([]string(nil), entry.Tags...),
+		Summary:          strings.TrimSpace(entry.Summary),
+		Rating:           entry.Rating,
+		PostedAt:         entry.PostedAt,
+		IsNSFW:           entry.IsNSFW,
+		Status:           strings.TrimSpace(entry.Status),
+		TitleSort:        strings.TrimSpace(entry.TitleSort),
+		Publisher:        strings.TrimSpace(entry.Publisher),
+		Language:         strings.TrimSpace(entry.Language),
+		ReleaseDate:      strings.TrimSpace(entry.ReleaseDate),
+		TotalBookCount:   entry.TotalBookCount,
+		AgeRating:        entry.AgeRating,
+		ReadingDirection: strings.TrimSpace(entry.ReadingDirection),
+		SharingLabels:    append([]string(nil), entry.SharingLabels...),
+		HasCover:         entry.HasCoverBlob || strings.TrimSpace(entry.CoverURL) != "",
+		Links:            links,
+	}
+}
+
+func sanitizeAgentSafeURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if u.User != nil {
+		return ""
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".lan") {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return ""
+		}
+		if ip.Is4() {
+			b := ip.As4()
+			if b[0] == 0 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) || (b[0] == 198 && (b[1] == 18 || b[1] == 19)) || b[0] >= 240 {
+				return ""
+			}
+		}
+	} else if net.ParseIP(host) != nil {
+		return ""
+	}
+	if agentGalleryTokenPathRe.MatchString(u.Path) {
+		return ""
+	}
+	for k := range u.Query() {
+		if agentSensitiveQueryKeys[strings.ToLower(strings.TrimSpace(k))] {
+			return ""
+		}
+	}
+	return u.String()
+}
+
+func sanitizeAgentSeriesMetadata(meta database.SeriesMetadata) database.SeriesMetadata {
+	if len(meta.Links) > 0 {
+		links := make([]database.WebLink, 0, len(meta.Links))
+		for _, lk := range meta.Links {
+			if safe := sanitizeAgentSafeURL(lk.URL); safe != "" {
+				links = append(links, database.WebLink{
+					Label: strings.TrimSpace(lk.Label),
+					URL:   safe,
+				})
+			}
+		}
+		meta.Links = links
+	} else if meta.Links != nil {
+		meta.Links = []database.WebLink{}
+	}
+	if meta.BgmCoverURL != "" {
+		meta.BgmCoverURL = sanitizeAgentSafeURL(meta.BgmCoverURL)
+	}
+	return meta
+}
+
+func (s *Server) agentSeriesSourceBindings(ctx context.Context, seriesID string) []agentSeriesSourceBindingDTO {
+	rows, err := s.store.ListSeriesSourceBindings(ctx, seriesID)
+	if err != nil || len(rows) == 0 {
+		return []agentSeriesSourceBindingDTO{}
+	}
+	srcByID := make(map[string]database.MetadataSource)
+	if sources, sErr := s.store.ListMetadataSources(ctx, ""); sErr == nil {
+		for _, src := range sources {
+			srcByID[src.ID] = src
+		}
+	}
+	out := make([]agentSeriesSourceBindingDTO, 0, len(rows))
+	for _, row := range rows {
+		item := agentSeriesSourceBindingDTO{
+			SourceID:    row.SourceID,
+			EntryID:     row.EntryID,
+			MatchOrigin: row.MatchOrigin,
+			Confidence:  row.Confidence,
+			UpdatedAt:   row.UpdatedAt,
+		}
+		if row.SourceID == extmeta.TargetSourceBangumi {
+			item.SourceName = "Bangumi (内置离线库)"
+			item.SourceKind = extmeta.KindBangumiArchive
+			if src, ok := srcByID[row.SourceID]; ok && strings.TrimSpace(src.Name) != "" {
+				item.SourceName = src.Name
+			}
+		} else if src, ok := srcByID[row.SourceID]; ok {
+			item.SourceName = src.Name
+			item.SourceKind = src.Kind
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func (s *Server) agentGetSeriesMetadataBindings(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	ctx := r.Context()
+	includeHidden := r.URL.Query().Get("include_hidden") != "false"
+	seriesID := strings.TrimSpace(chi.URLParam(r, "seriesID"))
+	series, err := s.store.SeriesByIDAny(ctx, seriesID, includeHidden)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	lib, _ := s.store.LibraryBasic(ctx, series.LibraryID)
+	meta, err := s.store.SeriesMetadataByID(ctx, series)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	bindings := s.agentSeriesSourceBindings(ctx, series.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"seriesId":         series.ID,
+		"libraryId":        series.LibraryID,
+		"libraryHidden":    !lib.Enabled,
+		"bgmSubjectId":     meta.BgmSubjectID,
+		"extSourceId":      meta.ExtSourceID,
+		"extEntryId":       meta.ExtEntryID,
+		"matchOrigin":      meta.MatchOrigin,
+		"scrapeStatus":     meta.ScrapeStatus,
+		"scrapeConfidence": meta.ScrapeConfidence,
+		"bindings":         bindings,
+	})
+}
+
+func (s *Server) agentBindSeriesMetadata(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SourceID string `json:"sourceId"`
+		EntryID  string `json:"entryId"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	sourceID := strings.TrimSpace(req.SourceID)
+	entryID := strings.TrimSpace(req.EntryID)
+	if sourceID == "" || entryID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_METADATA_BINDING", "sourceId and entryId are required.")
+		return
+	}
+	seriesID := strings.TrimSpace(chi.URLParam(r, "seriesID"))
+	meta, err := s.metadata.BindSeriesExternal(r.Context(), seriesID, sourceID, entryID, "agent")
+	if err == nil {
+		meta = sanitizeAgentSeriesMetadata(meta)
+	}
+	s.metadataResult(w, http.StatusOK, meta, err)
+}
+
+func (s *Server) agentClearSeriesMetadata(w http.ResponseWriter, r *http.Request) {
+	seriesID := strings.TrimSpace(chi.URLParam(r, "seriesID"))
+	meta, err := s.metadata.ClearSeriesExternal(r.Context(), seriesID)
+	if err == nil {
+		meta = sanitizeAgentSeriesMetadata(meta)
+	}
+	s.metadataResult(w, http.StatusOK, meta, err)
+}
+
+func (s *Server) agentStartMetadataScrape(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		LibraryID   string   `json:"libraryId"`
+		LibraryIDs  []string `json:"libraryIds"`
+		Mode        string   `json:"mode"`
+		AllowOnline bool     `json:"allowOnline"`
+	}
+	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
+		return
+	}
+	run, err := s.metadata.StartMultiScrape(r.Context(), req.LibraryID, req.Mode, req.AllowOnline, req.LibraryIDs)
+	s.metadataResult(w, http.StatusAccepted, run, err)
+}
+
+func (s *Server) agentListMetadataScrapeRuns(w http.ResponseWriter, r *http.Request) {
+	runs := s.metadata.ScrapeRuns()
+	if runs == nil {
+		runs = []extmeta.ScrapeRun{}
+	}
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		limit := min(100, max(1, intQuery(r, "limit", 20)))
+		if len(runs) > limit {
+			runs = runs[:limit]
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"runs":         runs,
+		"onlineEnrich": s.metadata.OnlineEnrichStatus(),
+	})
+}
+
+func (s *Server) agentGetMetadataScrapeRun(w http.ResponseWriter, r *http.Request) {
+	runID := strings.TrimSpace(chi.URLParam(r, "runID"))
+	run, err := s.metadata.ScrapeRunByID(r.Context(), runID)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, agentMetadataScrapeRunDetailDTO{
+		ScrapeRun:    run,
+		OnlineEnrich: s.metadata.OnlineEnrichStatus(),
+	})
+}
+
+func (s *Server) buildAgentExtMetaOverview(ctx context.Context) map[string]any {
+	summary := map[string]any{
+		"available":               s.metadata != nil,
+		"totalSources":            0,
+		"enabledSources":          0,
+		"readySources":            0,
+		"offlineSqliteTotal":      0,
+		"offlineSqliteReady":      0,
+		"tagDictionariesReady":    0,
+		"mappingPacksReady":       0,
+		"customLibraryChains":     0,
+		"librariesNeedingRematch": 0,
+		"activeScrapeRunId":       "",
+	}
+	bangumiReady := s.bangumi != nil && s.bangumi.ArchiveStatus().Ready
+	if sources, err := s.store.ListMetadataSources(ctx, ""); err == nil {
+		var enabledCount, readyCount, offlineTotal, offlineReady, tagDictReady, mappingReady int
+		for _, src := range sources {
+			srcReady := src.Ready
+			if src.Kind == extmeta.KindBangumiArchive {
+				srcReady = src.Ready && bangumiReady
+			}
+			if src.Enabled {
+				enabledCount++
+				if srcReady {
+					readyCount++
+				}
+			}
+			switch src.Kind {
+			case extmeta.KindOfflineSQLite:
+				offlineTotal++
+				if src.Enabled && srcReady {
+					offlineReady++
+				}
+			case extmeta.KindTagDictionary:
+				if src.Enabled && srcReady {
+					tagDictReady++
+				}
+			case extmeta.KindMappingPack:
+				if src.Enabled && srcReady {
+					mappingReady++
+				}
+			}
+		}
+		summary["totalSources"] = len(sources)
+		summary["enabledSources"] = enabledCount
+		summary["readySources"] = readyCount
+		summary["offlineSqliteTotal"] = offlineTotal
+		summary["offlineSqliteReady"] = offlineReady
+		summary["tagDictionariesReady"] = tagDictReady
+		summary["mappingPacksReady"] = mappingReady
+	}
+	if chains, err := s.store.ListAllLibraryMetadataChains(ctx); err == nil {
+		summary["customLibraryChains"] = len(chains)
+	}
+	if states, err := s.store.ListAllLibraryMetadataChainStates(ctx); err == nil {
+		needing := 0
+		for _, st := range states {
+			if st.NeedsRematch {
+				needing++
+			}
+		}
+		summary["librariesNeedingRematch"] = needing
+	}
+	if s.metadata != nil {
+		for _, run := range s.metadata.ScrapeRuns() {
+			if run.Status == "running" {
+				summary["activeScrapeRunId"] = run.ID
+				break
+			}
+		}
+		online := s.metadata.OnlineEnrichStatus()
+		summary["onlineEnrich"] = map[string]any{
+			"status":      online.Status,
+			"running":     online.Running,
+			"circuitOpen": online.CircuitOpen,
+		}
+	}
+	return summary
+}
+
+func sanitizeAgentMetadataBatchError(err error) string {
+	switch {
+	case errors.Is(err, sql.ErrNoRows), errors.Is(err, extmeta.ErrEntryNotFound):
+		return "metadata source or entry not found"
+	case errors.Is(err, extmeta.ErrInvalidConfig):
+		return "invalid metadata binding parameters"
+	case errors.Is(err, extmeta.ErrUnavailable), errors.Is(err, extmeta.ErrCircuitOpen):
+		return "metadata source is unavailable"
+	default:
+		return "metadata operation failed"
+	}
+}
+
+func buildAgentExtMetaGuideSection(origin string) string {
+	if origin == "" {
+		origin = "<MANGAALPHA_BASE_URL>"
+	}
+	raw := `
+---
+
+## 第 3 步：多源扩展元数据（extmeta）查询、绑定与顺延刮削
+
+当目标书库配置了开放离线 SQLite / Komga SQLite / 图库离线库等扩展数据源时，可使用以下只读发现与绑定接口（不含源增删或源链改写权限，响应已剥离本机路径与敏感凭据）：
+
+1. **查看已配置的扩展数据源与书库源链**：
+   - {{BT}}GET {{ORIGIN}}/api/agent/v1/metadata/sources{{BT}}（支持可选 {{BT}}?kind=offline_sqlite|bangumi_archive|tag_dictionary|mapping_pack{{BT}}）
+   - {{BT}}GET {{ORIGIN}}/api/agent/v1/libraries/{libraryID}/metadata-sources{{BT}}（查看该书库当前生效的多源顺延顺序与就绪状态）
+2. **检索外部源候选并核对既有绑定（严禁编造 {{BT}}entryId{{BT}}！）**：
+   - {{BT}}GET {{ORIGIN}}/api/agent/v1/series/{seriesID}/metadata/candidates?sourceId=<sourceId>&q=<关键词>{{BT}}
+   - {{BT}}GET {{ORIGIN}}/api/agent/v1/series/{seriesID}/metadata/bindings{{BT}}
+3. **单系列或批量绑定 / 清除扩展源（服务端强制写入 {{BT}}matchOrigin: "agent"{{BT}}）**：
+   - 单系列绑定：{{BT}}PUT {{ORIGIN}}/api/agent/v1/series/{seriesID}/metadata/binding{{BT}}，请求体 {{BT}}{"sourceId":"<sourceId>","entryId":"<entryId>"}{{BT}}
+   - 单系列清除：{{BT}}DELETE {{ORIGIN}}/api/agent/v1/series/{seriesID}/metadata/binding{{BT}}（仅清除系列外源与自动单卷外源绑定，保护手动/Agent 单卷绑定）
+   - 批量接口 {{BT}}POST {{ORIGIN}}/api/agent/v1/series/batch{{BT}} 同样支持 {{BT}}bind_extmeta{{BT}}（需传 {{BT}}sourceId{{BT}} 与 {{BT}}entryId{{BT}}）与 {{BT}}clear_extmeta{{BT}}；隐藏书库系列会被拒绝。
+4. **触发多源顺延刮削并监控 / 取消任务**：
+   - 启动任务：{{BT}}POST {{ORIGIN}}/api/agent/v1/metadata/scrape{{BT}}，请求体 {{BT}}{"libraryIds":["<libId>"],"mode":"retry_unmatched","allowOnline":false}{{BT}}（默认纯离线；并发启动会返回 {{BT}}409 METADATA_BUSY{{BT}}）
+   - 查询进度：{{BT}}GET {{ORIGIN}}/api/agent/v1/metadata/scrape-runs{{BT}}、{{BT}}GET {{ORIGIN}}/api/agent/v1/metadata/scrape-runs/{runID}{{BT}} 或 {{BT}}GET {{ORIGIN}}/api/agent/v1/jobs{{BT}}（查看 {{BT}}metadataRuns{{BT}}）
+   - 取消任务：{{BT}}POST {{ORIGIN}}/api/agent/v1/jobs/metadata/{runID}/cancel{{BT}}
+`
+	replacer := strings.NewReplacer(
+		"{{ORIGIN}}", origin,
+		"{{BT}}", "`",
+	)
+	return replacer.Replace(raw)
+}
+
+func (s *Server) agentGuideWithExtMeta(w http.ResponseWriter, r *http.Request) {
+	origin := s.requestOrigin(r)
+	md := s.buildAgentGuideMarkdown(origin) + buildAgentExtMetaGuideSection(origin)
+	wantJSON := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "json") ||
+		(strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
+			!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/markdown"))
+
+	w.Header().Set("Cache-Control", "no-store")
+	if wantJSON {
+		manualKeyURL := ""
+		if origin != "" {
+			manualKeyURL = origin + "/admin?tab=security&presetKey=" + url.QueryEscape("AI Agent (Bangumi 匹配)")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name":                 "MangaAlpha Agent Guide",
+			"basePath":             "/api/agent/v1",
+			"authRequestEndpoint":  origin + "/api/agent/v1/auth/requests",
+			"manualKeyUrl":         manualKeyURL,
+			"manifestEndpoint":     origin + "/api/agent/v1/manifest",
+			"bangumiMatchPlaybook": origin + "/api/agent/v1/playbooks/bangumi-match",
+			"defaultNsfwFilter":    "exclude",
+			"guideMarkdown":        md,
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(md))
+}

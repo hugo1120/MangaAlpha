@@ -96,6 +96,7 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderTopBar
 import io.github.xjogger.fakekomga115.reader.ui.ReaderUnlockDialog
 import io.github.xjogger.fakekomga115.reader.ui.VerticalChapterNavigator
 import io.github.xjogger.fakekomga115.reader.ui.applyReaderColorMatrix
+import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
 import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
 import io.github.xjogger.fakekomga115.reader.viewer.ReaderViewer
@@ -173,6 +174,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var status by mutableStateOf<ReaderStatus?>(null)
     private var detectedBackground: Int? = null
     private var appliedMatrix: Pair<Boolean, Boolean>? = null
+    override var transitionAppearance = ChapterTransitionAppearance(AndroidColor.BLACK, invertedColors = false)
+        private set
     private var showGuide by mutableStateOf(false)
     private var flashColor by mutableStateOf<Color?>(null)
     private var flashJob: Job? = null
@@ -1030,6 +1033,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
         val effects = displayEffects
         val matrix = (effects?.grayscale == true) to (effects?.invertedColors == true)
+        val appearance = ChapterTransitionAppearance(background, invertedColors = matrix.second)
+        if (transitionAppearance != appearance) {
+            transitionAppearance = appearance
+            viewer?.updateTransitionAppearance()
+        }
         if (matrix != appliedMatrix) {
             applyReaderColorMatrix(viewport, matrix.first, matrix.second)
             appliedMatrix = matrix

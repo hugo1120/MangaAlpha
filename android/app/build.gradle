@@ -4,6 +4,11 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose' version '2.3.21'
 }
 
+def debugGoAar = file('libs/fk115-debug.aar').exists() ? file('libs/fk115-debug.aar') : file('libs/fk115.aar')
+def debugHasX86_64 = debugGoAar.isFile() && new java.util.zip.ZipFile(debugGoAar).withCloseable { zip ->
+    zip.getEntry('jni/x86_64/libgojni.so') != null
+}
+
 android {
     namespace 'io.github.xjogger.fakekomga115'
     compileSdk 35
@@ -14,14 +19,31 @@ android {
         targetSdk 35
         versionCode((System.getenv("MANGAALPHA_VERSION_CODE") ?: "2090099").toInteger())
         versionName(System.getenv("MANGAALPHA_VERSION_NAME") ?: "2.9.0")
-        ndk { abiFilters 'arm64-v8a' }
     }
     sourceSets { main.assets.srcDir("../../docs/licenses") }
     buildFeatures { compose true }
     packaging { jniLibs.useLegacyPackaging = false }
     buildTypes {
+        debug {
+            ndk { abiFilters(*(debugHasX86_64 ? ['arm64-v8a', 'x86_64'] : ['arm64-v8a'])) }
+        }
         release {
+            ndk { abiFilters 'arm64-v8a' }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+            all { test ->
+                def screenshots = layout.buildDirectory.dir(
+                    test.name == 'testDebugUnitTest' ? 'outputs/roborazzi' : 'outputs/roborazzi-release'
+                )
+                test.outputs.dir(screenshots)
+                test.systemProperty 'mangaalpha.roborazzi.outputDir', screenshots.get().asFile.absolutePath
+                test.systemProperty 'robolectric.graphicsMode', 'NATIVE'
+                test.systemProperty 'roborazzi.test.record', 'true'
+            }
         }
     }
     compileOptions {
@@ -41,7 +63,12 @@ kotlin {
 }
 
 dependencies {
-    implementation files('libs/fk115.aar')
+    if (file('libs/fk115-debug.aar').exists()) {
+        debugImplementation files('libs/fk115-debug.aar')
+        releaseImplementation files('libs/fk115.aar')
+    } else {
+        implementation files('libs/fk115.aar')
+    }
     implementation platform('androidx.compose:compose-bom:2025.02.00')
     implementation 'androidx.compose.ui:ui'
     implementation 'androidx.compose.foundation:foundation'
@@ -57,4 +84,10 @@ dependencies {
     implementation('com.github.tachiyomiorg:subsampling-scale-image-view:66e0db195d') {
         exclude group: 'com.github.tachiyomiorg', module: 'image-decoder'
     }
+    debugImplementation 'androidx.compose.ui:ui-test-manifest'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'io.github.takahirom.roborazzi:roborazzi:1.42.0'
+    testImplementation 'io.github.takahirom.roborazzi:roborazzi-compose:1.42.0'
+    testImplementation 'androidx.compose.ui:ui-test-junit4-android'
 }

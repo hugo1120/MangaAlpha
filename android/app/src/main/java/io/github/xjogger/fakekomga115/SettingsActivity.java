@@ -557,8 +557,9 @@ public final class SettingsActivity extends Activity {
                 }
             } else {
                 int flags = decor.getSystemUiVisibility();
-                if (lightIcons) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                else flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                int mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                if (lightIcons) flags |= mask;
+                else flags &= ~mask;
                 decor.setSystemUiVisibility(flags);
             }
         } catch (Throwable t) {

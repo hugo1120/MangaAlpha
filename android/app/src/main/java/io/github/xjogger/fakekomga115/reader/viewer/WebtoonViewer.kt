@@ -169,6 +169,8 @@ internal class WebtoonViewer(
         scheduleChapterJump()
     }
 
+    override fun updateTransitionAppearance() = recycler.list.updateTransitionAppearance()
+
     private fun skipsTransition(forward: Boolean): Boolean =
         !spec.alwaysShowChapterTransition && events.transitionInfo(forward).adjacentTitle != null
 

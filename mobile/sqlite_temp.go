@@ -19,6 +19,8 @@ var sqliteTemp struct {
 	dir string
 }
 
+var configureSQLiteVFS = func() error { return nil }
+
 // prepareSQLiteTemp runs before the embedded app opens any databases. The
 // bundled SQLite Unix VFS snapshots its environment, so changing only TMPDIR
 // at gomobile startup does not reliably affect it. Set the SQLite directory
@@ -50,6 +52,9 @@ func prepareSQLiteTemp(dir string) error {
 		return nil
 	}
 
+	if err := configureSQLiteVFS(); err != nil {
+		return err
+	}
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		return err

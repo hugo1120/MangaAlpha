@@ -113,6 +113,13 @@ internal fun applyReaderColorMatrix(viewport: View, grayscale: Boolean, inverted
         viewport.setLayerType(View.LAYER_TYPE_NONE, null)
         return
     }
+    viewport.setLayerType(
+        View.LAYER_TYPE_HARDWARE,
+        Paint().apply { colorFilter = readerColorFilter(grayscale, inverted) },
+    )
+}
+
+internal fun readerColorFilter(grayscale: Boolean, inverted: Boolean): ColorMatrixColorFilter {
     val matrix = ColorMatrix()
     if (grayscale) matrix.setSaturation(0f)
     if (inverted) {
@@ -127,10 +134,7 @@ internal fun applyReaderColorMatrix(viewport: View, grayscale: Boolean, inverted
             ),
         )
     }
-    viewport.setLayerType(
-        View.LAYER_TYPE_HARDWARE,
-        Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) },
-    )
+    return ColorMatrixColorFilter(matrix)
 }
 
 @Composable

@@ -85,7 +85,10 @@ internal fun ReaderTopBar(
         enter = slideInVertically(tween(ChromeAnimationMillis)) { -it } + fadeIn(tween(ChromeAnimationMillis)),
         exit = slideOutVertically(tween(ChromeAnimationMillis)) { -it } + fadeOut(tween(ChromeAnimationMillis)),
     ) {
-        Surface(color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = ReaderChromeAlpha)) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = ReaderChromeAlpha),
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ) {
             Column(
                 Modifier.fillMaxWidth().windowInsetsPadding(
                     WindowInsets.statusBars.union(
@@ -102,6 +105,7 @@ internal fun ReaderTopBar(
                     Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                         Text(
                             seriesTitle,
+                            color = MaterialTheme.colorScheme.onSurface,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -139,7 +143,10 @@ internal fun ReaderBottomBar(
     onCrop: () -> Unit,
     onSettings: () -> Unit,
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = ReaderChromeAlpha)) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = ReaderChromeAlpha),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth().windowInsetsPadding(
                 WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
@@ -166,7 +173,7 @@ internal fun ReaderBottomBar(
 
 @Composable
 private fun ChromeButton(icon: ImageVector, label: String, onClick: () -> Unit) {
-    IconButton(onClick = onClick) { Icon(icon, label) }
+    IconButton(onClick = onClick) { Icon(icon, label, tint = MaterialTheme.colorScheme.onSurface) }
 }
 
 @Composable
@@ -192,6 +199,7 @@ internal fun ChapterNavigator(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(24.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
                 ) {
                     CompositionLocalProvider(
                         LocalLayoutDirection provides if (rightToLeft) LayoutDirection.Rtl else LayoutDirection.Ltr,
@@ -233,6 +241,7 @@ internal fun VerticalChapterNavigator(
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
             ) {
                 Column(Modifier.width(48.dp).padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     NavigatorNumber(shown, total)
@@ -309,6 +318,7 @@ private fun NavigatorNumber(page: Int, total: Int) {
     Box(Modifier.width(width), contentAlignment = Alignment.Center) {
         Text(
             text = page.toString(),
+            color = MaterialTheme.colorScheme.onSurface,
             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
             textAlign = TextAlign.Center,
             maxLines = 1,

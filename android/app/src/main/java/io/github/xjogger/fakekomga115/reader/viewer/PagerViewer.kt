@@ -279,6 +279,8 @@ internal class PagerViewer(
         pager.post(::publishPosition)
     }
 
+    override fun updateTransitionAppearance() = recycler.updateTransitionAppearance()
+
     private inner class Pages : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         override fun getItemCount() = spreads.size + 2
 

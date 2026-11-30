@@ -3,15 +3,15 @@
 package io.github.xjogger.fakekomga115.reader.viewer
 
 import android.content.Context
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.ColorUtils
+import androidx.core.view.children
+import androidx.recyclerview.widget.RecyclerView
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
@@ -28,6 +28,8 @@ internal data class LongPressPageTarget(
 )
 
 internal data class ChapterTransitionInfo(val currentTitle: String, val adjacentTitle: String?, val forward: Boolean)
+
+internal data class ChapterTransitionAppearance(val background: Int, val invertedColors: Boolean)
 
 internal data class ViewerSpec(
     val effectiveMode: ReadingMode,
@@ -65,10 +67,12 @@ internal interface ReaderViewer {
     fun moveSide(right: Boolean)
     fun seek(page: Int)
     fun refreshTransitions()
+    fun updateTransitionAppearance()
     fun recycle()
 }
 
 internal interface ViewerEvents {
+    val transitionAppearance: ChapterTransitionAppearance
     fun viewed(page: Int, pageFinished: Boolean = true)
     fun tap(x: Float, y: Float)
     fun longPress(target: LongPressPageTarget)
@@ -94,13 +98,17 @@ internal fun createReaderViewer(
 
 internal fun Context.dp(value: Int): Int = (resources.displayMetrics.density * value + .5f).toInt()
 
+internal fun RecyclerView.updateTransitionAppearance() {
+    children.filterIsInstance<ReaderTransitionView>().forEach { it.updateAppearance() }
+}
+
 internal class ReaderTransitionView(context: Context, private val events: ViewerEvents) : LinearLayout(context) {
     private val currentHeading = label(15, bold = true)
     private val currentTitle = label(20)
     private val adjacentHeading = label(15, bold = true)
     private val adjacentTitle = label(20)
     private val labels = listOf(currentHeading, currentTitle, adjacentHeading, adjacentTitle)
-    private var lightBackground = false
+    private var appearance: ChapterTransitionAppearance? = null
 
     init {
         orientation = VERTICAL
@@ -111,6 +119,12 @@ internal class ReaderTransitionView(context: Context, private val events: Viewer
         addView(adjacentHeading, LayoutParams(-1, -2).apply { topMargin = context.dp(16) })
         addView(adjacentTitle)
         setOnClickListener { events.toggleControls() }
+        updateAppearance()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        updateAppearance()
     }
 
     fun bind(forward: Boolean, alwaysShow: Boolean = true) {
@@ -130,33 +144,26 @@ internal class ReaderTransitionView(context: Context, private val events: Viewer
         adjacentTitle.visibility = if (info.adjacentTitle == null) GONE else currentTitle.visibility
     }
 
-    override fun dispatchDraw(canvas: Canvas) {
-        var ancestor = parent as? View
-        var backgroundColor: Int? = null
-        while (ancestor != null) {
-            val color = (ancestor.background as? ColorDrawable)?.color
-            if (color != null && Color.alpha(color) == 255) {
-                backgroundColor = color
-                break
-            }
-            ancestor = ancestor.parent as? View
+    fun updateAppearance() {
+        val current = events.transitionAppearance
+        if (current == appearance) return
+        appearance = current
+
+        val luminance = ColorUtils.calculateLuminance(current.background)
+        // Auto-detected midtones can fail white text contrast before they reach the light-background threshold.
+        val darkText = luminance > 0.45 || 1.05 / (luminance + 0.05) < 4.5
+        // Only the viewport is filtered. Neutral colors also survive its grayscale matrix unchanged.
+        val foreground = if (darkText != current.invertedColors) Color.BLACK else Color.WHITE
+        val shadow = if (current.invertedColors) Color.WHITE else Color.BLACK
+        labels.forEach {
+            it.setTextColor(foreground)
+            it.setShadowLayer(if (darkText) 0f else context.dp(2).toFloat(), 0f, 1f, shadow)
         }
-        val light = backgroundColor?.let { ColorUtils.calculateLuminance(it) > .4 } ?: false
-        if (light != lightBackground) {
-            lightBackground = light
-            labels.forEach {
-                it.setTextColor(if (light) 0xFF191A20.toInt() else 0xFFF1F3F9.toInt())
-                it.setShadowLayer(if (light) 0f else context.dp(2).toFloat(), 0f, 1f, Color.BLACK)
-            }
-        }
-        super.dispatchDraw(canvas)
     }
 
     private fun label(size: Int, bold: Boolean = false) = TextView(context).apply {
         gravity = Gravity.CENTER
         textSize = size.toFloat()
-        setTextColor(0xFFF1F3F9.toInt())
-        setShadowLayer(context.dp(2).toFloat(), 0f, 1f, Color.BLACK)
         if (bold) setTypeface(typeface, Typeface.BOLD)
     }
 }

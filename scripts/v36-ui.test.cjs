@@ -286,6 +286,120 @@ function createFakeDOM() {
   return { doc, makeContainer };
 }
 
+function createAndroidSettingsContext({ userAgent, admin = true, bridge }) {
+  const { doc, makeContainer } = createFakeDOM();
+  const app = makeContainer('app');
+  const ctx = vm.createContext({
+    document: doc,
+    navigator: { userAgent },
+    window: { FK115AndroidBridge: bridge },
+    location: { origin: 'https://manga.example', search: '' },
+    URLSearchParams,
+    routeSeq: 1,
+    state: { auth: { userId: 'u1', username: 'reader', isAdmin: admin }, themeMode: 'auto' },
+    isAdminUser: () => admin,
+    focusIfDesktop: () => {},
+    refreshAdminUpdateBanner: () => {},
+    renderAdminOverview: async () => {},
+    displayPrefCardHTML: () => '',
+    bindDisplayPrefControls: () => {},
+    toast: (message) => assert.fail(message),
+    api: async (url) => url === '/admin/api/me' ? { isAdmin: admin } : [],
+  });
+  vm.runInContext([
+    extractSlice('  function esc(', '  function safeRedirectTarget('),
+    extractSlice('  function themeButtonLabel(', '  function syncBrandIcons('),
+    extractSlice('  function renderShell(', '  const mergedWorks ='),
+    extractSlice('  // --- Setup & Login Views ---', '  // --- Home View (/) ---'),
+    extractSlice('  async function renderAdmin(', '  function paintAdminUpdateBanner('),
+    extractSlice('  // --- Personal Account Settings Page (/account) ---', '  // --- AI Agent One-Click Authorization Page'),
+  ].join('\n'), ctx);
+  return { app, ctx };
+}
+
+const settingsLink = 'a[href="/__android/settings"]';
+const stopLink = 'a[href="/__android/stop"]';
+
+test('remote Android exposes phone settings on account, admin, login and setup', async () => {
+  const userAgent = 'Mozilla/5.0 FK115Android/1';
+  const { app, ctx } = createAndroidSettingsContext({ userAgent, bridge: { isLocalMode: () => false } });
+  await ctx.renderAdmin();
+  assert.ok(app.querySelector('.topbar-actions').querySelector(settingsLink));
+  assert.equal(app.querySelector(stopLink), null);
+
+  const regular = createAndroidSettingsContext({ userAgent, admin: false });
+  await regular.ctx.renderAccountPage();
+  assert.ok(regular.app.querySelector('.topbar-actions').querySelector(settingsLink));
+  assert.equal(regular.app.querySelectorAll(settingsLink).length, 1);
+  assert.equal(regular.app.querySelector(stopLink), null);
+
+  ctx.renderLogin();
+  assert.ok(app.querySelector('#login-theme-btn').parentNode.querySelector(settingsLink));
+  assert.equal(app.querySelector(stopLink), null);
+  ctx.renderSetup();
+  assert.ok(app.querySelector('#setup-theme-btn').parentNode.querySelector(settingsLink));
+  assert.equal(app.querySelector(stopLink), null);
+});
+
+test('mobile auth card resets the topbar brand order and margin', () => {
+  assert.match(cssSource, /@media\s*\(max-width:\s*780px\)\s*\{[\s\S]*?\.brand\s*\{[^}]*order:\s*1;[^}]*\}\s*\.auth-card \.brand\s*\{[^}]*order:\s*0;[^}]*margin-right:\s*0;/);
+});
+
+test('reader return retains the final page as in progress until the final half is viewed', () => {
+  const { doc, makeContainer } = createFakeDOM();
+  const content = makeContainer('page-content');
+  content.innerHTML = `<div class="detail-hero" data-oneshot-detail="1" data-oneshot-book-id="book">
+    <a data-oneshot-read-link href="/reader/series/series/book/book?page=1"></a>
+    <span data-oneshot-read-badge></span>
+  </div>`;
+  const ctx = vm.createContext({ document: doc, esc: (text) => text });
+  vm.runInContext(extractSlice('  function applyOptimisticOneShotProgress(', '  async function handleReaderReturn('), ctx);
+  const link = content.querySelector('[data-oneshot-read-link]');
+  const badge = content.querySelector('[data-oneshot-read-badge]');
+  const update = { bookId: 'book', page: 40, total: 40, completed: false };
+  ctx.applyOptimisticOneShotProgress({ progress: [update] });
+  assert.match(link.getAttribute('href'), /page=40$/);
+  assert.equal(badge.textContent, '阅读中 · 第 40 / 40 页');
+  ctx.applyOptimisticOneShotProgress({ progress: [{ ...update, completed: true }] });
+  assert.match(link.getAttribute('href'), /page=1$/);
+  assert.equal(badge.textContent, '已读完');
+});
+
+test('local Android exposes stop only on the admin page for administrators', async () => {
+  for (const client of [
+    { userAgent: 'Mozilla/5.0 FK115Android/1 FK115AndroidLocal/1' },
+    { userAgent: 'Mozilla/5.0 FK115Android/1', bridge: { isLocalMode: () => true } },
+  ]) {
+    const { app, ctx } = createAndroidSettingsContext(client);
+    await ctx.renderAdmin();
+    const actions = app.querySelector('.topbar-actions');
+    assert.ok(actions.querySelector(settingsLink));
+    assert.ok(actions.querySelector(stopLink));
+    await ctx.renderAccountPage();
+    assert.equal(app.querySelectorAll(settingsLink).length, 1);
+    assert.equal(app.querySelector(stopLink), null);
+
+    const regular = createAndroidSettingsContext({ ...client, admin: false });
+    regular.ctx.renderShell('admin', '');
+    assert.ok(regular.app.querySelector(settingsLink));
+    assert.equal(regular.app.querySelector(stopLink), null);
+  }
+});
+
+test('desktop and mobile browsers have no phone settings or stop actions', async () => {
+  for (const userAgent of [
+    'Mozilla/5.0 (X11; Linux x86_64) Firefox/145.0',
+    'Mozilla/5.0 (Linux; Android 15) Chrome/145.0.0.0 Mobile Safari/537.36',
+  ]) {
+    const { app, ctx } = createAndroidSettingsContext({ userAgent });
+    for (const render of [ctx.renderAccountPage, ctx.renderAdmin, ctx.renderLogin, ctx.renderSetup]) {
+      await render();
+      assert.equal(app.querySelector(settingsLink), null);
+      assert.equal(app.querySelector(stopLink), null);
+    }
+  }
+});
+
 test('v3.6.0 sitewide button audit: zero btn-bgm/btn-ghost, btn-danger only in confirmModal, zero btn-lg in detail-cta', () => {
   assert.doesNotMatch(appSource, /\bbtn-bgm\b/, 'all 4 .btn-bgm buttons must be replaced with neutral .btn');
   assert.doesNotMatch(cssSource, /\.btn-bgm\b/, 'unused .btn-bgm CSS rule should be removed');
@@ -347,7 +461,7 @@ test('v3.6.0 Bangumi tracker shows volume and episode progress on series and acc
   });
   const escapeSlice = extractSlice('  function esc(', '  function safeRedirectTarget(');
   const trackerSlice = extractSlice('  function fmtTime(', '  function providerLabel(');
-  const accountSlice = extractSlice('  async function renderAccountPage(', '  // --- AI Agent One-Click Authorization Page');
+  const accountSlice = extractSlice('  // --- Personal Account Settings Page (/account) ---', '  // --- AI Agent One-Click Authorization Page');
   vm.runInContext(escapeSlice + trackerSlice + accountSlice, ctx);
 
   const badge = makeContainer('series-tracker-badge');

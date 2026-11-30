@@ -1,4 +1,4 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.shell;
 
 import android.webkit.CookieManager;
 
@@ -11,13 +11,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
-final class ServerHttp {
-    static final String GUARD = "fk115_mobile_guard";
-    static final String LOOPBACK = "http://127.0.0.1";
+public final class ServerHttp {
+    public static final String GUARD = "fk115_mobile_guard";
+    public static final String LOOPBACK = "http://127.0.0.1";
 
     private ServerHttp() {}
 
-    static HttpURLConnection open(String address) throws IOException {
+    public static HttpURLConnection open(String address) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(address).openConnection();
         conn.setInstanceFollowRedirects(false);
         conn.setUseCaches(false);
@@ -26,12 +26,12 @@ final class ServerHttp {
         return conn;
     }
 
-    static HttpURLConnection open(ServerOrigin origin, String address) throws IOException {
+    public static HttpURLConnection open(ServerOrigin origin, String address) throws IOException {
         if (!origin.contains(address)) throw new IOException("服务器地址与当前连接不一致");
         return open(address);
     }
 
-    static String cookies(String address, boolean local) {
+    public static String cookies(String address, boolean local) {
         String header = CookieManager.getInstance().getCookie(address);
         if (header == null) return "";
         if (local) return header;
@@ -45,7 +45,7 @@ final class ServerHttp {
         return filtered.toString();
     }
 
-    static void acceptCookies(String address, boolean local, Map<String, List<String>> headers) {
+    public static void acceptCookies(String address, boolean local, Map<String, List<String>> headers) {
         for (Map.Entry<String, List<String>> header : headers.entrySet()) {
             if (!"Set-Cookie".equalsIgnoreCase(header.getKey())) continue;
             List<String> values = header.getValue();
@@ -58,7 +58,7 @@ final class ServerHttp {
         }
     }
 
-    static String readText(InputStream source, int maxBytes) throws IOException {
+    public static String readText(InputStream source, int maxBytes) throws IOException {
         try (InputStream in = source; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8192];
             int read;

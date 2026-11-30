@@ -14,6 +14,10 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 
+import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
+import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
+import io.github.xjogger.fakekomga115.shell.Documents;
+
 import java.io.File;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
@@ -25,8 +29,8 @@ import mobile.UpdateProgressCallback;
 
 public final class ReaderService extends Service {
     static final String STOP = "io.github.xjogger.fakekomga115.STOP";
-    static final String PREFS = "embedded";
-    static final String KEY_PORT = "port";
+    public static final String PREFS = "embedded";
+    public static final String KEY_PORT = "port";
     static final String KEY_LAN_ENABLED = "lan_enabled";
     static final String KEY_LAN_PORT = "lan_port";
     static final int DEFAULT_LAN_PORT = 25600;

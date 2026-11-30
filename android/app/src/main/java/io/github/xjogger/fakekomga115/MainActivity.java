@@ -45,6 +45,14 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
+import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
+import io.github.xjogger.fakekomga115.shell.OriginWebRequests;
+import io.github.xjogger.fakekomga115.shell.ReaderLaunchInterceptor;
+import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
+import io.github.xjogger.fakekomga115.shell.ServerHttp;
+import io.github.xjogger.fakekomga115.shell.ServerOrigin;
+
 import org.json.JSONObject;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
@@ -52,6 +60,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import mobile.Instance;
 
 public final class MainActivity extends Activity {
+    public static final String ACTION_OPEN_SETTINGS = "io.github.xjogger.mangaalpha.OPEN_SETTINGS";
     private static final int FOLDER = 11;
     private static final int COLOR_LIGHT_BG = 0xFFF4F6FA;
     private static final int COLOR_DARK_BG = 0xFF0F1117;
@@ -69,7 +78,7 @@ public final class MainActivity extends Activity {
     private ServerOrigin origin;
     private OriginWebRequests webRequests;
     private AppBootstrapPrefs bootstrap;
-    private AppBootstrapPrefs.Mode mode;
+    private volatile AppBootstrapPrefs.Mode mode;
     private String configuredRemote;
     private Uri retryUrl;
     private String failedUrl;
@@ -96,6 +105,11 @@ public final class MainActivity extends Activity {
     };
 
     private final class AndroidBridge {
+        @JavascriptInterface
+        public boolean isLocalMode() {
+            return isLocal();
+        }
+
         @JavascriptInterface
         public void setSystemBarTheme(String bgHex, boolean lightIcons) {
             runOnUiThread(() -> {
@@ -150,6 +164,13 @@ public final class MainActivity extends Activity {
         ServiceWorkerController.getInstance().getServiceWorkerWebSettings().setBlockNetworkLoads(true);
         bootstrap.listen(bootstrapListener);
         applyMode();
+        handleSettingsShortcut(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleSettingsShortcut(intent);
     }
 
     @Override protected void onResume() {
@@ -223,6 +244,13 @@ public final class MainActivity extends Activity {
 
     private void openSettings() {
         startActivity(new Intent(this, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP));
+    }
+
+    private void handleSettingsShortcut(Intent intent) {
+        if (intent != null && ACTION_OPEN_SETTINGS.equals(intent.getAction())) {
+            intent.setAction(Intent.ACTION_MAIN);
+            openSettings();
+        }
     }
 
     private void retry() {
@@ -408,7 +436,8 @@ public final class MainActivity extends Activity {
         web.getSettings().setAllowFileAccess(false);
         web.getSettings().setAllowContentAccess(false);
         web.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        String userAgent = web.getSettings().getUserAgentString() + " FK115Android/1";
+        String userAgent = web.getSettings().getUserAgentString()
+                + (local ? " FK115Android/1 FK115AndroidLocal/1" : " FK115Android/1");
         web.getSettings().setUserAgentString(userAgent);
         web.addJavascriptInterface(new AndroidBridge(), "FK115AndroidBridge");
         attachViewer(view);
@@ -659,14 +688,7 @@ public final class MainActivity extends Activity {
     private void attachViewer(WebView current) {
         LinearLayout pane = new LinearLayout(this);
         pane.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout toolbar = new LinearLayout(this);
-        toolbar.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        Button settings = actionButton("⚙  手机端设置", this::openSettings);
-        settings.setTextSize(12);
-        settings.setMinHeight(dp(40));
-        toolbar.addView(settings, new LinearLayout.LayoutParams(-2, dp(44)));
-        pane.addView(toolbar, new LinearLayout.LayoutParams(-1, dp(44)));
-        pane.addView(current, new LinearLayout.LayoutParams(-1, 0, 1));
+        pane.addView(current, new LinearLayout.LayoutParams(-1, -1));
         viewerPane = pane;
         show(pane);
     }

@@ -1,4 +1,4 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.shell;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
@@ -12,21 +12,21 @@ import org.json.JSONObject;
 
 import java.util.List;
 
-final class ReaderLaunchInterceptor {
-    static final int REQUEST_CODE = 13;
-    static final String SPA_PROMPT = "mangaalpha:open-reader";
+public final class ReaderLaunchInterceptor {
+    public static final int REQUEST_CODE = 13;
+    public static final String SPA_PROMPT = "mangaalpha:open-reader";
     private static NativeReaderLauncher launcher;
     private Request active;
     private String activeSessionKey;
 
-    static final class Request {
-        final String origin;
-        final boolean local;
-        final String sessionKey;
-        final String seriesId;
-        final String bookId;
-        final int page;
-        final boolean incognito;
+    public static final class Request {
+        public final String origin;
+        public final boolean local;
+        public final String sessionKey;
+        public final String seriesId;
+        public final String bookId;
+        public final int page;
+        public final boolean incognito;
 
         Request(ReaderPreferences.Session session, String seriesId, String bookId, int page, boolean incognito) {
             this.origin = session.origin.url;
@@ -39,15 +39,15 @@ final class ReaderLaunchInterceptor {
         }
     }
 
-    static void register(NativeReaderLauncher value) {
+    public static void register(NativeReaderLauncher value) {
         launcher = value;
     }
 
-    static boolean available() {
+    public static boolean available() {
         return launcher != null;
     }
 
-    boolean open(Activity host, ServerOrigin origin, Uri uri, boolean local) {
+    public boolean open(Activity host, ServerOrigin origin, Uri uri, boolean local) {
         if (launcher == null || origin == null || !origin.contains(uri)) return false;
         ReaderPreferences.Session session = new ReaderPreferences.Session(origin, local);
         Request request = parse(session, uri);
@@ -77,7 +77,7 @@ final class ReaderLaunchInterceptor {
                 "1".equals(privateMode) || "true".equalsIgnoreCase(privateMode));
     }
 
-    Uri dispatchReturn(ServerOrigin origin, WebView web, boolean local, int result, Intent data) {
+    public Uri dispatchReturn(ServerOrigin origin, WebView web, boolean local, int result, Intent data) {
         Request request = active;
         String sessionKey = activeSessionKey;
         clear();
@@ -105,12 +105,12 @@ final class ReaderLaunchInterceptor {
         return null;
     }
 
-    void clear() {
+    public void clear() {
         active = null;
         activeSessionKey = null;
     }
 
-    static final String SPA_SCRIPT = """
+    public static final String SPA_SCRIPT = """
         (() => {
           if (window.__mangaAlphaReaderBridge) return;
           window.__mangaAlphaReaderBridge = true;

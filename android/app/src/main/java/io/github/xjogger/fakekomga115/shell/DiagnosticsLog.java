@@ -1,4 +1,4 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.shell;
 
 import android.content.Context;
 import android.os.Build;
@@ -22,7 +22,7 @@ import java.util.regex.Pattern;
 import mobile.Instance;
 import mobile.Mobile;
 
-final class DiagnosticsLog {
+public final class DiagnosticsLog {
     private static final long MAX_ANDROID_BYTES = 512L * 1024L;
     private static final Object LOCK = new Object();
 
@@ -40,7 +40,7 @@ final class DiagnosticsLog {
         return new File(dataDir(context), "diagnostics");
     }
 
-    static String sanitize(String raw) {
+    public static String sanitize(String raw) {
         if (raw == null) return "";
         String s = raw.replace('\r', ' ').replace('\n', ' ').trim();
         if (s.isEmpty()) return "";
@@ -51,7 +51,7 @@ final class DiagnosticsLog {
         return s;
     }
 
-    static void append(Context context, String level, String stage, String action, String code, String detail) {
+    public static void append(Context context, String level, String stage, String action, String code, String detail) {
         if (context == null) return;
         try {
             File dir = diagDir(context);
@@ -86,7 +86,7 @@ final class DiagnosticsLog {
         }
     }
 
-    static String buildExportText(Context context, Instance instance) {
+    public static String buildExportText(Context context, Instance instance) {
         StringBuilder sb = new StringBuilder();
         sb.append("# MangaAlpha Android Diagnostics\n");
         sb.append("androidSdk=").append(Build.VERSION.SDK_INT)
@@ -129,7 +129,7 @@ final class DiagnosticsLog {
         return sb.toString();
     }
 
-    static void clearAll(Context context, Instance instance) {
+    public static void clearAll(Context context, Instance instance) {
         boolean local = new AppBootstrapPrefs(context).mode() == AppBootstrapPrefs.Mode.LOCAL;
         if (local && instance != null) {
             try { instance.clearDiagnostics(); } catch (Throwable ignored) {}

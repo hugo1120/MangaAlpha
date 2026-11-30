@@ -1,12 +1,18 @@
-package io.github.xjogger.fakekomga115
+package io.github.xjogger.fakekomga115.reader.data
 
 import android.net.Uri
+import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.shell.ServerHttp
+import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
@@ -24,11 +30,20 @@ internal class ReaderHttpError(val status: Int, val code: String) : IOException(
         )
 }
 
-internal data class ReaderBook(val id: String, val seriesId: String, val title: String, val resumePage: Int) {
+internal data class ReaderBook(
+    val id: String,
+    val seriesId: String,
+    val title: String,
+    val numberLabel: String,
+    val resumePage: Int,
+) {
     constructor(value: JSONObject) : this(
         value.getString("id"),
         value.getString("seriesId"),
-        value.optJSONObject("metadata")?.optString("title").orEmpty().ifBlank { value.optString("name") },
+        value.optJSONObject("metadata")?.opt("title")?.let { it as? String }.orEmpty()
+            .ifBlank { value.optString("name") },
+        value.optJSONObject("metadata")?.opt("number")?.takeUnless { it == JSONObject.NULL }
+            ?.toString().orEmpty().trim(),
         value.optJSONObject("readProgress")?.let {
             if (it.optBoolean("completed")) 1 else it.optInt("page", 1)
         } ?: 1,
@@ -43,21 +58,28 @@ internal data class PageSize(val width: Int, val height: Int) {
 internal class ReaderPage(val number: Int, initialSize: PageSize?) {
     // Original aspect ratio, shared by spread planning and reading-mode detection.
     @Volatile var size = initialSize
-    val downloadLock = kotlinx.coroutines.sync.Mutex()
-    val inspectLock = kotlinx.coroutines.sync.Mutex()
+    @Volatile var croppedSize: PageSize? = null
+    val downloadLock = Mutex()
+    val inspectLock = Mutex()
 }
 
 internal class ReaderApi(val session: ReaderPreferences.Session) {
     val origin: ServerOrigin = requireNotNull(session.origin)
     var userId: String? = null
         private set
+    var isAdmin: Boolean = false
+        private set
 
     suspend fun identify() {
-        if (userId == null) {
-            userId = getObject("/api/v1/users/me").getString("id").also {
-                if (it.isBlank()) throw IOException("Missing user ID")
-            }
+        val identity = getObject("/api/v1/users/me")
+        val id = identity.getString("id")
+        if (id.isBlank()) throw IOException("Missing user ID")
+        val roles = identity.optJSONArray("roles")
+        isAdmin = roles != null && (0 until roles.length()).any {
+            val role = roles.optString(it)
+            role.equals("ADMIN", ignoreCase = true) || role.equals("ROLE_ADMIN", ignoreCase = true)
         }
+        userId = id
     }
 
     suspend fun book(id: String) = ReaderBook(getObject(bookPath(id)))
@@ -89,8 +111,8 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
         json("/admin/api/books/${Uri.encode(id)}/unlock", "POST", JSONObject().put("password", password))
     }
 
-    suspend fun progress(id: String, page: Int, total: Int) {
-        val body = JSONObject().put("page", page).put("completed", page >= total)
+    suspend fun progress(id: String, page: Int, total: Int, completed: Boolean = page >= total) {
+        val body = JSONObject().put("page", page).put("completed", completed)
         json(bookPath(id) + "/read-progress", "PATCH", body)
     }
 
@@ -99,6 +121,18 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
     suspend fun changeSettings(key: String, changes: JSONObject) {
         val update = JSONObject().put("allowUnauthenticated", false).put("changes", changes)
         json(SETTINGS, "PATCH", JSONObject().put(key, update))
+    }
+
+    suspend fun uploadBookCover(
+        bookId: String,
+        imageBytes: ByteArray,
+        fileName: String = "cover.jpg",
+        mimeType: String = "image/jpeg",
+    ) {
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("file", fileName, imageBytes.toRequestBody(mimeType.toMediaType()))
+            .build()
+        request("/admin/api/books/${Uri.encode(bookId)}/cover", "POST", body) { }
     }
 
     suspend fun <T> image(id: String, page: Int, transfer: (InputStream, Long) -> T): T {
@@ -114,14 +148,14 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
     private suspend fun getObject(path: String) = JSONObject(json(path))
 
     private suspend fun json(path: String, method: String = "GET", body: JSONObject? = null): String =
-        request(path, method, body) { response ->
+        request(path, method, body?.toString()?.toRequestBody(jsonType)) { response ->
             if (response.code == 204) "" else readText(response, MAX_JSON_BYTES)
         }
 
     private suspend fun <T> request(
         path: String,
         method: String = "GET",
-        body: JSONObject? = null,
+        body: RequestBody? = null,
         accept: String = "application/json",
         consume: (Response) -> T,
     ): T {
@@ -133,12 +167,13 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
             .header("Accept", accept)
             .header("Cookie", cookie)
             .header("X-FK115-UI", "1")
-        userId?.let { request.header("X-FK115-User-Id", it) }
         if (body != null) {
-            checkNotNull(userId)
             request.header("Origin", origin.url)
+                .header("X-FK115-User-Id", requireNotNull(userId))
+        } else {
+            userId?.let { request.header("X-FK115-User-Id", it) }
         }
-        val call = client.newCall(request.method(method, body?.toString()?.toRequestBody(jsonType)).build())
+        val call = client.newCall(request.method(method, body).build())
         if (method == "PATCH") call.timeout().timeout(6, TimeUnit.SECONDS)
         return suspendCancellableCoroutine { waiting ->
             waiting.invokeOnCancellation { call.cancel() }
@@ -157,6 +192,7 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
                                 }.getOrDefault("")
                                 throw ReaderHttpError(it.code, code)
                             }
+                            if (!session.current()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
                             val value = consume(it)
                             if (!session.current()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
                             value

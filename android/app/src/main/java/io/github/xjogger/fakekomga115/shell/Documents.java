@@ -1,4 +1,4 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.shell;
 
 import android.content.ContentResolver;
 import android.content.Context;
@@ -19,7 +19,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import mobile.DocumentBackend;
 
-final class Documents implements DocumentBackend {
+public final class Documents implements DocumentBackend {
     private final Context appContext;
     private final ContentResolver resolver;
     // Directory walk cache (reset when enumerating tree root).
@@ -38,7 +38,7 @@ final class Documents implements DocumentBackend {
         Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
         Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED };
 
-    Documents(Context context, ContentResolver resolver) {
+    public Documents(Context context, ContentResolver resolver) {
         this.appContext = context.getApplicationContext();
         this.resolver = resolver;
     }

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tiled image setup and pager navigation adapted from Mihon v0.21.3.
-package io.github.xjogger.fakekomga115
+package io.github.xjogger.fakekomga115.reader.viewer
 
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.RectF
 import android.view.GestureDetector
 import android.view.Gravity
@@ -18,32 +19,50 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import com.davemorrissey.labs.subscaleview.ImageRotation
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
+import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.data.PageSize
+import io.github.xjogger.fakekomga115.reader.data.ReaderBook
+import io.github.xjogger.fakekomga115.reader.data.ReaderPage
+import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.ScaleType
+import io.github.xjogger.fakekomga115.reader.model.ZoomStart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import java.io.IOException
 import java.io.InputStream
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-internal data class ReaderSpread(val start: Int, val end: Int)
+private data class ReaderSpread(val start: Int, val end: Int = start, val half: PageHalf = PageHalf.FULL)
 
-internal fun readerSpreads(pages: List<ReaderPage>, double: Boolean, shift: Boolean): List<ReaderSpread> =
-    buildList {
-        var index = 0
-        while (index < pages.size) {
-            val first = pages[index]
-            val second = pages.getOrNull(index + 1)
-            val pair = double && !(shift && index == 0) && second != null &&
-                first.size?.wide != true && second.size?.wide != true
-            add(ReaderSpread(first.number, if (pair) checkNotNull(second).number else first.number))
-            index += if (pair) 2 else 1
+private fun readerSpreads(pages: List<ReaderPage>, spec: ViewerSpec): List<ReaderSpread> = buildList {
+    val halves = spec.pageHalves()
+    var index = 0
+    while (index < pages.size) {
+        val first = pages[index]
+        val second = pages.getOrNull(index + 1)
+        when {
+            spec.dualPageSplit && first.size?.wide == true -> {
+                halves.forEach { add(ReaderSpread(first.number, half = it)) }
+            }
+            !spec.dualPageSplit && spec.doublePages && !(spec.shiftDoublePages && index == 0) &&
+                first.size?.wide != true && second != null && second.size?.wide != true -> {
+                add(ReaderSpread(first.number, second.number))
+                index++
+            }
+            else -> add(ReaderSpread(first.number))
         }
+        index++
     }
+}
 
 internal class PagerViewer(
     context: Context,
@@ -51,17 +70,18 @@ internal class PagerViewer(
     private val store: ReaderPageStore,
     private val book: ReaderBook,
     private val pages: List<ReaderPage>,
-    private val mode: ReadingMode,
-    private val double: Boolean,
-    private val shift: Boolean,
-    private val crop: Boolean,
+    private val spec: ViewerSpec,
     private val events: ViewerEvents,
     start: Int,
 ) : ReaderViewer {
+    private val mode = spec.effectiveMode
     private val pager = ViewPager2(context)
     private val recycler = pager.getChildAt(0) as RecyclerView
-    private var spreads = readerSpreads(pages, double, shift)
+    private var spreads = readerSpreads(pages, spec)
     private var focus = start
+    private var focusHalf = PageHalf.FULL
+    private var skippedTransition: Int? = null
+    private var lastColor: Int? = null
     private var regroup = false
     private var repageScheduled = false
     private var repaging = false
@@ -73,8 +93,15 @@ internal class PagerViewer(
     private val tapDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
 
+        override fun onLongPress(e: MotionEvent) {
+            if (closed || suppressTap || isErrorOverlayAt(e.x, e.y)) return
+            val holder = currentPageHolder() ?: return
+            suppressTap = true
+            holder.longPressTarget(e.x, e.y)?.let(events::longPress)
+        }
+
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-            if (pager.currentItem in 1..spreads.size && pager.width > 0 && pager.height > 0 &&
+            if (!closed && pager.currentItem in 1..spreads.size && pager.width > 0 && pager.height > 0 &&
                 !suppressTap && !isErrorOverlayAt(e.x, e.y)
             ) {
                 events.tap(e.x / pager.width, e.y / pager.height)
@@ -86,20 +113,24 @@ internal class PagerViewer(
     override val view = object : FrameLayout(context) {
         private var transition = -1
         private var down = 0f
+        private var downAcross = 0f
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             val coordinate = if (mode == ReadingMode.VERTICAL) event.y else event.x
+            val across = if (mode == ReadingMode.VERTICAL) event.x else event.y
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     suppressTap = isErrorOverlayAt(event.x, event.y)
                     transition = pager.currentItem
                     down = coordinate
+                    downAcross = across
                 }
                 MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> transition = -1
                 MotionEvent.ACTION_UP -> {
                     if (isErrorOverlayAt(event.x, event.y)) suppressTap = true
-                    val delta = (coordinate - down) * if (mode == ReadingMode.RTL) 1 else -1
-                    if (transition == pager.currentItem && abs(delta) > touchSlop * 4 &&
+                    val delta = (coordinate - down) * if (mode == ReadingMode.RIGHT_TO_LEFT) 1 else -1
+                    if (!suppressTap && transition == pager.currentItem && abs(delta) > touchSlop * 4 &&
+                        abs(delta) > abs(across - downAcross) &&
                         ((transition == 0 && delta < 0) || (transition == spreads.size + 1 && delta > 0))
                     ) {
                         events.transition(delta > 0)
@@ -115,6 +146,8 @@ internal class PagerViewer(
         override fun onPageSelected(position: Int) {
             if (!repaging) spreads.getOrNull(position - 1)?.let { spread ->
                 if (focus !in spread.start..spread.end) focus = spread.start
+                focusHalf = spread.half
+                skippedTransition = null
             }
             pager.post(::publishPosition)
         }
@@ -128,7 +161,7 @@ internal class PagerViewer(
 
     init {
         pager.orientation = if (mode == ReadingMode.VERTICAL) ViewPager2.ORIENTATION_VERTICAL else ViewPager2.ORIENTATION_HORIZONTAL
-        pager.layoutDirection = if (mode == ReadingMode.RTL) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        pager.layoutDirection = if (mode == ReadingMode.RIGHT_TO_LEFT) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         recycler.setItemViewCacheSize(0)
         recycler.itemAnimator = null
         pager.adapter = adapter
@@ -139,18 +172,36 @@ internal class PagerViewer(
 
     private fun publishPosition() {
         if (closed || repaging || regroup || pager.scrollState != ViewPager2.SCROLL_STATE_IDLE) return
-        val holder = recycler.findViewHolderForAdapterPosition(pager.currentItem) as? PageHolder ?: return
-        val spread = spreads.getOrNull(pager.currentItem - 1) ?: return
+        val position = pager.currentItem
+        val spread = spreads.getOrNull(position - 1)
+        if (spread == null) {
+            val forward = position != 0
+            if (skippedTransition != position && skipsTransition(forward)) {
+                skippedTransition = position
+                events.transition(forward)
+            }
+            return
+        }
+        val holder = currentPageHolder() ?: return
         if (holder.spread != spread) return
         val error = holder.failure
         if (error != null) events.pageError(error)
-        if (holder.ready) events.viewed(spread.end)
+        if (holder.ready) {
+            holder.edgeColor?.takeIf { it != lastColor }?.let {
+                lastColor = it
+                events.pageBackgroundDetected(it)
+            }
+            events.viewed(spread.end, pageFinished = spec.finishesPage(spread.half))
+        }
     }
 
-    private fun isErrorOverlayAt(x: Float, y: Float): Boolean {
-        val holder = recycler.findViewHolderForAdapterPosition(pager.currentItem) as? PageHolder ?: return false
-        return holder.hitsError(view, x, y)
-    }
+    private fun currentPageHolder(): PageHolder? =
+        recycler.findViewHolderForAdapterPosition(pager.currentItem) as? PageHolder
+
+    private fun isErrorOverlayAt(x: Float, y: Float): Boolean = currentPageHolder()?.hitsError(view, x, y) == true
+
+    private fun skipsTransition(forward: Boolean): Boolean =
+        !spec.alwaysShowChapterTransition && events.transitionInfo(forward).adjacentTitle != null
 
     private fun requestRepage() {
         regroup = true
@@ -169,7 +220,7 @@ internal class PagerViewer(
 
     private fun repage() {
         regroup = false
-        val next = readerSpreads(pages, double, shift)
+        val next = readerSpreads(pages, spec)
         if (next == spreads) {
             recycler.post(::publishPosition)
             return
@@ -182,7 +233,7 @@ internal class PagerViewer(
         when {
             before -> pager.setCurrentItem(0, false)
             after -> pager.setCurrentItem(spreads.size + 1, false)
-            else -> seek(focus)
+            else -> showFocus()
         }
         repaging = false
         recycler.post(::publishPosition)
@@ -190,19 +241,29 @@ internal class PagerViewer(
 
     override fun move(forward: Boolean) {
         val target = pager.currentItem + if (forward) 1 else -1
-        if (target !in 0 until adapter.itemCount) events.transition(forward)
-        else pager.setCurrentItem(target, true)
+        val enteringTransition = target == 0 || target == spreads.size + 1
+        if (target !in 0 until adapter.itemCount || (enteringTransition && skipsTransition(forward))) {
+            events.transition(forward)
+        } else {
+            pager.setCurrentItem(target, spec.pageTransitions)
+        }
     }
 
-    fun moveSide(right: Boolean) {
-        val holder = recycler.findViewHolderForAdapterPosition(pager.currentItem) as? PageHolder
-        if (holder?.panSide(right) == true) return
-        move(right != (mode == ReadingMode.RTL))
+    override fun moveSide(right: Boolean) {
+        if (spec.navigateToPan && currentPageHolder()?.panSide(right) == true) return
+        move(right != (mode == ReadingMode.RIGHT_TO_LEFT))
     }
 
     override fun seek(page: Int) {
+        if (pages.isEmpty()) return
         focus = page.coerceIn(1, pages.size)
-        val position = spreads.indexOfFirst { focus in it.start..it.end }
+        focusHalf = PageHalf.FULL
+        showFocus()
+    }
+
+    private fun showFocus() {
+        val position = spreads.indexOfFirst { focus in it.start..it.end && it.half == focusHalf }
+            .takeIf { it >= 0 } ?: spreads.indexOfFirst { focus in it.start..it.end }
         if (position >= 0) pager.setCurrentItem(position + 1, false)
     }
 
@@ -215,6 +276,7 @@ internal class PagerViewer(
     override fun refreshTransitions() {
         adapter.notifyItemChanged(0)
         adapter.notifyItemChanged(adapter.itemCount - 1)
+        pager.post(::publishPosition)
     }
 
     private inner class Pages : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
@@ -224,14 +286,14 @@ internal class PagerViewer(
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             if (viewType == 0) return PageHolder(parent.context)
-            return object : RecyclerView.ViewHolder(ReaderTransition(parent.context, events).apply {
+            return object : RecyclerView.ViewHolder(ReaderTransitionView(parent.context, events).apply {
                 layoutParams = RecyclerView.LayoutParams(-1, -1)
             }) {}
         }
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             if (holder is PageHolder) holder.bind(spreads[position - 1])
-            else (holder.itemView as ReaderTransition).bind(position != 0)
+            else (holder.itemView as ReaderTransitionView).bind(position != 0, spec.alwaysShowChapterTransition)
         }
 
         override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
@@ -267,6 +329,8 @@ internal class PagerViewer(
         private val aspectRatios = mutableListOf<Float>()
         private var loadJob: Job? = null
         private var readyCount = 0
+        var edgeColor: Int? = null
+            private set
         var spread: ReaderSpread? = null
             private set
         var ready = false
@@ -294,27 +358,38 @@ internal class PagerViewer(
             val value = spread ?: return
             if (loadJob != null || closed) return
             val physicalPages = (value.start..value.end).map { pages[it - 1] }
-                .let { if (mode == ReadingMode.RTL) it.asReversed() else it }
+                .let { if (mode == ReadingMode.RIGHT_TO_LEFT) it.asReversed() else it }
             error.visibility = View.GONE
             loading.visibility = View.VISIBLE
             loadJob = scope.launch {
                 try {
-                    if (double) {
-                        val sizes = coroutineScope {
+                    val sizes = if (spec.dualPageSplit || spec.dualPageRotateToFit || physicalPages.size == 2) {
+                        coroutineScope {
                             physicalPages.map { page -> async { store.size(book, page) } }.map { it.await() }
                         }
-                        if (physicalPages.size == 2 && sizes.any { it.wide }) {
-                            requestRepage()
-                            return@launch
-                        }
-                        aspectRatios.addAll(sizes.map { 1f / it.ratio })
+                    } else {
+                        physicalPages.map { it.size }
                     }
+                    val shouldSplit = spec.dualPageSplit && sizes.first()?.wide == true
+                    if ((shouldSplit && value.half == PageHalf.FULL) ||
+                        (physicalPages.size == 2 && sizes.any { it?.wide == true })
+                    ) {
+                        requestRepage()
+                        return@launch
+                    }
+                    if (physicalPages.size == 2) aspectRatios.addAll(sizes.map { 1f / checkNotNull(it).ratio })
+
                     physicalPages.forEachIndexed { index, page ->
                         val image = TiledPage(container.context)
                         images.add(image)
                         row.addView(image, LinearLayout.LayoutParams(0, -1, 1f))
                         sizeSpread()
-                        image.show(store.open(book, page), crop, onSize = { size ->
+                        val region = if (value.half == PageHalf.FULL) null else {
+                            val bounds = if (spec.cropBorders) store.croppedSize(book, page) else checkNotNull(sizes[index])
+                            value.half.region(bounds.width, bounds.height)
+                        }
+                        val rotate = spec.dualPageRotateToFit && !spec.dualPageSplit && sizes[index]?.wide == true
+                        image.show(store.open(book, page), region, rotate, onSize = { size ->
                             if (aspectRatios.size == 2) {
                                 aspectRatios[index] = 1f / size.ratio
                                 sizeSpread()
@@ -327,6 +402,18 @@ internal class PagerViewer(
                                 publishPosition()
                             }
                         }, onError = ::fail)
+                    }
+                    if (spec.autoBackground) {
+                        edgeColor = try {
+                            store.edgeColor(book, pages[value.start - 1], value.half, spec.cropBorders)
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            null
+                        } catch (_: LinkageError) {
+                            null
+                        }
+                        publishPosition()
                     }
                 } catch (cancel: CancellationException) {
                     throw cancel
@@ -368,6 +455,7 @@ internal class PagerViewer(
             images.clear()
             aspectRatios.clear()
             readyCount = 0
+            edgeColor = null
             ready = false
             failure = null
             loading.visibility = View.GONE
@@ -388,6 +476,28 @@ internal class PagerViewer(
                 winY >= errorLoc[1] && winY <= errorLoc[1] + error.height
         }
 
+        fun longPressTarget(x: Float, y: Float): LongPressPageTarget? {
+            val current = spread ?: return null
+            if (images.isEmpty()) return null
+            val viewLocation = IntArray(2)
+            val imageLocation = IntArray(2)
+            view.getLocationInWindow(viewLocation)
+            val touchX = viewLocation[0] + x
+            val touchY = viewLocation[1] + y
+            val index = images.indexOfFirst { image ->
+                image.getLocationInWindow(imageLocation)
+                touchX >= imageLocation[0] && touchX < imageLocation[0] + image.width &&
+                    touchY >= imageLocation[1] && touchY < imageLocation[1] + image.height
+            }
+            if (index < 0) return null
+            if (current.start == current.end) return LongPressPageTarget(current.start, half = current.half)
+            return if ((index == 0) == (mode != ReadingMode.RIGHT_TO_LEFT)) {
+                LongPressPageTarget(current.start, current.end)
+            } else {
+                LongPressPageTarget(current.end, current.start)
+            }
+        }
+
         fun panSide(right: Boolean): Boolean = images.any { it.panSide(right) }
     }
 
@@ -398,13 +508,14 @@ internal class PagerViewer(
         private var downX = 0f
         private var downY = 0f
         private var multitouch = false
+        private var stretchSize: PageSize? = null
 
         init {
             addView(image, LayoutParams(-1, -1))
         }
 
         fun show(
-            input: InputStream, crop: Boolean, onSize: (PageSize) -> Unit,
+            input: InputStream, region: Rect?, rotate: Boolean, onSize: (PageSize) -> Unit,
             onLoaded: () -> Unit, onError: (Throwable) -> Unit,
         ) {
             stream = input
@@ -412,22 +523,87 @@ internal class PagerViewer(
             image.setMinimumTileDpi(180)
             image.setMaxTileSize(2048)
             image.setHardwareConfig(false)
-            image.setCropBorders(crop)
+            image.setCropBorders(spec.cropBorders)
             image.setPanLimit(SubsamplingScaleImageView.PAN_LIMIT_INSIDE)
-            image.setMinimumScaleType(SubsamplingScaleImageView.SCALE_TYPE_CENTER_INSIDE)
+            image.setMinimumScaleType(when (spec.scaleType) {
+                ScaleType.FIT_SCREEN, ScaleType.STRETCH -> SubsamplingScaleImageView.SCALE_TYPE_CENTER_INSIDE
+                ScaleType.FIT_WIDTH -> SubsamplingScaleImageView.SCALE_TYPE_FIT_WIDTH
+                ScaleType.FIT_HEIGHT -> SubsamplingScaleImageView.SCALE_TYPE_FIT_HEIGHT
+                ScaleType.ORIGINAL_SIZE -> SubsamplingScaleImageView.SCALE_TYPE_ORIGINAL_SIZE
+                ScaleType.SMART_FIT -> SubsamplingScaleImageView.SCALE_TYPE_SMART_FIT
+            })
+            image.imageRotation = when {
+                !rotate -> ImageRotation.ROTATION_0
+                spec.dualPageRotateToFitInvert -> ImageRotation.ROTATION_270
+                else -> ImageRotation.ROTATION_90
+            }
             image.setDoubleTapZoomStyle(SubsamplingScaleImageView.ZOOM_FOCUS_CENTER)
             image.setOnImageEventListener(object : SubsamplingScaleImageView.DefaultOnImageEventListener() {
                 override fun onReady() {
-                    image.maxScale = image.minScale * 5f
-                    image.setDoubleTapZoomScale(image.minScale * 2f)
-                    if (image.sWidth > 0 && image.sHeight > 0) onSize(PageSize(image.sWidth, image.sHeight))
+                    val size = if (rotate) PageSize(image.sHeight, image.sWidth) else PageSize(image.sWidth, image.sHeight)
+                    if (size.width <= 0 || size.height <= 0) return
+                    onSize(size)
+                    if (spec.scaleType == ScaleType.STRETCH) {
+                        stretchSize = size
+                        requestLayout()
+                    }
+                    val scale = if (spec.landscapeZoom && size.wide && spec.scaleType != ScaleType.STRETCH) {
+                        maxOf(image.minScale, image.width.toFloat() / size.width, image.height.toFloat() / size.height)
+                    } else {
+                        image.minScale
+                    }
+                    image.maxScale = scale * 5f
+                    image.setDoubleTapZoomScale(scale * 2f)
+                    image.setScaleAndCenter(scale, zoomCenter(size))
                 }
 
                 override fun onImageLoaded() = onLoaded()
                 override fun onImageLoadError(e: Exception) = onError(e)
                 override fun onTileLoadError(e: Exception) = onError(e)
             })
-            image.setImage(ImageSource.inputStream(input))
+            val source = ImageSource.inputStream(input)
+            if (region?.isEmpty == true) throw IOException("Invalid split page dimensions")
+            if (region != null) source.region(region)
+            image.setImage(source)
+        }
+
+        private fun zoomCenter(size: PageSize): PointF = when (spec.zoomStart) {
+            ZoomStart.LEFT -> PointF(0f, 0f)
+            ZoomStart.RIGHT -> PointF(size.width.toFloat(), 0f)
+            ZoomStart.CENTER -> PointF(size.width / 2f, size.height / 2f)
+            ZoomStart.AUTOMATIC -> when (mode) {
+                ReadingMode.RIGHT_TO_LEFT -> PointF(size.width.toFloat(), 0f)
+                ReadingMode.VERTICAL -> PointF(size.width / 2f, 0f)
+                else -> PointF(0f, 0f)
+            }
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            val size = stretchSize ?: return
+            val fit = minOf(measuredWidth.toFloat() / size.width, measuredHeight.toFloat() / size.height)
+            image.measure(
+                MeasureSpec.makeMeasureSpec((size.width * fit).roundToInt().coerceAtLeast(1), MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec((size.height * fit).roundToInt().coerceAtLeast(1), MeasureSpec.EXACTLY),
+            )
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            if (stretchSize == null) {
+                super.onLayout(changed, left, top, right, bottom)
+                return
+            }
+            val fittedWidth = image.measuredWidth
+            val fittedHeight = image.measuredHeight
+            val x = (width - fittedWidth) / 2
+            val y = (height - fittedHeight) / 2
+            image.pivotX = fittedWidth / 2f
+            image.pivotY = fittedHeight / 2f
+            image.scaleX = width.toFloat() / fittedWidth
+            image.scaleY = height.toFloat() / fittedHeight
+            image.translationX = (width - fittedWidth) / 2f - x
+            image.translationY = (height - fittedHeight) / 2f - y
+            image.layout(x, y, x + fittedWidth, y + fittedHeight)
         }
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -458,7 +634,7 @@ internal class PagerViewer(
         fun panSide(right: Boolean): Boolean {
             if (!canPan(false, right)) return false
             val center = image.center ?: return false
-            val distance = width / image.scale * if (right) 1 else -1
+            val distance = image.width / image.scale * if (right) 1 else -1
             image.animateCenter(PointF(center.x + distance, center.y))?.withDuration(180)?.start()
             return true
         }

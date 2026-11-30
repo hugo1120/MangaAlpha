@@ -1,32 +1,109 @@
 package io.github.xjogger.fakekomga115
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.graphics.Color
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.text.InputType
-import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
-import android.view.WindowInsets
-import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.ScrollView
-import android.widget.SeekBar
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
-import androidx.appcompat.app.AlertDialog
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.widget.SwitchCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.data.ReaderApi
+import io.github.xjogger.fakekomga115.reader.data.ReaderBook
+import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
+import io.github.xjogger.fakekomga115.reader.data.ReaderPage
+import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
+import io.github.xjogger.fakekomga115.reader.model.FlashColor
+import io.github.xjogger.fakekomga115.reader.model.NativeReaderSettings
+import io.github.xjogger.fakekomga115.reader.model.NavBarMode
+import io.github.xjogger.fakekomga115.reader.model.PageActionsHelper
+import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
+import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
+import io.github.xjogger.fakekomga115.reader.model.ReaderWrites
+import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.SpreadCombineMode
+import io.github.xjogger.fakekomga115.reader.model.TapAction
+import io.github.xjogger.fakekomga115.reader.model.TapLayout
+import io.github.xjogger.fakekomga115.reader.ui.ChapterNavigator
+import io.github.xjogger.fakekomga115.reader.ui.ReaderBottomBar
+import io.github.xjogger.fakekomga115.reader.ui.ReaderColorOverlay
+import io.github.xjogger.fakekomga115.reader.ui.ReaderColorTab
+import io.github.xjogger.fakekomga115.reader.ui.ReaderFlashOverlay
+import io.github.xjogger.fakekomga115.reader.ui.ReaderPageAction
+import io.github.xjogger.fakekomga115.reader.ui.ReaderPageActionsSheet
+import io.github.xjogger.fakekomga115.reader.ui.ReaderPageIndicator
+import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSetting
+import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSettingsSheet
+import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingControls
+import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingsSheet
+import io.github.xjogger.fakekomga115.reader.ui.ReaderStatus
+import io.github.xjogger.fakekomga115.reader.ui.ReaderStatusOverlay
+import io.github.xjogger.fakekomga115.reader.ui.ReaderTapZonesOverlay
+import io.github.xjogger.fakekomga115.reader.ui.ReaderTheme
+import io.github.xjogger.fakekomga115.reader.ui.ReaderTopBar
+import io.github.xjogger.fakekomga115.reader.ui.ReaderUnlockDialog
+import io.github.xjogger.fakekomga115.reader.ui.VerticalChapterNavigator
+import io.github.xjogger.fakekomga115.reader.ui.applyReaderColorMatrix
+import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
+import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
+import io.github.xjogger.fakekomga115.reader.viewer.ReaderViewer
+import io.github.xjogger.fakekomga115.reader.viewer.ViewerEvents
+import io.github.xjogger.fakekomga115.reader.viewer.ViewerSpec
+import io.github.xjogger.fakekomga115.reader.viewer.createReaderViewer
+import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,77 +112,104 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import kotlin.math.max
+import java.util.Locale
 
-class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
+internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var api: ReaderApi
     private lateinit var store: ReaderPageStore
     private lateinit var root: FrameLayout
     private lateinit var viewport: FrameLayout
-    private lateinit var topBar: LinearLayout
-    private lateinit var lowerPanel: LinearLayout
-    private lateinit var status: LinearLayout
-    private lateinit var statusText: TextView
-    private lateinit var spinner: ProgressBar
-    private lateinit var retry: Button
-    private lateinit var volumeTitle: TextView
-    private lateinit var counter: TextView
-    private lateinit var slider: SeekBar
-    private lateinit var previousButton: Button
-    private lateinit var nextButton: Button
     private var progress: ReaderProgress? = null
     private var settings: NativeReaderSettings? = null
+    private var config by mutableStateOf<ReaderConfigSnapshot?>(null)
+    private var settingsConfig by mutableStateOf<ReaderConfigSnapshot?>(null)
+    private var colorPreview by mutableStateOf<Pair<String, Int>?>(null)
     private var seriesId = ""
+    private var seriesTitle by mutableStateOf("")
     private var incognito = false
-    private var book: ReaderBook? = null
-    private var pages = emptyList<ReaderPage>()
-    private var page = 1
+    private var book by mutableStateOf<ReaderBook?>(null)
+    private var pages by mutableStateOf(emptyList<ReaderPage>())
+    private var page by mutableIntStateOf(1)
+    private var pageFinished = true
     private var ready = false
-    private var resumed = false
+    private var resumed by mutableStateOf(false)
     private var closing = false
-    private var showChrome = false
+    private var showChrome by mutableStateOf(false)
     private var launchWeb = false
-    private var directionLocked = false
-    private var metadataMode = ReadingMode.RTL
-    private var inferredWebtoon = false
+    private var automaticMode by mutableStateOf(ReadingMode.RIGHT_TO_LEFT)
+    private var inferredWebtoon by mutableStateOf(false)
     private var detectWebtoon = false
     private var opening: Job? = null
     private var inspecting: Job? = null
     private var prefetch: Job? = null
     private var neighbors: Job? = null
     private var changingVolume: Job? = null
-    private var unlockDialog: AlertDialog? = null
-    private var pendingUnlock: PendingUnlock? = null
+    private var exportingPage: Job? = null
+    private var pendingGallerySave: (() -> Unit)? = null
+    private val galleryPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val save = pendingGallerySave ?: return@registerForActivityResult
+        pendingGallerySave = null
+        if (granted) save() else toast("需要存储权限才能保存到相册")
+    }
+    private var unlockJob: Job? = null
+    private var pendingUnlock by mutableStateOf<PendingUnlock?>(null)
+    private var unlockError by mutableStateOf<String?>(null)
+    private var verifyingUnlock by mutableStateOf(false)
     private var lastPageError: Throwable? = null
-    private var previous: ReaderBook? = null
-    private var next: ReaderBook? = null
-    private var previousKnown = false
-    private var nextKnown = false
+    private var previous by mutableStateOf<ReaderBook?>(null)
+    private var next by mutableStateOf<ReaderBook?>(null)
+    private var previousKnown by mutableStateOf(false)
+    private var nextKnown by mutableStateOf(false)
     private var viewer: ReaderViewer? = null
-    private var viewerConfig: ViewerConfig? = null
-    private var retryOpen: (() -> Unit)? = null
+    private var viewerScope: CoroutineScope? = null
+    private var viewerSpec: ViewerSpec? = null
+    private var status by mutableStateOf<ReaderStatus?>(null)
+    private var detectedBackground: Int? = null
+    private var appliedMatrix: Pair<Boolean, Boolean>? = null
+    private var showGuide by mutableStateOf(false)
+    private var flashColor by mutableStateOf<Color?>(null)
+    private var flashJob: Job? = null
+    private var pageTurns = 0
+    private var sheet by mutableStateOf<Sheet?>(null)
+    private var selectedTab by mutableIntStateOf(0)
+    private var perSeries by mutableStateOf(false)
+    private var settingsRevision by mutableIntStateOf(0)
+    private var pageActionsTarget by mutableStateOf<LongPressPageTarget?>(null)
 
-    private data class ViewerConfig(val mode: ReadingMode, val double: Boolean, val shift: Boolean, val crop: Boolean)
-    private data class PendingUnlock(val bookId: String, val invalid: Boolean, val unlocked: () -> Unit)
+    private enum class Sheet { MODE, ORIENTATION, SETTINGS }
+    private data class PendingUnlock(val bookId: String, val retry: () -> Unit)
+
+    private val fallbackMode: ReadingMode
+        get() = if (inferredWebtoon) ReadingMode.WEBTOON else automaticMode
+
+    private val effectiveMode: ReadingMode
+        get() = config?.mode?.takeUnless { it == ReadingMode.DEFAULT } ?: fallbackMode
+
+    private val colorTabVisible: Boolean
+        get() = sheet == Sheet.SETTINGS && selectedTab == ReaderColorTab
+
+    private val displayEffects: ReaderConfigSnapshot?
+        get() = (if (colorTabVisible) settingsConfig ?: config else config)?.let(::previewConfig)
+
+    private val chromeVisible: Boolean
+        get() = showChrome && !colorTabVisible && status == null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = finish()
-        })
         val origin = runCatching { ServerOrigin.parse(intent.getStringExtra("origin").orEmpty()) }.getOrNull()
         val local = intent.getBooleanExtra("local", false)
         seriesId = intent.getStringExtra("seriesId").orEmpty()
         val bookId = savedInstanceState?.getString("bookId") ?: intent.getStringExtra("bookId").orEmpty()
         val session = origin?.let { ReaderPreferences.Session(it, local) }
         if (session == null || session.key != intent.getStringExtra("sessionKey") ||
-            !validId(seriesId) || !validId(bookId)
+            !session.current() || !validId(seriesId) || !validId(bookId)
         ) {
             super.finish()
             return
@@ -113,210 +217,291 @@ class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         api = ReaderApi(session)
         incognito = intent.getBooleanExtra("incognito", false)
         progress = ReaderProgress(api, incognito)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = finish()
+        })
         createContent()
         try {
             store = ReaderPageStore(cacheDir, api)
         } catch (_: IOException) {
-            showError("无法创建临时图片缓存。", null)
+            showError("无法创建临时图片缓存。")
             return
         }
         val start = savedInstanceState?.getInt("page") ?: intent.getIntExtra("page", 0)
         openBook(bookId, start)
     }
 
+    @Suppress("DEPRECATION")
     private fun createContent() {
-        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
-        setContentView(R.layout.native_reader_activity)
-        root = findViewById(R.id.native_reader_root)
-        viewport = findViewById(R.id.native_reader_viewport)
-        topBar = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0xE6202020.toInt())
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = AndroidColor.TRANSPARENT
+        window.navigationBarColor = AndroidColor.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
         }
-        volumeTitle = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            maxLines = 2
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-        }
-        topBar.addView(action("返回") { finish() })
-        topBar.addView(volumeTitle, LinearLayout.LayoutParams(0, -2, 1f))
-        topBar.addView(action("阅读设置", ::showSettings))
-        root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-
-        lowerPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xE6202020.toInt())
-        }
-        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        previousButton = action("上一卷") { transition(false) }
-        nextButton = action("下一卷") { transition(true) }
-        counter = TextView(this).apply {
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-        }
-        row.addView(previousButton)
-        row.addView(counter, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(nextButton)
-        lowerPanel.addView(row)
-        slider = SeekBar(this).apply {
-            contentDescription = "跳转页码"
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar, value: Int, fromUser: Boolean) {
-                    if (fromUser) counter.text = "${value + 1} / ${pages.size}"
-                }
-
-                override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
-
-                override fun onStopTrackingTouch(seekBar: SeekBar) {
-                    viewer?.seek(seekBar.progress + 1)
-                }
-            })
-        }
-        lowerPanel.addView(slider)
-        root.addView(lowerPanel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
-
-        status = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            setBackgroundColor(0xE6202020.toInt())
-        }
-        statusText = TextView(this).apply {
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setPadding(0, dp(8), 0, dp(8))
-        }
-        spinner = ProgressBar(this)
-        retry = action("重试") { retryOpen?.invoke() }
-        status.addView(spinner)
-        status.addView(statusText)
-        status.addView(retry)
-        status.addView(action("返回书架") { finish() })
-        root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
-
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            if (Build.VERSION.SDK_INT >= 30) {
-                val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
-                val safe = settings?.boolean("avoidCutout", true) != false
-                viewport.setPadding(
-                    max(bars.left, if (safe) cutout.left else 0),
-                    max(bars.top, if (safe) cutout.top else 0),
-                    max(bars.right, if (safe) cutout.right else 0),
-                    max(bars.bottom, if (safe) cutout.bottom else 0),
-                )
-                topBar.setPadding(max(bars.left, cutout.left), max(bars.top, cutout.top), max(bars.right, cutout.right), 0)
-                lowerPanel.setPadding(max(bars.left, cutout.left), 0, max(bars.right, cutout.right), max(bars.bottom, cutout.bottom))
-            } else {
-                val cutout = if (Build.VERSION.SDK_INT >= 28) insets.displayCutout else null
-                val safe = settings?.boolean("avoidCutout", true) != false
-                val left = max(insets.systemWindowInsetLeft, if (safe) cutout?.safeInsetLeft ?: 0 else 0)
-                val right = max(insets.systemWindowInsetRight, if (safe) cutout?.safeInsetRight ?: 0 else 0)
-                val top = max(insets.systemWindowInsetTop, if (safe) cutout?.safeInsetTop ?: 0 else 0)
-                val bottom = max(insets.systemWindowInsetBottom, if (safe) cutout?.safeInsetBottom ?: 0 else 0)
-                viewport.setPadding(left, top, right, bottom)
-                topBar.setPadding(left, top, right, 0)
-                lowerPanel.setPadding(left, 0, right, bottom)
-            }
+        root = FrameLayout(this)
+        viewport = FrameLayout(this)
+        root.addView(viewport, FrameLayout.LayoutParams(-1, -1))
+        root.addView(
+            ComposeView(this).apply {
+                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+                setContent { ReaderTheme { ReaderScreenOverlay() } }
+            },
+            FrameLayout.LayoutParams(-1, -1),
+        )
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val current = config
+            val bars = if (current?.fullscreen == true) Insets.NONE else insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val cutout = if (current?.fullscreen == true && current.drawUnderCutout) Insets.NONE
+            else insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val safe = Insets.max(bars, cutout)
+            viewport.setPadding(safe.left, safe.top, safe.right, safe.bottom)
             insets
         }
+        setContentView(root)
         applyAppearance()
     }
 
-    private fun action(name: String, click: () -> Unit) = Button(this).apply {
-        text = name
-        isAllCaps = false
-        setOnClickListener { click() }
+    @Composable
+    private fun ReaderScreenOverlay() {
+        val snapshot = config
+        val effectConfig = displayEffects
+        val systemBars = WindowInsets.systemBars
+        val cutout = WindowInsets.displayCutout
+        val pageInsets = if (snapshot?.fullscreen == true) {
+            if (snapshot.drawUnderCutout) WindowInsets(0, 0, 0, 0) else cutout
+        } else {
+            systemBars.union(cutout)
+        }
+        val total = pages.size
+        val currentBook = book
+        val colorTab = colorTabVisible
+        val visible = chromeVisible
+        val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val nav = snapshot?.navBarMode ?: NavBarMode.BOTTOM
+        val verticalNav = when (nav) {
+            NavBarMode.BOTTOM -> false
+            NavBarMode.VERTICAL_LEFT, NavBarMode.VERTICAL_RIGHT -> true
+            NavBarMode.PORTRAIT_VERTICAL -> !landscape
+            NavBarMode.LANDSCAPE_VERTICAL -> landscape
+        }
+        val rightSide = when (nav) {
+            NavBarMode.VERTICAL_LEFT -> false
+            NavBarMode.VERTICAL_RIGHT -> true
+            else -> snapshot?.verticalNavSideRight == true
+        }
+        val crop = if (effectiveMode.isWebtoonType) snapshot?.cropBordersWebtoon == true
+        else snapshot?.cropBordersPager == true
+        val activeUnlock = pendingUnlock.takeIf { resumed }
+        val guideVisible = showGuide && sheet == null && pageActionsTarget == null && activeUnlock == null && status == null
+        LaunchedEffect(guideVisible) {
+            if (guideVisible) {
+                delay(5_000)
+                showGuide = false
+            }
+        }
+
+        Box(Modifier.fillMaxSize()) {
+            effectConfig?.let { ReaderColorOverlay(it) }
+            if (!showChrome && !colorTab && status == null && snapshot?.showPageNumber == true && total > 0) {
+                val safeBottom = if (snapshot.fullscreen) Modifier else Modifier.windowInsetsPadding(
+                    WindowInsets.navigationBars.union(cutout).only(WindowInsetsSides.Bottom),
+                )
+                ReaderPageIndicator(page, total, Modifier.align(Alignment.BottomCenter).then(safeBottom).padding(bottom = 10.dp))
+            }
+            ReaderTopBar(
+                visible, seriesTitle, currentBook?.let { it.title.ifBlank { it.numberLabel } }.orEmpty(),
+                incognito, ::finish, if (currentBook != null && !incognito) ::switchToWeb else null,
+                Modifier.align(Alignment.TopCenter),
+            )
+            AnimatedVisibility(
+                visible = visible && total > 0,
+                modifier = Modifier.align(Alignment.BottomCenter),
+                enter = slideInVertically(tween(200)) { it } + fadeIn(tween(200)),
+                exit = slideOutVertically(tween(200)) { it } + fadeOut(tween(200)),
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (!verticalNav && total > 0) {
+                        key(currentBook?.id) {
+                            ChapterNavigator(
+                                page, total, effectiveMode == ReadingMode.RIGHT_TO_LEFT,
+                                !previousKnown || previous != null, !nextKnown || next != null,
+                                ::seek, ::transition,
+                                Modifier.windowInsetsPadding(
+                                    systemBars.union(cutout).only(WindowInsetsSides.Horizontal),
+                                ).padding(bottom = 8.dp),
+                            )
+                        }
+                    }
+                    ReaderBottomBar(
+                        crop, { sheet = Sheet.MODE }, { sheet = Sheet.ORIENTATION },
+                        ::toggleCrop, {
+                            selectedTab = 0
+                            sheet = Sheet.SETTINGS
+                        },
+                    )
+                }
+            }
+            if (verticalNav && snapshot != null) {
+                AnimatedVisibility(
+                    visible = visible && total > 0,
+                    modifier = Modifier.align(if (rightSide) AbsoluteAlignment.CenterRight else AbsoluteAlignment.CenterLeft)
+                        .windowInsetsPadding(systemBars.union(cutout))
+                        .padding(top = if (incognito) 84.dp else 60.dp, bottom = 56.dp),
+                    enter = fadeIn(tween(200)),
+                    exit = fadeOut(tween(200)),
+                ) {
+                    if (total > 0) {
+                        key(currentBook?.id) {
+                            VerticalChapterNavigator(
+                                page, total, !previousKnown || previous != null, !nextKnown || next != null,
+                                ::seek, ::transition,
+                                Modifier.fillMaxHeight(snapshot.verticalNavHeightPercent.coerceIn(65, 100) / 100f)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (snapshot != null) {
+                val webtoon = effectiveMode.isWebtoonType
+                ReaderTapZonesOverlay(
+                    guideVisible,
+                    if (webtoon) snapshot.webtoonTapLayout else snapshot.pagerTapLayout,
+                    if (webtoon) snapshot.webtoonTapInvert else snapshot.pagerTapInvert,
+                    { showGuide = false },
+                    Modifier.windowInsetsPadding(pageInsets),
+                )
+            }
+            status?.let { ReaderStatusOverlay(it, ::finish, Modifier.align(Alignment.Center)) }
+            ReaderFlashOverlay(flashColor)
+        }
+
+        val edited = settingsConfig
+        val preferences = settings
+        if (snapshot != null && edited != null && preferences != null && sheet != null) {
+            val controls = remember(preferences, perSeries, settingsRevision) {
+                ReaderSettingControls(
+                    perSeries, ::changeSettingsScope, preferences::hasOverride, preferences.hasAnySeriesOverride(),
+                    ::clearSettingOverride, ::clearAllSettingOverrides, ::changeSetting, ::previewSetting,
+                )
+            }
+            when (sheet) {
+                Sheet.MODE, Sheet.ORIENTATION -> ReaderQuickSettingsSheet(
+                    if (sheet == Sheet.MODE) ReaderQuickSetting.MODE else ReaderQuickSetting.ORIENTATION,
+                    edited, effectiveMode, snapshot.orientation, fallbackMode, controls, ::dismissSheet,
+                )
+                Sheet.SETTINGS -> ReaderSettingsSheet(
+                    edited, effectiveMode, fallbackMode, controls, selectedTab, { tab ->
+                        selectedTab = tab
+                        colorPreview = null
+                        applyAppearance()
+                    }, ::dismissSheet,
+                )
+                null -> Unit
+            }
+        }
+        pageActionsTarget?.let { target ->
+            ReaderPageActionsSheet(
+                target, api.isAdmin && !incognito, { pageActionsTarget = null },
+                { action, selected -> performPageAction(target, selected, action) },
+            )
+        }
+        if (activeUnlock != null) {
+            key(activeUnlock) {
+                ReaderUnlockDialog(unlockError, verifyingUnlock, ::unlock, ::dismissUnlock)
+            }
+        }
     }
 
     private fun openBook(id: String, requestedPage: Int) {
         if (closing) return
-        pendingUnlock = null
+        dismissUnlock()
+        dismissSheet()
+        pageActionsTarget = null
         opening?.cancel()
-        retryOpen = { openBook(id, requestedPage) }
-        showLoading("正在打开漫画…")
+        inspecting?.cancel()
+        prefetch?.cancel()
+        neighbors?.cancel()
+        stopFlash()
+        viewport.visibility = View.INVISIBLE
+        status = ReaderStatus("正在打开漫画…", loading = true)
+        applyAppearance()
+        val retry = { openBook(id, requestedPage) }
         opening = readerScope.launch {
             try {
                 api.identify()
-                val currentPages = coroutineScope {
-                    val list = async { api.pages(id) }
-                    val currentBook = async { api.book(id) }
+                val (loadedBook, loadedPages) = coroutineScope {
                     val configuration = async {
-                        if (settings == null) {
-                            loadConfiguration(api.series(seriesId))
-                        }
+                        if (settings == null) loadConfiguration(api.series(seriesId))
                     }
-                    val loadedBook = currentBook.await()
-                    if (loadedBook.seriesId != seriesId) throw IOException("Volume does not belong to series")
-                    // List/metadata are requested only after an explicit reader launch or volume turn.
-                    val loadedPages = list.await()
+                    val current = api.book(id)
+                    if (current.seriesId != seriesId) throw IOException("Volume does not belong to series")
+                    val availablePages = api.pages(id)
                     configuration.await()
-                    loadedBook to loadedPages
+                    current to availablePages
                 }
-                if (currentPages.second.isEmpty()) {
-                    showError("此卷没有可阅读的页面。", null)
+                if (loadedPages.isEmpty()) {
+                    showError("此卷没有可阅读的页面。")
                     return@launch
                 }
-
                 val firstVolume = book == null
                 progress?.flush()
-                inspecting?.cancel()
-                prefetch?.cancel()
-                neighbors?.cancel()
                 removeViewer()
-                book = currentPages.first
-                pages = currentPages.second
-                page = (if (requestedPage <= 0) currentPages.first.resumePage else requestedPage).coerceIn(1, pages.size)
+                book = loadedBook
+                pages = loadedPages
+                page = (if (requestedPage <= 0) loadedBook.resumePage else requestedPage).coerceIn(1, loadedPages.size)
                 if (firstVolume && !incognito && settings?.webDefault() == true) {
-                    launchWeb = true
-                    finish()
+                    switchToWeb()
                     return@launch
                 }
-                ready = false
                 previous = null
                 next = null
                 previousKnown = false
                 nextKnown = false
                 inferredWebtoon = false
-                retryOpen = null
-                status.visibility = View.GONE
-                volumeTitle.text = currentPages.first.title + if (incognito) " · 无痕" else ""
-                slider.max = pages.size - 1
+                detectedBackground = null
+                status = null
+                viewport.visibility = View.VISIBLE
                 renderViewer()
-                updatePageLabel()
-                loadNeighbors(currentPages.first)
+                loadNeighbors(loadedBook)
                 inspectWebtoon()
+                applyAppearance()
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: ReaderHttpError) {
                 if (error.archiveLocked) {
-                    showError("此卷需要解压密码。", retryOpen)
-                    requestUnlock(id, error.code == "ARCHIVE_PASSWORD_INVALID") { openBook(id, requestedPage) }
+                    val retryUnlock = { requestUnlock(id, error.code == "ARCHIVE_PASSWORD_INVALID", retry) }
+                    showError("此卷需要解压密码。", retryUnlock)
+                    retryUnlock()
                 } else {
-                    showError(errorText(error), retryOpen)
+                    showError(errorText(error), if (error.status in SESSION_ERRORS) null else retry)
                 }
             } catch (_: Exception) {
-                showError("无法打开此卷，请检查连接后重试。", retryOpen)
+                showError("无法打开此卷，请检查连接后重试。", retry)
             }
         }
     }
 
     private suspend fun loadConfiguration(series: JSONObject) {
-        val meta = series.optJSONObject("metadata") ?: JSONObject()
-        directionLocked = meta.optBoolean("readingDirectionLock")
-        metadataMode = when (meta.optString("readingDirection").uppercase(java.util.Locale.ROOT)) {
+        val metadata = series.optJSONObject("metadata") ?: JSONObject()
+        seriesTitle = metadata.optString("title").ifBlank { series.optString("name") }
+        val directionLocked = metadata.optBoolean("readingDirectionLock")
+        automaticMode = when (metadata.optString("readingDirection").uppercase(Locale.ROOT)) {
             "VERTICAL", "WEBTOON" -> ReadingMode.WEBTOON
-            "LEFT_TO_RIGHT" -> if (directionLocked) ReadingMode.LTR else ReadingMode.RTL
-            else -> ReadingMode.RTL
+            "LEFT_TO_RIGHT" -> if (directionLocked) ReadingMode.LEFT_TO_RIGHT else ReadingMode.RIGHT_TO_LEFT
+            else -> ReadingMode.RIGHT_TO_LEFT
         }
-        val tags = sequenceOf(meta.optJSONArray("tags"), meta.optJSONArray("genres"))
+        val tags = sequenceOf(metadata.optJSONArray("tags"), metadata.optJSONArray("genres"))
             .filterNotNull().flatMap { source -> (0 until source.length()).asSequence().map(source::optString) }
         if (!directionLocked && tags.any { tag ->
-                val lower = tag.lowercase(java.util.Locale.ROOT)
+                val lower = tag.lowercase(Locale.ROOT)
                 listOf("webtoon", "条漫", "條漫", "条带", "長條", "长条", "scroll comic", "웹툰").any(lower::contains)
             }
-        ) metadataMode = ReadingMode.WEBTOON
-        detectWebtoon = !directionLocked && metadataMode != ReadingMode.WEBTOON
+        ) automaticMode = ReadingMode.WEBTOON
+        detectWebtoon = !directionLocked && automaticMode != ReadingMode.WEBTOON
 
         val preferences = NativeReaderSettings(api, seriesId)
         try {
@@ -324,60 +509,53 @@ class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: ReaderHttpError) {
-            if (error.status in listOf(401, 403, 409)) throw error
+            if (error.status in SESSION_ERRORS) throw error
         } catch (_: Exception) {
-            // Settings can be loaded on the next launch. The reader uses its defaults meanwhile.
+            // The reader can continue with defaults while preferences are unavailable.
         }
         settings = preferences
+        refreshSettings()
     }
 
     private fun inspectWebtoon() {
         val current = book ?: return
-        if (!detectWebtoon || inferredWebtoon ||
-            settings?.choice("mode", ReadingMode.AUTO) != ReadingMode.AUTO
-        ) return
-        inspecting?.cancel()
+        if (!detectWebtoon || inferredWebtoon || config?.mode != ReadingMode.DEFAULT || inspecting?.isActive == true) return
         inspecting = readerScope.launch {
-            try {
-                val samples = coroutineScope {
-                    pages.take(5).map { sample ->
-                        async {
-                            try {
-                                store.size(current, sample).ratio
-                            } catch (cancel: CancellationException) {
-                                throw cancel
-                            } catch (_: Exception) {
-                                0f
-                            } catch (_: LinkageError) {
-                                0f
-                            }
+            val samples = coroutineScope {
+                pages.take(5).map { sample ->
+                    async {
+                        try {
+                            val size = store.size(current, sample)
+                            size.height.toFloat() / size.width.coerceAtLeast(1)
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            0f
+                        } catch (_: LinkageError) {
+                            0f
                         }
-                    }.map { it.await() }
-                }
-                if (book == current && (samples.any { it >= 3.5f } || samples.count { it >= 2.5f } >= 2)) {
-                    inferredWebtoon = true
-                    renderViewer()
-                }
-            } catch (cancel: CancellationException) {
-                throw cancel
+                    }
+                }.map { it.await() }
+            }
+            if (book == current && (samples.any { it >= 3.5f } || samples.count { it >= 2.5f } >= 2)) {
+                inferredWebtoon = true
+                renderViewer()
             }
         }
     }
 
     private fun loadNeighbors(current: ReaderBook) {
+        neighbors?.cancel()
         neighbors = readerScope.launch {
             coroutineScope {
                 for (forward in listOf(false, true)) launch {
                     try {
                         val sibling = api.sibling(current, forward)
-                        if (book == current) {
-                            setNeighbor(forward, sibling)
-                            viewer?.refreshTransitions()
-                        }
+                        if (book == current) setNeighbor(forward, sibling)
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (_: Exception) {
-                        // An explicit transition will retry the lookup.
+                        // An explicit transition retries a failed lookup.
                     }
                 }
             }
@@ -388,92 +566,114 @@ class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (forward) {
             next = sibling
             nextKnown = true
-            nextButton.isEnabled = sibling != null
         } else {
             previous = sibling
             previousKnown = true
-            previousButton.isEnabled = sibling != null
         }
+        viewer?.refreshTransitions()
     }
 
-    override fun transitionText(forward: Boolean): String? = if (forward) {
-        if (nextKnown) next?.title else "下一卷"
-    } else {
-        if (previousKnown) previous?.title else "上一卷"
+    override fun transitionInfo(forward: Boolean): ChapterTransitionInfo {
+        val adjacentTitle = if (forward) {
+            if (nextKnown) next?.title else "下一卷"
+        } else {
+            if (previousKnown) previous?.title else "上一卷"
+        }
+        return ChapterTransitionInfo(book?.title.orEmpty(), adjacentTitle, forward)
     }
 
     override fun transition(forward: Boolean) {
         val current = book ?: return
-        if (closing || opening?.isActive == true || changingVolume?.isActive == true) return
+        if (closing || opening?.isActive == true || changingVolume?.isActive == true || status != null) return
         changingVolume = readerScope.launch {
             try {
                 val known = if (forward) nextKnown else previousKnown
                 val sibling = if (known) (if (forward) next else previous) else api.sibling(current, forward)
                 setNeighbor(forward, sibling)
-                viewer?.refreshTransitions()
                 if (sibling == null) {
-                    Toast.makeText(this@NativeReaderActivity, if (forward) "已到最后一卷" else "已到第一卷", Toast.LENGTH_SHORT).show()
+                    toast(if (forward) "已到最后一卷" else "已到第一卷")
                     return@launch
                 }
-                progress?.flush()
                 openBook(sibling.id, if (forward) 1 else Int.MAX_VALUE)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                Toast.makeText(this@NativeReaderActivity, errorText(error), Toast.LENGTH_SHORT).show()
+                toast(errorText(error))
             }
         }
     }
 
     private fun renderViewer(force: Boolean = false) {
         val current = book ?: return
-        val preferences = settings ?: return
-        val config = resources.configuration
-        val mode = preferences.choice("mode", ReadingMode.AUTO).let {
-            if (it == ReadingMode.AUTO) {
-                if (inferredWebtoon) ReadingMode.WEBTOON else metadataMode
-            } else it
-        }
-        val spread = preferences.choice("spread", SpreadMode.AUTO)
-        val double = (mode == ReadingMode.RTL || mode == ReadingMode.LTR) &&
-            (spread == SpreadMode.DOUBLE || (spread == SpreadMode.AUTO &&
-                (config.orientation == Configuration.ORIENTATION_LANDSCAPE || config.smallestScreenWidthDp >= 600)))
-        val nextConfig = ViewerConfig(mode, double, preferences.boolean("shiftDoublePages", false),
-            preferences.boolean("cropBorders", true))
-        if (force || viewerConfig != nextConfig) {
+        val snapshot = config ?: return
+        if (status != null || closing) return
+        val mode = effectiveMode
+        val webtoon = mode.isWebtoonType
+        val layout = resources.configuration
+        val wideScreen = layout.orientation == Configuration.ORIENTATION_LANDSCAPE || layout.smallestScreenWidthDp >= 600
+        val split = if (webtoon) snapshot.webtoonDualPageSplit else snapshot.dualPageSplit
+        val doublePages = (mode == ReadingMode.LEFT_TO_RIGHT || mode == ReadingMode.RIGHT_TO_LEFT) && !split &&
+            (snapshot.spreadCombine == SpreadCombineMode.ALWAYS || snapshot.spreadCombine == SpreadCombineMode.AUTO && wideScreen)
+        val spec = ViewerSpec(
+            effectiveMode = mode,
+            scaleType = snapshot.scaleType,
+            zoomStart = snapshot.zoomStart,
+            landscapeZoom = snapshot.landscapeZoom,
+            navigateToPan = snapshot.navigateToPan,
+            cropBorders = if (webtoon) snapshot.cropBordersWebtoon else snapshot.cropBordersPager,
+            dualPageSplit = split,
+            dualPageInvert = if (webtoon) snapshot.webtoonDualPageInvert else snapshot.dualPageInvert,
+            dualPageRotateToFit = !split && (if (webtoon) snapshot.webtoonDualPageRotate else snapshot.dualPageRotateToFit),
+            dualPageRotateToFitInvert = if (webtoon) snapshot.webtoonDualPageRotateInvert else snapshot.dualPageRotateToFitInvert,
+            doublePages = doublePages,
+            shiftDoublePages = snapshot.shiftDoublePages,
+            webtoonSidePadding = snapshot.webtoonSidePadding,
+            webtoonDoubleTapZoom = snapshot.webtoonDoubleTapZoom,
+            webtoonDisableZoomOut = snapshot.webtoonDisableZoomOut,
+            pageTransitions = snapshot.pageTransitions,
+            alwaysShowChapterTransition = snapshot.alwaysShowChapterTransition,
+            autoBackground = snapshot.background == ReaderBackground.AUTO,
+        )
+        if (force || viewerSpec != spec) {
             removeViewer()
-            ready = false
-            viewerConfig = nextConfig
-            viewer = if (mode == ReadingMode.WEBTOON) {
-                WebtoonViewer(this, readerScope, store, current, pages, nextConfig.crop, this, page)
+            viewerSpec = spec
+            val scope = CoroutineScope(SupervisorJob(readerScope.coroutineContext[Job]) + Dispatchers.Main.immediate)
+            viewerScope = scope
+            val created = createReaderViewer(this, scope, store, current, pages, spec, this, page)
+            if (status == null) {
+                viewer = created
+                viewport.addView(created.view, FrameLayout.LayoutParams(-1, -1))
             } else {
-                PagerViewer(this, readerScope, store, current, pages, mode, nextConfig.double, nextConfig.shift, nextConfig.crop, this, page)
+                scope.cancel()
+                created.recycle()
             }
-            viewport.addView(viewer!!.view, FrameLayout.LayoutParams(-1, -1))
-            slider.layoutDirection = if (mode == ReadingMode.RTL) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         }
-        previousButton.isEnabled = !previousKnown || previous != null
-        nextButton.isEnabled = !nextKnown || next != null
-        applyAppearance()
     }
 
     private fun removeViewer() {
+        viewerScope?.cancel()
+        viewerScope = null
         viewer?.recycle()
         viewer = null
-        viewerConfig = null
+        viewerSpec = null
         lastPageError = null
+        ready = false
         viewport.removeAllViews()
     }
 
-    override fun viewed(page: Int) {
+    override fun viewed(page: Int, pageFinished: Boolean) {
         val current = book ?: return
-        if (closing || (ready && this.page == page)) return
+        if (closing || status != null || page !in 1..pages.size) return
+        if (ready && this.page == page && this.pageFinished == pageFinished) return
+        val shouldPrefetch = !ready || this.page != page
+        val turned = ready && this.page != page
         this.page = page
+        this.pageFinished = pageFinished
         ready = true
-        updatePageLabel()
         if (resumed) {
-            progress?.viewed(current, page, pages.size)
-            prefetchNext()
+            if (turned) flashOnTurn()
+            progress?.viewed(current, page, pages.size, pageFinished)
+            if (shouldPrefetch) prefetchNext()
         }
     }
 
@@ -494,113 +694,178 @@ class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
     }
 
-    private fun updatePageLabel() {
-        counter.text = "$page / ${pages.size}"
-        if (!slider.isPressed) slider.progress = page - 1
+    private fun seek(target: Int) {
+        if (!closing && status == null && target in 1..pages.size) viewer?.seek(target)
     }
 
     override fun tap(x: Float, y: Float) {
-        val preferences = settings ?: return
+        val snapshot = config ?: return
         val current = viewer ?: return
-        val layout = preferences.choice("tapLayout", TapLayout.RIGHT_AND_LEFT)
-        val invert = preferences.choice("tapInvert", TapInvert.NONE)
-        when (val action = layout.action(x, y, invert)) {
+        if (closing || status != null || pendingUnlock != null) return
+        val webtoon = effectiveMode.isWebtoonType
+        val layout = if (webtoon) snapshot.webtoonTapLayout else snapshot.pagerTapLayout
+        val invert = if (webtoon) snapshot.webtoonTapInvert else snapshot.pagerTapInvert
+        when (layout.action(x, y, invert)) {
             TapAction.MENU -> toggleControls()
             TapAction.PREVIOUS -> current.move(false)
             TapAction.NEXT -> current.move(true)
-            TapAction.LEFT, TapAction.RIGHT -> {
-                val right = action == TapAction.RIGHT
-                if (current is PagerViewer) current.moveSide(right)
-                else current.move(right)
+            TapAction.LEFT -> current.moveSide(false)
+            TapAction.RIGHT -> current.moveSide(true)
+        }
+    }
+
+    override fun toggleControls() {
+        if (closing || status != null) return
+        showChrome = !showChrome
+        applyAppearance()
+    }
+
+    override fun longPress(target: LongPressPageTarget) {
+        if (!closing && status == null && pendingUnlock == null && sheet == null &&
+            exportingPage?.isActive != true && pendingGallerySave == null && api.session.current()
+        ) {
+            pageActionsTarget = target
+        }
+    }
+
+    private fun performPageAction(target: LongPressPageTarget, selected: Int, action: ReaderPageAction) {
+        val current = book ?: return
+        val entry = pages.getOrNull(selected - 1) ?: return
+        val crop = viewerSpec?.cropBorders == true
+        if (exportingPage?.isActive == true || pendingGallerySave != null || closing || !api.session.current() ||
+            action == ReaderPageAction.COVER && (incognito || !api.isAdmin)
+        ) return
+        pageActionsTarget = null
+        val half = if (target.secondaryPage == null) target.half else PageHalf.FULL
+        if (action == ReaderPageAction.SAVE && Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingGallerySave = { exportPageAction(current, entry, half, crop, action) }
+            galleryPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            exportPageAction(current, entry, half, crop, action)
+        }
+    }
+
+    private fun exportPageAction(
+        current: ReaderBook,
+        entry: ReaderPage,
+        half: PageHalf,
+        crop: Boolean,
+        action: ReaderPageAction,
+    ) {
+        if (closing || !api.session.current()) return
+        exportingPage = readerScope.launch {
+            try {
+                if (action == ReaderPageAction.COVER) {
+                    PageActionsHelper.setAsBookCover(api, store, current, entry, half, crop)
+                    toast("已设为本卷封面")
+                    return@launch
+                }
+                val exported = store.exportImage(current, entry, half, crop)
+                if (!api.session.current() || closing) return@launch
+                val name = "${current.title} - ${entry.number}"
+                when (action) {
+                    ReaderPageAction.SAVE -> {
+                        PageActionsHelper.saveToGallery(this@NativeReaderActivity, exported, name)
+                        toast("已保存到系统相册")
+                    }
+                    ReaderPageAction.SHARE -> {
+                        startActivity(PageActionsHelper.shareImage(this@NativeReaderActivity, exported, name))
+                    }
+                    ReaderPageAction.COPY -> {
+                        PageActionsHelper.copyToClipboard(this@NativeReaderActivity, exported, name)
+                        toast("已复制图片到剪贴板")
+                    }
+                    ReaderPageAction.COVER -> Unit // Handled by the cover-specific export above.
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                toast(if (error is ReaderHttpError) errorText(error) else "${action.label}失败，请重试。")
             }
+        }
+    }
+
+    override fun pageBackgroundDetected(color: Int) {
+        if (config?.background == ReaderBackground.AUTO && detectedBackground != color) {
+            detectedBackground = color
+            applyAppearance()
         }
     }
 
     override fun pageError(error: Throwable) {
-        if (closing || lastPageError === error) return
+        if (closing || status != null || lastPageError === error) return
         val current = book ?: return
         lastPageError = error
         if (error is ReaderHttpError && error.archiveLocked) {
-            requestUnlock(current.id, error.code == "ARCHIVE_PASSWORD_INVALID") { renderViewer(force = true) }
-        } else if (error is ReaderHttpError && error.status in listOf(401, 403, 409)) {
-            showError(errorText(error), null)
+            val retryUnlock = {
+                requestUnlock(current.id, error.code == "ARCHIVE_PASSWORD_INVALID") { recoverViewer() }
+            }
+            showError("此卷需要解压密码。", retryUnlock)
+            retryUnlock()
+        } else if (error is ReaderHttpError && error.status in SESSION_ERRORS) {
+            removeViewer()
+            showError(errorText(error))
+        } else if (!ready) {
+            showError(errorText(error), ::recoverViewer)
         }
     }
 
-    private fun requestUnlock(id: String, invalid: Boolean, unlocked: () -> Unit) {
-        if (unlockDialog != null || closing || isFinishing || isDestroyed) return
-        if (!resumed) {
-            pendingUnlock = PendingUnlock(id, invalid, unlocked)
-            return
-        }
-        pendingUnlock = null
-        val password = EditText(this).apply {
-            hint = "解压密码"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            isSaveEnabled = false
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-            if (invalid) error = "密码不正确"
-        }
-        val box = FrameLayout(this).apply {
-            setPadding(dp(24), dp(8), dp(24), 0)
-            addView(password, FrameLayout.LayoutParams(-1, -2))
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("解锁加密归档")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("解锁", null)
-            .create()
-        unlockDialog = dialog
-        var verifying: Job? = null
-        dialog.setOnDismissListener {
-            verifying?.cancel()
-            password.text?.clear()
-            unlockDialog = null
-        }
-        dialog.setOnShowListener {
-            val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-            button.setOnClickListener {
-                val value = password.text?.toString().orEmpty()
-                if (value.isEmpty()) {
-                    password.error = "请输入解压密码"
-                    return@setOnClickListener
-                }
-                button.isEnabled = false
-                verifying = readerScope.launch {
-                    try {
-                        api.unlock(id, value)
-                        dialog.dismiss()
-                        unlocked()
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (error: Exception) {
-                        password.error = when {
-                            error is ReaderHttpError && error.archiveLocked -> "密码不正确，请重试"
-                            else -> errorText(error)
-                        }
-                        button.isEnabled = true
-                    }
-                }
+    private fun recoverViewer() {
+        status = null
+        viewport.visibility = View.VISIBLE
+        renderViewer(force = true)
+        loadNeighbors(book ?: return)
+        inspectWebtoon()
+        applyAppearance()
+    }
+
+    private fun showError(message: String, retry: (() -> Unit)? = null) {
+        prefetch?.cancel()
+        stopFlash()
+        sheet = null
+        colorPreview = null
+        pageActionsTarget = null
+        viewport.visibility = View.INVISIBLE
+        status = ReaderStatus(message, retry = retry)
+        applyAppearance()
+    }
+
+    private fun requestUnlock(id: String, invalid: Boolean, retry: () -> Unit) {
+        if (pendingUnlock != null || closing) return
+        pendingUnlock = PendingUnlock(id, retry)
+        unlockError = if (invalid) "密码不正确，请重试" else null
+    }
+
+    private fun unlock(password: String) {
+        val request = pendingUnlock ?: return
+        if (verifyingUnlock || closing) return
+        verifyingUnlock = true
+        unlockError = null
+        unlockJob = readerScope.launch {
+            try {
+                api.unlock(request.bookId, password)
+                unlockJob = null
+                pendingUnlock = null
+                request.retry()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                unlockError = if (error is ReaderHttpError && error.archiveLocked) "密码不正确，请重试" else errorText(error)
+            } finally {
+                verifyingUnlock = false
             }
         }
-        dialog.show()
-        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
-    private fun showLoading(message: String) {
-        statusText.text = message
-        status.visibility = View.VISIBLE
-        spinner.visibility = View.VISIBLE
-        retry.visibility = View.GONE
-    }
-
-    private fun showError(message: String, action: (() -> Unit)?) {
-        retryOpen = action
-        statusText.text = message
-        status.visibility = View.VISIBLE
-        spinner.visibility = View.GONE
-        retry.visibility = if (action == null) View.GONE else View.VISIBLE
+    private fun dismissUnlock() {
+        unlockJob?.cancel()
+        unlockJob = null
+        pendingUnlock = null
+        unlockError = null
+        verifyingUnlock = false
     }
 
     private fun errorText(error: Throwable): String = when ((error as? ReaderHttpError)?.status) {
@@ -610,153 +875,203 @@ class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         else -> "请求失败，请检查连接后重试。"
     }
 
-    override fun toggleControls() {
-        showChrome = !showChrome
+    private fun refreshSettings() {
+        val preferences = settings ?: return
+        val old = config
+        val updated = preferences.snapshot()
+        val previousMode = effectiveMode
+        if (old?.background != updated.background) detectedBackground = null
+        config = updated
+        settingsConfig = preferences.snapshot(perSeriesView = perSeries)
+        settingsRevision++
+        val webtoon = effectiveMode.isWebtoonType
+        val tapSettingsChanged = old?.let {
+            previousMode != effectiveMode ||
+                (if (webtoon) it.webtoonTapLayout != updated.webtoonTapLayout || it.webtoonTapInvert != updated.webtoonTapInvert
+                else it.pagerTapLayout != updated.pagerTapLayout || it.pagerTapInvert != updated.pagerTapInvert)
+        } ?: true
+        val tapLayout = if (webtoon) updated.webtoonTapLayout else updated.pagerTapLayout
+        if (updated.showTapZonesOverlay && tapLayout != TapLayout.DISABLED) {
+            if (old?.showTapZonesOverlay != true || tapSettingsChanged) showGuide = true
+        } else {
+            showGuide = false
+        }
+        if (old == null || old.flashOnPageChange != updated.flashOnPageChange ||
+            old.flashEveryPages != updated.flashEveryPages || old.flashColor != updated.flashColor ||
+            old.flashDurationMillis != updated.flashDurationMillis
+        ) stopFlash()
+        if (updated.mode != ReadingMode.DEFAULT) {
+            inspecting?.cancel()
+            inspecting = null
+        }
+        applyAppearance()
+        renderViewer()
+        inspectWebtoon()
+    }
+
+    private fun changeSettingsScope(useSeries: Boolean) {
+        perSeries = useSeries
+        colorPreview = null
+        settingsConfig = settings?.snapshot(perSeriesView = useSeries)
         applyAppearance()
     }
 
-    private fun applyAppearance() {
-        if (!::root.isInitialized) return
-        val preferences = settings
-        val sessionBackground = preferences?.choice("background", ReaderBackground.BLACK) ?: ReaderBackground.BLACK
-        val background = sessionBackground.color(resources.configuration)
-        root.setBackgroundColor(background)
-        (preferences?.choice("filter", ReaderFilter.NONE) ?: ReaderFilter.NONE).apply(viewport)
-        val brightness = preferences?.number("brightness", 0)?.coerceIn(0, 100) ?: 0
-        val safe = preferences?.boolean("avoidCutout", true) != false
-        window.attributes = window.attributes.apply {
-            screenBrightness = if (brightness == 0) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-            else brightness.toFloat() / 100
-            if (Build.VERSION.SDK_INT >= 28) {
-                layoutInDisplayCutoutMode = if (safe) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
-                else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
-        }
-        topBar.visibility = if (showChrome) View.VISIBLE else View.GONE
-        lowerPanel.visibility = if (showChrome && book != null) View.VISIBLE else View.GONE
-        val hideBars = preferences?.boolean("immersive", true) != false && !showChrome
-        val darkIcons = !showChrome && Color.luminance(background) > .5f
-        if (Build.VERSION.SDK_INT >= 30) {
-            window.insetsController?.let { controller ->
-                controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                controller.setSystemBarsAppearance(if (darkIcons) lightBars else 0, lightBars)
-                if (hideBars) controller.hide(WindowInsets.Type.systemBars())
-                else controller.show(WindowInsets.Type.systemBars())
-            }
-        } else {
-            val visibility = if (hideBars) View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION else 0
-            val icons = if (darkIcons) View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0
-            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or visibility or icons
-        }
-        root.requestApplyInsets()
+    private fun changeSetting(field: String, value: Any, useSeries: Boolean) {
+        colorPreview = null
+        if (closing || !api.session.current()) return
+        settings?.update(field, value, useSeries, ::settingsSyncError)
+        refreshSettings()
     }
 
-    private fun showSettings() {
-        val preferences = settings ?: return
-        val controls = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(12))
-        }
-        val seriesOnly = SwitchCompat(this).apply { text = "仅设置当前系列" }
-        controls.addView(seriesOnly)
-        val refreshers = mutableListOf<() -> Unit>()
+    private fun clearSettingOverride(field: String) {
+        if (closing || !api.session.current()) return
+        colorPreview = null
+        settings?.clearSeriesOverride(field, ::settingsSyncError)
+        refreshSettings()
+    }
 
-        fun save(field: String, value: Any, globalOnly: Boolean = false) {
-            if (field == "mode" && value != ReadingMode.AUTO.name) inspecting?.cancel()
-            preferences.update(field, value, !globalOnly && seriesOnly.isChecked) {
-                if (!closing && !isFinishing && !isDestroyed) {
-                    Toast.makeText(this@NativeReaderActivity, "阅读设置暂未同步", Toast.LENGTH_SHORT).show()
+    private fun clearAllSettingOverrides() {
+        if (closing || !api.session.current()) return
+        colorPreview = null
+        settings?.clearAllSeriesOverrides(::settingsSyncError)
+        refreshSettings()
+    }
+
+    private fun toggleCrop() {
+        val snapshot = config ?: return
+        val webtoon = effectiveMode.isWebtoonType
+        val field = if (webtoon) "cropBordersWebtoon" else "cropBordersPager"
+        val enabled = !(if (webtoon) snapshot.cropBordersWebtoon else snapshot.cropBordersPager)
+        changeSetting(field, enabled, perSeries || settings?.hasOverride(field) == true)
+        toast(if (enabled) "已开启自动裁白边" else "已关闭自动裁白边")
+    }
+
+    private fun settingsSyncError() {
+        toast("阅读设置暂未同步")
+    }
+
+    private fun previewSetting(field: String, value: Int) {
+        colorPreview = field to value
+        if (field == "customBrightnessValue") applyBrightness()
+    }
+
+    private fun previewConfig(snapshot: ReaderConfigSnapshot): ReaderConfigSnapshot {
+        val (field, value) = colorPreview ?: return snapshot
+        return when (field) {
+            "customBrightnessValue" -> snapshot.copy(customBrightnessValue = value)
+            "colorFilterR" -> snapshot.copy(colorFilterR = value)
+            "colorFilterG" -> snapshot.copy(colorFilterG = value)
+            "colorFilterB" -> snapshot.copy(colorFilterB = value)
+            "colorFilterA" -> snapshot.copy(colorFilterA = value)
+            else -> snapshot
+        }
+    }
+
+    private fun dismissSheet() {
+        sheet = null
+        colorPreview = null
+        applyAppearance()
+    }
+
+    private fun stopFlash() {
+        flashJob?.cancel()
+        flashJob = null
+        flashColor = null
+        pageTurns = 0
+    }
+
+    private fun flashOnTurn() {
+        val snapshot = config ?: return
+        if (!snapshot.flashOnPageChange) return
+        pageTurns++
+        if (pageTurns < snapshot.flashEveryPages.coerceIn(1, 10)) return
+        stopFlash()
+        val duration = snapshot.flashDurationMillis.coerceIn(100, 1500).toLong()
+        flashJob = readerScope.launch {
+            when (snapshot.flashColor) {
+                FlashColor.BLACK -> {
+                    flashColor = Color.Black
+                    delay(duration)
+                }
+                FlashColor.WHITE -> {
+                    flashColor = Color.White
+                    delay(duration)
+                }
+                FlashColor.WHITE_BLACK -> {
+                    flashColor = Color.White
+                    delay(duration / 2)
+                    flashColor = Color.Black
+                    delay(duration - duration / 2)
                 }
             }
-            renderViewer()
-            if (field == "mode") inspectWebtoon()
-            refreshers.forEach { it() }
+            flashColor = null
         }
+    }
 
-        fun choice(
-            name: String,
-            field: String,
-            options: List<Pair<String, Any>>,
-            current: (Boolean) -> Any,
-            globalOnly: Boolean = false,
-        ) {
-            val button = Button(this).apply { isAllCaps = false }
-            val refresh = {
-                val value = current(globalOnly || !seriesOnly.isChecked)
-                val label = options.firstOrNull { it.second == value }?.first.orEmpty()
-                button.text = "$name · $label"
+    private fun applyBrightness() {
+        val snapshot = displayEffects
+        val value = if (snapshot?.customBrightness == true) snapshot.customBrightnessValue.coerceIn(-75, 100) else 0
+        val level = if (value > 0) value / 100f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        val attributes = window.attributes
+        if (attributes.screenBrightness != level) {
+            attributes.screenBrightness = level
+            window.attributes = attributes
+        }
+    }
+
+    private fun applyAppearance() {
+        if (!::root.isInitialized || closing) return
+        val snapshot = config
+        val background = snapshot?.background?.let {
+            if (it == ReaderBackground.AUTO) detectedBackground ?: it.fallbackColor(resources.configuration)
+            else it.fallbackColor(resources.configuration)
+        } ?: AndroidColor.BLACK
+        root.setBackgroundColor(background)
+
+        val effects = displayEffects
+        val matrix = (effects?.grayscale == true) to (effects?.invertedColors == true)
+        if (matrix != appliedMatrix) {
+            applyReaderColorMatrix(viewport, matrix.first, matrix.second)
+            appliedMatrix = matrix
+        }
+        if (snapshot != null && requestedOrientation != snapshot.orientation.activityFlag) {
+            requestedOrientation = snapshot.orientation.activityFlag
+        }
+        if (snapshot?.keepScreenOn == true) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        if (Build.VERSION.SDK_INT >= 28) {
+            val mode = when {
+                Build.VERSION.SDK_INT >= 30 -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                snapshot?.fullscreen == true && snapshot.drawUnderCutout -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                else -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
             }
-            button.setOnClickListener {
-                val seriesScope = !globalOnly && seriesOnly.isChecked
-                val choices = if (seriesScope) options + ("沿用全局" to JSONObject.NULL) else options
-                val value = if (seriesScope && !preferences.hasOverride(field)) JSONObject.NULL else current(!seriesScope)
-                AlertDialog.Builder(this)
-                    .setTitle(name)
-                    .setSingleChoiceItems(choices.map { it.first }.toTypedArray(), choices.indexOfFirst { it.second == value }) { dialog, index ->
-                        save(field, choices[index].second, globalOnly)
-                        dialog.dismiss()
-                    }
-                    .setNegativeButton("取消", null)
-                    .show()
+            val attributes = window.attributes
+            if (attributes.layoutInDisplayCutoutMode != mode) {
+                attributes.layoutInDisplayCutoutMode = mode
+                window.attributes = attributes
             }
-            controls.addView(button)
-            refreshers.add(refresh)
-            refresh()
         }
+        applyBrightness()
 
-        fun toggle(name: String, field: String, default: Boolean) {
-            choice(name, field, listOf("开启" to true, "关闭" to false),
-                { global -> preferences.boolean(field, default, global) })
-        }
-
-        choice("阅读模式", "mode", ReadingMode.entries.map { it.label to it.name },
-            { preferences.choice("mode", ReadingMode.AUTO, it).name })
-        choice("双页模式", "spread", SpreadMode.entries.map { it.label to it.name },
-            { preferences.choice("spread", SpreadMode.AUTO, it).name })
-        toggle("双页错位（首页单放）", "shiftDoublePages", false)
-        toggle("自动裁切白边", "cropBorders", true)
-        choice("点击区", "tapLayout", TapLayout.entries.map { it.label to it.name },
-            { preferences.choice("tapLayout", TapLayout.RIGHT_AND_LEFT, it).name })
-        choice("点击区翻转", "tapInvert", TapInvert.entries.map { it.label to it.name },
-            { preferences.choice("tapInvert", TapInvert.NONE, it).name })
-        toggle("音量键翻页", "volumeKeys", false)
-        toggle("反转音量键", "invertVolumeKeys", false)
-        toggle("沉浸全屏", "immersive", true)
-        toggle("避开屏幕刘海", "avoidCutout", true)
-        choice("背景颜色", "background", ReaderBackground.entries.map { it.label to it.name },
-            { preferences.choice("background", ReaderBackground.BLACK, it).name })
-        choice("图像滤镜", "filter", ReaderFilter.entries.map { it.label to it.name },
-            { preferences.choice("filter", ReaderFilter.NONE, it).name })
-        val levels = listOf("跟随系统" to 0) + listOf(5, 10, 20, 35, 50, 65, 80, 100).map { "$it%" to it }
-        choice("屏幕亮度", "brightness", levels, { preferences.number("brightness", 0, it) })
-        choice("默认阅读器", "useWebReader", listOf("原生" to false, "网页" to true),
-            { preferences.webDefault() }, globalOnly = true)
-        if (!incognito) {
-            controls.addView(action("在网页阅读器中打开本卷") {
-                launchWeb = true
-                finish()
-            })
-        }
-        seriesOnly.setOnCheckedChangeListener { _, _ -> refreshers.forEach { it() } }
-
-        AlertDialog.Builder(this)
-            .setTitle("阅读设置")
-            .setView(ScrollView(this).apply { addView(controls) })
-            .setPositiveButton("完成", null)
-            .show()
+        val insets = WindowCompat.getInsetsController(window, root)
+        insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        val darkIcons = !chromeVisible && AndroidColor.luminance(background) > .5f
+        insets.isAppearanceLightStatusBars = darkIcons
+        insets.isAppearanceLightNavigationBars = darkIcons
+        if (snapshot?.fullscreen == true && !chromeVisible && status == null) insets.hide(WindowInsetsCompat.Type.systemBars())
+        else insets.show(WindowInsetsCompat.Type.systemBars())
+        ViewCompat.requestApplyInsets(root)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val preferences = settings
+        val snapshot = config
         val up = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP
-        if ((up || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
-            viewer != null && unlockDialog == null && preferences?.boolean("volumeKeys", false) == true
+        if ((up || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) && viewer != null && status == null &&
+            pendingUnlock == null && sheet == null && pageActionsTarget == null && snapshot?.volumeKeys == true
         ) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                viewer?.move(up == preferences.boolean("invertVolumeKeys", false))
+                viewer?.move(up == snapshot.invertVolumeKeys)
             }
             return true
         }
@@ -782,21 +1097,17 @@ class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             return
         }
         val current = book
-        if (ready && current != null) {
-            progress?.viewed(current, page, pages.size)
+        if (ready && current != null && status == null) {
+            progress?.viewed(current, page, pages.size, pageFinished)
             prefetchNext()
         }
         applyAppearance()
-        val deferred = pendingUnlock
-        if (deferred != null && !closing && !isFinishing && !isDestroyed) {
-            pendingUnlock = null
-            requestUnlock(deferred.bookId, deferred.invalid, deferred.unlocked)
-        }
     }
 
     override fun onPause() {
         resumed = false
         prefetch?.cancel()
+        stopFlash()
         progress?.flush()
         super.onPause()
     }
@@ -809,39 +1120,70 @@ class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         super.onSaveInstanceState(outState)
     }
 
+    private fun switchToWeb() {
+        if (incognito || !api.session.current()) return
+        launchWeb = true
+        finish()
+    }
+
     override fun finish() {
         if (closing) return
+        if (!::api.isInitialized) {
+            super.finish()
+            return
+        }
         closing = true
-        pendingUnlock = null
+        if (!api.session.current()) {
+            viewport.visibility = View.INVISIBLE
+            finishActivity()
+            return
+        }
+        dismissUnlock()
+        sheet = null
+        pageActionsTarget = null
+        opening?.cancel()
+        inspecting?.cancel()
         prefetch?.cancel()
+        neighbors?.cancel()
+        changingVolume?.cancel()
+        exportingPage?.cancel()
+        stopFlash()
         readerScope.launch {
             withTimeoutOrNull(6_500) { progress?.flush()?.join() }
-            if (progress?.hasPending == true && api.session.current()) {
-                Toast.makeText(this@NativeReaderActivity, "阅读进度暂未同步", Toast.LENGTH_SHORT).show()
+            if (api.session.current()) {
+                if (progress?.hasPending == true) toast("阅读进度暂未同步", duringExit = true)
+                deliverResult()
             }
-            val changed = progress?.changed.orEmpty()
-            val result = Intent()
-            book?.let { current ->
-                result.putExtra("bookId", current.id).putExtra("page", page)
-                if (launchWeb) {
-                    val url = Uri.parse(api.origin.url).buildUpon()
-                        .appendPath("reader").appendPath("series").appendPath(seriesId)
-                        .appendPath("book").appendPath(current.id).appendQueryParameter("page", page.toString())
-                        .build()
-                    result.data = url
-                }
-            }
-            if (changed.isNotEmpty()) {
-                val updates = JSONArray()
-                changed.toList().takeLast(64).forEach {
-                    updates.put(JSONObject().put("bookId", it.book.id).put("seriesId", it.book.seriesId)
-                        .put("page", it.page).put("total", it.total))
-                }
-                result.putExtra("progress", updates.toString()).putExtra("userId", api.userId)
-            }
-            if (changed.isNotEmpty() || launchWeb) setResult(RESULT_OK, result)
             finishActivity()
         }
+    }
+
+    private fun deliverResult() {
+        val changed = progress?.changed.orEmpty()
+        if (!launchWeb && changed.isEmpty()) return
+        val result = Intent()
+        book?.let { current ->
+            result.putExtra("bookId", current.id).putExtra("page", page)
+            if (launchWeb) {
+                result.data = Uri.parse(api.origin.url).buildUpon()
+                    .appendPath("reader").appendPath("series").appendPath(seriesId)
+                    .appendPath("book").appendPath(current.id).appendQueryParameter("page", page.toString())
+                    .build()
+            }
+        }
+        if (changed.isNotEmpty() && !incognito) {
+            val updates = JSONArray()
+            changed.toList().takeLast(64).forEach {
+                updates.put(JSONObject().put("bookId", it.book.id).put("seriesId", it.book.seriesId)
+                    .put("page", it.page).put("total", it.total).put("completed", it.completed))
+            }
+            result.putExtra("progress", updates.toString()).putExtra("userId", api.userId)
+        }
+        setResult(RESULT_OK, result)
+    }
+
+    private fun toast(message: String, duringExit: Boolean = false) {
+        if ((!closing || duringExit) && !isDestroyed) Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
     private fun finishActivity() {
@@ -849,8 +1191,7 @@ class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     }
 
     override fun onDestroy() {
-        pendingUnlock = null
-        unlockDialog?.dismiss()
+        pendingGallerySave = null
         if (::viewport.isInitialized) removeViewer()
         readerScope.cancel()
         if (::store.isInitialized) ReaderWrites.scope.launch(Dispatchers.IO) { store.close() }
@@ -858,6 +1199,7 @@ class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     }
 
     companion object {
+        private val SESSION_ERRORS = setOf(401, 403, 409)
         private fun validId(id: String) = id.matches(Regex("[A-Za-z0-9_-]+"))
 
         @JvmStatic

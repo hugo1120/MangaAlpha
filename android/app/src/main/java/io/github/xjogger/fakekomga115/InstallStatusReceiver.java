@@ -7,6 +7,8 @@ import android.content.pm.PackageInstaller;
 import android.os.Build;
 import android.widget.Toast;
 
+import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
+
 public final class InstallStatusReceiver extends BroadcastReceiver {
     @Override
     @SuppressWarnings("deprecation")

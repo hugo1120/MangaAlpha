@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// Chapter transition layout adapted from Mihon v0.21.3 (Mihon contributors).
+package io.github.xjogger.fakekomga115.reader.viewer
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.view.Gravity
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.graphics.ColorUtils
+import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.data.ReaderBook
+import io.github.xjogger.fakekomga115.reader.data.ReaderPage
+import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.ScaleType
+import io.github.xjogger.fakekomga115.reader.model.ZoomStart
+import kotlinx.coroutines.CoroutineScope
+
+internal data class LongPressPageTarget(
+    val primaryPage: Int,
+    val secondaryPage: Int? = null,
+    val half: PageHalf = PageHalf.FULL,
+)
+
+internal data class ChapterTransitionInfo(val currentTitle: String, val adjacentTitle: String?, val forward: Boolean)
+
+internal data class ViewerSpec(
+    val effectiveMode: ReadingMode,
+    val scaleType: ScaleType,
+    val zoomStart: ZoomStart,
+    val landscapeZoom: Boolean,
+    val navigateToPan: Boolean,
+    val cropBorders: Boolean,
+    val dualPageSplit: Boolean,
+    val dualPageInvert: Boolean,
+    val dualPageRotateToFit: Boolean,
+    val dualPageRotateToFitInvert: Boolean,
+    val doublePages: Boolean,
+    val shiftDoublePages: Boolean,
+    val webtoonSidePadding: Int,
+    val webtoonDoubleTapZoom: Boolean,
+    val webtoonDisableZoomOut: Boolean,
+    val pageTransitions: Boolean,
+    val alwaysShowChapterTransition: Boolean,
+    val autoBackground: Boolean,
+) {
+    fun pageHalves(): List<PageHalf> =
+        if ((effectiveMode == ReadingMode.RIGHT_TO_LEFT) != dualPageInvert) {
+            listOf(PageHalf.RIGHT, PageHalf.LEFT)
+        } else {
+            listOf(PageHalf.LEFT, PageHalf.RIGHT)
+        }
+
+    fun finishesPage(half: PageHalf): Boolean = half == PageHalf.FULL || half != pageHalves().first()
+}
+
+internal interface ReaderViewer {
+    val view: View
+    fun move(forward: Boolean)
+    fun moveSide(right: Boolean)
+    fun seek(page: Int)
+    fun refreshTransitions()
+    fun recycle()
+}
+
+internal interface ViewerEvents {
+    fun viewed(page: Int, pageFinished: Boolean = true)
+    fun tap(x: Float, y: Float)
+    fun longPress(target: LongPressPageTarget)
+    fun toggleControls()
+    fun pageError(error: Throwable)
+    fun transition(forward: Boolean)
+    fun transitionInfo(forward: Boolean): ChapterTransitionInfo
+    fun pageBackgroundDetected(color: Int)
+}
+
+internal fun createReaderViewer(
+    context: Context,
+    scope: CoroutineScope,
+    store: ReaderPageStore,
+    book: ReaderBook,
+    pages: List<ReaderPage>,
+    spec: ViewerSpec,
+    events: ViewerEvents,
+    startPage: Int,
+): ReaderViewer =
+    if (spec.effectiveMode.isWebtoonType) WebtoonViewer(context, scope, store, book, pages, spec, events, startPage)
+    else PagerViewer(context, scope, store, book, pages, spec, events, startPage)
+
+internal fun Context.dp(value: Int): Int = (resources.displayMetrics.density * value + .5f).toInt()
+
+internal class ReaderTransitionView(context: Context, private val events: ViewerEvents) : LinearLayout(context) {
+    private val currentHeading = label(15, bold = true)
+    private val currentTitle = label(20)
+    private val adjacentHeading = label(15, bold = true)
+    private val adjacentTitle = label(20)
+    private val labels = listOf(currentHeading, currentTitle, adjacentHeading, adjacentTitle)
+    private var lightBackground = false
+
+    init {
+        orientation = VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(context.dp(24), context.dp(16), context.dp(24), context.dp(16))
+        addView(currentHeading)
+        addView(currentTitle)
+        addView(adjacentHeading, LayoutParams(-1, -2).apply { topMargin = context.dp(16) })
+        addView(adjacentTitle)
+        setOnClickListener { events.toggleControls() }
+    }
+
+    fun bind(forward: Boolean, alwaysShow: Boolean = true) {
+        val info = events.transitionInfo(forward)
+        val show = alwaysShow || info.adjacentTitle == null
+        currentHeading.text = "已完成："
+        currentTitle.text = info.currentTitle
+        adjacentHeading.text = when {
+            info.adjacentTitle == null -> if (info.forward) "ℹ 已是最后一卷" else "ℹ 已是第一卷"
+            info.forward -> "下一卷："
+            else -> "上一卷："
+        }
+        adjacentTitle.text = info.adjacentTitle
+        currentHeading.visibility = if (show) VISIBLE else INVISIBLE
+        currentTitle.visibility = if (show) VISIBLE else INVISIBLE
+        adjacentHeading.visibility = if (show) VISIBLE else INVISIBLE
+        adjacentTitle.visibility = if (info.adjacentTitle == null) GONE else currentTitle.visibility
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        var ancestor = parent as? View
+        var backgroundColor: Int? = null
+        while (ancestor != null) {
+            val color = (ancestor.background as? ColorDrawable)?.color
+            if (color != null && Color.alpha(color) == 255) {
+                backgroundColor = color
+                break
+            }
+            ancestor = ancestor.parent as? View
+        }
+        val light = backgroundColor?.let { ColorUtils.calculateLuminance(it) > .4 } ?: false
+        if (light != lightBackground) {
+            lightBackground = light
+            labels.forEach {
+                it.setTextColor(if (light) 0xFF191A20.toInt() else 0xFFF1F3F9.toInt())
+                it.setShadowLayer(if (light) 0f else context.dp(2).toFloat(), 0f, 1f, Color.BLACK)
+            }
+        }
+        super.dispatchDraw(canvas)
+    }
+
+    private fun label(size: Int, bold: Boolean = false) = TextView(context).apply {
+        gravity = Gravity.CENTER
+        textSize = size.toFloat()
+        setTextColor(0xFFF1F3F9.toInt())
+        setShadowLayer(context.dp(2).toFloat(), 0f, 1f, Color.BLACK)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+    }
+}

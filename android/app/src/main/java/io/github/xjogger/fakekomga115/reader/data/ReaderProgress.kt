@@ -1,23 +1,24 @@
-package io.github.xjogger.fakekomga115
+package io.github.xjogger.fakekomga115.reader.data
 
+import io.github.xjogger.fakekomga115.reader.model.ReaderWrites
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 
-internal class ReaderProgress(private val api: ReaderApi, private val incognito: Boolean) {
-    data class Position(val book: ReaderBook, val page: Int, val total: Int)
+internal data class ProgressUpdate(val book: ReaderBook, val page: Int, val total: Int, val completed: Boolean)
 
-    private val pending = linkedMapOf<String, Position>()
-    private val saved = linkedMapOf<String, Position>()
+internal class ReaderProgress(private val api: ReaderApi, private val incognito: Boolean) {
+    private val pending = linkedMapOf<String, ProgressUpdate>()
+    private val saved = linkedMapOf<String, ProgressUpdate>()
     private var debounce: Job? = null
     private var writing: Job? = null
-    val changed: Collection<Position> get() = saved.values
+    val changed: Collection<ProgressUpdate> get() = saved.values
     val hasPending: Boolean get() = pending.isNotEmpty()
 
-    fun viewed(book: ReaderBook, page: Int, total: Int) {
-        val position = Position(book, page, total)
+    fun viewed(book: ReaderBook, page: Int, total: Int, pageFinished: Boolean = true) {
+        val position = ProgressUpdate(book, page, total, completed = page >= total && pageFinished)
         if (incognito || pending[book.id] == position || (pending[book.id] == null && saved[book.id] == position)) {
             return
         }
@@ -25,6 +26,7 @@ internal class ReaderProgress(private val api: ReaderApi, private val incognito:
         debounce?.cancel()
         debounce = ReaderWrites.scope.launch {
             delay(450)
+            debounce = null
             flush()
         }
     }
@@ -41,7 +43,7 @@ internal class ReaderProgress(private val api: ReaderApi, private val incognito:
                 val position = pending.values.first()
                 try {
                     ReaderWrites.progress.withLock {
-                        api.progress(position.book.id, position.page, position.total)
+                        api.progress(position.book.id, position.page, position.total, position.completed)
                     }
                 } catch (_: IOException) {
                     // A subsequent turn, pause, or explicit exit can retry the latest position.

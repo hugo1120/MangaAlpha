@@ -1,4 +1,4 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.shell;
 
 import android.util.JsonReader;
 
@@ -16,7 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Native requests share the WebView session and pin writes to the user shown in Settings. */
-final class ReaderPreferences {
+public final class ReaderPreferences {
     private static final String SETTINGS = "/api/v1/client-settings/user";
     private static final String LIST = SETTINGS + "/list";
     private static final String KEY = "android.reader.global";
@@ -24,12 +24,12 @@ final class ReaderPreferences {
 
     private record CachedPreference(boolean value, boolean fallback) {}
 
-    static final class Session {
-        final ServerOrigin origin;
-        final boolean local;
-        final String key;
+    public static final class Session {
+        public final ServerOrigin origin;
+        public final boolean local;
+        public final String key;
 
-        Session(ServerOrigin origin, boolean local) {
+        public Session(ServerOrigin origin, boolean local) {
             this.origin = origin;
             this.local = local;
             String sessions = cookie(SETTINGS);
@@ -44,19 +44,19 @@ final class ReaderPreferences {
             this.key = server + "|" + digest(identity.toString());
         }
 
-        String cookie(String path) {
+        public String cookie(String path) {
             return origin == null ? "" : ServerHttp.cookies(origin.url + path, local);
         }
 
-        boolean current() {
+        public boolean current() {
             return key.equals(new Session(origin, local).key);
         }
     }
 
-    static final class State {
-        final boolean useWebReader;
-        final boolean synced;
-        final String userId;
+    public static final class State {
+        public final boolean useWebReader;
+        public final boolean synced;
+        public final String userId;
 
         State(boolean useWebReader, boolean synced, String userId) {
             this.useWebReader = useWebReader;
@@ -67,7 +67,7 @@ final class ReaderPreferences {
 
     private ReaderPreferences() {}
 
-    static State load(Session session) {
+    public static State load(Session session) {
         String userId = null;
         try {
             userId = userId(session);
@@ -89,7 +89,7 @@ final class ReaderPreferences {
         }
     }
 
-    static State save(Session session, String userId, boolean value) {
+    public static State save(Session session, String userId, boolean value) {
         if (!session.current()) return null;
         try {
             if (userId == null) userId = userId(session);
@@ -106,12 +106,12 @@ final class ReaderPreferences {
         }
     }
 
-    static boolean useWebReader(Session session) {
+    public static boolean useWebReader(Session session) {
         CachedPreference cached = remembered(session);
         return cached != null && cached.value();
     }
 
-    static void noteWebReader(Session session, boolean value, boolean fallback) {
+    public static void noteWebReader(Session session, boolean value, boolean fallback) {
         if (session.current()) remember(session, value, fallback);
     }
 

@@ -29,6 +29,13 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
+import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
+import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
+import io.github.xjogger.fakekomga115.shell.ServerOrigin;
+import io.github.xjogger.fakekomga115.updater.GitHubApkUpdater;
+import io.github.xjogger.fakekomga115.updater.UpdateInstaller;
+
 import org.json.JSONObject;
 
 import java.io.File;

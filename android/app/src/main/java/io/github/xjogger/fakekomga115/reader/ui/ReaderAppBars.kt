@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: Apache-2.0
+// Reader bars and chapter navigation adapted from Mihon v0.21.3 (Mihon Open Source Project).
+package io.github.xjogger.fakekomga115.reader.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
+
+private const val ChromeAnimationMillis = 200
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ReaderTopBar(
+    visible: Boolean,
+    seriesTitle: String,
+    bookTitle: String,
+    incognito: Boolean,
+    onBack: () -> Unit,
+    onWeb: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = slideInVertically(tween(ChromeAnimationMillis)) { -it } + fadeIn(tween(ChromeAnimationMillis)),
+        exit = slideOutVertically(tween(ChromeAnimationMillis)) { -it } + fadeOut(tween(ChromeAnimationMillis)),
+    ) {
+        Surface(color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = ReaderChromeAlpha)) {
+            Column(
+                Modifier.fillMaxWidth().windowInsetsPadding(
+                    WindowInsets.statusBars.union(
+                        WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
+                    ),
+                ),
+            ) {
+                if (incognito) IncognitoBanner()
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ChromeButton(ReaderIcons.ArrowBack, "返回", onBack)
+                    Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                        Text(
+                            seriesTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            bookTitle + if (incognito) " · 无痕" else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (!incognito && onWeb != null) {
+                        val label = "在网页阅读器中打开"
+                        TooltipBox(
+                            positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                            tooltip = { PlainTooltip { Text(label) } },
+                            state = rememberTooltipState(),
+                        ) {
+                            ChromeButton(ReaderIcons.OpenInBrowser, label, onWeb)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ReaderBottomBar(
+    cropBorders: Boolean,
+    onMode: () -> Unit,
+    onOrientation: () -> Unit,
+    onCrop: () -> Unit,
+    onSettings: () -> Unit,
+) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = ReaderChromeAlpha)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().windowInsetsPadding(
+                WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
+            ).height(56.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ChromeButton(ReaderIcons.ReadingMode, "阅读模式", onMode)
+            ChromeButton(ReaderIcons.ScreenRotation, "屏幕旋转", onOrientation)
+            IconButton(
+                onClick = onCrop,
+                modifier = Modifier.semantics { stateDescription = if (cropBorders) "已开启" else "已关闭" },
+            ) {
+                Icon(
+                    if (cropBorders) ReaderIcons.CropBorders else ReaderIcons.CropBordersOff,
+                    contentDescription = "自动裁切白边",
+                    tint = if (cropBorders) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            ChromeButton(ReaderIcons.Settings, "阅读设置", onSettings)
+        }
+    }
+}
+
+@Composable
+private fun ChromeButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+    IconButton(onClick = onClick) { Icon(icon, label) }
+}
+
+@Composable
+internal fun ChapterNavigator(
+    page: Int,
+    total: Int,
+    rightToLeft: Boolean,
+    canPrevious: Boolean,
+    canNext: Boolean,
+    onSeek: (Int) -> Unit,
+    onVolume: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    PageNavigationState(page, total, onSeek) { shown, change, seek ->
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Row(
+                modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                VolumeButton(rightToLeft, if (rightToLeft) canNext else canPrevious, onVolume, pointsForward = false)
+                Surface(
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                ) {
+                    CompositionLocalProvider(
+                        LocalLayoutDirection provides if (rightToLeft) LayoutDirection.Rtl else LayoutDirection.Ltr,
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            NavigatorNumber(shown, total)
+                            PageNavigationSlider(shown, total, change, seek, Modifier.weight(1f))
+                            NavigatorNumber(total, total)
+                        }
+                    }
+                }
+                VolumeButton(!rightToLeft, if (rightToLeft) canPrevious else canNext, onVolume, pointsForward = true)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun VerticalChapterNavigator(
+    page: Int,
+    total: Int,
+    canPrevious: Boolean,
+    canNext: Boolean,
+    onSeek: (Int) -> Unit,
+    onVolume: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    PageNavigationState(page, total, onSeek) { shown, change, seek ->
+        Column(
+            modifier,
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            VolumeButton(false, canPrevious, onVolume)
+            Surface(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+            ) {
+                Column(Modifier.width(48.dp).padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    NavigatorNumber(shown, total)
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        // Transpose measurement and rotate the slider layer so its touch target follows the track.
+                        PageNavigationSlider(
+                            shown, total, change, seek,
+                            Modifier.weight(1f).fillMaxWidth().layout { measurable, constraints ->
+                                val width = constraints.maxWidth
+                                val height = constraints.maxHeight
+                                val slider = measurable.measure(Constraints.fixed(height, width))
+                                layout(width, height) {
+                                    slider.placeWithLayer((width - height) / 2, (height - width) / 2) {
+                                        rotationZ = 90f
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    NavigatorNumber(total, total)
+                }
+            }
+            VolumeButton(true, canNext, onVolume)
+        }
+    }
+}
+
+@Composable
+private fun PageNavigationState(
+    page: Int,
+    total: Int,
+    onSeek: (Int) -> Unit,
+    content: @Composable (Int, (Float) -> Unit, () -> Unit) -> Unit,
+) {
+    var preview by remember(total) { mutableStateOf<Int?>(null) }
+    val shown = preview ?: page.coerceIn(1, total)
+    val haptic = LocalHapticFeedback.current
+    content(
+        shown,
+        { value ->
+            val next = value.roundToInt().coerceIn(1, total)
+            if (next != (preview ?: shown)) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                preview = next
+                onSeek(next)
+            }
+        },
+        { preview = null },
+    )
+}
+
+@Composable
+private fun PageNavigationSlider(
+    page: Int,
+    total: Int,
+    onChange: (Float) -> Unit,
+    onFinish: () -> Unit,
+    modifier: Modifier,
+) {
+    Slider(
+        value = page.toFloat(),
+        onValueChange = onChange,
+        modifier = modifier.semantics { contentDescription = "跳转页码" },
+        enabled = total > 1,
+        valueRange = 1f..total.coerceAtLeast(2).toFloat(),
+        steps = if (total <= 120) (total - 2).coerceAtLeast(0) else 0,
+        onValueChangeFinished = onFinish,
+    )
+}
+
+@Composable
+private fun NavigatorNumber(page: Int, total: Int) {
+    val width = with(LocalDensity.current) { (total.toString().length.coerceAtLeast(2) * 8).sp.toDp() }
+    Box(Modifier.width(width), contentAlignment = Alignment.Center) {
+        Text(
+            text = page.toString(),
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun VolumeButton(
+    next: Boolean,
+    enabled: Boolean,
+    onVolume: (Boolean) -> Unit,
+    pointsForward: Boolean = next,
+) {
+    val colors = MaterialTheme.colorScheme
+    FilledIconButton(
+        onClick = { onVolume(next) },
+        enabled = enabled,
+        modifier = Modifier.size(48.dp),
+        colors = IconButtonDefaults.filledIconButtonColors(
+            containerColor = colors.surfaceContainerHigh.copy(alpha = 0.92f),
+            contentColor = colors.onSurface,
+            disabledContainerColor = colors.surfaceContainerHigh.copy(alpha = 0.64f),
+            disabledContentColor = colors.onSurface.copy(alpha = 0.38f),
+        ),
+    ) {
+        Icon(if (pointsForward) ReaderIcons.SkipNext else ReaderIcons.SkipPrevious, if (next) "下一卷" else "上一卷")
+    }
+}

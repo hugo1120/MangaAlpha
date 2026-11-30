@@ -1,7 +1,9 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.updater;
 
 import android.content.Context;
 import android.content.pm.PackageInfo;
+
+import io.github.xjogger.fakekomga115.shell.ServerHttp;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -18,7 +20,7 @@ import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-final class GitHubApkUpdater {
+public final class GitHubApkUpdater {
     private static final String LATEST = "https://api.github.com/repos/xJogger/MangaAlpha/releases/latest";
     private static final String RELEASE_PATH = "/xJogger/MangaAlpha/releases/download/";
     private static final String APK = "mangaalpha-arm64.apk";
@@ -28,14 +30,14 @@ final class GitHubApkUpdater {
     private static final Pattern CHECKSUM = Pattern.compile("^([a-fA-F0-9]{64})[ \\t]+\\*?(?:\\./)?"
             + Pattern.quote(APK) + "$");
 
-    interface Progress { void update(long downloaded, long total); }
+    public interface Progress { void update(long downloaded, long total); }
 
-    static final class Release {
-        final String version;
-        final String notes;
-        final long apkSize;
-        final URI apk;
-        final URI checksums;
+    public static final class Release {
+        public final String version;
+        public final String notes;
+        public final long apkSize;
+        public final URI apk;
+        public final URI checksums;
 
         Release(String version, String notes, long apkSize, URI apk, URI checksums) {
             this.version = version;
@@ -48,7 +50,7 @@ final class GitHubApkUpdater {
 
     private GitHubApkUpdater() {}
 
-    static String currentVersion(Context context) {
+    public static String currentVersion(Context context) {
         try {
             PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
             return info.versionName == null ? "" : info.versionName.trim();
@@ -57,7 +59,7 @@ final class GitHubApkUpdater {
         }
     }
 
-    static Release latest() throws Exception {
+    public static Release latest() throws Exception {
         HttpURLConnection conn = request(URI.create(LATEST));
         JSONObject info;
         try {
@@ -87,7 +89,7 @@ final class GitHubApkUpdater {
         return new Release(tag, notes, apkSize, apk, checksums);
     }
 
-    static boolean newer(String latest, String installed) {
+    public static boolean newer(String latest, String installed) {
         Matcher incoming = VERSION.matcher(latest);
         Matcher current = VERSION.matcher(installed);
         if (!incoming.matches() || !current.matches()) return false;
@@ -98,7 +100,7 @@ final class GitHubApkUpdater {
         return incoming.group(4) == null && current.group(4) != null;
     }
 
-    static File download(Context context, Release release, Progress progress) throws Exception {
+    public static File download(Context context, Release release, Progress progress) throws Exception {
         if (release.apk == null || release.checksums == null) throw new IOException("版本缺少 ARM64 APK 或 SHA256SUMS");
         String sums;
         HttpURLConnection checksumRequest = assetRequest(release.checksums);

@@ -95,6 +95,7 @@ jobs:
             case "${library}" in
               lib/arm64-v8a/libgojni.so) saw_go=true ;;
               lib/arm64-v8a/libimagedecoder.so) saw_decoder=true ;;
+              lib/arm64-v8a/libandroidx.graphics.path.so) ;;
               *) echo "::error::Unexpected native library ${library}"; exit 1 ;;
             esac
             unzip -p "${apk}" "${library}" > "${RUNNER_TEMP}/android-alignment.so"

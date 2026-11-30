@@ -2509,6 +2509,10 @@ table.data-table .btn {
     gap: 7px;
     font-size: 15px;
   }
+  .auth-card .brand {
+    order: 0;
+    margin-right: 0;
+  }
   .brand-mark {
     width: 28px;
     height: 28px;

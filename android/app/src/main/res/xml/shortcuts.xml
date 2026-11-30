@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="phone_settings"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_settings_short"
+        android:shortcutLongLabel="@string/shortcut_settings_long">
+        <intent
+            android:action="io.github.xjogger.mangaalpha.OPEN_SETTINGS"
+            android:targetPackage="io.github.xjogger.mangaalpha"
+            android:targetClass="io.github.xjogger.fakekomga115.MainActivity" />
+    </shortcut>
+</shortcuts>

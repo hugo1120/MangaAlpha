@@ -1115,7 +1115,8 @@
           <div class="topbar-actions">
             <button type="button" class="btn btn-sm" id="theme-toggle-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
             ${state.auth.username ? `<a href="${accountLink}" data-nav class="user-pill${activeNav === 'account' ? ' active' : ''}" title="个人账号设置、显示偏好与 API Key">${esc(state.auth.username)}</a>` : ''}
-            ${admin && activeNav === 'admin' && navigator.userAgent.includes('FK115Android/') ? '<a class="btn btn-sm" href="/__android/settings">手机端设置</a><a class="btn btn-sm" href="/__android/stop">停止服务</a>' : ''}
+            ${isAndroidClient() && (activeNav === 'admin' || activeNav === 'account') ? androidSettingsLink() : ''}
+            ${admin && activeNav === 'admin' && isAndroidLocalClient() ? '<a class="btn btn-sm" href="/__android/stop">停止服务</a>' : ''}
             <button type="button" class="btn btn-sm" id="logout-btn">退出</button>
           </div>
         </div>
@@ -1247,9 +1248,12 @@
     app.innerHTML = `
       <div class="auth-screen">
         <form class="auth-card" id="setup-form">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
             <div class="brand"><img class="brand-mark" src="${brandIconURL(state.theme)}" alt=""><span>MangaAlpha</span></div>
-            <button type="button" class="btn btn-sm" id="setup-theme-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
+            <div style="display:flex;flex-wrap:wrap;gap:8px">
+              <button type="button" class="btn btn-sm" id="setup-theme-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
+              ${isAndroidClient() ? androidSettingsLink() : ''}
+            </div>
           </div>
           <h1>初始化管理员账号</h1>
           <p class="lead">欢迎使用 MangaAlpha。首次启用后请设置管理员用户名与登录密码，设置完成后书架、Komga 与 OPDS 接口均受鉴权保护。</p>
@@ -1317,9 +1321,12 @@
     app.innerHTML = `
       <div class="auth-screen">
         <form class="auth-card" id="login-form">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
             <div class="brand"><img class="brand-mark" src="${brandIconURL(state.theme)}" alt=""><span>MangaAlpha</span></div>
-            <button type="button" class="btn btn-sm" id="login-theme-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
+            <div style="display:flex;flex-wrap:wrap;gap:8px">
+              <button type="button" class="btn btn-sm" id="login-theme-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
+              ${isAndroidClient() ? androidSettingsLink() : ''}
+            </div>
           </div>
           <h1>登录书架</h1>
           <p class="lead">请输入用户名与密码访问漫画书库与内置阅读器。</p>
@@ -11304,6 +11311,20 @@
 
   // --- Personal Account Settings Page (/account) ---
 
+  function isAndroidClient() {
+    return typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' && navigator.userAgent.includes('FK115Android/');
+  }
+
+  function isAndroidLocalClient() {
+    return isAndroidClient() && (navigator.userAgent.includes('FK115AndroidLocal/')
+      || Boolean(window.FK115AndroidBridge && typeof window.FK115AndroidBridge.isLocalMode === 'function'
+        && window.FK115AndroidBridge.isLocalMode()));
+  }
+
+  function androidSettingsLink() {
+    return '<a class="btn btn-sm" href="/__android/settings">手机端设置</a>';
+  }
+
   async function renderAccountPage() {
     const seq = routeSeq;
     const uid = state.auth?.userId || '';
@@ -12217,7 +12238,7 @@
     if (!entry || !(Number(entry.page) > 0)) return;
     const page = Number(entry.page);
     const total = Number(entry.total || 0);
-    const completed = total > 0 && page >= total;
+    const completed = entry.completed ?? (total > 0 && page >= total);
     const link = hero.querySelector('[data-oneshot-read-link]');
     if (link) {
       const label = completed ? '重新阅读' : `继续阅读（第 ${page} 页）`;

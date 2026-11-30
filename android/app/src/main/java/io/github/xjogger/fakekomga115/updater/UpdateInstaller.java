@@ -1,4 +1,4 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.updater;
 
 import android.app.Activity;
 import android.app.PendingIntent;
@@ -9,16 +9,18 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 
+import io.github.xjogger.fakekomga115.InstallStatusReceiver;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 
-final class UpdateInstaller {
+public final class UpdateInstaller {
     private UpdateInstaller() {}
 
-    static boolean canInstallPackages(Context context) {
+    public static boolean canInstallPackages(Context context) {
         if (context == null) return false;
         if (Build.VERSION.SDK_INT >= 26) {
             try {
@@ -30,14 +32,14 @@ final class UpdateInstaller {
         return true;
     }
 
-    static void openInstallPermissionSettings(Activity activity) {
+    public static void openInstallPermissionSettings(Activity activity) {
         if (activity == null) return;
         Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:" + activity.getPackageName()));
         activity.startActivity(intent);
     }
 
-    static void installApk(Context context, File apkFile) throws IOException {
+    public static void installApk(Context context, File apkFile) throws IOException {
         if (context == null || apkFile == null || !apkFile.isFile() || apkFile.length() <= 0) {
             throw new IOException("APK file is missing or empty");
         }

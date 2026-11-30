@@ -1,4 +1,4 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.shell;
 
 import android.net.Uri;
 
@@ -6,14 +6,14 @@ import java.net.URI;
 import java.util.Locale;
 
 /** Canonical HTTP origin, including the effective port. */
-final class ServerOrigin {
-    final String url;
+public final class ServerOrigin {
+    public final String url;
 
     private ServerOrigin(String url) {
         this.url = url;
     }
 
-    static ServerOrigin parse(String address) {
+    public static ServerOrigin parse(String address) {
         try {
             URI uri = new URI(address.trim());
             String origin = canonical(uri);
@@ -26,11 +26,11 @@ final class ServerOrigin {
         throw new IllegalArgumentException("请输入完整的 HTTP 或 HTTPS 服务器地址，可包含端口。");
     }
 
-    boolean contains(Uri uri) {
+    public boolean contains(Uri uri) {
         return uri != null && contains(uri.toString());
     }
 
-    boolean contains(String address) {
+    public boolean contains(String address) {
         if (address == null) return false;
         try {
             return url.equals(canonical(new URI(address)));
@@ -39,7 +39,7 @@ final class ServerOrigin {
         }
     }
 
-    static boolean isHttp(Uri uri) {
+    public static boolean isHttp(Uri uri) {
         return uri != null && ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()));
     }
 

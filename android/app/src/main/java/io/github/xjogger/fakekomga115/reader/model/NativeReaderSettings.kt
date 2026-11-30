@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: Apache-2.0
+// Reader settings adapted from Mihon v0.21.3 (Mihon contributors).
+package io.github.xjogger.fakekomga115.reader.model
+
+import io.github.xjogger.fakekomga115.reader.data.ReaderApi
+import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
+import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.io.IOException
+
+internal data class ReaderConfigSnapshot(
+    val mode: ReadingMode = ReadingMode.DEFAULT,
+    val orientation: ReaderOrientation = ReaderOrientation.DEFAULT,
+    val scaleType: ScaleType = ScaleType.FIT_SCREEN,
+    val zoomStart: ZoomStart = ZoomStart.AUTOMATIC,
+    val landscapeZoom: Boolean = false,
+    val navigateToPan: Boolean = true,
+    val cropBordersPager: Boolean = true,
+    val cropBordersWebtoon: Boolean = false,
+    val dualPageSplit: Boolean = false,
+    val dualPageInvert: Boolean = false,
+    val dualPageRotateToFit: Boolean = false,
+    val dualPageRotateToFitInvert: Boolean = false,
+    val spreadCombine: SpreadCombineMode = SpreadCombineMode.AUTO,
+    val shiftDoublePages: Boolean = false,
+    val webtoonSidePadding: Int = 0,
+    val webtoonDoubleTapZoom: Boolean = true,
+    val webtoonDisableZoomOut: Boolean = false,
+    val webtoonDualPageSplit: Boolean = false,
+    val webtoonDualPageInvert: Boolean = false,
+    val webtoonDualPageRotate: Boolean = false,
+    val webtoonDualPageRotateInvert: Boolean = false,
+    val pagerTapLayout: TapLayout = TapLayout.DEFAULT,
+    val pagerTapInvert: TapInvert = TapInvert.NONE,
+    val webtoonTapLayout: TapLayout = TapLayout.L_SHAPED,
+    val webtoonTapInvert: TapInvert = TapInvert.NONE,
+    val background: ReaderBackground = ReaderBackground.BLACK,
+    val fullscreen: Boolean = true,
+    val drawUnderCutout: Boolean = false,
+    val keepScreenOn: Boolean = true,
+    val showPageNumber: Boolean = true,
+    val pageTransitions: Boolean = true,
+    val alwaysShowChapterTransition: Boolean = true,
+    val showTapZonesOverlay: Boolean = false,
+    val volumeKeys: Boolean = false,
+    val invertVolumeKeys: Boolean = false,
+    val navBarMode: NavBarMode = NavBarMode.BOTTOM,
+    val verticalNavSideRight: Boolean = false,
+    val verticalNavHeightPercent: Int = 85,
+    val flashOnPageChange: Boolean = false,
+    val flashColor: FlashColor = FlashColor.BLACK,
+    val flashDurationMillis: Int = 250,
+    val flashEveryPages: Int = 1,
+    val customBrightness: Boolean = false,
+    val customBrightnessValue: Int = 0,
+    val colorFilterEnabled: Boolean = false,
+    val colorFilterR: Int = 0,
+    val colorFilterG: Int = 0,
+    val colorFilterB: Int = 0,
+    val colorFilterA: Int = 64,
+    val colorFilterBlendMode: ColorFilterBlendMode = ColorFilterBlendMode.DEFAULT,
+    val grayscale: Boolean = false,
+    val invertedColors: Boolean = false,
+    val useWebReader: Boolean = false,
+)
+
+/** Keep writes serialized across reader windows. */
+internal object ReaderWrites {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val progress = Mutex()
+    val settings = Mutex()
+}
+
+internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String) {
+    private val seriesKey = ReaderApi.seriesKey(seriesId)
+    private val account = api.session.key to requireNotNull(api.userId)
+    private var global = JSONObject()
+    private var series = JSONObject()
+
+    suspend fun load() = ReaderWrites.settings.withLock {
+        val all = try {
+            api.settings()
+        } catch (error: ReaderHttpError) {
+            if (error.status == 400) JSONObject() else throw error
+        }
+        global = unpack(all, ReaderApi.GLOBAL)
+        series = unpack(all, seriesKey)
+    }
+
+    private fun unpack(all: JSONObject, key: String): JSONObject {
+        val value = all.optJSONObject(key)?.opt("value")
+        val result = when (value) {
+            is JSONObject -> value
+            is String -> runCatching { JSONObject(value) }.getOrDefault(JSONObject())
+            else -> JSONObject()
+        }
+        memory[account to key]?.forEach { (field, edit) -> apply(result, field, edit.value) }
+        return result
+    }
+
+    fun snapshot(perSeriesView: Boolean = true): ReaderConfigSnapshot {
+        val values = if (perSeriesView) listOf(series, global) else listOf(global)
+        fun value(field: String): Any? = values.firstNotNullOfOrNull { stored(it, field) }
+        fun string(field: String) = value(field) as? String
+        fun bool(field: String, fallback: Boolean) = value(field) as? Boolean ?: fallback
+        fun int(field: String, fallback: Int, range: IntRange) =
+            ((value(field) as? Number)?.toInt() ?: fallback).coerceIn(range)
+        fun webtoonValue(field: String) = values.firstNotNullOfOrNull { explicitValue(it, field) } ?: value(field)
+        val split = bool("dualPageSplit", defaults.dualPageSplit)
+        val webtoonSplit = bool("webtoonDualPageSplit", defaults.webtoonDualPageSplit)
+
+        return ReaderConfigSnapshot(
+            mode = ReadingMode.fromStored(string("mode")),
+            orientation = choice(string("orientation"), defaults.orientation),
+            scaleType = choice(string("scaleType"), defaults.scaleType),
+            zoomStart = choice(string("zoomStart"), defaults.zoomStart),
+            landscapeZoom = bool("landscapeZoom", defaults.landscapeZoom),
+            navigateToPan = bool("navigateToPan", defaults.navigateToPan),
+            cropBordersPager = bool("cropBordersPager", defaults.cropBordersPager),
+            cropBordersWebtoon = webtoonValue("cropBordersWebtoon") as? Boolean ?: defaults.cropBordersWebtoon,
+            dualPageSplit = split,
+            dualPageInvert = bool("dualPageInvert", defaults.dualPageInvert),
+            dualPageRotateToFit = !split && bool("dualPageRotateToFit", defaults.dualPageRotateToFit),
+            dualPageRotateToFitInvert = bool("dualPageRotateToFitInvert", defaults.dualPageRotateToFitInvert),
+            spreadCombine = if (split) SpreadCombineMode.NONE else SpreadCombineMode.fromStored(string("spreadCombine")),
+            shiftDoublePages = bool("shiftDoublePages", defaults.shiftDoublePages),
+            webtoonSidePadding = int("webtoonSidePadding", defaults.webtoonSidePadding, 0..25),
+            webtoonDoubleTapZoom = bool("webtoonDoubleTapZoom", defaults.webtoonDoubleTapZoom),
+            webtoonDisableZoomOut = bool("webtoonDisableZoomOut", defaults.webtoonDisableZoomOut),
+            webtoonDualPageSplit = webtoonSplit,
+            webtoonDualPageInvert = bool("webtoonDualPageInvert", defaults.webtoonDualPageInvert),
+            webtoonDualPageRotate = !webtoonSplit && bool("webtoonDualPageRotate", defaults.webtoonDualPageRotate),
+            webtoonDualPageRotateInvert = bool("webtoonDualPageRotateInvert", defaults.webtoonDualPageRotateInvert),
+            pagerTapLayout = TapLayout.fromStored(string("pagerTapLayout")),
+            pagerTapInvert = choice(string("pagerTapInvert"), defaults.pagerTapInvert),
+            webtoonTapLayout = TapLayout.fromStored(webtoonValue("webtoonTapLayout") as? String, defaults.webtoonTapLayout),
+            webtoonTapInvert = choice(webtoonValue("webtoonTapInvert") as? String, defaults.webtoonTapInvert),
+            background = ReaderBackground.fromStored(string("background")),
+            fullscreen = bool("fullscreen", defaults.fullscreen),
+            drawUnderCutout = bool("drawUnderCutout", defaults.drawUnderCutout),
+            keepScreenOn = bool("keepScreenOn", defaults.keepScreenOn),
+            showPageNumber = bool("showPageNumber", defaults.showPageNumber),
+            pageTransitions = bool("pageTransitions", defaults.pageTransitions),
+            alwaysShowChapterTransition = bool("alwaysShowChapterTransition", defaults.alwaysShowChapterTransition),
+            showTapZonesOverlay = bool("showTapZonesOverlay", defaults.showTapZonesOverlay),
+            volumeKeys = bool("volumeKeys", defaults.volumeKeys),
+            invertVolumeKeys = bool("invertVolumeKeys", defaults.invertVolumeKeys),
+            navBarMode = choice(string("navBarMode"), defaults.navBarMode),
+            verticalNavSideRight = bool("verticalNavSideRight", defaults.verticalNavSideRight),
+            verticalNavHeightPercent = int("verticalNavHeightPercent", defaults.verticalNavHeightPercent, 65..100),
+            flashOnPageChange = bool("flashOnPageChange", defaults.flashOnPageChange),
+            flashColor = choice(string("flashColor"), defaults.flashColor),
+            flashDurationMillis = int("flashDurationMillis", defaults.flashDurationMillis, 100..1500),
+            flashEveryPages = int("flashEveryPages", defaults.flashEveryPages, 1..10),
+            customBrightness = bool("customBrightness", defaults.customBrightness),
+            customBrightnessValue = int("customBrightnessValue", defaults.customBrightnessValue, -75..100),
+            colorFilterEnabled = bool("colorFilterEnabled", defaults.colorFilterEnabled),
+            colorFilterR = int("colorFilterR", defaults.colorFilterR, 0..255),
+            colorFilterG = int("colorFilterG", defaults.colorFilterG, 0..255),
+            colorFilterB = int("colorFilterB", defaults.colorFilterB, 0..255),
+            colorFilterA = int("colorFilterA", defaults.colorFilterA, 0..255),
+            colorFilterBlendMode = choice(string("colorFilterBlendMode"), defaults.colorFilterBlendMode),
+            grayscale = bool("grayscale", defaults.grayscale),
+            invertedColors = bool("invertedColors", defaults.invertedColors),
+            useWebReader = webDefault(),
+        )
+    }
+
+    fun update(field: String, value: Any, perSeries: Boolean = false, onError: () -> Unit = {}) =
+        updateMany(mapOf(field to value), perSeries, onError)
+
+    fun updateMany(changes: Map<String, Any>, perSeries: Boolean = false, onError: () -> Unit = {}) {
+        val patch = linkedMapOf<String, Any>()
+        changes.forEach { (field, raw) ->
+            val value = if (raw is Enum<*>) raw.name else raw
+            patch[field] = value
+            when {
+                field == "dualPageSplit" && value == true -> {
+                    patch["dualPageRotateToFit"] = false
+                    patch["spreadCombine"] = SpreadCombineMode.NONE.name
+                }
+                field == "dualPageRotateToFit" && value == true -> patch["dualPageSplit"] = false
+                field == "spreadCombine" && value in listOf("AUTO", "ALWAYS", "DOUBLE") -> patch["dualPageSplit"] = false
+                field == "webtoonDualPageSplit" && value == true -> patch["webtoonDualPageRotate"] = false
+                field == "webtoonDualPageRotate" && value == true -> patch["webtoonDualPageSplit"] = false
+            }
+        }
+        write(patch, perSeries, onError)
+    }
+
+    fun clearSeriesOverride(field: String, onError: () -> Unit = {}) {
+        val patch = linkedMapOf<String, Any>(field to JSONObject.NULL)
+        legacyFields[field]?.let { legacy ->
+            patch[legacy] = JSONObject.NULL
+            legacyFields.filter { (other, alias) -> other != field && alias == legacy }.keys.forEach { other ->
+                seriesOverride(other)?.let { patch[other] = it }
+            }
+        }
+        write(patch, true, onError)
+    }
+
+    fun clearAllSeriesOverrides(onError: () -> Unit = {}) {
+        write(series.keys().asSequence().associateWith { JSONObject.NULL }, true, onError)
+    }
+
+    fun hasOverride(field: String): Boolean = seriesOverride(field) != null
+
+    private fun seriesOverride(field: String): Any? =
+        if (field in webtoonLegacyFields && explicitValue(global, field) != null) explicitValue(series, field)
+        else stored(series, field)
+
+    fun hasAnySeriesOverride(): Boolean = series.keys().asSequence().any { !series.isNull(it) }
+
+    fun webDefault(): Boolean = stored(global, "useWebReader") as? Boolean
+        ?: ReaderPreferences.useWebReader(api.session)
+
+    private fun write(changes: Map<String, Any>, perSeries: Boolean, onError: () -> Unit) {
+        if (changes.isEmpty()) return
+        val key = if (perSeries) seriesKey else ReaderApi.GLOBAL
+        val target = if (perSeries) series else global
+        val cacheKey = account to key
+        val pending = memory.getOrPut(cacheKey) { linkedMapOf() }
+        val edits = changes.mapValues { Edit(it.value) }
+        edits.forEach { (field, edit) ->
+            apply(target, field, edit.value)
+            pending[field] = edit
+        }
+        while (memory.size > 64) memory.remove(memory.keys.first())
+
+        ReaderWrites.scope.launch {
+            ReaderWrites.settings.withLock {
+                val webDefault = if (perSeries) null else changes["useWebReader"] as? Boolean
+                try {
+                    api.changeSettings(key, JSONObject(changes))
+                    edits.forEach { (field, edit) ->
+                        if (pending[field] === edit) pending.remove(field)
+                    }
+                    if (webDefault != null) ReaderPreferences.noteWebReader(api.session, webDefault, false)
+                } catch (error: ReaderHttpError) {
+                    if (error.status == 400 && webDefault != null) {
+                        ReaderPreferences.noteWebReader(api.session, webDefault, true)
+                    }
+                    if (error.status != 400 || changes.size != 1 || webDefault == null) onError()
+                } catch (_: IOException) {
+                    onError()
+                }
+            }
+        }
+    }
+
+    companion object {
+        private class Edit(val value: Any)
+        private val defaults = ReaderConfigSnapshot()
+        private val memory = LinkedHashMap<Pair<Pair<String, String>, String>, MutableMap<String, Edit>>(16, .75f, true)
+        private val webtoonLegacyFields = mapOf(
+            "cropBordersWebtoon" to "cropBorders",
+            "webtoonTapLayout" to "tapLayout",
+            "webtoonTapInvert" to "tapInvert",
+        )
+        private val legacyFields = mapOf(
+            "cropBordersPager" to "cropBorders",
+            "spreadCombine" to "spread",
+            "pagerTapLayout" to "tapLayout",
+            "pagerTapInvert" to "tapInvert",
+            "fullscreen" to "immersive",
+            "drawUnderCutout" to "avoidCutout",
+            "customBrightness" to "brightness",
+            "customBrightnessValue" to "brightness",
+            "grayscale" to "filter",
+            "invertedColors" to "filter",
+        ) + webtoonLegacyFields
+
+        private fun explicitValue(settings: JSONObject, field: String): Any? =
+            settings.opt(field).takeUnless { settings.isNull(field) }
+
+        private fun stored(settings: JSONObject, field: String): Any? {
+            explicitValue(settings, field)?.let { return it }
+            val legacy = legacyFields[field] ?: return null
+            val value = explicitValue(settings, legacy)
+            return when (field) {
+                "drawUnderCutout" -> (value as? Boolean)?.not()
+                "customBrightness" -> (value as? Number)?.toInt()?.let { it > 0 }
+                "customBrightnessValue" -> (value as? Number)?.toInt()?.takeIf { settings.isNull("customBrightness") }
+                "grayscale" -> legacyFilter(value)?.let { it == "GRAY" }
+                "invertedColors" -> legacyFilter(value)?.let { it == "INVERT" }
+                else -> value
+            }
+        }
+
+        private fun legacyFilter(value: Any?): String? =
+            (value as? String)?.takeIf { it in listOf("NONE", "GRAY", "INVERT", "WARM") }
+
+        private fun apply(target: JSONObject, field: String, value: Any) {
+            if (value == JSONObject.NULL) target.remove(field) else target.put(field, value)
+        }
+
+        private inline fun <reified T : Enum<T>> choice(raw: String?, fallback: T): T =
+            enumValues<T>().find { it.name == raw } ?: fallback
+    }
+}

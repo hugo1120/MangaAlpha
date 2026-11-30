@@ -1,20 +1,22 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.shell;
 
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import io.github.xjogger.fakekomga115.ReaderService;
+
 import java.io.File;
 
-final class AppBootstrapPrefs {
-    enum Mode { UNSET, REMOTE, LOCAL }
+public final class AppBootstrapPrefs {
+    public enum Mode { UNSET, REMOTE, LOCAL }
 
     private final SharedPreferences prefs;
 
-    AppBootstrapPrefs(Context context) {
+    public AppBootstrapPrefs(Context context) {
         prefs = context.getSharedPreferences("bootstrap", Context.MODE_PRIVATE);
     }
 
-    Mode mode() {
+    public Mode mode() {
         try {
             return Mode.valueOf(prefs.getString("mode", Mode.UNSET.name()));
         } catch (IllegalArgumentException ignored) {
@@ -22,28 +24,28 @@ final class AppBootstrapPrefs {
         }
     }
 
-    String remoteUrl() {
+    public String remoteUrl() {
         return prefs.getString("remoteUrl", "");
     }
 
-    void useRemote(String address) {
+    public void useRemote(String address) {
         String url = ServerOrigin.parse(address).url;
         prefs.edit().putString("remoteUrl", url).putString("mode", Mode.REMOTE.name()).apply();
     }
 
-    void useLocal() {
+    public void useLocal() {
         prefs.edit().putString("mode", Mode.LOCAL.name()).apply();
     }
 
-    void listen(SharedPreferences.OnSharedPreferenceChangeListener listener) {
+    public void listen(SharedPreferences.OnSharedPreferenceChangeListener listener) {
         prefs.registerOnSharedPreferenceChangeListener(listener);
     }
 
-    void unlisten(SharedPreferences.OnSharedPreferenceChangeListener listener) {
+    public void unlisten(SharedPreferences.OnSharedPreferenceChangeListener listener) {
         prefs.unregisterOnSharedPreferenceChangeListener(listener);
     }
 
-    static boolean hasExistingLibrary(Context context) {
+    public static boolean hasExistingLibrary(Context context) {
         File files = context.getFilesDir();
         return new File(files, "library/fake-komga-115.db").exists()
                 || new File(files, "data/mangaalpha.db").exists()

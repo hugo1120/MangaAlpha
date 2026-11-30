@@ -1,4 +1,4 @@
-package io.github.xjogger.fakekomga115;
+package io.github.xjogger.fakekomga115.shell;
 
 import android.net.Uri;
 import android.webkit.WebResourceRequest;
@@ -16,8 +16,8 @@ import java.util.Locale;
 import java.util.Map;
 
 /** WebView only reports the initial subresource URL, so follow safe-method redirects here. */
-final class OriginWebRequests {
-    interface Navigation {
+public final class OriginWebRequests {
+    public interface Navigation {
         void redirect(Uri from, Uri to);
         void failed(Uri url, String code);
     }
@@ -28,18 +28,18 @@ final class OriginWebRequests {
     private final Navigation navigation;
     private volatile boolean closed;
 
-    OriginWebRequests(ServerOrigin origin, boolean local, String userAgent, Navigation navigation) {
+    public OriginWebRequests(ServerOrigin origin, boolean local, String userAgent, Navigation navigation) {
         this.origin = origin;
         this.local = local;
         this.userAgent = userAgent;
         this.navigation = navigation;
     }
 
-    void close() {
+    public void close() {
         closed = true;
     }
 
-    WebResourceResponse intercept(WebResourceRequest request) {
+    public WebResourceResponse intercept(WebResourceRequest request) {
         Uri uri = request.getUrl();
         if (closed) return empty(403, "Forbidden");
         if (!ServerOrigin.isHttp(uri)) {

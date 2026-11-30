@@ -18,7 +18,7 @@
             '[data-book-read], [data-book-unread], #bk-mark-read, #bk-mark-unread',
         );
         if (!button) return;
-        const completed = update.page >= update.total;
+        const completed = update.completed ?? (update.page >= update.total);
         const wasCompleted = button.hasAttribute('data-book-unread') || button.id === 'bk-mark-unread';
         if (completed === wasCompleted) return;
         const next = button.cloneNode();
@@ -54,7 +54,7 @@
             const update = updates.get(id);
             if (!update || url.searchParams.has('incognito')) continue;
             const {page, total} = update;
-            const done = page >= total;
+            const done = update.completed ?? (page >= total);
             const progress = badgeText(page, total);
             url.searchParams.set('page', done ? 1 : page);
             link.href = url.pathname + url.search + url.hash;

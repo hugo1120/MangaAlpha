@@ -48,7 +48,7 @@ CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
 - `cmd/server`：CLI 参数、Windows 系统托盘（`tray_windows.go`）、信号处理和进程生命周期。
 - `internal/app`：组装数据库、115、WebDAV、Bangumi、扫描器、流水线、缓存、归档、缩略图、维护与 HTTP 服务，暴露 `Start()` / `ListenAddr()` / `Shutdown()` / `Close()`。
 - `internal/buildinfo`：版本号与 3.x 大版本代号元信息。
-- `internal/database`：SQLite schema、幂等升级迁移、多用户与权限表（`users.go`）、鉴权哈希（`argon2id` + `SHA-256`）、多存储源、联合库（`union.go`）、目录搜索与无内容 FTS5 索引（`catalog.go` / `search.go`）、多源元数据配置与顺延链表（`metadata_sources.go`）、收藏夹与阅读列表（`collections.go`）、阅读进度与历史墓碑（`progress.go`）、OPDS 映射（`opds.go`）、书架缓存（`shelf_cache.go`）。
+- `internal/database`：SQLite schema、幂等升级迁移、多用户与权限表（`users.go`）、鉴权哈希（`argon2id` + `SHA-256`）、多存储源、联合库（`union.go`）、目录搜索与无内容 FTS5 索引（`catalog.go` / `search.go`）、多源元数据配置与顺延链表（`metadata_sources.go`）、已落库分卷元数据的系列聚合（`series_books_metadata.go`）、收藏夹与阅读列表（`collections.go`）、阅读进度与历史墓碑（`progress.go`）、OPDS 映射（`opds.go`）、书架缓存（`shelf_cache.go`）。
 - `internal/cjk`：基于 OpenCC 开放词典生成的 4,543 组繁简/异体字/日文新字体搜索折叠字表。
 - `internal/oneonefive`：115 Open SDK 封装、Token 自动刷新、限速、目录列表与 `downurl` 获取。
 - `internal/localfs`：本地与 SMB 挂载目录校验、免多余 `stat` 高效遍历、系统垃圾文件过滤与目录浏览。
@@ -63,9 +63,9 @@ CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
 - `internal/maintenance`：Series / Book 手动索引与封面维护任务。
 - `internal/diagnostics`：全平台脱敏诊断日志缓冲与导出。
 - `internal/updater`：跨平台 24 小时版本更新检测。
-- `internal/httpserver`：鉴权与多用户 RBAC 中间件（`auth.go` / `security.go` / `users.go`）、内置书架与 `/admin` / `/account` SPA（`static/ui/`）、内置阅读器静态托管（`static/reader_dist/`）、管理 API（`/admin/api`）、Agent API（`/api/agent/v1`）、Komga v1/v2 兼容 API（`komga*.go` / `collections.go` / `sse.go`）与双入口 OPDS v1.2 / OPDS-PSE（`opds.go`）。
+- `internal/httpserver`：鉴权与多用户 RBAC 中间件（`auth.go` / `security.go` / `users.go`）、内置书架与 `/admin` / `/account` SPA（`static/ui/`）、内置阅读器静态托管（`static/reader_dist/`）、管理 API（`/admin/api`）、Agent API（`agent.go` / `agent_extmeta.go`，扩展源发现、绑定与多源刮削调度）、Komga v1/v2 兼容 API（`komga*.go` / `collections.go` / `sse.go`）与双入口 OPDS v1.2 / OPDS-PSE（`opds.go`）。
 - `web/reader` + `scripts/build-reader.sh`：基于上游 `Suwayomi-WebUI`（MPL-2.0）的简体中文 `/reader/*` Komga REST 宿主适配层（`KomgaHostBridge.ts` + `apply-host.py`）与确定性构建脚本。
-- `mobile` + `android`：基于 `gomobile` 的 Android ARM64 封装与原生设置页。
+- `mobile` + `android`：官方 Android 客户端，支持直接连接远端服务器或通过 `gomobile` 启动本机服务。包含 SAF 目录授权、无原生顶栏的 WebView 书架、原生设置与基于 Mihon 的 Compose 阅读器（`android.reader.*` 设置命名空间）。
 
 ## 安全与红线规则
 

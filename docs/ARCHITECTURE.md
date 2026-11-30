@@ -3,7 +3,7 @@
 ## 1. 总体数据与请求流（v3）
 
 ```text
-浏览器（书架 / 历史 / 简体中文阅读器 / /account / /admin） · Mihon / Koharia · KOReader (OPDS) · AI Agent
+浏览器（书架 / 历史 / 简体中文阅读器 / /account / /admin） · 官方 Android 客户端 · Mihon / Koharia · KOReader (OPDS) · AI Agent
        │  Session Cookie / HTTP Basic Auth / Authorization: Bearer / X-API-Key
        ▼
 internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/api + /api/agent/v1 + /api/v1,/v2 + OPDS)
@@ -19,7 +19,7 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/ap
        │     └── Local / SMB FS（*os.File 原生直读，跳过 Range 缓存） ─── internal/localfs
        ├── 系列封面（外部源 / Bangumi 懒加载缓存与首卷回退） ────────────── internal/thumbnail
        ├── 单部/系列归档维护、全平台脱敏诊断与 24h 跨平台更新检测 ───────── internal/maintenance + diagnostics + updater
-       └── Android 原生封装（gomobile bind + SAF + 可选局域网服务） ────── mobile + android
+       └── Android 客户端本机模式（gomobile bind + SAF + 可选局域网服务） ── mobile + android
 ```
 
 核心铁律（所有后续开发必须严格遵守）：**扫库只读目录与文件名，初始元数据与封面只从离线数据库与已缓存数据获取；严禁在启动、扫库、离线元数据刮削或书架/详情浏览过程中隐式打开或读取任何漫画归档内部字节（包括本地与 SMB 挂载书库）**。一切必须读取归档内部字节才能获得的信息（页表索引、`ComicInfo.xml`、归档第 1 页封面等），只在用户真正打开/阅读该文件时顺带按需读取并缓存，或由管理员显式触发批量任务 / 主动开启可选定时选项时才执行，以保障超大型网络书库的入库与浏览速度。
@@ -59,11 +59,13 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/ap
    - 默认指向与官方 100% 同构的中文简介增强镜像（`zh_cn`：`xJogger/bangumi-archive-zh`），可随时切换 `official`（`bangumi/Archive`）或 `custom` 源；支持每周/每月定时检查更新并自动增量 diff 同步未锁定字段。
    - 启动时若 `terms_schema_version` 落后自动在事务内重建 `bgm_terms` 词表；支持匹配评分明细与 Top-3 近失候选展示。
    - `api.bgm.tv/v0` 客户端支持按关键词或 Subject ID 实时搜索绑定；当当前用户（或回退借用主管理员）已绑定 Bangumi OAuth / PAT 且满足 `EffectiveShowNSFW()` 时，携带授权检索 NSFW 条目并拉取封面（落实 5 道防泄露防线）；每用户独立 Bangumi 单向进度追踪器支持 OAuth 2.0 自动续期。
+   - 单向追踪器在至少一卷或一话的阅读进度标记为 `completed = true` 后计算可同步进度。按识别出的卷或话分别更新 Bangumi 收藏的 `vol_status` 和 `ep_status`。
    - 独立网络代理配置统一作用于 Bangumi、元数据市场/离线源/封面抓取与 GitHub 更新检测，不影响 115 / WebDAV 直连流量。
 3. **多源扩展元数据引擎（`internal/extmeta`）与存储模型**：
    - **声明式元数据市场与只读 Sidecar**：支持订阅 `mangaalpha-repo-v1`（`repo.json`）或接入本地/远程 SQLite（纯 Go 流式解压 `.zst`/`.gz`/`.zip`），以只读模式打开 `mangaalpha_meta_v1` 单表或 `gallery_v1` 四表上游库并在旁构建 FTS5 + 封面 SHA-1 Sidecar 索引；支持标签翻译词典（`tag_translation_text_v1`，`zh` / `bilingual` / `raw`）、已缓存的归档内嵌元数据线索（`ComicInfo.xml`，严禁刮削阶段隐式拆包读取归档）与社区脱敏映射包（`mangaalpha_mapping_v1`，兼容空包零报错同步）。
    - **三张配置表与统一任务历史**：`metadata_repos`、`metadata_sources`、`library_metadata_sources`（按顶层书库配置 `#1 → #2 → ...` 顺延链，跳过联合子库）；所有离线源未命中时由已启用映射包兜底，默认纯离线极速匹配，显式开启后才允许单线程限速防封熔断在线补全；批量刮削与任务记录统一持久化在 `bangumi_scrape_runs`（扩展多源运行以 `ext_` 前缀标识），无已就绪离线源时预检拦截。
    - **`series_metadata` 扩展字段与 `match_origin` 保护**：记录 `ext_source_id`、`ext_entry_id`、`ext_cover_url`、`ext_cover_path` 与 `match_origin`（`auto` / `mapping` / `manual` / `agent`），所有自动批量刮削与增量同步（含 `force`）均严格保护 `manual`、`agent`、升级存量绑定及 `*Lock` 锁定字段。
+   - **系列层分卷元数据聚合**。从已落库的 `book_metadata` 计算 `series_books_metadata` 和 `series_book_tags`，供 Komga `booksMetadata`、书架详情及标签检索使用。聚合去重作者和标签，取最早有效发行日和按卷序首个非空简介。迁移和后续更新均在 SQLite 中完成，无需读取漫画归档。
    - **防 SSRF 网络客户端与脱敏诊断（v3.2.1）**：统一拦截字面量私网/回环/链路本地/CGNAT/Fake-IP URL 及内网主机名；直连模式下对合法公网域名的本地 DNS 解析跳过 `0.0.0.0`/`::` 占位，放行标准透明代理 Fake-IP（`198.18.0.0/15`、`fc00::/18`，双栈优先拨号非 Fake-IPv6），并拒绝混合真实私网 DNS 防 Rebinding；外部封面具备限速、并发上限 2、魔数校验、URL 版本化缓存、指数退避熔断与失败自动回退已缓存首卷缩略图或占位图（绝不在封面请求中隐式拆包）；仓库订阅、源同步与封面异常均记录脱敏 `diagnostics` 事件并返回清晰中文分类提示。详见 [docs/METADATA_SOURCES.md](METADATA_SOURCES.md)。
 4. **NSFW 分级规则与按账号控制**：
    - Bangumi 命中条目严格依据官方 `nsfw == true` 标记；`gallery_v1` 仅当 `category`（忽略大小写）严格等于 `"Non-H"` 时判为非 NSFW；未匹配条目通过 `InferPathNSFW` 辅助识别显式成人目录词；支持 `nsfwLock` 手动锁定。
@@ -71,6 +73,7 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/ap
 ## 5. 内置书架、简体中文阅读器、OPDS、客户端生态与 Agent 接口
 
 - **内置书架、个人账号页与管理后台 SPA（`internal/httpserver/static/ui/`）**：全局管理（`/admin`，7 个全局 Tab）与个人设置（`/account`，个人密码、API Key、NSFW 视图、书架/首页显示数量偏好、Bangumi 追踪器与油猴脚本）分离；支持自动昼夜主题与小鱼图标同步、阅读历史时间线（`/history`）、收藏夹（`/collections`）与阅读列表（`/readlists`）、自定义弹窗（`confirmModal`）、移动端适配与空闲零轮询。
+- **单篇（One-shot）详情**。单册 One-shot 在原有 `/series/{id}` 上展示系列与单卷详情，继续使用同一单册的进度和权限。管理员在同一表单编辑两层元数据，后端在同一事务提交。详情只使用数据库和已缓存数据。
 - **内置简体中文阅读器（`/reader/*`，`web/reader/` + `scripts/build-reader.sh`）**：基于上游 `Suwayomi/Suwayomi-WebUI`（`MPL-2.0`，锁定 `r3592`）构建，默认简体中文与纯黑画布，支持浏览器端自动裁切白边/黑边（手机 `< 900px` 默认开启、桌面默认关闭）、加密包弹窗解锁、以及通过 `GET /api/v1/books/{bookID}/load-status` 实时展示网络串流加载进度。
 - **大书库检索与 Koharia / Mihon 深度兼容**：
   - 独立无内容 FTS5 倒排索引配合 OpenCC 4,543 组字表，实现大库繁简/日文异体字毫秒级检索且非阻塞后台分批构建；
@@ -79,11 +82,12 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/ap
   - `book_read_progress_tombstones`（90 天墓碑）+ HTTP `gzip` + Komga SSE（`/api/v1/sse/v1/events`）确保数十万册大库增量同步流畅。
 - **双入口 OPDS v1.2 + OPDS-PSE（`internal/httpserver/opds.go`）**：提供面向 `opdsforcomic.koplugin` 的 `/api/opds/v1.2`（0-based `pse:lastRead`、零提前建索引、前后章节导航）与标准 Komga `/opds/v1.2/catalog`（1-based `pse:lastRead`、OpenSearch、`?convert=jpeg` 按需转码）。
 - **定时自动化流水线（`internal/pipeline`）**：按服务器本机时区每日/每周串行执行「扫库（联合库可勾选子库）→ 联合刷新 → 多源元数据增量刮削 → 缺封面未匹配作品自动补首卷封面（自动跳过已绑定外部封面作品）」。
-- **Agent 专用接口（`/api/agent/v1/*`，`internal/httpserver/agent.go`）**：支持一键设备授权流（`/api/agent/v1/guide`、`/auth/requests`、`/agent-auth/{id}`）、`/manifest`、`/overview`、书库 CRUD、紧凑分页 `/series` 与单次最多 200 条异构 `/series/batch`，详见 [docs/AGENT_API.md](AGENT_API.md)。
-- **Bangumi 排名与同名合并**：网页版 `/admin/api/bookshelf/*` 按正数 `bgm_subject_id` 分组合并仅作用于网页书架（不修改真实 ID/进度，Komga v1/v2 与 OPDS 客户端保持独立展示）。
+- **Agent 专用接口（`/api/agent/v1/*`）**。`agent.go` 提供设备授权、能力清单、概览、书库 CRUD、系列分页与最多 200 条操作的批处理。`agent_extmeta.go` 提供脱敏的扩展源及优先级链查询、候选搜索、绑定与清除，以及多源刮削任务启动和查询。任务取消沿用通用任务接口。[Agent API 参考手册](AGENT_API.md)
+- **Bangumi 排名与同名合并**。`/admin/api/bookshelf/*` 按正数 `bgm_subject_id` 为网页书架分组合并，官方 Android 客户端内的书架沿用同一视图。真实 ID 与进度按原系列保存，Komga v1/v2 与 OPDS 客户端按原系列展示。
 
-## 6. 脱敏诊断、跨平台更新、纯 Go 构建与 Android 独立版
+## 6. 脱敏诊断、跨平台更新、纯 Go 构建与官方 Android 双模式客户端
 
 - **全平台脱敏诊断（`internal/diagnostics`）**：白名单结构化事件本地轮转存储于 `<DataDir>/diagnostics/`（自动脱敏 URL、凭据、Token、Cookie、API Key、原始 IP 与私人路径；`ClassifyError` 分类前先剥离 URL 防文件名误判），覆盖扫描、归档、WebDAV、Bangumi、扩展元数据（`extmeta_repo` / `extmeta_sync` / `extmeta_cover`）、更新检测与启动失败。
-- **跨平台版本更新检测（`internal/updater`）**：每 24 小时静默检测 GitHub Releases（复用网络代理），Android 端强制校验 `SHA256SUMS` 后经 `PackageInstaller` 拉起安装。
-- **纯 Go 构建与 Android 独立版**：服务端保持 `100% CGO_ENABLED=0`（含纯 Go `modernc.org/sqlite`、`klauspost/compress/zstd`、`nwaples/rardecode`），支持 Windows 系统托盘（`-H=windowsgui`）。Android 独立版通过 `gomobile bind` 封装 `internal/app.App`，支持 SAF 随机读取、原生设置页与按需开启的 `0.0.0.0:<端口>` 局域网服务。详见 [docs/ANDROID.md](ANDROID.md)。
+- **跨平台版本更新检测**。`internal/updater` 每 24 小时检查 GitHub Releases，复用服务端的网络代理配置。Android 远端模式可从原生「手机端设置」检查 APK 更新。本机模式复用内嵌服务的版本检测。两种模式均校验 `SHA256SUMS`，再由 `PackageInstaller` 请求覆盖安装。
+- **纯 Go 服务端**。桌面和服务端构建使用 `CGO_ENABLED=0`，包括 `modernc.org/sqlite`、`klauspost/compress/zstd` 和 `nwaples/rardecode`，Windows 支持系统托盘（`-H=windowsgui`）。
+- **官方 Android 双模式客户端**。远端模式直接连接已有服务器，无需本机 Go 服务或前台服务通知。本机模式通过 `gomobile bind` 内嵌 `internal/app.App`，支持 SAF 随机读取和可选的 `0.0.0.0:<端口>` 局域网监听。两种模式共用无原生顶栏的 WebView 书架和基于 Mihon 的原生阅读器。原生阅读器通过 Komga 接口按账号同步进度，设置使用独立的 `android.reader.*` 命名空间。[Android 使用说明](ANDROID.md)

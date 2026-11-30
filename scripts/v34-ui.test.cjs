@@ -2041,7 +2041,8 @@ test('real renderHome integrates with DISPLAY_PREFS 0 values end-to-end', async 
   assert.match(emptyHTML, /账号设置/);
 });
 
-test('admin overview and account client cards include updated e-ink reader guidance', async () => {
+test('admin overview and account recommend the Android app and share addresses with compatible clients', async () => {
+  const serverURL = 'http://example.invalid:25600';
   const h = createV34Harness({
     includeAdminOverview: true,
     includeAccount: true,
@@ -2055,7 +2056,7 @@ test('admin overview and account client cards include updated e-ink reader guida
           bgmMatched: 1,
           configured115: false,
           webdavAccounts: 0,
-          mihonAddresses: ['http://example.invalid:25600'],
+          mihonAddresses: [serverURL],
           performance: {},
         };
       }
@@ -2066,6 +2067,11 @@ test('admin overview and account client cards include updated e-ink reader guida
           authorizedLibraries: [],
           hiddenLibraryIds: [],
           visibleLibraries: [],
+          clients: {
+            komgaUrl: serverURL,
+            koreaderOpdsUrl: serverURL + '/api/opds/v1.2',
+            komgaOpdsUrl: serverURL + '/opds/v1.2/catalog',
+          },
         };
       }
       if (url === '/admin/api/auth/api-keys' || url === '/admin/api/auth/sessions') return [];
@@ -2076,14 +2082,31 @@ test('admin overview and account client cards include updated e-ink reader guida
 
   const adminBody = h.doc.createElement('div');
   adminBody.id = 'admin-tab-body';
-  await h.ctx.renderAdminOverview(adminBody);
-  assert.match(adminBody.innerHTML, /性能较强的 Android 墨水屏设备同样推荐，建议在设置中开启无动画模式/);
-  assert.match(adminBody.innerHTML, /封闭式墨水屏阅读器.*opdsforcomic\.koplugin/);
+  const addresses = [serverURL, serverURL + '/api/opds/v1.2', serverURL + '/opds/v1.2/catalog'];
+  const releaseURL = 'https://github.com/xJogger/MangaAlpha/releases/latest';
+  for (const isAndroidApp of [false, true]) {
+    h.ctx.navigator.userAgent = isAndroidApp ? 'Mozilla/5.0 FK115Android/1' : 'Mozilla/5.0 (Android) Chrome/145';
+    await h.ctx.renderAdminOverview(adminBody);
+    await h.ctx.renderAccountPage();
+    const accountBody = h.doc.getElementById('page-content');
 
-  await h.ctx.renderAccountPage();
-  const accountHTML = h.doc.getElementById('page-content').innerHTML;
-  assert.match(accountHTML, /性能较强的 Android 墨水屏设备同样推荐，建议在设置中开启无动画模式/);
-  assert.match(accountHTML, /封闭式墨水屏阅读器.*opdsforcomic\.koplugin/);
+    for (const [body, title, badge] of [
+      [adminBody, '客户端接入地址', '当前正在使用'],
+      [accountBody, '阅读客户端接入地址', '当前客户端'],
+    ]) {
+      const card = body.querySelectorAll('.card').find((el) => el.querySelector('h3')?.textContent === title);
+      assert.ok(card, title);
+      const download = card.querySelector(`a[href="${releaseURL}"]`);
+      assert.match(download.textContent, /MangaAlpha 官方 Android 客户端/);
+      assert.equal(download.getAttribute('rel'), 'noopener noreferrer');
+      assert.match(card.innerHTML, /Android 首选[\s\S]*连接远端服务器[\s\S]*消残影闪屏/);
+      assert.match(card.innerHTML, /Koharia.*Komga 扩展.*Mihon/);
+      assert.match(card.innerHTML, /封闭式墨水屏阅读器.*opdsforcomic\.koplugin/);
+      assert.deepEqual(card.querySelectorAll('.code-box').map((el) => el.textContent.trim()), addresses);
+      assert.equal(card.querySelectorAll('.badge-success').map((el) => el.textContent).includes(badge), isAndroidApp);
+    }
+    assert.ok(accountBody.querySelector(`button[data-acc-copy="${serverURL}"]`));
+  }
 });
 
 test('book Bangumi modal lists and filters relations, then refreshes metadata and the cover on bind and clear', async () => {

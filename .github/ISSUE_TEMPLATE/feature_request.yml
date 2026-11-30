@@ -20,7 +20,7 @@ body:
         - 存储源 / 联合库 / 扫描
         - Bangumi 刮削 / 追踪 / 油猴脚本
         - Komga / OPDS / 第三方客户端兼容
-        - Android 独立版
+        - 官方 Android 客户端
         - AI Agent API / 部署与运维
         - 其他
     validations:

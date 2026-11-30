@@ -15,12 +15,12 @@
   <img src="docs/images/showcase-bookshelf.jpg" alt="MangaAlpha 网页书架首页与手机端阅读历史时间线实景" width="920">
 </p>
 
-**MangaAlpha**（原名 `fake-komga-115`）是一个 **100% 纯 Go（`CGO_ENABLED=0`）单文件自包含**的轻量级 Komga 兼容漫画书库与阅读服务端，也提供可独立运行的 Android App。
+**MangaAlpha**（原名 `fake-komga-115`）是一个 **100% 纯 Go（`CGO_ENABLED=0`）单文件自包含**的 Komga 兼容漫画书库与阅读服务端，并提供支持**远端连接与本机独立运行**的**官方 Android 客户端**，内置原生阅读器。
 
 它把 **115 网盘**、**服务器本地 / SMB 挂载目录** 与 **WebDAV（CloudDrive2 / OpenList / NAS）** 统一汇入同一个书库（支持多源分层叠加联合库），内置 **响应式网页书架与阅读历史时间线**、**支持自动裁切白边的简体中文双页网页阅读器**、**多源元数据刮削中心（内置 Bangumi 中文简介增强镜像与声明式元数据市场）**、**跨平台更新检测** 与 **AI Agent 书库治理接口**，并完整兼容 **Mihon（Komga 扩展）**、**Koharia** 与 **KOReader（OPDS v1.2 + OPDS-PSE）** 客户端。
 
 ```text
-内置网页书架 (/) · 阅读历史 (/history) · 简体中文阅读器 (/reader/*) · Mihon / Koharia · KOReader OPDS · AI Agent (/api/agent/v1)
+内置网页书架 (/) · 阅读历史 (/history) · 简体中文阅读器 (/reader/*) · 官方 Android 客户端 · Mihon / Koharia · KOReader OPDS · AI Agent (/api/agent/v1)
                        ↓ (Session Cookie / HTTP Basic Auth / Bearer & X-API-Key)
                                      MangaAlpha
                ├── 115 Open API ──────────────→ downurl + HTTP Range 分块按需流式解压
@@ -45,14 +45,15 @@
 - **默认支持 PDF**：115、本地 / SMB 和 WebDAV 书库均可扫描并逐页阅读 PDF。常见单图扫描页按需直抽，JPEG 原图在无需旋转时原样传输。图文排版等复杂页由内置 PDFium WebAssembly 渲染并缓存。PDF 支持空用户密码的权限加密。
 - **网络串流加载进度可视化**：在阅读 115 / WebDAV 远程归档时，实时展示首次建索引与单页拉取/解压的来源、阶段、已缓冲字节、百分比进度条与耗时；本地或缓存命中页面零额外干扰。
 
-### 2. 响应式书架、阅读历史时间线与 Komga 客户端生态
+### 2. 响应式书架、阅读历史时间线与客户端生态
 
 - **全端自适应书架（`/`）与昼夜图标统一**：默认自动跟随系统日/夜模式（可手动固定），顶栏与浏览器标签页（含 `/reader/*` 阅读器）统一按书架主题切换黑底白鱼 / 白底线稿鱼标识；针对 `360px ~ 412px` 手机竖屏深度适配，零挤压裁切，空闲状态零后台轮询。
 - **阅读历史时间线（`/history`）**：按本机自然日分组（`今天` / `1~6 天前` / `YYYY-MM-DD`）记录阅读中与已读完卷；同一天连读同一部作品的多卷自动折叠并可一键展开「当天另有 N 卷」，支持按书名/卷名检索与分页加载。
-- **收藏夹（`/collections`）与阅读列表（`/readlists`）**：完整持久化存储与 Komga REST CRUD，支持手动排序、作品/单卷页快捷加入并与 Koharia 双向同步。
-- **多版本切换与 Bangumi 油猴脚本**：支持按 Bangumi 排名排序与「合并相同 Bangumi ID」（仅网页书架生效）；作品页提供默认折叠的多版本切换面板，跨库卡片与详情页清晰标注书库与文件来源；内置 `/bgm/{subjectID}` 直达入口与个人账号页（`/account`）一键安装的 Bangumi 油猴脚本（`.user.js`），浏览 `bgm.tv` 时自动探测本库收录状态并直达。
-- **深度兼容 Koharia 与 Mihon**：支持 `(<q>) OR tag:(<q>)` 联合检索、Komga 字段检索与 `relevance` 排序、90 天进度重置墓碑保护、轻量 Komga SSE 事件流（`/api/v1/sse/v1/events`）、`/api/v2/authors` 分页作者接口与 HTTP `gzip` 压缩，数十万册大库依然流畅同步。
-- **墨水屏与 OPDS v1.2 + OPDS-PSE 双入口在线页流**：**封闭式墨水屏阅读器**（支持安装 KOReader 的设备）推荐使用 **[KOReader](https://koreader.rocks/) + [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)**（[@hugo1120](https://github.com/hugo1120) 开发的漫画 OPDS 插件，接入 `/api/opds/v1.2`，支持零提前建索引、点击章节直读、章末自动切下一章、前后 5 章导航与双向同步进度）；**性能较强的 Android 墨水屏设备**推荐使用 **[Koharia](https://github.com/Mister-album/Koharia)** 并开启**无动画模式**；同时提供标准 Komga OPDS v1.2（`/opds/v1.2/catalog`）与 `?convert=jpeg` 按需转码。
+- **收藏夹（`/collections`）与阅读列表（`/readlists`）**支持手动排序、从作品或单卷页快捷加入，并与官方 Android 客户端及支持 Komga REST 的客户端同步。
+- **多版本切换与 Bangumi 油猴脚本**。网页书架（含官方 Android 客户端内的书架）支持按 Bangumi 排名排序及「合并相同 Bangumi ID」。作品页可切换版本，跨库卡片和详情页标注书库及文件来源。可从个人账号页（`/account`）安装 Bangumi 油猴脚本，在浏览 `bgm.tv` 时查询本库收录状态，并通过 `/bgm/{subjectID}` 打开作品。
+- **系列分卷元数据与单篇详情**。Komga `booksMetadata` 汇总各卷标签、作者、最早有效发行日和按卷序首个非空简介。系列简介为空时，书架使用该分卷简介。单册 One-shot 固定显示「单篇」标识，在原有 `/series/{id}` 地址提供系列与单卷一体化详情。管理员可在同一窗口编辑系列与单卷元数据，并在同一事务内保存。
+- **Android 手机和平板首选官方 Android 客户端**。远端直连无需手机常驻本机服务，可使用完整网页书架和基于 Mihon 的原生阅读器。服务端继续兼容 **Koharia** 与 **Mihon（Komga 扩展）**，提供联合检索、`relevance` 排序、90 天进度重置墓碑、Komga SSE、分页作者接口与 HTTP `gzip`。
+- **墨水屏与 OPDS**。开放式 Android 墨水屏可用官方 Android 客户端关闭翻页动画并按需开启消残影闪屏，也可使用 Koharia 的无动画模式。支持安装 KOReader 的封闭式墨水屏推荐使用 KOReader 搭配漫画 OPDS 插件，从 `/api/opds/v1.2` 逐章阅读并同步进度。标准 Komga OPDS v1.2（`/opds/v1.2/catalog`）支持 OPDS-PSE 和 `?convert=jpeg` 按需转码。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
 
 ### 3. 多存储源共存、分层联合库与自动化流水线
 
@@ -76,8 +77,9 @@
   - 后台一键下载校验离线索引并本地秒级批量匹配，默认接入与官方 100% 同构的 **中文简介增强镜像（[`xJogger/bangumi-archive-zh`](https://github.com/xJogger/bangumi-archive-zh)）**，全站非 NSFW 外文简介已翻译为简体中文；也可随时切回 `bangumi/Archive` 官方原版或自定义兼容源，支持每周/每月定时检查更新并自动增量 diff 同步未锁定字段。
   - 作品详情页支持 `api.bgm.tv/v0` 实时搜索或粘贴 Subject ID / 链接精准绑定，并支持切换至已就绪的扩展离线源检索绑定；当已绑定 Bangumi OAuth / PAT 账号且开启 `show_nsfw` 时，自动携带用户授权检索 `api.bgm.tv` 的 NSFW 条目并拉取对应封面（若 Bangumi NSFW 封面因权限受限不可用且已配置就绪的扩展离线图库，可自动按只读方式从离线图库保底显示封面而不改写 Bangumi 绑定）；深度兼容双序方括号、`x` 合著作者、中英混排、扫图组噪音清洗与 `台版 / 港版 / 番外篇` 子目录父级回溯。
   - 支持独立专用代理（`http` / `https` / `socks5` / `socks5h`），统一加速 Bangumi、元数据市场/封面抓取与 GitHub 更新检测，**不影响 115 与 WebDAV 直连流量**。
+- **Bangumi 单向进度追踪**在至少读完一卷或一话后触发，按账号向 Bangumi 同步卷进度（`vol_status`）和话进度（`ep_status`）。
 - **NSFW 精准分级与默认隐藏**：严格依据 Bangumi 官方 `nsfw: true` 字段与扩展源分级规则（如 `gallery_v1` 严格按 `Non-H` 分类豁免，辅以未命中目录成人关键词识别与手动锁定）标记，默认隐藏；支持按用户授权与个人开关独立控制。
-- **多用户分权体系、跨平台更新与自升级、AI Agent API**：支持 1 个主管理员 + 多个普通用户（`argon2id` 密码哈希），支持按账号精细分配书库白名单与 NSFW 访问权限；每位用户拥有完全独立的阅读进度、阅读历史、收藏夹、阅读列表、阅读器偏好、个人 API Key 与 Bangumi 进度追踪器，兼容 Session Cookie、`HTTP Basic Auth`、`Bearer` 与 `X-API-Key`；内置 24 小时跨平台更新检测（单文件服务端支持后台校验 `SHA256SUMS` 无感自升级，Android 端支持校验与应用内 `PackageInstaller` 安装）、全平台白名单脱敏诊断日志导出，以及管理员专属 `/api/agent/v1` AI Agent 批量治理接口（见 [docs/AGENT_API.md](docs/AGENT_API.md)）。
+- **多用户分权体系、跨平台更新与自升级、AI Agent API**。支持 1 个主管理员和多个普通用户（`argon2id` 密码哈希），按账号分配书库及 NSFW 访问权限。阅读数据、客户端设置、API Key 与 Bangumi 追踪均按账号隔离。接口支持 Session Cookie、HTTP Basic Auth、Bearer 和 `X-API-Key`。服务端每 24 小时检测更新，支持校验 `SHA256SUMS` 后自升级，也可导出脱敏诊断日志。管理员专属 `/api/agent/v1` 支持查询扩展数据源、绑定元数据和调度多源刮削。[Agent API 参考手册](docs/AGENT_API.md)
 
 ---
 
@@ -138,14 +140,11 @@ make build
 ./mangaalpha
 ```
 
-### Android 独立版
+### 官方 Android 客户端（远端连接 + 本机服务双模式）
 
-从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载官方签名包 `mangaalpha-arm64.apk`（ARM64）。它在手机本机独立运行，支持手机目录（SAF）、115 和 WebDAV，内置原生「手机端设置」页（服务状态、应用内 `SHA256SUMS` 校验更新、可选开启局域网漫画服务器、脱敏诊断日志导出）与状态栏/安全区自适应，不与家里的服务器自动同步。详情见 [docs/ANDROID.md](docs/ANDROID.md)。
+下载官方签名包 `mangaalpha-arm64.apk`，支持 Android 8.0+ ARM64 设备。首次启动时可连接现有 MangaAlpha 服务器，使用服务器账号在设备间同步阅读数据，也可在手机上启动内嵌服务，管理手机目录（SAF）、115 和 WebDAV 书库。两种模式均提供内置原生阅读器，并可在「手机端设置」切换。[APK 下载](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
 
-**使用提示**：
-- 在手机上连接同机 **CloudDrive2** 扫描大库或持续阅读时，建议在系统省电 / 应用管理中将 **CloudDrive2** 与 **MangaAlpha** 两者的后台权限均设为「无限制」，避免系统休眠冻结进程；
-- 小米 MIUI / HyperOS 等系统默认单行折叠静音常驻通知，下拉或长按通知即可展开「手机端设置 / 停止」快捷按钮，也可在网页「管理后台」顶栏直接进入；
-- 本地 SAF 目录与 WebDAV 归档读取已做文件大小校准、瞬态重试与 ZIP/RAR 魔数回退加固，如遇异常可在「手机端设置」开启详细排障并导出脱敏诊断日志反馈。
+本机模式可按需向局域网提供服务。两种模式均可从「手机端设置」检查应用更新、校验 APK 并导出脱敏诊断日志。
 
 ### 命令行参数与环境变量
 
@@ -178,13 +177,12 @@ make build
 - `+` 或 `&` 连接的标题仅在完整标题吻合或各部分同属一部作品正式标题/别名时才参与自动匹配，合集不会误匹配单部作品，仍可手动搜索或填条目 ID 绑定。
 - **为什么个别作品点击 `bgm.tv` 链接提示“数据库中没有查询您所指定的条目”？** 这是 Bangumi 官网未登录访问限制，在浏览器登录 `bgm.tv` 账号后重新打开即可正常查看。
 
-### 连接客户端（Koharia / Mihon / KOReader）与 AI Agent
-- **[Koharia](https://github.com/Mister-album/Koharia)（推荐 Android Komga 客户端 / Android 墨水屏）**：原生 Komga 支持，完整兼容本服务的搜索语法、收藏夹、阅读列表与 SSE 进度同步；**性能较强的 Android 墨水屏设备**同样推荐使用 Koharia，并在设置中开启**无动画模式**以获得更佳的墨水屏翻页体验；新增 Komga 服务器填入 `http://<服务器IP>:25600` 与账号密码（或后台生成的 API Key）即可使用。
-- **[Mihon](https://mihon.app/)**：安装 Komga 扩展，填入 `http://<服务器IP>:25600` 与账号密码。
-- **[KOReader](https://koreader.rocks/)（封闭式墨水屏阅读器推荐）**：
-  - **封闭式墨水屏阅读器**（支持安装 KOReader 的设备）推荐使用 **[KOReader](https://koreader.rocks/) + [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)**（[@hugo1120](https://github.com/hugo1120) 开发的漫画 OPDS 插件），在 `OPDS catalog (Comic)` 中填入 `http://<服务器IP>:25600/api/opds/v1.2` 与账号密码，即可获得点击章节直读、章末自动切下一章、前后 5 章导航、零提前建索引与双向同步阅读进度体验；
-  - 同时也提供标准 Komga OPDS v1.2 入口 `http://<服务器IP>:25600/opds/v1.2/catalog`（支持 OPDS-PSE 在线页流与 OpenSearch 搜索），兼容其他标准 OPDS 漫画客户端。
-- **AI Agent 治理**：携带 `Authorization: Bearer <API_KEY>` 请求 `GET /api/agent/v1/manifest` 即可发现全部管理能力，详见 [docs/AGENT_API.md](docs/AGENT_API.md)。
+### 连接客户端与 AI Agent
+
+1. **官方 Android 客户端（Android 手机、平板及墨水屏首选）**。下载 `mangaalpha-arm64.apk`，首次打开选择「连接远端服务器」，填入 `http://<服务器IP>:25600` 后登录，即可使用完整书架与内置原生阅读器。Android 墨水屏可在阅读设置中关闭翻页动画并开启消残影闪屏。[Releases](https://github.com/xJogger/MangaAlpha/releases/latest)
+2. **Koharia 与 Mihon（第三方 Komga 客户端）**。Koharia 新增 Komga 服务器时填入 `http://<服务器IP>:25600` 与账号密码，或使用个人 API Key。Mihon 安装 Komga 扩展后填入同一地址与账号密码。[Koharia](https://github.com/Mister-album/Koharia) · [Mihon](https://mihon.app/)
+3. **KOReader（封闭式墨水屏推荐）**。安装漫画 OPDS 插件后，在 `OPDS catalog (Comic)` 填入 `http://<服务器IP>:25600/api/opds/v1.2` 与账号密码，支持章节直读、前后章节导航、章末切换下一章和双向进度同步。其他标准 OPDS 客户端可接入 `http://<服务器IP>:25600/opds/v1.2/catalog`，使用 OPDS-PSE 在线页流与 OpenSearch 搜索。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
+4. **AI Agent 治理**。携带 `Authorization: Bearer <API_KEY>` 请求 `GET /api/agent/v1/manifest` 可发现管理能力。[Agent API 参考手册](docs/AGENT_API.md)
 
 ---
 
@@ -209,7 +207,7 @@ systemctl --user start fake-komga-115
 
 ## 项目文档
 
-- [docs/ANDROID.md](docs/ANDROID.md)：Android 独立版安装、SAF 目录权限、局域网服务与签名构建说明
+- 官方 Android 客户端的双模式接入、原生阅读器、SAF 目录授权、局域网服务及签名构建。[docs/ANDROID.md](docs/ANDROID.md)
 - [docs/AGENT_API.md](docs/AGENT_API.md)：AI Agent 专用书库管理接口（`/api/agent/v1`）参考手册
 - [docs/METADATA_SOURCES.md](docs/METADATA_SOURCES.md)：开放元数据市场（`repo.json`）、离线索引规范、标签翻译词典、脱敏映射包与 SSRF 防护规范
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构、鉴权、多源流式读取、多源元数据中心与内置阅读器原理
@@ -229,7 +227,8 @@ systemctl --user start fake-komga-115
 - **[Bangumi 番组计划](https://bgm.tv/) 与 [`bangumi/Archive`](https://github.com/bangumi/Archive)**：感谢 Sai 与全体番组计划维基编辑者多年积累的高质量中文 ACGN 资料库，以及官方持续开放的离线数据快照与 Open API。
 - **[OpenList](https://github.com/OpenListTeam/OpenList) 与 [`OpenListTeam/115-sdk-go`](https://github.com/OpenListTeam/115-sdk-go)**：提供了稳定易用的 115 开放平台 Go SDK、OAuth 授权工具以及优秀的 WebDAV 多存储聚合实践。
 - **[CloudDrive2](https://www.clouddrive2.com/)**：提供了高性能的云盘挂载与标准 WebDAV 服务支持，让多种网盘通过 WebDAV 流式接入漫画书库更加便捷。
-- **[Mihon](https://mihon.app/) 与 [Koharia](https://github.com/Mister-album/Koharia)**：优秀的 Android 漫画阅读客户端（Koharia 原生支持 Komga 生态），推动了 Komga 客户端体验的普及与打磨。
+- Android 原生阅读器的 Compose 界面、分页和条漫渲染基于 Mihon `v0.21.3`、ImageDecoder 与 Subsampling Scale Image View 适配，三者均使用 Apache License 2.0。[Mihon](https://github.com/mihonapp/mihon) · [ImageDecoder](https://github.com/mihonapp/image-decoder) · [Subsampling Scale Image View](https://github.com/tachiyomiorg/subsampling-scale-image-view) · [许可与声明](docs/licenses/android-reader/)
+- 感谢 Koharia 维护 Komga 客户端及相关兼容能力。[Koharia](https://github.com/Mister-album/Koharia)
 - **[KOReader](https://koreader.rocks/) 与 [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin)**（[@hugo1120](https://github.com/hugo1120)）：为墨水屏设备带来了体验极佳的 OPDS 逐页流式漫画阅读、预取低内存解码与章节导航能力。
 - **Go 核心开源库**：感谢 [`modernc.org/sqlite`](https://gitlab.com/cznic/sqlite)（纯 Go 无 CGO SQLite 引擎）、[`klauspost/compress`](https://github.com/klauspost/compress)（纯 Go Zstandard 流式解压）、[`nwaples/rardecode`](https://github.com/nwaples/rardecode)（纯 Go RAR4/RAR5 解码器）、[`go-chi/chi`](https://github.com/go-chi/chi) 与 Go 标准库及 `golang.org/x` 团队。
 - **PDF 阅读**由 [go-pdfium](https://github.com/klippa-app/go-pdfium)、[wazero](https://github.com/tetratelabs/wazero) 和 [PDFium](https://pdfium.googlesource.com/pdfium/) 提供支持。发行版包含[许可与声明](docs/licenses/pdf/)。
@@ -246,5 +245,6 @@ systemctl --user start fake-komga-115
 
 - 主服务代码、内置书架与管理后台前端遵循 [MIT License](LICENSE) 开源。
 - 内置网页阅读器（`web/reader/` 与 `/reader/*` 构建产物）基于上游 [Suwayomi-WebUI](https://github.com/Suwayomi/Suwayomi-WebUI) 修改集成，该子模块与衍生适配文件遵循 [Mozilla Public License 2.0 (MPL-2.0)](web/reader/LICENSE)。
+- Android 原生阅读器中的 Mihon `v0.21.3` Compose 界面和分页、条漫渲染适配，以及 ImageDecoder 与 Subsampling Scale Image View，均遵循 Apache License 2.0。[第三方许可全文与组件来源](docs/licenses/android-reader/)
 - 内嵌的大版本代号字形子集（`internal/httpserver/static/ui/codename-subset.woff2`）源自 [LXGW WenKai](https://github.com/lxgw/LxgwWenKai)，遵循 [SIL Open Font License 1.1](internal/httpserver/static/ui/LICENSE-LXGW-WenKai-OFL.txt)。
 - CJK 繁简与日文异体字折叠字表（`internal/cjk/table_data.go`）源自 [OpenCC](https://github.com/BYVoid/OpenCC) 开源词典，遵循 Apache License 2.0。

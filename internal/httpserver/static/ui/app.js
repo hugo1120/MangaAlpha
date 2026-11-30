@@ -5474,11 +5474,14 @@
 
       <div class="grid-2">
         <div class="card">
-          <h3>客户端接入地址（Koharia / Mihon / KOReader）</h3>
-          <p style="color:var(--text-secondary);font-size:13px">使用账号密码（HTTP Basic）或在右上角进入 <a href="/account" data-nav style="color:var(--accent)">「账号设置」</a> 生成专属 API Key 登录（KOReader 仅需填用户名密码）：</p>
+          <h3>客户端接入地址</h3>
+          <p style="color:var(--text-secondary);font-size:13px">使用账号密码登录。支持 API Key 的客户端也可使用在 <a href="/account" data-nav style="color:var(--accent)">「账号设置」</a> 中生成的个人密钥。</p>
           <div style="display:grid;gap:8px;margin-top:10px">
             <div style="font-size:12.5px;color:var(--text-secondary)">
-              <strong>Komga 客户端</strong>（推荐 <a href="https://github.com/Mister-album/Koharia" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Koharia ↗</a> Android 阅读器，性能较强的 Android 墨水屏设备同样推荐，建议在设置中开启无动画模式；或 <a href="https://mihon.app/" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Mihon ↗</a> Komga 扩展）
+              <a href="https://github.com/xJogger/MangaAlpha/releases/latest" target="_blank" rel="noopener noreferrer" style="color:var(--accent)"><strong>MangaAlpha 官方 Android 客户端 ↗</strong></a>（Android 首选）
+              ${isAndroidClient() ? '<span class="badge badge-success">当前正在使用</span>' : ''}
+              <div>安装后选「连接远端服务器」，填入下方地址登录。远端模式无常驻服务，支持同名合并、多版本切换和内置 Mihon 原生阅读器，可开启墨水屏消残影闪屏。</div>
+              <div>第三方 Komga 客户端共用此地址，包括 <a href="https://github.com/Mister-album/Koharia" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Koharia ↗</a> 和装有 Komga 扩展的 <a href="https://mihon.app/" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Mihon ↗</a>。</div>
             </div>
             ${(addrs.length ? addrs : [st.adminUrl || location.origin]).map((u) => `<div class="code-box">${esc(u)}</div>`).join('')}
             <div style="font-size:12.5px;color:var(--text-secondary);margin-top:4px">
@@ -10683,7 +10686,7 @@
             </div>
           ` : `
             <div class="empty-box">
-              <p style="margin:0 0 12px">${search ? '没有找到匹配的收藏夹。' : '还没有创建任何收藏夹。你可以在这里创建，或从任意漫画详情页快速加入，与 Koharia 实时同步。'}</p>
+              <p style="margin:0 0 12px">${search ? '没有找到匹配的收藏夹。' : '还没有创建任何收藏夹。你可以在这里创建，或从任意漫画详情页快速加入，与客户端实时同步。'}</p>
               <button type="button" class="btn btn-primary btn-sm" id="btn-empty-create-col">+ 创建收藏夹</button>
             </div>
           `}
@@ -10880,7 +10883,7 @@
             </div>
           ` : `
             <div class="empty-box">
-              <p style="margin:0 0 12px">${search ? '没有找到匹配的阅读列表。' : '还没有创建任何阅读列表。你可以在这里创建，或将不同作品的单卷加入列表，与 Koharia 实时同步。'}</p>
+              <p style="margin:0 0 12px">${search ? '没有找到匹配的阅读列表。' : '还没有创建任何阅读列表。你可以在这里创建，或将不同作品的单卷加入列表，与客户端实时同步。'}</p>
               <button type="button" class="btn btn-primary btn-sm" id="btn-empty-create-rl">+ 创建阅读列表</button>
             </div>
           `}
@@ -11356,6 +11359,7 @@
         state.auth.hasHiddenLibraries = initialHiddenSet.size > 0;
       }
       const clients = (me && me.clients) || {};
+      const isAndroidUA = isAndroidClient();
       const komgaURL = clients.komgaUrl || location.origin;
       const koreaderURL = clients.koreaderOpdsUrl || `${location.origin}/api/opds/v1.2`;
       const komgaOpdsURL = clients.komgaOpdsUrl || `${location.origin}/opds/v1.2/catalog`;
@@ -11453,11 +11457,16 @@
 
         <div class="grid-2">
           <div class="card">
-            <h3>外部阅读客户端接入地址</h3>
-            <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0">使用当前账号的用户名与密码（或右侧生成的个人 API Key）即可登录以下客户端，阅读进度与收藏夹与网页端实时同步：</p>
+            <h3>阅读客户端接入地址</h3>
+            <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0">使用当前账号的用户名与密码登录。支持 API Key 的客户端也可使用本页生成的个人密钥。</p>
             <div style="display:grid;gap:10px">
               <div>
-                <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px"><strong>Komga 客户端</strong>（推荐 <a href="https://github.com/Mister-album/Koharia" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Koharia ↗</a> Android 阅读器，性能较强的 Android 墨水屏设备同样推荐，建议在设置中开启无动画模式；或 <a href="https://mihon.app/" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Mihon ↗</a> Komga 扩展）</div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">
+                  <a href="https://github.com/xJogger/MangaAlpha/releases/latest" target="_blank" rel="noopener noreferrer" style="color:var(--accent)"><strong>MangaAlpha 官方 Android 客户端 ↗</strong></a>（Android 首选）
+                  ${isAndroidUA ? '<span class="badge badge-success">当前客户端</span>' : ''}
+                  <div>选「连接远端服务器」，填入下方地址登录，即可使用完整书架与内置原生阅读器。阅读进度、收藏夹和阅读列表随账号同步。墨水屏可关闭翻页动画并开启消残影闪屏。</div>
+                  <div>第三方 Komga 客户端共用此地址，包括 <a href="https://github.com/Mister-album/Koharia" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Koharia ↗</a> 和装有 Komga 扩展的 <a href="https://mihon.app/" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Mihon ↗</a>。</div>
+                </div>
                 <div style="display:flex;gap:6px;align-items:center">
                   <div class="code-box" style="flex:1;min-width:0;margin:0">${esc(komgaURL)}</div>
                   <button type="button" class="btn btn-sm" style="flex-shrink:0" data-acc-copy="${esc(komgaURL)}">复制</button>
@@ -11494,7 +11503,7 @@
               ? '支持通过 <code>Authorization: Bearer &lt;密钥&gt;</code> 或 <code>X-API-Key: &lt;密钥&gt;</code> 访问 Komga 接口、油猴脚本与 AI Agent 接口（<code>GET /api/agent/v1/manifest</code>），随时可单独吊销。'
               : '可用于 Komga 客户端（<code>X-API-Key</code>）或油猴脚本免密认证，随时可单独吊销。'}</p>
             <div class="inline-action-bar" style="margin-bottom:12px">
-              <input type="text" id="acc-ak-name" value="${esc(presetKey)}" placeholder="备注名称，例如：手机 Koharia" style="height:36px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+              <input type="text" id="acc-ak-name" value="${esc(presetKey)}" placeholder="备注名称，例如：第三方客户端 / 油猴脚本" style="height:36px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
               <button type="button" class="btn btn-primary" id="acc-ak-create">生成 API Key</button>
             </div>
             <div id="acc-ak-revealed" style="display:none;margin-bottom:12px"></div>

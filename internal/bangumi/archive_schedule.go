@@ -10,6 +10,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 const (
@@ -305,7 +306,11 @@ func (s *Service) checkArchiveScheduleOnce() {
 	}
 	if _, err := s.archive.StartOnlineUpdateWithOptions(false); err != nil {
 		if s.logger != nil {
-			s.logger.Warn("scheduled Bangumi archive update skipped", "slot", slot, "error", err)
+			if errors.Is(err, netguard.ErrCellularConfirmRequired) {
+				s.logger.Info("scheduled Bangumi archive update skipped on metered network", "slot", slot)
+			} else {
+				s.logger.Warn("scheduled Bangumi archive update skipped", "slot", slot, "error", err)
+			}
 		}
 		return
 	}

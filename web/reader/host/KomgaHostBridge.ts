@@ -75,6 +75,7 @@ interface KomgaBookDTO {
     name: string;
     number: number;
     fileLastModified?: string;
+    sizeBytes?: number;
     media?: {
         pagesCount?: number;
     };
@@ -99,6 +100,7 @@ interface ChapterRecord {
     name: string;
     uploadDate: string;
     pageCount: number;
+    sizeBytes: number;
     isRead: boolean;
     lastPageRead: number;
     isBookmarked: boolean;
@@ -225,6 +227,12 @@ export interface ArchivePasswordPromptRequest {
 }
 
 type ArchivePasswordPromptHandler = (req: ArchivePasswordPromptRequest) => Promise<boolean>;
+
+interface LowBandwidthPreferences {
+    lowBandwidthMode: boolean | null;
+    lowBandwidthPolicy: 'off' | 'default_on' | 'force_on';
+    lowBandwidthEffective: boolean;
+}
 
 interface KomgaAPIError extends Error {
     code?: string;
@@ -460,11 +468,103 @@ class KomgaBridgeImpl {
         return this.currentUserId ? { 'X-FK115-User-Id': this.currentUserId } : {};
     }
 
+    private lowBandwidthPreferences: LowBandwidthPreferences | null = null;
+    private lowBandwidthRevision = 0;
+    private lowBandwidthSaving = false;
+    private lowBandwidthListeners = new Set<() => void>();
+    private lowBandwidthSession = new Map<string, 'enabled' | 'dismissed'>();
+    private pageSizes = new Map<string, Map<number, number>>();
+    private averagePageSizes = new Map<string, number>();
+
+    public subscribeLowBandwidth = (listener: () => void): (() => void) => {
+        this.lowBandwidthListeners.add(listener);
+        return () => { this.lowBandwidthListeners.delete(listener); };
+    };
+
+    public getLowBandwidthPreferences = () => this.lowBandwidthPreferences;
+
+    private applyLowBandwidthPreferences(preferences: LowBandwidthPreferences) {
+        if (this.lowBandwidthPreferences &&
+            this.lowBandwidthPreferences.lowBandwidthEffective !== preferences.lowBandwidthEffective) {
+            this.lowBandwidthRevision++;
+        }
+        this.lowBandwidthPreferences = preferences;
+        this.lowBandwidthListeners.forEach((listener) => listener());
+    }
+
+    private async refreshLowBandwidth() {
+        if (this.lowBandwidthSaving || this.identityMismatch) return;
+        const previous = this.lowBandwidthPreferences;
+        try {
+            const { preferences, user } = await komgaFetch<{ preferences: LowBandwidthPreferences; user: { id: string } }>(
+                '/admin/api/me',
+            );
+            const userId = await this.ensureUserContext();
+            if (!userId || this.identityMismatch || user.id !== userId) return;
+            if (preferences && !this.lowBandwidthSaving && this.lowBandwidthPreferences === previous) {
+                this.applyLowBandwidthPreferences(preferences);
+            }
+        } catch {
+            // Individual image requests still use the server-side account policy.
+        }
+    }
+
+    public async saveLowBandwidth(value: boolean) {
+        if (this.lowBandwidthSaving) return;
+        this.lowBandwidthSaving = true;
+        try {
+            const id = await this.ensureUserContext();
+            if (!id || this.identityMismatch) throw new Error('请重新打开阅读器后再试');
+            const { preferences } = await komgaFetch<{ preferences: LowBandwidthPreferences }>(
+                '/admin/api/me/preferences', {
+                    method: 'PUT',
+                    headers: this.userBoundHeaders(),
+                    body: JSON.stringify({ lowBandwidthMode: value }),
+                },
+            );
+            this.applyLowBandwidthPreferences(preferences);
+        } finally {
+            this.lowBandwidthSaving = false;
+        }
+    }
+
+    public allowLowBandwidthPrompt(bookId: string): boolean {
+        return !this.identityMismatch && this.lowBandwidthPreferences?.lowBandwidthEffective === false &&
+            !this.lowBandwidthSession.has(bookId);
+    }
+
+    public setLowBandwidthSession(bookId: string, enabled: boolean) {
+        if (!this.allowLowBandwidthPrompt(bookId)) return;
+        this.lowBandwidthSession.set(bookId, enabled ? 'enabled' : 'dismissed');
+        this.lowBandwidthListeners.forEach((listener) => listener());
+    }
+
+    public readerPageURL(src: string, bookId: string): string {
+        const temporary = this.lowBandwidthSession.get(bookId) === 'enabled';
+        if (!temporary && this.lowBandwidthRevision === 0) return src;
+        const url = new URL(src, window.location.origin);
+        if (temporary) {
+            url.searchParams.set('low_bw', '1');
+        } else {
+            // A fresh URL lets the server apply the updated preference to an already displayed page.
+            url.searchParams.set('reader_bw_revision', String(this.lowBandwidthRevision));
+        }
+        return url.href;
+    }
+
+    public observedPageSize(bookId: string, page: number): number {
+        const size = this.pageSizes.get(bookId)?.get(page);
+        if (size) return size;
+        return this.averagePageSizes.get(bookId) ?? 0;
+    }
+
     constructor() {
+        void this.refreshLowBandwidth();
         window.addEventListener('pagehide', () => this.flushAllProgress(true));
         window.addEventListener('beforeunload', () => this.flushAllProgress(true));
         window.addEventListener('pageshow', (e) => {
             if (e.persisted) {
+                void this.refreshLowBandwidth();
                 void this.refreshReaderMetadata();
             }
         });
@@ -475,6 +575,7 @@ class KomgaBridgeImpl {
             if (document.hidden) {
                 this.flushAllProgress();
             } else {
+                void this.refreshLowBandwidth();
                 void this.refreshReaderMetadata();
             }
         });
@@ -781,11 +882,13 @@ class KomgaBridgeImpl {
                 name: b.metadata?.title || b.name,
                 uploadDate: String(Number.isNaN(modifiedMs) ? Date.now() : modifiedMs),
                 pageCount: b.media?.pagesCount ?? 0,
+                sizeBytes: b.sizeBytes ?? 0,
                 isRead,
                 lastPageRead,
                 isBookmarked: false,
             };
             this.chaptersById.set(chapterId, rec);
+            if (rec.pageCount > 0) this.averagePageSizes.set(rec.bookId, rec.sizeBytes / rec.pageCount);
             return rec;
         });
 
@@ -1341,10 +1444,10 @@ class KomgaBridgeImpl {
                     throw new Error(`未找到章节缓存 (#${chapterId})`);
                 }
                 const bundle = this.bundles.get(chap.mangaId);
-                let komgaPages: { number: number }[] | null = null;
+                let komgaPages: { number: number; sizeBytes?: number }[] | null = null;
                 while (komgaPages === null) {
                     try {
-                        komgaPages = await komgaFetch<{ number: number }[]>(
+                        komgaPages = await komgaFetch<{ number: number; sizeBytes?: number }[]>(
                             `/api/v1/books/${encodeURIComponent(chap.bookId)}/pages`,
                         );
                     } catch (err) {
@@ -1377,6 +1480,8 @@ class KomgaBridgeImpl {
                 }
                 const count = komgaPages.length;
                 chap.pageCount = count;
+                if (count > 0) this.averagePageSizes.set(chap.bookId, chap.sizeBytes / count);
+                this.pageSizes.set(chap.bookId, new Map(komgaPages.map((p) => [p.number, p.sizeBytes ?? 0])));
                 const pages = komgaPages.map((p) => {
                     const path = `/api/v1/books/${encodeURIComponent(chap.bookId)}/pages/${p.number}`;
                     if (!this.incognito) return path;

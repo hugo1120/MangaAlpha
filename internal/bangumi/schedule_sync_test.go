@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 func buildMockArchiveZip(t *testing.T, subjectJSONLines string) ([]byte, string) {
@@ -390,5 +391,35 @@ func TestArchiveSkipUnchangedAndAutoIncrementalMetadataSync(t *testing.T) {
 	}
 	if repeatUpdated != 0 {
 		t.Fatalf("expected 0 updated series on idempotent repeat sync, got %d", repeatUpdated)
+	}
+}
+
+func TestArchiveSchedulerSkipsMeteredNetwork(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "archive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	archive, err := NewArchiveIndex(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	var logs bytes.Buffer
+	svc := &Service{
+		store: store, archive: archive, ctx: t.Context(),
+		logger:  slog.New(slog.NewTextHandler(&logs, nil)),
+		nowFunc: func() time.Time { return time.Date(2026, 1, 1, 6, 0, 30, 0, time.Local) },
+	}
+	sched := ArchiveSchedule{Enabled: true, Frequency: ArchiveFreqWeekly, DayOfWeek: int(time.Thursday), TimeOfDay: "06:00"}
+	if err := svc.saveArchiveSchedule(t.Context(), sched); err != nil {
+		t.Fatal(err)
+	}
+	netguard.SetMetered(true)
+	defer netguard.SetMetered(false)
+	svc.checkArchiveScheduleOnce()
+	svc.checkArchiveScheduleOnce()
+	if archive.Status().Updating || bytes.Count(logs.Bytes(), []byte("skipped on metered network")) != 1 {
+		t.Fatalf("expected one metered schedule skip and no update, logs=%s", &logs)
 	}
 }

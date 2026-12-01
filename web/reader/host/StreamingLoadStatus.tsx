@@ -7,12 +7,14 @@
  */
 
 import Box from '@mui/material/Box';
+import Button from '@mui/material/Button';
 import Chip from '@mui/material/Chip';
 import CircularProgress from '@mui/material/CircularProgress';
 import LinearProgress from '@mui/material/LinearProgress';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
 import { ReaderBackgroundColor } from '@/features/reader/Reader.types.ts';
 import { useReaderSettingsStore } from '@/features/reader/stores/ReaderStore.ts';
 
@@ -29,11 +31,18 @@ export interface BookLoadProgress {
     elapsedMs?: number;
 }
 
-const PAGE_URL_RE = /\/api\/v1\/books\/([^/?#]+)\/pages\/(\d+)(?:[/?#]|$)/;
+const PAGE_URL_RE = /^\/api\/v1\/books\/([^/?#]+)\/pages\/(\d+)(?:[?#]|$)/;
 
 export function parseKomgaPageUrl(src: string): { bookId: string; pageNumber: number } | null {
     if (!src) return null;
-    const match = PAGE_URL_RE.exec(src);
+    let url: URL;
+    try {
+        url = new URL(src, window.location.origin);
+    } catch {
+        return null;
+    }
+    if (url.origin !== window.location.origin) return null;
+    const match = PAGE_URL_RE.exec(url.pathname);
     if (!match) return null;
     const pageNumber = parseInt(match[2], 10);
     if (Number.isNaN(pageNumber) || pageNumber < 1) return null;
@@ -43,6 +52,42 @@ export function parseKomgaPageUrl(src: string): { bookId: string; pageNumber: nu
         return { bookId: match[1], pageNumber };
     }
 }
+
+export function useReaderPageURL(src: string): string {
+    const bookId = parseKomgaPageUrl(src)?.bookId;
+    return useSyncExternalStore(
+        KomgaHostBridge.subscribeLowBandwidth,
+        () => bookId ? KomgaHostBridge.readerPageURL(src, bookId) : src,
+    );
+}
+
+const SlowLoadPrompt: React.FC<{ bookId?: string; page?: number; elapsed: number; observedBytes: number }> = ({
+    bookId, page = 0, elapsed, observedBytes,
+}) => {
+    const allowed = useSyncExternalStore(
+        KomgaHostBridge.subscribeLowBandwidth,
+        () => Boolean(bookId && KomgaHostBridge.allowLowBandwidthPrompt(bookId)),
+    );
+    if (!bookId || !allowed || elapsed <= 3500 ||
+        Math.max(observedBytes, KomgaHostBridge.observedPageSize(bookId, page)) < 1572864) return null;
+
+    return (
+        <Stack direction="row" useFlexGap sx={{ flexWrap: 'wrap', justifyContent: 'center', gap: 0.5, pointerEvents: 'auto' }}>
+            <Button size="small" variant="contained" onClick={(event) => {
+                event.stopPropagation();
+                KomgaHostBridge.setLowBandwidthSession(bookId, true);
+            }}>
+                页面较大，本次临时开启省流模式
+            </Button>
+            <Button size="small" color="inherit" onClick={(event) => {
+                event.stopPropagation();
+                KomgaHostBridge.setLowBandwidthSession(bookId, false);
+            }}>
+                忽略
+            </Button>
+        </Stack>
+    );
+};
 
 function formatBytes(bytes?: number): string {
     const n = Number(bytes || 0);
@@ -99,6 +144,8 @@ function useBookLoadStatus(
             return () => {};
         }
 
+        setStatus(null);
+        setElapsedMs(0);
         const startedAt = Date.now();
         let cancelled = false;
         let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -122,7 +169,7 @@ function useBookLoadStatus(
                 });
                 if (resp.ok && !cancelled) {
                     const data = (await resp.json()) as BookLoadProgress;
-                    setStatus(data);
+                    if (!cancelled) setStatus(data);
                 }
             } catch {
                 // Ignore transient abort/network errors during polling
@@ -250,6 +297,7 @@ export const BookIndexProgress: React.FC<{ bookId?: string }> = ({ bookId }) => 
                     }}
                 />
             </Box>
+            <SlowLoadPrompt bookId={bookId} elapsed={elapsedMs} observedBytes={Math.max(loaded, total)} />
             {metaParts.length > 0 && (
                 <Typography variant="caption" sx={{ color: colors.secondary }}>
                     {metaParts.join(' · ')}
@@ -329,6 +377,12 @@ export const PageLoadProgress: React.FC<{ src: string; small?: boolean }> = ({ s
                     }}
                 />
             </Box>
+            <SlowLoadPrompt
+                bookId={parsed.bookId}
+                page={parsed.pageNumber}
+                elapsed={elapsedMs}
+                observedBytes={Math.max(loaded, total)}
+            />
             {subParts.length > 0 && (
                 <Typography variant="caption" sx={{ color: colors.secondary, fontSize: '0.7rem' }}>
                     {subParts.join(' · ')}

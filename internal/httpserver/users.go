@@ -169,6 +169,11 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	mode, policy, err := s.store.UserLowBandwidth(r.Context(), user.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	scope := user.Scope()
 	libs, err := s.store.AuthorizedVisibleLibrariesBasic(database.WithUserScope(r.Context(), scope))
 	if err != nil {
@@ -203,7 +208,11 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 		baseURL = localURL
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":                user,
+		"user": user,
+		"preferences": accountPreferences(database.UserPreferences{
+			AllowNSFW: user.AllowNSFW, ShowNSFW: user.ShowNSFW,
+			HiddenLibraryIDs: hiddenLibIDs, LowBandwidthMode: mode,
+		}, policy),
 		"isAdmin":             user.IsAdmin(),
 		"effectiveNsfw":       user.EffectiveShowNSFW(),
 		"visibleLibraries":    visibleLibs,
@@ -223,13 +232,15 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 func (s *Server) putMyPreferences(w http.ResponseWriter, r *http.Request) {
 	principal, _ := s.currentPrincipal(r)
 	var req struct {
-		ShowNSFW         *bool     `json:"showNsfw"`
-		HiddenLibraryIDs *[]string `json:"hiddenLibraryIds"`
+		ShowNSFW              *bool     `json:"showNsfw"`
+		HiddenLibraryIDs      *[]string `json:"hiddenLibraryIds"`
+		LowBandwidthMode      *bool     `json:"lowBandwidthMode"`
+		ClearLowBandwidthMode *bool     `json:"clearLowBandwidthMode"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	prefs, err := s.store.SetUserPreferences(r.Context(), principal.UserID, req.ShowNSFW, req.HiddenLibraryIDs)
+	prefs, err := s.store.UpdateUserPreferences(r.Context(), principal.UserID, req.ShowNSFW, req.HiddenLibraryIDs, req.LowBandwidthMode, req.ClearLowBandwidthMode != nil && *req.ClearLowBandwidthMode)
 	if err != nil {
 		if errors.Is(err, database.ErrNSFWNotAllowed) {
 			writeError(w, http.StatusForbidden, "NSFW_NOT_ALLOWED", "管理员未向当前账号授予 NSFW 访问权限")
@@ -238,5 +249,28 @@ func (s *Server) putMyPreferences(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, prefs)
+	policy, err := s.store.LowBandwidthPolicy(r.Context())
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	response := accountPreferences(prefs, policy)
+	writeJSON(w, http.StatusOK, struct {
+		accountPreferenceResponse
+		Preferences accountPreferenceResponse `json:"preferences"`
+	}{response, response})
+}
+
+type accountPreferenceResponse struct {
+	database.UserPreferences
+	LowBandwidthMode      *bool  `json:"lowBandwidthMode"`
+	LowBandwidthPolicy    string `json:"lowBandwidthPolicy"`
+	LowBandwidthEffective bool   `json:"lowBandwidthEffective"`
+}
+
+func accountPreferences(prefs database.UserPreferences, policy string) accountPreferenceResponse {
+	return accountPreferenceResponse{
+		UserPreferences: prefs, LowBandwidthMode: prefs.LowBandwidthMode,
+		LowBandwidthPolicy: policy, LowBandwidthEffective: database.EffectiveLowBandwidth(policy, prefs.LowBandwidthMode),
+	}
 }

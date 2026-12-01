@@ -17,6 +17,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 const (
@@ -66,6 +67,8 @@ func (s *Server) metadataError(w http.ResponseWriter, err error) {
 	var netErr net.Error
 	var maxBytesErr *http.MaxBytesError
 	switch {
+	case errors.Is(err, netguard.ErrCellularConfirmRequired):
+		writeCellularConfirmation(w)
 	case errors.As(err, &maxBytesErr):
 		writeError(w, http.StatusRequestEntityTooLarge, "UPLOAD_TOO_LARGE", "Uploaded metadata file exceeds the size limit.")
 	case errors.Is(err, sql.ErrNoRows), errors.Is(err, extmeta.ErrEntryNotFound):
@@ -410,12 +413,13 @@ func (s *Server) deleteMetadataSource(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) startMetadataSync(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Force bool `json:"force"`
+		Force         bool `json:"force"`
+		AllowCellular bool `json:"allowCellular"`
 	}
 	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
 		return
 	}
-	run, err := s.metadata.StartSourceSync(r.Context(), chi.URLParam(r, "sourceID"), req.Force)
+	run, err := s.metadata.StartSourceSync(offlineDownloadContext(r, req.AllowCellular), chi.URLParam(r, "sourceID"), req.Force)
 	s.metadataResult(w, http.StatusAccepted, run, err)
 }
 

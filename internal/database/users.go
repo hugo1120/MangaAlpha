@@ -615,14 +615,23 @@ type UserPreferences struct {
 	AllowNSFW        bool     `json:"allowNsfw"`
 	ShowNSFW         bool     `json:"showNsfw"`
 	HiddenLibraryIDs []string `json:"hiddenLibraryIds"`
+	LowBandwidthMode *bool    `json:"lowBandwidthMode,omitempty"`
 }
 
 // SetUserPreferences applies the supplied preferences together and returns their effective values.
 func (s *Store) SetUserPreferences(ctx context.Context, userID string, show *bool, hiddenIDs *[]string) (UserPreferences, error) {
+	return s.UpdateUserPreferences(ctx, userID, show, hiddenIDs, nil, false)
+}
+
+func (s *Store) UpdateUserPreferences(ctx context.Context, userID string, show *bool, hiddenIDs *[]string, lowBandwidth *bool, clearLowBandwidth bool) (UserPreferences, error) {
 	userID = normalizeUserID(userID)
-	if show == nil && hiddenIDs == nil {
+	if show == nil && hiddenIDs == nil && lowBandwidth == nil && !clearLowBandwidth {
 		u, err := s.UserByID(ctx, userID)
-		return UserPreferences{u.AllowNSFW, u.ShowNSFW, u.HiddenLibraryIDs}, err
+		if err != nil {
+			return UserPreferences{}, err
+		}
+		mode, _, err := s.UserLowBandwidth(ctx, userID)
+		return UserPreferences{AllowNSFW: u.AllowNSFW, ShowNSFW: u.ShowNSFW, HiddenLibraryIDs: u.HiddenLibraryIDs, LowBandwidthMode: mode}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -632,8 +641,8 @@ func (s *Store) SetUserPreferences(ctx context.Context, userID string, show *boo
 
 	var prefs UserPreferences
 	if err := tx.QueryRowContext(ctx, `
-SELECT (allow_nsfw<>0 OR role=? COLLATE NOCASE), show_nsfw FROM users WHERE id=?`, RoleAdmin, userID).
-		Scan(&prefs.AllowNSFW, &prefs.ShowNSFW); err != nil {
+SELECT (allow_nsfw<>0 OR role=? COLLATE NOCASE), show_nsfw, low_bandwidth_mode FROM users WHERE id=?`, RoleAdmin, userID).
+		Scan(&prefs.AllowNSFW, &prefs.ShowNSFW, &prefs.LowBandwidthMode); err != nil {
 		return UserPreferences{}, err
 	}
 	prefs.ShowNSFW = prefs.AllowNSFW && prefs.ShowNSFW
@@ -651,6 +660,15 @@ SELECT (allow_nsfw<>0 OR role=? COLLATE NOCASE), show_nsfw FROM users WHERE id=?
 		if err := replaceUserHiddenLibrariesTx(ctx, tx, userID, *hiddenIDs, now); err != nil {
 			return UserPreferences{}, err
 		}
+	}
+	if clearLowBandwidth || lowBandwidth != nil {
+		if clearLowBandwidth {
+			lowBandwidth = nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET low_bandwidth_mode=?,updated_at=? WHERE id=?`, lowBandwidth, now, userID); err != nil {
+			return UserPreferences{}, err
+		}
+		prefs.LowBandwidthMode = lowBandwidth
 	}
 	prefs.HiddenLibraryIDs, err = loadUserHiddenLibraryIDs(ctx, tx, userID)
 	if err != nil {

@@ -22,6 +22,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 type managerTransport func(*http.Request) (*http.Response, error)
@@ -931,4 +932,25 @@ func TestScrapeRunProviderMetadata(t *testing.T) {
 	}
 	defer reopened.Close()
 	checkRuns(reopened, "reopened")
+}
+
+func TestScheduledSourceSyncSkipsMeteredNetwork(t *testing.T) {
+	var requests atomic.Int32
+	client := &http.Client{Transport: managerTransport(func(r *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return nil, errors.New("unexpected metered request")
+	})}
+	_, m, _ := newTestManager(t, ManagerOptions{HTTPClient: client})
+	src := addManagerSource(t, m, database.MetadataSource{
+		Name: "Fixture pack", Kind: KindTagDictionary, Enabled: true, AutoUpdate: "weekly",
+		DownloadURL: "https://source.example.test/dictionary.json",
+	})
+	netguard.SetMetered(true)
+	defer netguard.SetMetered(false)
+	if _, err := m.startSourceSync(t.Context(), src.ID, false, true); !errors.Is(err, netguard.ErrCellularConfirmRequired) {
+		t.Fatalf("scheduled sync metered guard: %v", err)
+	}
+	if len(m.Syncs()) != 0 || requests.Load() != 0 {
+		t.Fatal("metered scheduled sync started a download")
+	}
 }

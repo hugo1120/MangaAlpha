@@ -677,3 +677,46 @@ func TestTrackerEpisodeColumnsUpgradeAndReopen(t *testing.T) {
 		t.Fatalf("episode count after partial refresh and reopening = %+v, %v", meta, err)
 	}
 }
+
+func TestLowBandwidthMigrationPreservesExistingUsers(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := t.Context()
+	if _, err := s.ClaimAdmin(ctx, "existing-owner", "test-password"); err != nil {
+		t.Fatal(err)
+	}
+	user, err := s.CreateUser(ctx, CreateUserInput{Username: "existing-reader", Password: "test-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("ALTER TABLE users DROP COLUMN low_bandwidth_mode"); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrations(s.db); err != nil {
+		t.Fatal(err)
+	}
+	for id, name := range map[string]string{PrimaryAdminUserID: "existing-owner", user.ID: user.Username} {
+		u, err := s.UserByID(ctx, id)
+		if err != nil || u.Username != name {
+			t.Fatalf("user %s after upgrade: %+v, %v", id, u, err)
+		}
+		mode, policy, err := s.UserLowBandwidth(ctx, id)
+		if err != nil || mode != nil || policy != "off" {
+			t.Fatalf("new preference defaults: mode=%v policy=%q err=%v", mode, policy, err)
+		}
+	}
+	mode := false
+	if _, err := s.UpdateUserPreferences(ctx, user.ID, nil, nil, &mode, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrations(s.db); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.UserLowBandwidth(ctx, user.ID)
+	if err != nil || got == nil || *got {
+		t.Fatalf("explicit false after repeat migration: %v, %v", got, err)
+	}
+}

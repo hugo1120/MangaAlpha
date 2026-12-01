@@ -23,8 +23,7 @@ GLOBAL_SETTING = "webui.reader.globalMeta"
 PAGE_NUMBER = re.compile(rf"^\d+/{PAGE_COUNT}$")
 
 
-def png_page(number):
-    width, height = 320, 600
+def png_page(number, width=320, height=600, compression=-1):
 
     def chunk(kind, content):
         return (struct.pack(">I", len(content)) + kind + content
@@ -36,7 +35,7 @@ def png_page(number):
     )
     return (b"\x89PNG\r\n\x1a\n"
             + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress(pixels, compression)) + chunk(b"IEND", b""))
 
 
 @contextmanager
@@ -90,6 +89,13 @@ class ReaderFixture:
                 with ZipFile(folder / f"Volume {volume:02}.cbz", "w") as archive:
                     for number, png in enumerate(pages, 1):
                         archive.writestr(f"{number:03}.png", png)
+        bandwidth = comic_dir / "Bandwidth"
+        bandwidth.mkdir()
+        with ZipFile(bandwidth / "Volume 01.cbz", "w") as archive:
+            for number, png in enumerate(pages, 1):
+                if number <= 2:
+                    png = png_page(number, width=1600, height=400, compression=0)
+                archive.writestr(f"{number:03}.png", png)
         library = self.call("POST", "/api/agent/v1/libraries", {
             "name": "Reader regression fixtures", "providerType": "local", "rootPath": str(comic_dir),
         })
@@ -97,7 +103,7 @@ class ReaderFixture:
         deadline = time.monotonic() + 10
         while True:
             series = self.call("GET", "/api/agent/v1/series")["items"]
-            if len(series) == 4:
+            if len(series) == 5:
                 break
             assert time.monotonic() < deadline, "scan did not index fixture series"
             time.sleep(0.05)
@@ -620,6 +626,91 @@ def metadata_reading_modes(fixture):
     print("PASS unlocked RTL stays paged with long-strip tags and VERTICAL retains spacing while WEBTOON removes it")
 
 
+
+def temporary_low_bandwidth(fixture):
+    fixture.settings({
+        "webUI_readingMode": "0", "webUI_readingDirection": "0",
+        "webUI_shouldUseAutoWebtoonMode": "false",
+    })
+    book, = fixture.books("Bandwidth")
+    fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+    path = f"/api/v1/books/{book['id']}/pages/1"
+    original = fixture.api.get(path + "/raw?updateProgress=false")
+    assert original.ok and len(original.body()) >= 1572864
+    assert "x-fk115-low-bandwidth" not in original.headers
+
+    def is_reduced(response, expected_path):
+        url = urlsplit(response.url)
+        return url.path == expected_path and parse_qs(url.query).get("low_bw") == ["1"]
+
+    with reader_page(fixture) as page:
+        held = []
+
+        def hold_lossless_request(route):
+            if parse_qs(urlsplit(route.request.url).query).get("low_bw") == ["1"]:
+                route.continue_()
+            else:
+                held.append(route)
+
+        page2 = path.removesuffix("/1") + "/2"
+        next_page_responses = []
+        page.on("response", lambda response: next_page_responses.append(response) if is_reduced(response, page2) else None)
+        page.route(f"**{path}*", hold_lossless_request)
+        page.goto(fixture.entry("Bandwidth", book))
+        enable = page.get_by_role("button", name="页面较大，本次临时开启省流模式")
+        expect(enable).to_be_visible(timeout=10000)
+        expect(page.get_by_role("button", name="忽略", exact=True)).to_be_visible()
+        with page.expect_response(lambda response: is_reduced(response, path)) as retried:
+            enable.click()
+        for route in held:
+            try:
+                route.abort()
+            except PlaywrightError:
+                pass  # The reader may already have canceled the old request.
+        reduced = retried.value
+        assert reduced.ok and reduced.headers["x-fk115-low-bandwidth"] == "1"
+        assert len(reduced.body()) < len(original.body())
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+        expect(enable).not_to_be_visible()
+
+        page.keyboard.press("ArrowRight")
+        expect(page.get_by_role("img", name="Page #2", exact=True)).to_be_visible()
+        assert next_page_responses and next_page_responses[-1].ok
+
+    preference = fixture.call("GET", "/admin/api/me")["preferences"]
+    assert preference["lowBandwidthMode"] is None and preference["lowBandwidthEffective"] is False
+    print("PASS slow page offers temporary low-bandwidth mode, retries with low_bw=1, and leaves the account preference unset")
+
+
+def low_bandwidth_reader_settings(fixture):
+    settings_path = "/admin/api/settings"
+    prefs_path = "/admin/api/me/preferences"
+    fixture.call("PUT", settings_path, {"low_bandwidth_policy": "default_on"})
+    try:
+        with reader_page(fixture) as page:
+            page.goto("/reader/settings/reader")
+            toggle = page.get_by_role("checkbox", name=re.compile("^省流模式"))
+            expect(toggle).to_be_checked()
+            expect(toggle).to_be_enabled()
+            with page.expect_response(lambda response: (
+                urlsplit(response.url).path == prefs_path and response.request.method == "PUT"
+            )) as saved:
+                toggle.click()
+            assert saved.value.ok
+            assert saved.value.json()["preferences"]["lowBandwidthMode"] is False
+            expect(toggle).not_to_be_checked()
+
+            fixture.call("PUT", settings_path, {"low_bandwidth_policy": "force_on"})
+            refresh(page)
+            expect(toggle).to_be_checked()
+            expect(toggle).to_be_disabled()
+            expect(page.get_by_text("管理员已全服强制开启省流模式", exact=True)).to_be_visible()
+    finally:
+        fixture.call("PUT", settings_path, {"low_bandwidth_policy": "off"})
+        fixture.call("PUT", prefs_path, {"clearLowBandwidthMode": True})
+    print("PASS reader settings save a personal override and refresh the forced policy on visibility")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path, help="Go server binary embedding the freshly built reader")
@@ -642,6 +733,8 @@ def main():
             unload_and_incognito(fixture)
             automatic_reading_direction(fixture)
             metadata_reading_modes(fixture)
+            temporary_low_bandwidth(fixture)
+            low_bandwidth_reader_settings(fixture)
             context.close()
             browser.close()
 

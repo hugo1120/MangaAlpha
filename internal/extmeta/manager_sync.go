@@ -21,6 +21,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 type SyncRun struct {
@@ -59,21 +60,37 @@ func (m *Manager) startSourceSync(ctx context.Context, id string, force, schedul
 	if scheduled && !sourceDue(src, time.Now()) {
 		return SyncRun{}, ErrUnavailable
 	}
-	if m.activeSync[id] {
-		return SyncRun{}, ErrBusy
-	}
 	phase := "downloading"
 	if src.Kind == KindOfflineSQLite &&
 		((src.LocalPath != "" && filepath.Clean(src.LocalPath) != m.sqlitePath(src.ID)) ||
 			(src.LocalPath == "" && src.DownloadURL == "" && src.ReleaseAPIURL == "")) {
 		phase = "indexing"
 	}
+	if phase == "downloading" {
+		if err := netguard.CheckDownload(ctx); err != nil {
+			if scheduled && m.logger != nil {
+				m.logger.Info("scheduled offline metadata sync skipped on metered network", "source_id", id)
+			}
+			return SyncRun{}, err
+		}
+	}
+	if m.activeSync[id] {
+		return SyncRun{}, ErrBusy
+	}
+	allowCellular := netguard.CellularAllowed(ctx)
 	run := SyncRun{ID: newRunID(), SourceID: id, Status: "running", Phase: phase, StartedAt: timestamp()}
 	m.activeSync[id] = true
 	m.syncs = append(m.syncs, run)
 	m.wg.Go(func() {
 		ctx, cancel := context.WithTimeout(m.ctx, 3*time.Hour)
 		defer cancel()
+		if allowCellular {
+			ctx = netguard.WithCellularPermission(ctx)
+		}
+		if err := netguard.CheckDownload(ctx); phase == "downloading" && err != nil {
+			m.finishSync(src, run.ID, true, err)
+			return
+		}
 		skipped, err := m.syncSource(ctx, src, force, scheduled, run.ID)
 		m.finishSync(src, run.ID, skipped, err)
 	})
@@ -233,6 +250,12 @@ func (m *Manager) setSyncPhase(id, phase string) {
 }
 
 func (m *Manager) finishSync(src database.MetadataSource, runID string, skipped bool, err error) {
+	if errors.Is(err, netguard.ErrCellularConfirmRequired) {
+		if m.logger != nil {
+			m.logger.Info("offline metadata sync skipped on metered network", "source_id", src.ID)
+		}
+		skipped, err = true, nil
+	}
 	checked, message, status, level := timestamp(), DescribeError(err), "success", diagnostics.LevelInfo
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -538,6 +561,9 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 			}
 			if !force && src.Ready && !info.HasUpdate {
 				return true, nil
+			}
+			if err := netguard.CheckDownload(ctx); err != nil {
+				return true, err
 			}
 			upstream = filepath.Join(staging, "upstream.sqlite")
 			out, err := DownloadAndDecompressToFile(ctx, client, info.DownloadURL, src.Compression, upstream, func(downloaded, total, _ int64) {

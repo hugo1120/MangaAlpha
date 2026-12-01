@@ -363,8 +363,10 @@ function loadAdminScraperContext({ apiImpl, confirmResult = true, stateInit = {}
     setTimeout,
   });
 
+  const downloadStart = appSource.indexOf('  async function startOfflineDownload(');
+  const downloadEnd = appSource.indexOf('  function recoverUserContext(', downloadStart);
   const exports = vm.runInContext(
-    appSource.slice(start, end) + '\n({ renderAdminBangumi, paintAdminBangumi, renderAdminJobs, paintAdminJobs, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
+    appSource.slice(downloadStart, downloadEnd) + appSource.slice(start, end) + '\n({ renderAdminBangumi, paintAdminBangumi, renderAdminJobs, paintAdminJobs, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
     ctx,
   );
   return {

@@ -15,6 +15,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/app"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 type DocumentBackend interface {
@@ -271,3 +272,8 @@ func (i *Instance) Stop() {
 	localfs.SetDocumentBackend(nil)
 	embedded.Unlock()
 }
+
+// SetNetworkMetered reports the Android network state to the embedded server.
+func SetNetworkMetered(metered bool) { netguard.SetMetered(metered) }
+
+func (i *Instance) SetNetworkMetered(metered bool) { SetNetworkMetered(metered) }

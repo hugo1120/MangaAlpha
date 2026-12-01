@@ -38,6 +38,7 @@ def main() -> None:
     target_host_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(host_dir / "host" / "KomgaHostBridge.ts", target_host_dir / "KomgaHostBridge.ts")
     shutil.copy2(host_dir / "host" / "StreamingLoadStatus.tsx", target_host_dir / "StreamingLoadStatus.tsx")
+    shutil.copy2(host_dir / "host" / "LowBandwidthSetting.tsx", target_host_dir / "LowBandwidthSetting.tsx")
     shutil.copy2(host_dir / "host" / "KomgaReaderApp.tsx", root / "src" / "App.tsx")
 
     # 2. Relax Node engine constraint & simplify build script in package.json
@@ -830,6 +831,16 @@ import Button from '@mui/material/Button';""")
         "import { ReaderSettingExitMode } from '@/features/reader/settings/behaviour/components/ReaderSettingExitMode.tsx';\n",
         "",
     )
+    replace_exact(
+        behaviour_settings,
+        "import Stack from '@mui/material/Stack';",
+        "import Stack from '@mui/material/Stack';\nimport { LowBandwidthSetting } from '@/host/LowBandwidthSetting.tsx';",
+    )
+    replace_exact(
+        behaviour_settings,
+        "        <Stack sx={{ gap: 2 }}>",
+        "        <Stack sx={{ gap: 2 }}>\n            <LowBandwidthSetting />",
+    )
     replace_section(behaviour_settings, "            <ReaderSettingExitMode\n", "            <ReaderSettingScrollAmount\n")
     replace_section(
         behaviour_settings,
@@ -1540,12 +1551,34 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     replace_exact(
         spinner_img,
         "import CircularProgress from '@mui/material/CircularProgress';",
-        "import { PageLoadProgress } from '@/host/StreamingLoadStatus.tsx';",
+        "import { PageLoadProgress, useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';",
     )
     replace_exact(
         spinner_img,
         "{isVisible && !!isLoading && <CircularProgress thickness={5} />}",
         "{isVisible && !!isLoading && <PageLoadProgress src={src} small={small} />}",
+    )
+
+    replace_exact(spinner_img, "        src,\n        alt,", "        src: originalSrc,\n        alt,")
+    replace_exact(
+        spinner_img,
+        "    const { t } = useLingui();",
+        "    const { t } = useLingui();\n    const src = useReaderPageURL(originalSrc);",
+    )
+    replace_exact(
+        spinner_img,
+        "                    abortRequest();\n                }",
+        "                    abortRequest();\n                    return;\n                }",
+    )
+    replace_exact(
+        spinner_img,
+        "                const image = await imageRequest.response;\n",
+        "                const image = await imageRequest.response;\n                if (isAborted) return;\n",
+    )
+    replace_exact(
+        spinner_img,
+        "            } catch (e) {\n                const wasAborted",
+        "            } catch (e) {\n                if (isAborted) return;\n                const wasAborted",
     )
 
     # 11. Keep reader loading screens & page placeholders consistent with pure black canvas

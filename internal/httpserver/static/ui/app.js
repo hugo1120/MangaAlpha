@@ -724,10 +724,26 @@
       const msg = (data && typeof data === 'object' && (data.message || data.error)) || `请求失败 (${resp.status})`;
       const err = new Error(msg);
       err.status = resp.status;
-      err.code = data && data.error;
+      err.code = data && (data.code || data.error);
       throw err;
     }
     return data;
+  }
+
+  async function startOfflineDownload(url, body) {
+    const userId = state.auth.userId;
+    const isCurrent = () => state.auth.userId === userId;
+    try {
+      await api(url, { method: 'POST', body, isCurrent });
+    } catch (err) {
+      if (err.status !== 409 || err.code !== 'CELLULAR_CONFIRM_REQUIRED') throw err;
+      const confirmed = await confirmModal(err.message, {
+        title: '移动蜂窝网络', confirmText: '继续下载',
+      });
+      if (!confirmed || !isCurrent()) return false;
+      await api(url, { method: 'POST', body: { ...body, allowCellular: true }, isCurrent });
+    }
+    return true;
   }
 
   function recoverUserContext() {
@@ -8537,7 +8553,10 @@
         const force = btn.getAttribute('data-force') === 'true';
         btn.disabled = true;
         try {
-          await api(`/admin/api/metadata/sources/${encodeURIComponent(id)}/sync`, { method: 'POST', body: { force } });
+          if (!(await startOfflineDownload(`/admin/api/metadata/sources/${encodeURIComponent(id)}/sync`, { force }))) {
+            btn.disabled = false;
+            return;
+          }
           toast(force ? '已开始强制重下并重建索引' : '已开始检查并同步数据源');
           renderAdminBangumi(body);
         } catch (err) {
@@ -8827,7 +8846,7 @@
 
     document.getElementById('bgm-arch-update').onclick = async () => {
       try {
-        await api('/admin/api/bangumi/archive/update', { method: 'POST', body: { force: false } });
+        if (!(await startOfflineDownload('/admin/api/bangumi/archive/update', { force: false }))) return;
         toast('已开始检查并更新离线索引库');
         renderAdminBangumi(body);
       } catch (err) { toast(err.message, 'error'); }
@@ -8838,7 +8857,10 @@
         if (archReimportBtn.disabled) return;
         archReimportBtn.disabled = true;
         try {
-          await api('/admin/api/bangumi/archive/update', { method: 'POST', body: { force: true } });
+          if (!(await startOfflineDownload('/admin/api/bangumi/archive/update', { force: true }))) {
+            archReimportBtn.disabled = false;
+            return;
+          }
           toast('已开始重新导入 Bangumi 离线索引库');
           renderAdminBangumi(body);
         } catch (err) {
@@ -9702,6 +9724,13 @@
           <div class="field"><label>Range 分块大小 (MiB)</label><input type="number" step="0.25" min="0.25" name="range_block_size_mib" value="${esc(bytesToMiBInput(settings.range_block_size, 2))}"></div>
           <div class="field"><label>Range 缓存上限 (MiB)</label><input type="number" step="1" min="0" name="range_cache_max_mib" value="${esc(bytesToMiBInput(settings.range_cache_max_bytes, 2048))}"></div>
           <div class="field"><label>页面缓存上限 (MiB)</label><input type="number" step="1" min="0" name="page_cache_max_mib" value="${esc(bytesToMiBInput(settings.page_cache_max_bytes, 1024))}"></div>
+          <div class="field"><label for="low-bandwidth-policy">省流模式策略</label>
+            <select id="low-bandwidth-policy" name="low_bandwidth_policy">
+              <option value="off" ${!settings.low_bandwidth_policy || settings.low_bandwidth_policy === 'off' ? 'selected' : ''}>关闭（默认）</option>
+              <option value="default_on" ${settings.low_bandwidth_policy === 'default_on' ? 'selected' : ''}>默认开启（允许个人关闭）</option>
+              <option value="force_on" ${settings.low_bandwidth_policy === 'force_on' ? 'selected' : ''}>强制全服开启</option>
+            </select>
+          </div>
           <div class="field"><label>向后预读页数 (page_prefetch_count)</label><input type="number" name="page_prefetch_count" value="${esc(settings.page_prefetch_count || '2')}"></div>
           <div class="field"><label>单页最大允许体积 (MiB)</label><input type="number" step="1" min="1" name="max_page_size_mib" value="${esc(bytesToMiBInput(settings.max_page_size, 50))}"></div>
           <div class="field"><label>下一卷索引预热阈值（剩余页数 1-100）</label><input type="number" name="volume_index_prefetch_remaining_pages" value="${esc(settings.volume_index_prefetch_remaining_pages || '10')}"></div>
@@ -9875,7 +9904,7 @@
       e.preventDefault();
       const fd = new FormData(e.target);
       const payload = {};
-      ['api_rate_per_second', 'downurl_ttl_seconds', 'page_prefetch_count', 'volume_index_prefetch_remaining_pages']
+      ['api_rate_per_second', 'downurl_ttl_seconds', 'page_prefetch_count', 'volume_index_prefetch_remaining_pages', 'low_bandwidth_policy']
         .forEach((k) => { payload[k] = String(fd.get(k) || '').trim(); });
       const mibPairs = [
         ['range_block_size', 'range_block_size_mib', 'Range 分块大小'],
@@ -11351,6 +11380,7 @@
       if (!content) return;
 
       const user = (me && me.user) || {};
+      let preferences = me?.preferences || {};
       const visibleLibs = (me && Array.isArray(me.visibleLibraries)) ? me.visibleLibraries : [];
       const authorizedLibs = (me && Array.isArray(me.authorizedLibraries))
         ? me.authorizedLibraries
@@ -11402,6 +11432,14 @@
                   </label>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:4px">此开关仅影响当前账号视图，不会影响其他用户。</div>
                 </div>` : ''}
+              <div>
+                <label class="check-row">
+                  <input type="checkbox" id="acc-low-bandwidth">
+                  <span>省流模式（页面缩放至 1280px / JPEG 75% 节省流量）</span>
+                </label>
+                <p id="acc-low-bandwidth-hint" class="acc-lib-filter-hint" hidden>管理员已全服强制开启省流模式</p>
+                <button type="button" id="acc-low-bandwidth-reset" class="btn btn-sm" hidden>跟随全服策略</button>
+              </div>
               ${authorizedLibs.length > 0 ? `
                 <div class="acc-lib-filter-box" id="acc-lib-filter-box">
                   <div class="acc-lib-filter-head">
@@ -11651,6 +11689,32 @@
           </table></div>
         </div>
       `;
+
+      const bandwidthToggle = document.getElementById('acc-low-bandwidth');
+      const bandwidthHint = document.getElementById('acc-low-bandwidth-hint');
+      const bandwidthReset = document.getElementById('acc-low-bandwidth-reset');
+      const syncBandwidth = (saving = false) => {
+        const locked = preferences.lowBandwidthPolicy === 'force_on';
+        bandwidthToggle.checked = locked || Boolean(preferences.lowBandwidthEffective);
+        bandwidthToggle.disabled = locked || saving;
+        bandwidthHint.hidden = !locked;
+        bandwidthReset.hidden = locked || preferences.lowBandwidthMode == null;
+        bandwidthReset.disabled = saving;
+      };
+      async function saveBandwidth(body) {
+        syncBandwidth(true);
+        try {
+          const response = await api('/admin/api/me/preferences', { method: 'PUT', body });
+          if (seq === routeSeq && state.auth.userId === uid) preferences = response.preferences;
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          syncBandwidth();
+        }
+      }
+      syncBandwidth();
+      bandwidthToggle.onchange = () => saveBandwidth({ lowBandwidthMode: bandwidthToggle.checked });
+      bandwidthReset.onclick = () => saveBandwidth({ clearLowBandwidthMode: true });
 
       const nsfwToggle = document.getElementById('acc-show-nsfw');
       if (nsfwToggle) {

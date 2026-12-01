@@ -31,6 +31,18 @@ CREATE TABLE IF NOT EXISTS user_hidden_libraries (
 CREATE INDEX IF NOT EXISTS idx_user_hidden_libraries_lib ON user_hidden_libraries(library_id);
 `
 
+func ensureLowBandwidthPreference(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := addColumnIfMissingTx(tx, "users", "low_bandwidth_mode", "INTEGER CHECK(low_bandwidth_mode IN (0, 1))"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func ensureUserHiddenLibraries(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -125,6 +137,9 @@ func applyMigrations(db *sql.DB) error {
 		return err
 	}
 	if err := ensureMultiUserMigration(db); err != nil {
+		return err
+	}
+	if err := ensureLowBandwidthPreference(db); err != nil {
 		return err
 	}
 	if err := ensureUserHiddenLibraries(db); err != nil {

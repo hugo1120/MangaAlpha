@@ -224,13 +224,19 @@ func TestGetOrLoadKeepsBytesAfterBusyCacheWrite(t *testing.T) {
 		t.Fatalf("loader error was swallowed: %v", err)
 	}
 	canceled, cancel := context.WithCancel(optional)
+	defer cancel()
+	var canceledFlight *flight
 	_, _, err = manager.GetOrLoad(canceled, TypeRange, "block", 0, func(context.Context) ([]byte, error) {
+		manager.mu.Lock()
+		canceledFlight = manager.inflight[flightKey{TypeRange, "block", true}]
+		manager.mu.Unlock()
 		cancel()
 		return load(ctx)
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled write was swallowed: %v", err)
 	}
+	<-canceledFlight.done
 }
 
 func errFromBusyCacheWrite(t *testing.T, db *sql.DB) error {
@@ -240,4 +246,72 @@ func errFromBusyCacheWrite(t *testing.T, db *sql.DB) error {
 		t.Fatalf("expected busy write: %v", err)
 	}
 	return err
+}
+
+func TestRangeLoadPersistsAfterCallerCancels(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	manager, err := New(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	caller, cancelCaller := context.WithCancel(database.WithOptionalCacheWrites(ctx, nil))
+	defer cancelCaller()
+
+	started, finish := make(chan struct{}), make(chan struct{})
+	returned := make(chan error, 1)
+	go func() {
+		_, _, err := manager.GetOrLoad(caller, TypeRange, "grace", 1024, func(ctx context.Context) ([]byte, error) {
+			close(started)
+			<-ctx.Done()
+			<-finish // The final read already has the complete block.
+			return []byte("complete block"), nil
+		})
+		returned <- err
+	}()
+	<-started
+	manager.mu.Lock()
+	inflight := manager.inflight[flightKey{TypeRange, "grace", true}]
+	manager.mu.Unlock()
+	defer func() {
+		close(finish)
+		select {
+		case <-inflight.done:
+		case <-ctx.Done():
+			t.Error("range cache worker did not exit")
+		}
+	}()
+
+	cancelCaller()
+	select {
+	case err := <-returned:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller returned %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("canceled caller waited for range loader")
+	}
+	// Let the detached write finish before checking for a durable cache hit.
+	finish <- struct{}{}
+	select {
+	case <-inflight.done:
+	case <-ctx.Done():
+		t.Fatal("range cache worker did not exit")
+	}
+	data, hit, err := manager.GetOrLoad(ctx, TypeRange, "grace", 1024, func(context.Context) ([]byte, error) {
+		t.Error("a cache hit must not fetch the block again")
+		return nil, nil
+	})
+	if err != nil || !hit || string(data) != "complete block" {
+		t.Fatalf("range cache after cancellation: hit=%v, data=%q, err=%v", hit, data, err)
+	}
+	var size int
+	if err := store.DB().QueryRowContext(ctx, "SELECT size FROM cache_entries WHERE cache_key='grace'").Scan(&size); err != nil || size != len(data) {
+		t.Fatalf("range cache metadata: size=%d, err=%v", size, err)
+	}
 }

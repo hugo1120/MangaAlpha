@@ -22,6 +22,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
@@ -976,6 +977,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	settings[database.LowBandwidthPolicyKey] = database.NormalizeLowBandwidthPolicy(settings[database.LowBandwidthPolicyKey])
 	writeJSON(w, 200, settings)
 }
 
@@ -1011,6 +1013,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		"rar_index_block_size":                  true,
 		"rar_max_dictionary_size":               true,
 		"show_nsfw":                             true,
+		database.LowBandwidthPolicyKey:          true,
 	}
 	nonNegativeIntegers := map[string]bool{
 		"range_block_size": true, "range_cache_max_bytes": true,
@@ -1025,6 +1028,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.TrimSpace(value) == "" {
 			writeError(w, 400, "INVALID_SETTING", "Setting value cannot be empty: "+key)
+			return
+		}
+		if key == database.LowBandwidthPolicyKey && value != database.NormalizeLowBandwidthPolicy(value) {
+			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "low_bandwidth_policy must be off, default_on or force_on")
 			return
 		}
 		if key == "volume_index_prefetch_enabled" || key == "show_nsfw" {
@@ -1913,12 +1920,17 @@ func (s *Server) startBangumiArchiveUpdate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		Force bool `json:"force"`
+		Force         bool `json:"force"`
+		AllowCellular bool `json:"allowCellular"`
 	}
 	if r != nil && r.Body != nil {
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req)
 	}
-	st, err := s.bangumi.StartArchiveUpdateWithOptions(req.Force)
+	st, err := s.bangumi.StartArchiveDownload(offlineDownloadContext(r, req.AllowCellular), req.Force)
+	if errors.Is(err, netguard.ErrCellularConfirmRequired) {
+		writeCellularConfirmation(w)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusConflict, "ARCHIVE_UPDATE_ACTIVE", err.Error())
 		return

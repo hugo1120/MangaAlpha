@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 var (
@@ -318,7 +319,14 @@ func (s *Service) StartArchiveUpdate() (ArchiveStatus, error) {
 }
 
 func (s *Service) StartArchiveUpdateWithOptions(force bool) (ArchiveStatus, error) {
-	managed := s.metadataManagesArchive(s.ctx)
+	return s.StartArchiveDownload(s.ctx, force)
+}
+
+func (s *Service) StartArchiveDownload(request context.Context, force bool) (ArchiveStatus, error) {
+	if err := netguard.CheckDownload(request); err != nil {
+		return s.ArchiveStatus(), err
+	}
+	managed := s.metadataManagesArchive(request)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ctx.Err(); err != nil {
@@ -331,7 +339,11 @@ func (s *Service) StartArchiveUpdateWithOptions(force bool) (ArchiveStatus, erro
 	if managed && factory == nil {
 		return s.ArchiveStatus(), errors.New("metadata archive transport is unavailable")
 	}
-	ctx, status, err := s.archive.beginOnlineUpdate(s.ctx)
+	parent := s.ctx
+	if netguard.CellularAllowed(request) {
+		parent = netguard.WithCellularPermission(parent)
+	}
+	ctx, status, err := s.archive.beginOnlineUpdate(parent)
 	if err == nil {
 		metaURL := s.archive.MetaURL()
 		s.archiveWorkers.Add(1)
@@ -381,6 +393,12 @@ func (s *Service) StartLegacyArchiveAutoUpgrade(delay time.Duration) {
 		if needed, current := s.archive.NeedsLegacyFormatUpgrade(); !needed || current != signature || s.archive.Status().Updating {
 			return
 		}
+		if netguard.IsMetered() {
+			if s.logger != nil {
+				s.logger.Info("Bangumi legacy archive auto-upgrade skipped on metered network")
+			}
+			return
+		}
 		result, err := s.store.DB().ExecContext(s.ctx, `
 INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
@@ -391,7 +409,9 @@ WHERE settings.value<>excluded.value`, settingArchiveLegacyUpgradeAttempt, signa
 			}
 			_, err = s.StartArchiveUpdateWithOptions(false)
 		}
-		if err != nil && s.ctx.Err() == nil && s.logger != nil {
+		if errors.Is(err, netguard.ErrCellularConfirmRequired) && s.logger != nil {
+			s.logger.Info("Bangumi legacy archive auto-upgrade skipped on metered network")
+		} else if err != nil && s.ctx.Err() == nil && s.logger != nil {
 			s.logger.Warn("start Bangumi legacy archive auto-upgrade", "error", err)
 		}
 	}()

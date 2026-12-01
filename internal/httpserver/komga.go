@@ -57,7 +57,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/books/{bookID}/pages", s.komgaPages)
 	r.Get("/books/{bookID}/load-status", s.komgaBookLoadStatus)
 	r.Get("/books/{bookID}/pages/{pageNumber}", s.komgaPageImage)
-	r.Get("/books/{bookID}/pages/{pageNumber}/raw", s.komgaPageImage)
+	r.Get("/books/{bookID}/pages/{pageNumber}/raw", s.komgaRawPageImage)
 	r.Get("/books/{bookID}/pages/{pageNumber}/thumbnail", s.komgaBookPlaceholderThumbnail)
 	r.Get("/books/{bookID}/thumbnail", s.komgaBookThumbnail)
 	r.With(s.requireAdmin).Patch("/books/{bookID}/metadata", s.patchKomgaBookMetadata)
@@ -751,6 +751,14 @@ func (s *Server) komgaBookLoadStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaPageImage(w http.ResponseWriter, r *http.Request) {
+	s.serveKomgaPageImage(w, r, false)
+}
+
+func (s *Server) komgaRawPageImage(w http.ResponseWriter, r *http.Request) {
+	s.serveKomgaPageImage(w, r, true)
+}
+
+func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw bool) {
 	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {
 		writeError(w, 404, "NOT_FOUND", "Book not found.")
@@ -770,10 +778,13 @@ func (s *Server) komgaPageImage(w http.ResponseWriter, r *http.Request) {
 		s.archiveError(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", page.Entry.MimeType)
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("Content-Length", strconv.Itoa(len(page.Data)))
-	if _, err := w.Write(page.Data); err != nil {
+	data, mimeType, lowBandwidth := page.Data, page.Entry.MimeType, false
+	if !raw && s.useLowBandwidth(r) {
+		if resized := s.lowBandwidthPage(r, book.ID, pageNumber, data); resized != nil {
+			data, mimeType, lowBandwidth = resized, "image/jpeg", true
+		}
+	}
+	if err := writePageImage(w, data, mimeType, lowBandwidth); err != nil {
 		return
 	}
 	s.thumbs.MaybeGenerate(book, pageNumber, page.Data)

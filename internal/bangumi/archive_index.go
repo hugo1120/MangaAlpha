@@ -26,6 +26,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 const (
@@ -255,6 +256,9 @@ func (a *ArchiveIndex) beginOnlineUpdate(parent context.Context) (context.Contex
 	if err := parent.Err(); err != nil {
 		return nil, a.status, err
 	}
+	if err := netguard.CheckDownload(parent); err != nil {
+		return nil, a.status, err
+	}
 	if a.status.Updating {
 		return nil, a.status, errors.New("Bangumi archive update is already running")
 	}
@@ -308,7 +312,12 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 		a.status.LastCheckAt = nowStr
 		cb := a.onUpdateDone
 		errText := ""
-		if finishErr != nil {
+		if errors.Is(finishErr, netguard.ErrCellularConfirmRequired) {
+			resultCode = "skipped_metered"
+			a.status.Phase = "idle"
+			a.status.LastError = ""
+			errText = finishErr.Error()
+		} else if finishErr != nil {
 			if errors.Is(finishErr, context.Canceled) {
 				a.status.Phase = "canceled"
 				a.status.LastError = "更新已取消"
@@ -343,13 +352,16 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 			Action:     resultCode,
 			DurationMs: time.Since(started).Milliseconds(),
 			Detail:     errText,
-			Meta:       map[string]any{"dump": dumpName, "skipped": resultCode == "up_to_date"},
+			Meta:       map[string]any{"dump": dumpName, "skipped": resultCode == "up_to_date" || resultCode == "skipped_metered"},
 		})
 		if cb != nil {
 			cb(resultCode, dumpName, errText)
 		}
 	}()
 
+	if finishErr = netguard.CheckDownload(ctx); finishErr != nil {
+		return
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
 		finishErr = err
@@ -400,6 +412,9 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 		}
 	}
 
+	if finishErr = netguard.CheckDownload(ctx); finishErr != nil {
+		return
+	}
 	a.mu.Lock()
 	a.status.Phase = "downloading"
 	a.status.TotalBytes = meta.Size

@@ -397,16 +397,17 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 		return
 	}
 
-	data := page.Data
-	mimeType := page.Entry.MimeType
-	if convert := strings.TrimSpace(r.URL.Query().Get("convert")); strings.EqualFold(convert, "jpeg") || strings.EqualFold(convert, "jpg") {
-		data, mimeType = convertImageToJPEG(data, mimeType)
+	data, mimeType, lowBandwidth := page.Data, page.Entry.MimeType, false
+	if s.useLowBandwidth(r) {
+		if resized := s.lowBandwidthPage(r, book.ID, page1, data); resized != nil {
+			data, mimeType, lowBandwidth = resized, "image/jpeg", true
+		}
+	} else if r.URL.Query().Get("low_bw") != "0" {
+		if convert := strings.TrimSpace(r.URL.Query().Get("convert")); strings.EqualFold(convert, "jpeg") || strings.EqualFold(convert, "jpg") {
+			data, mimeType = convertImageToJPEG(data, mimeType)
+		}
 	}
-
-	w.Header().Set("Content-Type", mimeType)
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	if _, err := w.Write(data); err != nil {
+	if err := writePageImage(w, data, mimeType, lowBandwidth); err != nil {
 		return
 	}
 

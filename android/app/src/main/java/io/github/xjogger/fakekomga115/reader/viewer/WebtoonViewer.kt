@@ -287,7 +287,7 @@ internal class WebtoonViewer(
         val list = recycler.list
         return when (val child = list.findChildViewUnder(x - list.translationX, y)) {
             is ReaderTransitionView -> child.hitsAction(recycler, x, y)
-            else -> (child?.let(list::getChildViewHolder) as? StripHolder)?.hitsError(recycler, x, y) == true
+            else -> (child?.let(list::getChildViewHolder) as? StripHolder)?.hitsAction(recycler, x, y) == true
         }
     }
 
@@ -340,7 +340,7 @@ internal class WebtoonViewer(
     private inner class StripHolder(context: Context) : RecyclerView.ViewHolder(FrameLayout(context)) {
         private val frame = itemView as FrameLayout
         val image = StripImageView(context)
-        private val loading = PageLoadingView(context, scope, store, book)
+        private val loading = PageLoadingView(context, scope, store, book, pages.size, events)
         private val error = TextView(context).apply {
             gravity = Gravity.CENTER
             text = "无法加载此页，点击重试"
@@ -494,7 +494,8 @@ internal class WebtoonViewer(
             loading.observe(strip?.page?.takeIf { active && failure == null && !ready })
         }
 
-        fun hitsError(parent: View, x: Float, y: Float) = error.containsTouch(parent, x, y)
+        fun hitsAction(parent: View, x: Float, y: Float) =
+            error.containsTouch(parent, x, y) || loading.hitsAction(parent, x, y)
 
         private fun fail(problem: Throwable) {
             failure = problem

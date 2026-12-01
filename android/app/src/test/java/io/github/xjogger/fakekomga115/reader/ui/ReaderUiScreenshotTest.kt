@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -40,6 +41,7 @@ import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
+import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
@@ -53,7 +55,7 @@ import io.github.xjogger.fakekomga115.reader.viewer.ViewerEvents
 import java.io.File
 import kotlin.math.ceil
 import kotlin.math.floor
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -81,150 +83,173 @@ class ReaderUiScreenshotTest {
     val compose = createComposeRule()
 
     @Test
-    fun defaultChromeHasReadableForegrounds() = checkChrome("default", ReaderDarkColors)
+    fun darkChromeHasReadableForegrounds() = checkChrome(dark)
 
     @Test
-    fun warmDynamicChromeHasReadableForegrounds() = checkChrome("warm", warmColors)
+    fun lightChromeHasReadableForegrounds() = checkChrome(light)
 
-    private fun checkChrome(name: String, colors: ColorScheme) {
+    private fun checkChrome(theme: Theme) {
         val vertical = mutableStateOf(false)
+        val background = mutableStateOf(pageColor)
         compose.setContent {
-            ReaderTheme(colors) {
-                Box(Modifier.fillMaxSize().background(pageColor)) {
+            ReaderTheme(theme.colors, theme.isDark) {
+                Box(Modifier.fillMaxSize().background(background.value)) {
                     ReaderTopBar(true, seriesTitle, bookTitle, false, {}, {}, Modifier.align(Alignment.TopCenter))
                     if (vertical.value) {
                         VerticalChapterNavigator(
-                            2, 180, true, true, {}, {},
+                            2, 180, true, false, {}, {},
                             Modifier.align(Alignment.CenterEnd).height(340.dp),
                         )
                     }
                     Column(Modifier.align(Alignment.BottomCenter), horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (!vertical.value) ChapterNavigator(2, 180, true, true, true, {}, {})
-                        ReaderBottomBar(false, {}, {}, {}, {})
+                        if (!vertical.value) ChapterNavigator(2, 180, true, false, true, {}, {})
+                        ReaderBottomBar(vertical.value, {}, {}, {}, {})
                     }
                 }
             }
         }
 
         for (direction in listOf("horizontal", "vertical")) {
-            compose.runOnIdle { vertical.value = direction == "vertical" }
-            val file = screenshot("$name-bars-$direction")
+            val underlay = if (theme.isDark) Color.White else Color.Black
+            compose.runOnIdle {
+                vertical.value = direction == "vertical"
+                background.value = underlay
+            }
+            val file = screenshot("${theme.name}-bars-$direction")
             compose.onRoot().captureRoboImage(file)
             val image = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
             val chromeBackground = ColorUtils.compositeColors(
-                colors.surfaceContainer.copy(alpha = ReaderChromeAlpha).toArgb(), pageColor.toArgb(),
+                readerBarBackgroundColor(theme.colors, theme.isDark).toArgb(), underlay.toArgb(),
             )
-            assertReadable(image, compose.onNodeWithText(seriesTitle), chromeBackground, "系列标题")
+            for (title in listOf(seriesTitle, bookTitle, "2", "180")) {
+                assertReadable(image, compose.onNodeWithText(title), chromeBackground, title)
+            }
             for (label in listOf("返回", "在网页阅读器中打开", "阅读模式", "屏幕旋转", "自动裁切白边", "阅读设置")) {
                 assertReadable(image, compose.onNodeWithContentDescription(label), chromeBackground, label)
             }
-            val navigatorBackground = ColorUtils.compositeColors(
-                colors.surfaceContainerHigh.copy(alpha = 0.92f).toArgb(), pageColor.toArgb(),
-            )
-            for (page in listOf("2", "180")) {
-                assertReadable(image, compose.onNodeWithText(page), navigatorBackground, "$direction 页码 $page")
+            for (label in listOf("上一卷", "下一卷")) {
+                val bounds = compose.onNodeWithContentDescription(label).fetchSemanticsNode().boundsInRoot
+                val center = AndroidRect(
+                    bounds.center.x.toInt() - 12, bounds.center.y.toInt() - 12,
+                    bounds.center.x.toInt() + 12, bounds.center.y.toInt() + 12,
+                )
+                assertReadable(image, center, chromeBackground, label)
             }
+            image.recycle()
         }
     }
 
     @Test
-    fun settingsTabs() {
+    fun darkSettingsTabs() = checkSettingsTabs(dark)
+
+    @Test
+    fun lightSettingsTabs() = checkSettingsTabs(light)
+
+    private fun checkSettingsTabs(theme: Theme) {
         val tab = mutableIntStateOf(0)
-        setWarmContent {
+        setThemedContent(theme) {
             ReaderSettingsSheet(
                 config, ReadingMode.RIGHT_TO_LEFT, ReadingMode.RIGHT_TO_LEFT, controls,
                 tab.intValue, { tab.intValue = it }, {},
+                showLowBandwidth = true, lowBandwidthState = LowBandwidthState(policy = "force_on", effective = true),
             )
         }
-        compose.onNodeWithText("缩放类型").assertIsDisplayed()
-        assertDarkSheetBars()
-        val modeFile = screenshot("settings-reading-mode")
-        captureScreenRoboImage(modeFile)
-        val modeShot = requireNotNull(BitmapFactory.decodeFile(modeFile.absolutePath))
-        for (label in listOf("阅读模式", "常规", "色彩滤镜", "缩放类型")) {
-            assertSheetReadable(modeShot, label)
-        }
+        val tabs = listOf("阅读模式", "常规", "色彩滤镜")
+        captureSheet(theme, "settings-reading-mode", tabs + "缩放类型")
 
         compose.onNodeWithText("常规").performClick()
-        for (label in listOf("背景颜色", "缩放采样", "Mitchell（默认）", "区域平均", "Catmull-Rom", "Lanczos3")) {
-            compose.onNodeWithText(label).assertIsDisplayed()
-        }
-        assertDarkSheetBars()
-        val generalFile = screenshot("settings-general")
-        captureScreenRoboImage(generalFile)
-        val general = requireNotNull(BitmapFactory.decodeFile(generalFile.absolutePath))
-        for (label in listOf("背景颜色", "缩放采样", "区域平均", "Catmull-Rom", "Lanczos3")) {
-            assertSheetReadable(general, label)
-        }
+        compose.onNodeWithText("省流模式（压缩至 1280px）").assertIsNotEnabled()
+        captureSheet(
+            theme, "settings-general",
+            tabs + listOf("背景颜色", "缩放采样", "区域平均", "Catmull-Rom", "Lanczos3", "管理员已全服强制开启"),
+        )
 
         compose.onNodeWithText("色彩滤镜").performClick()
-        compose.onNodeWithText("反色模式").assertIsDisplayed()
-        assertDarkSheetBars()
-        val colorFile = screenshot("settings-color-filter")
-        captureScreenRoboImage(colorFile)
-        assertSheetReadable(requireNotNull(BitmapFactory.decodeFile(colorFile.absolutePath)), "反色模式")
+        captureSheet(theme, "settings-color-filter", tabs + "反色模式")
     }
 
     @Test
-    fun quickSettings() {
-        setWarmContent {
+    fun darkQuickSettings() = checkQuickSettings(dark)
+
+    @Test
+    fun lightQuickSettings() = checkQuickSettings(light)
+
+    private fun checkQuickSettings(theme: Theme) {
+        setThemedContent(theme) {
             ReaderQuickSettingsSheet(
                 ReaderQuickSetting.MODE, config, ReadingMode.RIGHT_TO_LEFT, ReaderOrientation.DEFAULT,
                 ReadingMode.RIGHT_TO_LEFT, controls, {},
             )
         }
-        compose.onNodeWithText("阅读模式").assertIsDisplayed()
-        assertDarkSheetBars()
-        val file = screenshot("quick-settings")
-        captureScreenRoboImage(file)
-        assertSheetReadable(requireNotNull(BitmapFactory.decodeFile(file.absolutePath)), "阅读模式")
+        captureSheet(
+            theme, "quick-settings",
+            listOf("阅读模式", "当前：从右向左", "全局默认设置") + ReadingMode.entries.drop(1).map { it.label },
+            selectedChip = "默认（当前：从右向左）",
+        )
     }
 
     @Test
-    fun pageActions() {
-        setWarmContent { ReaderPageActionsSheet(LongPressPageTarget(2), true, {}, { _, _ -> }) }
-        compose.onNodeWithText("保存到相册").assertIsDisplayed()
-        assertDarkSheetBars()
-        val file = screenshot("page-actions")
-        captureScreenRoboImage(file)
-        assertSheetReadable(requireNotNull(BitmapFactory.decodeFile(file.absolutePath)), "保存到相册")
+    fun darkPageActions() = checkPageActions(dark)
+
+    @Test
+    fun lightPageActions() = checkPageActions(light)
+
+    private fun checkPageActions(theme: Theme) {
+        setThemedContent(theme) { ReaderPageActionsSheet(LongPressPageTarget(2, 3), true, {}, { _, _ -> }) }
+        captureSheet(theme, "page-actions", ReaderPageAction.entries.map { it.label } + "第 3 页", selectedChip = "第 2 页")
     }
 
     @Test
-    fun readerStatus() {
-        setWarmContent {
-            ReaderStatusOverlay(ReaderStatus("请求失败，请检查连接后重试。", retry = {}), {}, Modifier.align(Alignment.Center))
-        }
-        compose.onNodeWithText("重试").assertIsDisplayed()
-        compose.onRoot().captureRoboImage(screenshot("reader-status"))
-    }
+    fun darkStatusAcrossReaderBackgrounds() = checkStatusAcrossBackgrounds(dark, loading = false)
 
     @Test
-    fun bookLoadingProgressIsReadableAcrossReaderBackgrounds() {
+    fun lightStatusAcrossReaderBackgrounds() = checkStatusAcrossBackgrounds(light, loading = false)
+
+    @Test
+    fun bookLoadingProgressIsReadableAcrossReaderBackgrounds() = checkStatusAcrossBackgrounds(dark, loading = true)
+
+    @Test
+    fun lightBookLoadingProgressIsReadableAcrossReaderBackgrounds() = checkStatusAcrossBackgrounds(light, loading = true)
+
+    private fun checkStatusAcrossBackgrounds(theme: Theme, loading: Boolean) {
         val background = mutableStateOf(Color.Black)
+        val error = "请求失败，请检查连接后重试。"
         val progress = loadProgressDisplay(
             "正在打开漫画…",
             BookLoadStatus(active = true, stage = "downloading", provider = "115", bytesLoaded = 1_048_576, bytesTotal = 2_097_152),
-            elapsedMs = 2400,
+            elapsedMs = 4000,
         )
+        val status = if (loading) ReaderStatus("正在打开漫画…", loading = true, progress = progress)
+        else ReaderStatus(error, retry = {})
         compose.setContent {
-            ReaderTheme(warmColors) {
+            ReaderTheme(theme.colors, theme.isDark) {
                 Box(Modifier.fillMaxSize().background(background.value)) {
-                    ReaderStatusOverlay(ReaderStatus("正在打开漫画…", loading = true, progress = progress), {}, Modifier.align(Alignment.Center))
+                    ReaderStatusOverlay(
+                        status, {}, Modifier.align(Alignment.Center),
+                        onEnableLowBandwidth = if (loading) ({}) else null,
+                        onIgnoreLowBandwidth = if (loading) ({}) else null,
+                    )
                 }
             }
         }
         for ((name, color) in mapOf("white" to Color.White, "gray" to Color.Gray, "black" to Color.Black, "auto" to pageColor)) {
             compose.runOnIdle { background.value = color }
-            val file = screenshot("book-load-$name")
+            val type = if (loading) "book-load" else "reader-status"
+            val file = screenshot("${theme.name}-$type-$name")
             compose.onRoot().captureRoboImage(file)
             val bitmap = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
-            val provider = compose.onNodeWithText("115 网盘串流").assertIsDisplayed()
-            val stage = compose.onNodeWithText("正在从网络源拉取数据分块…").assertIsDisplayed()
-            val bytes = compose.onNodeWithText("50% · 1.0 MiB / 2.0 MiB").assertIsDisplayed()
-            assertReadable(bitmap, provider, warmColors.secondaryContainer.toArgb(), "来源")
-            assertReadable(bitmap, stage, warmColors.surfaceContainerHighest.toArgb(), "阶段")
-            assertReadable(bitmap, bytes, warmColors.surfaceContainerHighest.toArgb(), "已加载字节")
+            val colors = theme.colors
+            val labels = if (loading) mapOf(
+                "115 网盘串流" to colors.secondaryContainer,
+                "正在从网络源拉取数据分块…" to colors.surfaceContainerHigh,
+                "50% · 1.0 MiB / 2.0 MiB" to colors.surfaceContainerHigh,
+                "4 秒" to colors.surfaceContainerHigh,
+                "页面较大，本次临时开启省流模式" to colors.secondaryContainer,
+                "忽略" to colors.surfaceContainerHigh,
+            ) else mapOf(error to colors.surfaceContainerHigh, "重试" to colors.primary)
+            for ((label, fill) in labels + ("返回书架" to colors.surfaceContainerHigh)) {
+                assertReadable(bitmap, compose.onNodeWithText(label).assertIsDisplayed(), fill.toArgb(), label)
+            }
             bitmap.recycle()
         }
     }
@@ -274,36 +299,42 @@ class ReaderUiScreenshotTest {
         }
     }
 
-    private fun setWarmContent(content: @Composable BoxScope.() -> Unit) {
+    private fun setThemedContent(theme: Theme, content: @Composable BoxScope.() -> Unit) {
         compose.setContent {
-            ReaderTheme(warmColors) {
+            ReaderTheme(theme.colors, theme.isDark) {
                 Box(Modifier.fillMaxSize().background(pageColor), content = content)
             }
         }
     }
 
-    private fun assertDarkSheetBars() {
+    private fun captureSheet(theme: Theme, name: String, labels: List<String>, selectedChip: String? = null) {
+        for (label in labels) compose.onAllNodesWithText(label)[0].assertIsDisplayed()
         compose.waitForIdle()
         val views = WindowInspector.getGlobalWindowViews()
         assertTrue("expected sheet dialog window view", views.size >= 2)
-        val dialogDecor = views.last()
-        val appearance = dialogDecor.windowInsetsController?.systemBarsAppearance ?: 0
+        val appearance = views.last().windowInsetsController?.systemBarsAppearance ?: 0
         val lightMask =
             WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS or
                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-        assertFalse("sheet window must not request light system bar icons", (appearance and lightMask) != 0)
+        assertEquals("sheet system bar appearance", if (theme.isDark) 0 else lightMask, appearance and lightMask)
+
+        val file = screenshot("${theme.name}-$name")
+        captureScreenRoboImage(file)
+        val image = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
+        for (label in labels) assertSheetReadable(image, label, theme.colors.surfaceContainerHigh)
+        if (selectedChip != null) assertSheetReadable(image, selectedChip, theme.colors.secondaryContainer)
+        image.recycle()
     }
 
-    private fun assertSheetReadable(screen: Bitmap, text: String) {
-        val node = compose.onAllNodesWithText(text)[0].fetchSemanticsNode()
-        val bounds = node.boundsInWindow
+    private fun assertSheetReadable(screen: Bitmap, text: String, background: Color) {
+        val bounds = compose.onAllNodesWithText(text)[0].fetchSemanticsNode().boundsInWindow
         assertReadable(
             screen,
             AndroidRect(
                 floor(bounds.left).toInt(), floor(bounds.top).toInt(),
                 ceil(bounds.right).toInt(), ceil(bounds.bottom).toInt(),
             ),
-            warmColors.surfaceContainer.toArgb(),
+            background.toArgb(),
             "弹窗文字 $text",
         )
     }
@@ -348,17 +379,14 @@ class ReaderUiScreenshotTest {
         override fun pageBackgroundDetected(color: Int) = Unit
     }
 
+    private data class Theme(val name: String, val colors: ColorScheme, val isDark: Boolean)
+
     private companion object {
         const val seriesTitle = "光死去的夏天"
         const val bookTitle = "光死去的夏天 Vol.01.zip"
         val pageColor = Color(0xFF42678A)
-        val warmColors = ReaderDarkColors.copy(
-            surfaceContainer = Color(0xFF251E1E),
-            surfaceContainerHigh = Color(0xFF302828),
-            onSurface = Color(0xFFF1DFDE),
-            onSurfaceVariant = Color(0xFFD7C2C1),
-            primary = Color(0xFFFFB3B0),
-        )
+        val dark = Theme("dark", ReaderMihonDarkColors, isDark = true)
+        val light = Theme("light", ReaderMihonLightColors, isDark = false)
         val config = ReaderConfigSnapshot()
         val controls = ReaderSettingControls(false, {}, { false }, false, {}, {}, { _, _, _ -> }, { _, _ -> })
         val screenshotDirectory = File(

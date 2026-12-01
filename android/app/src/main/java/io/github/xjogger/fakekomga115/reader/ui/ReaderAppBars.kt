@@ -86,7 +86,7 @@ internal fun ReaderTopBar(
         exit = slideOutVertically(tween(ChromeAnimationMillis)) { -it } + fadeOut(tween(ChromeAnimationMillis)),
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = ReaderChromeAlpha),
+            color = readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current),
             contentColor = MaterialTheme.colorScheme.onSurface,
         ) {
             Column(
@@ -144,7 +144,7 @@ internal fun ReaderBottomBar(
     onSettings: () -> Unit,
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = ReaderChromeAlpha),
+        color = readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current),
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Row(
@@ -198,7 +198,7 @@ internal fun ChapterNavigator(
                 Surface(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(24.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                    color = readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current),
                     contentColor = MaterialTheme.colorScheme.onSurface,
                 ) {
                     CompositionLocalProvider(
@@ -240,8 +240,8 @@ internal fun VerticalChapterNavigator(
             Surface(
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
-                    contentColor = MaterialTheme.colorScheme.onSurface,
+                color = readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current),
+                contentColor = MaterialTheme.colorScheme.onSurface,
             ) {
                 Column(Modifier.width(48.dp).padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     NavigatorNumber(shown, total)
@@ -334,15 +334,16 @@ private fun VolumeButton(
     pointsForward: Boolean = next,
 ) {
     val colors = MaterialTheme.colorScheme
+    val background = readerBarBackgroundColor(colors, LocalReaderDarkTheme.current)
     FilledIconButton(
         onClick = { onVolume(next) },
         enabled = enabled,
         modifier = Modifier.size(48.dp),
         colors = IconButtonDefaults.filledIconButtonColors(
-            containerColor = colors.surfaceContainerHigh.copy(alpha = 0.92f),
+            containerColor = background,
             contentColor = colors.onSurface,
-            disabledContainerColor = colors.surfaceContainerHigh.copy(alpha = 0.64f),
-            disabledContentColor = colors.onSurface.copy(alpha = 0.38f),
+            disabledContainerColor = background,
+            disabledContentColor = colors.onSurfaceVariant,
         ),
     ) {
         Icon(if (pointsForward) ReaderIcons.SkipNext else ReaderIcons.SkipPrevious, if (next) "下一卷" else "上一卷")

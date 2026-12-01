@@ -2,14 +2,17 @@ package io.github.xjogger.fakekomga115.reader.viewer
 
 import android.content.Context
 import android.content.res.ColorStateList
-import android.graphics.Color
+import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.compose.ui.graphics.toArgb
+import io.github.xjogger.fakekomga115.R
 import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
 import io.github.xjogger.fakekomga115.reader.data.PageTransfer
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -17,6 +20,8 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
+import io.github.xjogger.fakekomga115.reader.ui.ReaderMihonDarkColors
+import io.github.xjogger.fakekomga115.reader.ui.ReaderMihonLightColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -28,39 +33,70 @@ internal class PageLoadingView(
     private val scope: CoroutineScope,
     private val store: ReaderPageStore,
     private val book: ReaderBook,
+    totalPages: Int,
+    private val events: ViewerEvents,
 ) : LinearLayout(context) {
+    private val averagePageBytes = book.sizeBytes / totalPages.coerceAtLeast(1)
+    private val palette = if (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+        Configuration.UI_MODE_NIGHT_YES
+    ) ReaderMihonDarkColors else ReaderMihonLightColors
     private val details = LinearLayout(context).apply {
         orientation = VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
         setPadding(context.dp(10), context.dp(6), context.dp(10), context.dp(6))
         background = GradientDrawable().apply {
-            setColor(0xF01C1C1C.toInt())
+            setColor(palette.surfaceContainerHigh.toArgb())
             cornerRadius = context.dp(8).toFloat()
         }
         visibility = GONE
     }
     private val caption = TextView(context).apply {
         gravity = Gravity.CENTER
-        setTextColor(Color.WHITE)
+        setTextColor(palette.onSurface.toArgb())
         textSize = 12f
         maxWidth = context.dp(216)
     }
     private val track = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
         max = 1000
-        progressTintList = ColorStateList.valueOf(Color.WHITE)
-        progressBackgroundTintList = ColorStateList.valueOf(0xFF707070.toInt())
-        indeterminateTintList = ColorStateList.valueOf(Color.WHITE)
+        progressTintList = ColorStateList.valueOf(palette.primary.toArgb())
+        progressBackgroundTintList = ColorStateList.valueOf(palette.secondaryContainer.toArgb())
+        indeterminateTintList = ColorStateList.valueOf(palette.primary.toArgb())
     }
     private var page: ReaderPage? = null
     private var polling: Job? = null
     private var visible = false
+    private val enableLowBandwidth = Button(context).apply {
+        setText(R.string.reader_try_low_bandwidth)
+        isAllCaps = false
+        textSize = 12f
+        maxWidth = context.dp(216)
+        backgroundTintList = ColorStateList.valueOf(palette.secondaryContainer.toArgb())
+        setTextColor(palette.onSecondaryContainer.toArgb())
+        visibility = GONE
+        setOnClickListener { page?.let { events.enableLowBandwidth(book.id, it.number) } }
+    }
+    private val ignoreLowBandwidth = Button(context, null, android.R.attr.borderlessButtonStyle).apply {
+        setText(R.string.reader_ignore_low_bandwidth)
+        isAllCaps = false
+        textSize = 12f
+        setTextColor(palette.primary.toArgb())
+        visibility = GONE
+        setOnClickListener {
+            events.dismissLowBandwidth(book.id)
+            showBandwidthPrompt(false)
+        }
+    }
 
     init {
         orientation = VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
-        addView(ProgressBar(context), LayoutParams(context.dp(40), context.dp(40)))
+        addView(ProgressBar(context).apply {
+            indeterminateTintList = ColorStateList.valueOf(palette.primary.toArgb())
+        }, LayoutParams(context.dp(40), context.dp(40)))
         details.addView(caption, LayoutParams(-2, -2))
         details.addView(track, LayoutParams(context.dp(132), context.dp(4)).apply { topMargin = context.dp(5) })
+        details.addView(enableLowBandwidth, LayoutParams(-2, -2))
+        details.addView(ignoreLowBandwidth, LayoutParams(-2, -2))
         addView(details, LayoutParams(-2, -2).apply { topMargin = context.dp(6) })
     }
 
@@ -94,9 +130,13 @@ internal class PageLoadingView(
                 var transfer: PageTransfer? = null
                 fun display() {
                     current.transfer.value?.let { transfer = it }
-                    val progress = loadProgressDisplay(
-                        "正在加载漫画页面…", server, SystemClock.elapsedRealtime() - started, transfer,
+                    val elapsed = SystemClock.elapsedRealtime() - started
+                    val progress = loadProgressDisplay("正在加载漫画页面…", server, elapsed, transfer)
+                    val bytesHint = maxOf(
+                        current.sizeBytes, averagePageBytes, transfer?.bytesTotal ?: 0,
+                        transfer?.bytesLoaded ?: 0, server?.bytesTotal ?: 0,
                     )
+                    showBandwidthPrompt(events.offerLowBandwidth(bytesHint, maxOf(elapsed, server?.elapsedMs ?: 0)))
                     caption.text = listOfNotNull(
                         progress.provider, progress.message,
                         listOfNotNull(progress.bytes, progress.context).joinToString(" · "),
@@ -116,9 +156,19 @@ internal class PageLoadingView(
         }
     }
 
+    fun hitsAction(parent: View, x: Float, y: Float): Boolean =
+        enableLowBandwidth.containsTouch(parent, x, y) || ignoreLowBandwidth.containsTouch(parent, x, y)
+
+    private fun showBandwidthPrompt(show: Boolean) {
+        val visibility = if (show) VISIBLE else GONE
+        enableLowBandwidth.visibility = visibility
+        ignoreLowBandwidth.visibility = visibility
+    }
+
     private fun stop() {
         polling?.cancel()
         polling = null
+        showBandwidthPrompt(false)
         if (details.visibility != GONE) details.visibility = GONE
     }
 }

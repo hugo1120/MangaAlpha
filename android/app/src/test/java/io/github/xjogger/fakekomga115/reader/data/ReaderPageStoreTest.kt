@@ -25,6 +25,28 @@ class ReaderPageStoreTest {
     private val book = ReaderBook("book", "series", "Volume", "1", 1)
 
     @Test
+    fun lowBandwidthAndLosslessUseSeparateCachedFiles() = runBlocking {
+        val requests = mutableListOf<PageCacheKey>()
+        val store = ReaderPageStore(temporary.root, { true }) { key, _, transfer ->
+            requests += key
+            transfer(byteArrayOf(if (key.lowBw) 1 else 2).inputStream(), 1)
+        }
+        val page = ReaderPage(1, null)
+        try {
+            assertEquals(2, store.open(book, page).use { it.read() })
+            store.lowBandwidth = true
+            assertEquals(1, store.open(book, page).use { it.read() })
+            store.lowBandwidth = false
+            assertEquals(2, store.open(book, page).use { it.read() })
+            store.lowBandwidth = true
+            assertEquals(1, store.open(book, page).use { it.read() })
+            assertEquals(listOf(PageCacheKey(book.id, 1, false), PageCacheKey(book.id, 1, true)), requests)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun visible502RetriesSilently() = visiblePageRetry(502)
 
     @Test
@@ -34,7 +56,7 @@ class ReaderPageStoreTest {
         runBlocking {
             var attempts = 0
             val delays = mutableListOf<Long>()
-            val store = ReaderPageStore(temporary.root, { true }, { delays.add(it) }) { _, _, background, transfer ->
+            val store = ReaderPageStore(temporary.root, { true }, { delays.add(it) }) { _, background, transfer ->
                 assertEquals(false, background)
                 if (++attempts == 1) throw ReaderHttpError(status, "TRANSIENT")
                 transfer(byteArrayOf(42).inputStream(), 1)
@@ -63,7 +85,7 @@ class ReaderPageStoreTest {
     private fun assertPageFailure(background: Boolean, expectedAttempts: Int) {
         runBlocking {
             var attempts = 0
-            val store = ReaderPageStore(temporary.root, { true }, {}) { _, _, lowPriority, _ ->
+            val store = ReaderPageStore(temporary.root, { true }, {}) { _, lowPriority, _ ->
                 assertEquals(background, lowPriority)
                 throw ReaderHttpError(502, "FAILURE_${++attempts}")
             }
@@ -89,7 +111,7 @@ class ReaderPageStoreTest {
             val store = ReaderPageStore(temporary.root, { true }, {
                 inBackoff.complete(Unit)
                 awaitCancellation()
-            }) { _, _, _, _ ->
+            }) { _, _, _ ->
                 attempts++
                 throw ReaderHttpError(502, "TRANSIENT")
             }
@@ -114,7 +136,8 @@ class ReaderPageStoreTest {
             val backgroundStarted = Channel<Int>(Channel.UNLIMITED)
             val releaseBackground = CompletableDeferred<Unit>()
             val pages = (1..2).map { ReaderPage(it, null) }
-            val store = ReaderPageStore(temporary.root, { true }) { _, number, background, transfer ->
+            val store = ReaderPageStore(temporary.root, { true }) { key, background, transfer ->
+                val number = key.number
                 if (background) {
                     backgroundStarted.send(number)
                     releaseBackground.await()
@@ -146,7 +169,8 @@ class ReaderPageStoreTest {
             val fetchStarted = Channel<Int>(Channel.UNLIMITED)
             val decoding = CountDownLatch(2)
             val unblock = CountDownLatch(1)
-            val store = ReaderPageStore(temporary.root, { true }) { _, number, _, transfer ->
+            val store = ReaderPageStore(temporary.root, { true }) { key, _, transfer ->
+                val number = key.number
                 transfer(byteArrayOf(number.toByte()).inputStream(), 1)
                 fetchStarted.send(number)
             }
@@ -180,7 +204,7 @@ class ReaderPageStoreTest {
         runBlocking {
             var transfers = 0
             val page = ReaderPage(1, PageSize(10, 20)).apply { croppedSize = PageSize(8, 18) }
-            val store = ReaderPageStore(temporary.root, { true }) { _, _, _, transfer ->
+            val store = ReaderPageStore(temporary.root, { true }) { _, _, transfer ->
                 when (++transfers) {
                     1 -> transfer(byteArrayOf(1).inputStream(), 2)
                     2 -> transfer(byteArrayOf(2).inputStream(), 0)

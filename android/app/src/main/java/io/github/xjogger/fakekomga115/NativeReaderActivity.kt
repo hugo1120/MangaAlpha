@@ -60,6 +60,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
@@ -69,6 +70,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
 import io.github.xjogger.fakekomga115.reader.data.ReaderSeries
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
+import io.github.xjogger.fakekomga115.reader.data.shouldOfferOneShotLowBandwidth
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.NativeReaderSettings
 import io.github.xjogger.fakekomga115.reader.model.NavBarMode
@@ -151,6 +153,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var readingDirection by mutableStateOf(SeriesReadingDirection())
     private var inferredWebtoon by mutableStateOf(false)
     private var opening: Job? = null
+    private var openingBookId: String? = null
+    private var openingRequestedPage = 0
+    private var lowBandwidthState by mutableStateOf<LowBandwidthState?>(null)
+    private var savingLowBandwidth by mutableStateOf(false)
+    private var sessionLowBandwidth = false
+    private var dismissedForBook = false
     private var inspecting: Job? = null
     private var prefetch: Job? = null
     private var selectedPage: Int? = null
@@ -236,6 +244,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             return
         }
         val start = savedInstanceState?.getInt("page") ?: intent.getIntExtra("page", 0)
+        if (savedInstanceState?.getString("bookId") == bookId) {
+            openingBookId = bookId
+            sessionLowBandwidth = savedInstanceState.getBoolean("sessionLowBandwidth")
+            dismissedForBook = savedInstanceState.getBoolean("dismissedForBook")
+            store.lowBandwidth = sessionLowBandwidth
+        }
         openBook(bookId, start)
     }
 
@@ -384,7 +398,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 )
             }
             status?.takeIf { !it.loading || it.progress != null }?.let {
-                ReaderStatusOverlay(it, ::finish, Modifier.align(Alignment.Center))
+                val promptBookId = if (it.offerLowBandwidth) openingBookId else null
+                ReaderStatusOverlay(
+                    it, ::finish, Modifier.align(Alignment.Center),
+                    onEnableLowBandwidth = promptBookId?.let { id -> { enableLowBandwidth(id, null) } },
+                    onIgnoreLowBandwidth = promptBookId?.let { id -> { dismissLowBandwidth(id) } },
+                )
             }
             ReaderFlashOverlay(flashColor)
         }
@@ -409,6 +428,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                         colorPreview = null
                         applyAppearance()
                     }, ::dismissSheet,
+                    showLowBandwidth = !api.session.local || lowBandwidthState != null,
+                    lowBandwidthState = lowBandwidthState,
+                    savingLowBandwidth = savingLowBandwidth,
+                    onLowBandwidthChange = ::changeLowBandwidth,
                 )
                 null -> Unit
             }
@@ -432,7 +455,14 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         dismissSheet()
         pageActionsTarget = null
         opening?.cancel()
-        cancelPageBackground()
+        removeViewer()
+        if (openingBookId != id) {
+            openingBookId = id
+            sessionLowBandwidth = false
+            dismissedForBook = false
+            store.lowBandwidth = lowBandwidthState?.effective == true
+        }
+        openingRequestedPage = requestedPage
         neighbors?.cancel()
         stopFlash()
         viewport.visibility = View.INVISIBLE
@@ -447,9 +477,15 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     val polling = launch {
                         pollLoadStatus({ if (identified) api.loadStatus(id) else null }) { result ->
                             val loading = status?.takeIf { it.loading } ?: return@pollLoadStatus
-                            status = loading.copy(progress = loadProgressDisplay(
-                                loading.message, result, SystemClock.elapsedRealtime() - started,
-                            ))
+                            val elapsed = SystemClock.elapsedRealtime() - started
+                            val active = result?.takeIf { it.active }
+                            status = loading.copy(
+                                progress = loadProgressDisplay(loading.message, result, elapsed),
+                                offerLowBandwidth = offerLowBandwidth(
+                                    maxOf(active?.bytesTotal ?: 0, active?.bytesLoaded ?: 0),
+                                    maxOf(elapsed, active?.elapsedMs ?: 0),
+                                ),
+                            )
                         }
                     }
                     try {
@@ -458,10 +494,24 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                         val configuration = async {
                             if (settings == null) loadConfiguration(api.series(seriesId))
                         }
+                        val account = async {
+                            if (lowBandwidthState == null) {
+                                try {
+                                    lowBandwidthState = withTimeoutOrNull(2_500) { api.fetchLowBandwidthState() }
+                                    store.lowBandwidth = sessionLowBandwidth || lowBandwidthState?.effective == true
+                                    if (store.lowBandwidth) status = status?.copy(offerLowBandwidth = false)
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (_: Exception) {
+                                    // Older or temporarily unavailable account endpoints leave the reader usable.
+                                }
+                            }
+                        }
                         val current = api.book(id)
                         if (current.seriesId != seriesId) throw IOException("Volume does not belong to series")
                         val availablePages = api.pages(id)
                         configuration.await()
+                        account.await()
                         current to availablePages
                     } finally {
                         polling.cancel()
@@ -473,7 +523,6 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 }
                 val firstVolume = book == null
                 progress?.flush()
-                removeViewer()
                 book = loadedBook
                 pages = loadedPages
                 page = (if (requestedPage <= 0) loadedBook.resumePage else requestedPage).coerceIn(1, loadedPages.size)
@@ -507,6 +556,52 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 showError("无法打开此卷，请检查连接后重试。", retry)
             }
         }
+    }
+
+    override fun offerLowBandwidth(bytesHint: Long, elapsedMs: Long): Boolean =
+        shouldOfferOneShotLowBandwidth(bytesHint, elapsedMs, store.lowBandwidth, dismissedForBook, api.session.local)
+
+    override fun enableLowBandwidth(bookId: String, pageNumber: Int?) {
+        if (closing || openingBookId != bookId || dismissedForBook || store.lowBandwidth || api.session.local) return
+        sessionLowBandwidth = true
+        store.lowBandwidth = true
+        status = status?.copy(offerLowBandwidth = false)
+        if (pageNumber != null) refreshPageRequests(pageNumber)
+    }
+
+    override fun dismissLowBandwidth(bookId: String) {
+        if (openingBookId != bookId) return
+        dismissedForBook = true
+        status = status?.copy(offerLowBandwidth = false)
+    }
+
+    private fun changeLowBandwidth(enabled: Boolean) {
+        val state = lowBandwidthState ?: return
+        if (savingLowBandwidth || state.policy == "force_on" || closing) return
+        savingLowBandwidth = true
+        readerScope.launch {
+            try {
+                val updated = api.updateLowBandwidthMode(enabled) ?: throw IOException("Missing bandwidth preference")
+                lowBandwidthState = updated
+                sessionLowBandwidth = false
+                store.lowBandwidth = updated.effective
+                refreshPageRequests(selectedPage ?: page)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                toast("无法保存省流设置，请重试。")
+            } finally {
+                savingLowBandwidth = false
+            }
+        }
+    }
+
+    private fun refreshPageRequests(startPage: Int) {
+        // Closing the viewer cancels its stalled downloads, decodes, and prefetch.
+        removeViewer()
+        pages = pages.map { ReaderPage(it.number, it.initialSize, it.sizeBytes) }
+        page = startPage
+        renderViewer()
     }
 
     private suspend fun loadConfiguration(series: ReaderSeries) {
@@ -1100,7 +1195,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
         val insets = WindowCompat.getInsetsController(window, root)
         insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        val darkIcons = !chromeVisible && AndroidColor.luminance(background) > .5f
+        val darkIcons = if (chromeVisible) {
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES
+        } else {
+            AndroidColor.luminance(background) > .5f
+        }
         insets.isAppearanceLightStatusBars = darkIcons
         insets.isAppearanceLightNavigationBars = darkIcons
         if (snapshot?.fullscreen == true && !chromeVisible && status == null) insets.hide(WindowInsetsCompat.Type.systemBars())
@@ -1158,9 +1257,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        book?.let {
-            outState.putString("bookId", it.id)
-            outState.putInt("page", page)
+        openingBookId?.let { id ->
+            outState.putString("bookId", id)
+            outState.putInt("page", if (book?.id == id) page else openingRequestedPage)
+            outState.putBoolean("sessionLowBandwidth", sessionLowBandwidth)
+            outState.putBoolean("dismissedForBook", dismissedForBook)
         }
         super.onSaveInstanceState(outState)
     }

@@ -85,3 +85,12 @@ internal suspend fun pollLoadStatus(request: suspend () -> BookLoadStatus?, upda
         delay(500)
     }
 }
+
+internal fun shouldOfferOneShotLowBandwidth(
+    bytesHint: Long,
+    elapsedMs: Long,
+    alreadyLowBandwidth: Boolean,
+    dismissedForBook: Boolean,
+    isLocalEmbedded: Boolean,
+): Boolean = !isLocalEmbedded && !alreadyLowBandwidth && !dismissedForBook &&
+    bytesHint >= 1_572_864L && elapsedMs > 3_500L

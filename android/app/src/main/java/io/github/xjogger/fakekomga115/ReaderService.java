@@ -14,6 +14,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 
+import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.Documents;
@@ -170,6 +171,12 @@ public final class ReaderService extends Service {
                     return;
                 }
                 try {
+                    if (!force && CellularNetworkGuard.isMetered(ReaderService.this)) {
+                        DiagnosticsLog.append(ReaderService.this, "info", "android_update", "metered_skip",
+                                "", "已跳过计费网络上的自动更新检查");
+                        main.post(() -> callback.onResult(null, "计费网络上已跳过自动更新检查"));
+                        return;
+                    }
                     String json = s.checkUpdateJSON(force);
                     main.post(() -> callback.onResult(json, null));
                 } catch (Throwable t) {
@@ -179,7 +186,8 @@ public final class ReaderService extends Service {
             });
         }
 
-        void downloadVerifiedUpdate(UpdateProgressListener onProgress, UpdateDownloadCallback callback) {
+        void downloadVerifiedUpdate(boolean meteredApproved, UpdateProgressListener onProgress,
+                UpdateDownloadCallback callback) {
             if (callback == null) return;
             UPDATE_IO.execute(() -> {
                 Instance s = server;
@@ -188,6 +196,12 @@ public final class ReaderService extends Service {
                     return;
                 }
                 try {
+                    if (!meteredApproved && CellularNetworkGuard.isMetered(ReaderService.this)) {
+                        DiagnosticsLog.append(ReaderService.this, "info", "android_update", "metered_skip",
+                                "", "已跳过未经确认的计费网络更新下载");
+                        main.post(() -> callback.onResult(null, "网络已切换，请重新确认下载"));
+                        return;
+                    }
                     File dir = new File(getCacheDir(), "updates");
                     final long[] lastEmit = {0L};
                     UpdateProgressCallback bridgeCb = (done, total) -> {

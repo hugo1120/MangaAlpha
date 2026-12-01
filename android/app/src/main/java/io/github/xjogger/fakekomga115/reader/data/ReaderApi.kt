@@ -40,6 +40,7 @@ internal data class ReaderBook(
     val title: String,
     val numberLabel: String,
     val resumePage: Int,
+    val sizeBytes: Long = 0,
 ) {
     constructor(value: JSONObject) : this(
         value.getString("id"),
@@ -51,6 +52,7 @@ internal data class ReaderBook(
         value.optJSONObject("readProgress")?.let {
             if (it.optBoolean("completed")) 1 else it.optInt("page", 1)
         } ?: 1,
+        value.optLong("sizeBytes"),
     )
 }
 
@@ -61,7 +63,13 @@ internal data class PageSize(val width: Int, val height: Int) {
 
 internal data class ReaderSeries(val data: JSONObject, val explicitDirectionSupported: Boolean)
 
-internal class ReaderPage(val number: Int, initialSize: PageSize?) {
+internal data class LowBandwidthState(
+    val policy: String = "off",
+    val userPreference: Boolean? = null,
+    val effective: Boolean = false,
+)
+
+internal class ReaderPage(val number: Int, val initialSize: PageSize?, val sizeBytes: Long = 0) {
     // Original aspect ratio, shared by spread planning and reading-mode detection.
     @Volatile var size = initialSize
     @Volatile var croppedSize: PageSize? = null
@@ -107,7 +115,7 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
             if (number != index + 1) throw IOException("Invalid page order")
             val width = row.optInt("width")
             val height = row.optInt("height")
-            ReaderPage(number, if (width > 0 && height > 0) PageSize(width, height) else null)
+            ReaderPage(number, if (width > 0 && height > 0) PageSize(width, height) else null, row.optLong("sizeBytes"))
         }
     }
 
@@ -127,6 +135,26 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
     suspend fun progress(id: String, page: Int, total: Int, completed: Boolean = page >= total) {
         val body = JSONObject().put("page", page).put("completed", completed)
         json(bookPath(id) + "/read-progress", "PATCH", body)
+    }
+
+    suspend fun fetchLowBandwidthState(): LowBandwidthState? {
+        val preferences = try {
+            getObject(ACCOUNT).optJSONObject("preferences")
+        } catch (error: ReaderHttpError) {
+            if (error.status == 404) return null
+            throw error
+        } ?: return null
+        val effective = preferences.opt("lowBandwidthEffective") as? Boolean ?: return null
+        return LowBandwidthState(
+            policy = preferences.optString("lowBandwidthPolicy", "off"),
+            userPreference = preferences.opt("lowBandwidthMode") as? Boolean,
+            effective = effective,
+        )
+    }
+
+    suspend fun updateLowBandwidthMode(enabled: Boolean): LowBandwidthState? {
+        json("$ACCOUNT/preferences", "PUT", JSONObject().put("lowBandwidthMode", enabled))
+        return fetchLowBandwidthState()
     }
 
     suspend fun settings(): JSONObject = getObject("$SETTINGS/list")
@@ -160,18 +188,24 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
     }
 
     suspend fun <T> image(
-        id: String, page: Int, background: Boolean,
-        onProgress: ((bytesLoaded: Long, bytesTotal: Long) -> Unit)? = null,
+        id: String, page: Int, background: Boolean, lowBw: Boolean,
         transfer: (InputStream, Long) -> T,
-    ): T {
-        // The reader reports progress separately as pages become visible.
-        val path = "/opds/v1.2/books/${Uri.encode(id)}/pages/$page?zero_based=false&updateProgress=false"
-        return request(path, accept = PAGE_ACCEPT, background = background) { response ->
-            val body = response.body ?: throw IOException("Missing page body")
-            val length = body.contentLength()
-            val stream = body.byteStream()
-            transfer(if (!background && onProgress != null) stream.withByteProgress(length, onProgress) else stream, length)
+    ): T = requestImage(pageImagePath(id, page, lowBw), background, allowResampling = lowBw, transfer)
+
+    suspend fun <T> originalImage(
+        id: String, page: Int, transfer: (InputStream, Long) -> T,
+    ): T = withOriginalPagePath(id, page) { path ->
+        requestImage(path, background = false, allowResampling = false, transfer)
+    }
+
+    private suspend fun <T> requestImage(
+        path: String, background: Boolean, allowResampling: Boolean, transfer: (InputStream, Long) -> T,
+    ): T = request(path, accept = PAGE_ACCEPT, background = background) { response ->
+        if (!allowResampling && response.header("X-FK115-Low-Bandwidth") == "1") {
+            throw IOException("Expected original page")
         }
+        val body = response.body ?: throw IOException("Missing page body")
+        transfer(body.byteStream(), body.contentLength())
     }
 
     private suspend fun getObject(path: String) = JSONObject(json(path))
@@ -245,12 +279,11 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
         return ServerHttp.readText(body.byteStream(), limit)
     }
 
-    private fun bookPath(id: String) = "/api/v1/books/${Uri.encode(id)}"
-
     companion object {
         const val GLOBAL = "android.reader.global"
         fun seriesKey(id: String) = "android.reader.series.$id"
         private const val PAGE_ACCEPT = "image/*, application/octet-stream"
+        private const val ACCOUNT = "/admin/api/me"
         private const val SETTINGS = "/api/v1/client-settings/user"
         private const val MAX_JSON_BYTES = 8 * 1024 * 1024
         private val jsonType = "application/json; charset=utf-8".toMediaType()
@@ -276,6 +309,20 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
             .callTimeout(5, TimeUnit.SECONDS).build()
     }
 }
+
+private fun bookPath(id: String) = "/api/v1/books/${Uri.encode(id)}"
+
+// Visible pages report progress separately. This flag also protects prefetch and incognito reads.
+internal fun pageImagePath(id: String, page: Int, lowBw: Boolean): String =
+    "${bookPath(id)}/pages/$page?updateProgress=false&low_bw=${if (lowBw) 1 else 0}"
+
+internal suspend fun <T> withOriginalPagePath(id: String, page: Int, fetch: suspend (String) -> T): T =
+    try {
+        fetch("${bookPath(id)}/pages/$page/raw?updateProgress=false")
+    } catch (error: ReaderHttpError) {
+        if (error.status != 404) throw error
+        fetch(pageImagePath(id, page, lowBw = false))
+    }
 
 internal fun InputStream.withByteProgress(length: Long, onProgress: (Long, Long) -> Unit): InputStream =
     object : FilterInputStream(this) {

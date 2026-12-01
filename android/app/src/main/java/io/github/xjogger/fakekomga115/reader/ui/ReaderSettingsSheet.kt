@@ -38,6 +38,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.NavBarMode
@@ -80,13 +81,17 @@ internal fun ReaderSettingsSheet(
     selectedTab: Int,
     onTabChange: (Int) -> Unit,
     onDismiss: () -> Unit,
+    showLowBandwidth: Boolean = false,
+    lowBandwidthState: LowBandwidthState? = null,
+    savingLowBandwidth: Boolean = false,
+    onLowBandwidthChange: (Boolean) -> Unit = {},
 ) {
     val colorPreview = selectedTab == ReaderColorTab
     val height = LocalConfiguration.current.screenHeightDp.dp * if (colorPreview) 0.55f else 0.82f
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
         scrimColor = if (colorPreview) Color.Transparent else Color.Black.copy(alpha = 0.48f),
     ) {
@@ -96,7 +101,7 @@ internal fun ReaderSettingsSheet(
             ScopeControls(controls)
             PrimaryTabRow(
                 selectedTabIndex = selectedTab,
-                containerColor = Color.Transparent,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 contentColor = MaterialTheme.colorScheme.onSurface,
             ) {
                 listOf("阅读模式", "常规", "色彩滤镜").forEachIndexed { index, label ->
@@ -104,7 +109,7 @@ internal fun ReaderSettingsSheet(
                         selected = selectedTab == index,
                         onClick = { onTabChange(index) },
                         selectedContentColor = MaterialTheme.colorScheme.primary,
-                        unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unselectedContentColor = MaterialTheme.colorScheme.onSurface,
                         text = { Text(label) },
                     )
                 }
@@ -116,7 +121,12 @@ internal fun ReaderSettingsSheet(
                 ) {
                     when (selectedTab) {
                         0 -> ReadingModePage(config, effectiveMode, fallbackMode, controls)
-                        1 -> GeneralSettingsPage(config, controls)
+                        1 -> {
+                            if (showLowBandwidth) {
+                                LowBandwidthToggle(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
+                            }
+                            GeneralSettingsPage(config, controls)
+                        }
                         ReaderColorTab -> ColorFilterPage(config, controls)
                     }
                 }
@@ -142,7 +152,7 @@ internal fun ReaderQuickSettingsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         ReaderSheetSystemBars()
@@ -231,6 +241,33 @@ private fun ReadingModePage(
         }
         Choices("点击区域方案", "pagerTapLayout", config.pagerTapLayout, TapLayout.entries, { it.label }, controls)
         Choices("点击区翻转", "pagerTapInvert", config.pagerTapInvert, TapInvert.entries, { it.label }, controls)
+    }
+}
+
+@Composable
+private fun LowBandwidthToggle(state: LowBandwidthState?, saving: Boolean, onChange: (Boolean) -> Unit) {
+    val forced = state?.policy == "force_on"
+    val checked = forced || state?.effective == true
+    val enabled = state != null && !forced && !saving
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+            value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange,
+        ),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("省流模式（压缩至 1280px）", style = MaterialTheme.typography.bodyMedium)
+            val subtitle = when {
+                forced -> "管理员已全服强制开启"
+                state == null -> "当前服务器的省流设置不可用"
+                else -> null
+            }
+            if (subtitle != null) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 

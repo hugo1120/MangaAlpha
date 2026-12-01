@@ -1,6 +1,7 @@
 package io.github.xjogger.fakekomga115;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
@@ -29,6 +30,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
@@ -918,6 +920,10 @@ public final class SettingsActivity extends Activity {
     private void requestUpdateStatus(boolean force) {
         if (updateBusy) return;
         if (!isLocal()) {
+            if (!force && CellularNetworkGuard.isMetered(this)) {
+                DiagnosticsLog.append(this, "info", "android_update", "metered_skip", "", "已跳过计费网络上的自动更新检查");
+                return;
+            }
             checkGitHub();
             return;
         }
@@ -994,6 +1000,10 @@ public final class SettingsActivity extends Activity {
     }
 
     private void startDownloadAndInstallUpdate() {
+        startDownloadAndInstallUpdate(false);
+    }
+
+    private void startDownloadAndInstallUpdate(boolean meteredApproved) {
         if (updateBusy || !updateHasNew) return;
         final boolean local = isLocal();
         final GitHubApkUpdater.Release release = remoteRelease;
@@ -1012,6 +1022,18 @@ public final class SettingsActivity extends Activity {
                 pendingDownloadAfterPerm = false;
                 Toast.makeText(this, "无法打开安装权限设置：" + t.getMessage(), Toast.LENGTH_LONG).show();
             }
+            return;
+        }
+
+        if (!meteredApproved && CellularNetworkGuard.isMetered(this)) {
+            int sequence = updateSequence;
+            new AlertDialog.Builder(this)
+                    .setMessage("当前正使用移动蜂窝网络，下载安装包可能消耗较多流量，是否继续？")
+                    .setPositiveButton("继续下载", (dialog, which) -> {
+                        if (updateIsCurrent(sequence)) startDownloadAndInstallUpdate(true);
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
             return;
         }
 
@@ -1056,10 +1078,16 @@ public final class SettingsActivity extends Activity {
             launchApkInstaller(apkFile);
         };
         if (local) {
-            service.downloadVerifiedUpdate(onProgress, onComplete);
+            service.downloadVerifiedUpdate(meteredApproved, onProgress, onComplete);
         } else {
             updateExecutor.execute(() -> {
                 try {
+                    if (!meteredApproved && CellularNetworkGuard.isMetered(this)) {
+                        DiagnosticsLog.append(this, "info", "android_update", "metered_skip",
+                                "", "已跳过未经确认的计费网络更新下载");
+                        runOnUiThread(() -> onComplete.onResult(null, "网络已切换，请重新确认下载"));
+                        return;
+                    }
                     File apk = GitHubApkUpdater.download(this, release,
                             (done, total) -> runOnUiThread(() -> onProgress.onProgress(done, total)));
                     runOnUiThread(() -> onComplete.onResult(apk, null));

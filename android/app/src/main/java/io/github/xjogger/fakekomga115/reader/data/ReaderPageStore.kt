@@ -37,25 +37,32 @@ internal enum class PageHalf {
 
 internal data class ExportedPageImage(val bytes: ByteArray, val mimeType: String, val extension: String)
 
+internal data class PageCacheKey(val bookId: String, val number: Int, val lowBw: Boolean, val original: Boolean = false)
+
 /** A temporary LRU owned by one reader window. Every fetch stays scoped to its authenticated API. */
 internal class ReaderPageStore(
     cacheDir: File,
     private val sessionCurrent: () -> Boolean,
     private val retryDelay: suspend (Long) -> Unit = { delay(it) },
     private val fetchStatus: suspend (String, Int?) -> BookLoadStatus? = { _, _ -> null },
-    private val fetchPage: suspend (String, Int, Boolean, (InputStream, Long) -> Unit) -> Unit,
+    private val fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit,
 ) {
     constructor(cacheDir: File, api: ReaderApi) : this(
         cacheDir, api.session::current, fetchStatus = api::loadStatus,
-        fetchPage = { id, page, background, transfer -> api.image(id, page, background, transfer = transfer) },
+        fetchPage = { key, background, transfer ->
+            if (key.original) api.originalImage(key.bookId, key.number, transfer)
+            else api.image(key.bookId, key.number, background, key.lowBw, transfer)
+        },
     )
 
     suspend fun loadStatus(book: ReaderBook, page: ReaderPage): BookLoadStatus? = fetchStatus(book.id, page.number)
 
+    @Volatile var lowBandwidth = false
+
     private val directory = Files.createTempDirectory(cacheDir.toPath(), "reader-pages-").toFile()
     private data class Cached(val file: File, val bytes: Long)
 
-    private val files = LinkedHashMap<Pair<String, Int>, Cached>(16, 0.75f, true)
+    private val files = LinkedHashMap<PageCacheKey, Cached>(16, 0.75f, true)
     private val visibleFetches = Semaphore(3)
     private val backgroundFetches = Semaphore(1)
     private var bytes = 0L
@@ -105,7 +112,7 @@ internal class ReaderPageStore(
             page.inspectLock.withLock {
                 synchronized(files) {
                     page.cacheRevision++
-                    files.remove(book.id to page.number)?.let { entry ->
+                    files.remove(PageCacheKey(book.id, page.number, lowBandwidth))?.let { entry ->
                         bytes -= entry.bytes
                         entry.file.delete()
                     }
@@ -153,8 +160,8 @@ internal class ReaderPageStore(
         half: PageHalf = PageHalf.FULL,
         cropBorders: Boolean = false,
         forCover: Boolean = false,
-    ): ExportedPageImage = withPageStream(book, page) { input ->
-        export(input, half, cropBorders, forCover)
+    ): ExportedPageImage = openFile(book, page, original = true).use { input ->
+        withContext(visibleDecodes) { export(input, half, cropBorders, forCover) }
     }.also {
         if (!sessionCurrent()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
     }
@@ -308,14 +315,16 @@ internal class ReaderPageStore(
         withContext(if (background) backgroundDecodes else visibleDecodes) { consume(input) }
     }
 
-    private suspend fun openFile(book: ReaderBook, page: ReaderPage, background: Boolean = false): FileInputStream {
+    private suspend fun openFile(
+        book: ReaderBook, page: ReaderPage, background: Boolean = false, original: Boolean = false,
+    ): FileInputStream {
+        val key = PageCacheKey(book.id, page.number, lowBw = !original && lowBandwidth, original = original)
         var opened: FileInputStream? = null
         try {
             return withContext(Dispatchers.IO) {
-                val key = book.id to page.number
-                val stream = if (background) {
-                    // Background work never owns a lock that visible requests need.
-                    cachedStream(key) ?: fetchFile(key, page, background = true)
+                val stream = if (background || original) {
+                    // Prefetch and exports never own the display request's page lock.
+                    cachedStream(key) ?: fetchFile(key, page, background)
                 } else {
                     page.downloadLock.withLock { cachedStream(key) ?: fetchFile(key, page, background = false) }
                 }
@@ -327,7 +336,7 @@ internal class ReaderPageStore(
         }
     }
 
-    private fun cachedStream(key: Pair<String, Int>): FileInputStream? = synchronized(files) {
+    private fun cachedStream(key: PageCacheKey): FileInputStream? = synchronized(files) {
         checkOpen()
         val entry = files[key] ?: return@synchronized null
         try {
@@ -339,7 +348,7 @@ internal class ReaderPageStore(
         }
     }
 
-    private suspend fun fetchFile(key: Pair<String, Int>, page: ReaderPage, background: Boolean): FileInputStream {
+    private suspend fun fetchFile(key: PageCacheKey, page: ReaderPage, background: Boolean): FileInputStream {
         val fetches = if (background) backgroundFetches else visibleFetches
         return fetches.withPermit {
             cachedStream(key)?.let { return@withPermit it }
@@ -347,10 +356,11 @@ internal class ReaderPageStore(
                 checkOpen()
                 File.createTempFile("page-", ".part", directory) to page.cacheRevision
             }
+            val reportProgress = !background && !key.original
             try {
                 val transfer: (InputStream, Long) -> Unit = { input, length ->
                     if (length > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
-                    val stream = if (background) input else input.withByteProgress(length) { loaded, total ->
+                    val stream = if (!reportProgress) input else input.withByteProgress(length) { loaded, total ->
                         page.transfer.value = PageTransfer(loaded, total)
                     }
                     temporary.outputStream().buffered().use { output ->
@@ -368,13 +378,13 @@ internal class ReaderPageStore(
                     }
                 }
                 try {
-                    fetchPage(key.first, key.second, background, transfer)
+                    fetchPage(key, background, transfer)
                 } catch (error: ReaderHttpError) {
                     if (background || (error.status != 502 && error.status != 503)) throw error
                     retryDelay(VISIBLE_PAGE_RETRY_DELAY_MS)
                     coroutineContext.ensureActive()
                     synchronized(files) { checkOpen() }
-                    fetchPage(key.first, key.second, background, transfer)
+                    fetchPage(key, background, transfer)
                 }
                 coroutineContext.ensureActive()
                 synchronized(files) {
@@ -389,7 +399,7 @@ internal class ReaderPageStore(
                     input
                 }
             } finally {
-                if (!background) page.transfer.value = null
+                if (reportProgress) page.transfer.value = null
                 synchronized(files) {
                     if (files[key]?.file != temporary) temporary.delete()
                 }

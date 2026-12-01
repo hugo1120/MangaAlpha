@@ -230,7 +230,7 @@ internal class PagerViewer(
     private fun hitsActionAt(x: Float, y: Float): Boolean {
         val holder = recycler.findViewHolderForAdapterPosition(pager.currentItem)
         return when (holder) {
-            is PageHolder -> holder.hitsError(view, x, y)
+            is PageHolder -> holder.hitsAction(view, x, y)
             else -> (holder?.itemView as? ReaderTransitionView)?.hitsAction(view, x, y) == true
         }
     }
@@ -357,7 +357,7 @@ internal class PagerViewer(
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             gravity = Gravity.CENTER
         }
-        private val loading = PageLoadingView(context, scope, store, book)
+        private val loading = PageLoadingView(context, scope, store, book, pages.size, events)
         private val error = TextView(context).apply {
             gravity = Gravity.CENTER
             setPadding(context.dp(16), context.dp(16), context.dp(16), context.dp(16))
@@ -536,7 +536,8 @@ internal class PagerViewer(
             error.visibility = View.GONE
         }
 
-        fun hitsError(parent: View, x: Float, y: Float) = error.containsTouch(parent, x, y)
+        fun hitsAction(parent: View, x: Float, y: Float) =
+            error.containsTouch(parent, x, y) || loading.hitsAction(parent, x, y)
 
         fun longPressTarget(x: Float, y: Float): LongPressPageTarget? {
             val current = spread ?: return null

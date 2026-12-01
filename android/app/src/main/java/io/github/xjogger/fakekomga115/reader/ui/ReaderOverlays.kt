@@ -34,6 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -53,6 +55,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -68,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import io.github.xjogger.fakekomga115.R
 import io.github.xjogger.fakekomga115.reader.data.LoadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
@@ -206,13 +210,24 @@ internal data class ReaderStatus(
     val loading: Boolean = false,
     val retry: (() -> Unit)? = null,
     val progress: LoadProgressDisplay? = null,
+    val offerLowBandwidth: Boolean = false,
 )
 
 @Composable
-internal fun ReaderStatusOverlay(status: ReaderStatus, onBack: () -> Unit, modifier: Modifier = Modifier) {
-    Card(modifier.padding(horizontal = 20.dp).widthIn(max = 360.dp).semantics {
-        liveRegion = LiveRegionMode.Polite
-    }) {
+internal fun ReaderStatusOverlay(
+    status: ReaderStatus,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    onEnableLowBandwidth: (() -> Unit)? = null,
+    onIgnoreLowBandwidth: (() -> Unit)? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    Card(
+        modifier.padding(horizontal = 20.dp).widthIn(max = 360.dp).semantics {
+            liveRegion = LiveRegionMode.Polite
+        },
+        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerHigh, contentColor = colors.onSurface),
+    ) {
         Column(
             modifier = Modifier.padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -239,7 +254,15 @@ internal fun ReaderStatusOverlay(status: ReaderStatus, onBack: () -> Unit, modif
                 progress.bytes?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
                 Text(progress.context, style = MaterialTheme.typography.labelMedium)
             }
+            if (onEnableLowBandwidth != null) {
+                FilledTonalButton(onClick = onEnableLowBandwidth) {
+                    Text(stringResource(R.string.reader_try_low_bandwidth), textAlign = TextAlign.Center)
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (onIgnoreLowBandwidth != null) {
+                    TextButton(onClick = onIgnoreLowBandwidth) { Text(stringResource(R.string.reader_ignore_low_bandwidth)) }
+                }
                 TextButton(onClick = onBack) { Text("返回书架") }
                 if (status.retry != null) Button(onClick = status.retry) { Text("重试") }
             }
@@ -264,6 +287,10 @@ internal fun ReaderUnlockDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        iconContentColor = MaterialTheme.colorScheme.onSurface,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         icon = { Icon(ReaderIcons.Lock, contentDescription = null) },
         title = { Text("解锁加密归档") },

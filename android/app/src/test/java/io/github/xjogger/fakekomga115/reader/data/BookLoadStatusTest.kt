@@ -10,6 +10,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,6 +21,55 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class BookLoadStatusTest {
+    @Test
+    fun lowBandwidthPromptRequiresBothThresholdsAndAnEligibleBook() {
+        fun offer(
+            bytes: Long = 1_572_864,
+            elapsed: Long = 3_501,
+            lowBandwidth: Boolean = false,
+            dismissed: Boolean = false,
+            local: Boolean = false,
+        ) = shouldOfferOneShotLowBandwidth(bytes, elapsed, lowBandwidth, dismissed, local)
+
+        assertTrue(offer())
+        assertFalse(offer(bytes = 1_572_863))
+        assertFalse(offer(elapsed = 3_500))
+        assertFalse(offer(lowBandwidth = true))
+        assertFalse(offer(dismissed = true))
+        assertFalse(offer(local = true))
+    }
+
+    @Test
+    fun originalPageUsesRawAndFallsBackOnlyFor404() = runBlocking {
+        val paths = mutableListOf<String>()
+        val raw = "/api/v1/books/book%20id/pages/2/raw?updateProgress=false"
+        val lossless = "/api/v1/books/book%20id/pages/2?updateProgress=false&low_bw=0"
+        assertEquals("/api/v1/books/book%20id/pages/2?updateProgress=false&low_bw=1", pageImagePath("book id", 2, true))
+        val image = withOriginalPagePath("book id", 2) {
+            paths += it
+            if (it == raw) throw ReaderHttpError(404, "NOT_FOUND")
+            "original"
+        }
+        assertEquals("original", image)
+        assertEquals(listOf(raw, lossless), paths)
+        paths.clear()
+        val rawImage = withOriginalPagePath("book id", 2) {
+            paths += it
+            "original"
+        }
+        assertEquals("original", rawImage)
+        assertEquals(listOf(raw), paths)
+        paths.clear()
+        val error = runCatching {
+            withOriginalPagePath("book id", 2) {
+                paths += it
+                throw ReaderHttpError(403, "FORBIDDEN")
+            }
+        }.exceptionOrNull()
+        assertEquals(403, (error as ReaderHttpError).status)
+        assertEquals(listOf(raw), paths)
+    }
+
     @Test
     fun parsesServerFieldsAndDisplaysBytesAndProvider() {
         val status = BookLoadStatus(JSONObject("""

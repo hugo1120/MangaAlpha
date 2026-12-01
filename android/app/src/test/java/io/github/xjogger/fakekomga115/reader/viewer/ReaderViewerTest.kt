@@ -62,7 +62,8 @@ class ReaderViewerTest {
         val regular = png(100, 150)
         val tall = png(100, 300)
         val fetched = mutableListOf<Pair<Int, Boolean>>()
-        val store = ReaderPageStore(temporary.root, { true }) { _, page, background, transfer ->
+        val store = ReaderPageStore(temporary.root, { true }) { key, background, transfer ->
+            val page = key.number
             fetched += page to background
             val bytes = if (page < 3) regular else tall
             transfer(bytes.inputStream(), bytes.size.toLong())
@@ -263,7 +264,7 @@ class ReaderViewerTest {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        val store = ReaderPageStore(temporary.newFolder(), { true }) { _, _, _, _ -> fetch() }
+        val store = ReaderPageStore(temporary.newFolder(), { true }) { _, _, _ -> fetch() }
         val spec = ViewerSpec(
             mode, scale, ZoomStart.AUTOMATIC, false, false, false,
             false, false, false, false, false, false, 0, false, false, false, true, false,

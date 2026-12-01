@@ -87,6 +87,9 @@ internal interface ViewerEvents {
     fun pageError(error: Throwable)
     fun transition(forward: Boolean)
     fun transitionInfo(forward: Boolean): ChapterTransitionInfo
+    fun offerLowBandwidth(bytesHint: Long, elapsedMs: Long): Boolean = false
+    fun enableLowBandwidth(bookId: String, pageNumber: Int?) = Unit
+    fun dismissLowBandwidth(bookId: String) = Unit
     fun pageBackgroundDetected(color: Int)
 }
 

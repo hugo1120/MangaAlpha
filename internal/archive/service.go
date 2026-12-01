@@ -55,6 +55,7 @@ type Service struct {
 	zip            *ZIPService
 	rar            *RARService
 	pdf            *pdfService
+	pagePrefetch   *pagePrefetcher
 	volumePrefetch *VolumeIndexPrefetcher
 	loadTracker    *LoadTracker
 	comicInfo      *comicInfoCache
@@ -92,6 +93,9 @@ func NewServiceWithWebDAV(
 			return openPDFBook(ctx, book, store, client, webdavManager, cacheManager, logger)
 		},
 	}
+	service.pagePrefetch = newPagePrefetcher(func(ctx context.Context, book database.Book, page int) (PageData, error) {
+		return service.readPage(WithoutComicInfoCaching(ctx), book, page, true)
+	})
 	service.volumePrefetch = newVolumeIndexPrefetcher(
 		store, func(ctx context.Context, book database.Book) ([]PageEntry, error) {
 			return service.ListPages(WithoutComicInfoCaching(ctx), book)
@@ -377,12 +381,22 @@ func (s *Service) ReadPage(
 	book database.Book,
 	pageNumber int,
 ) (PageData, error) {
+	return s.readPage(ctx, book, pageNumber, false)
+}
+
+func (s *Service) readPage(ctx context.Context, book database.Book, pageNumber int, prefetch bool) (PageData, error) {
 	ctx = withLogicalBookContext(ctx, book)
 	candidates, isUnion := s.resolveCandidates(ctx, book)
-	ctx, finish := s.loadTracker.begin(ctx, book.ID, pageNumber, "downloading", "正在准备远程页面数据…", 0)
-	defer finish()
+	if !prefetch {
+		var finish func()
+		ctx, finish = s.loadTracker.begin(ctx, book.ID, pageNumber, "downloading", "正在准备远程页面数据…", 0)
+		defer finish()
+	}
 	var lastErr error
 	for idx, cand := range candidates {
+		if prefetch && IsPDF(cand.Name) {
+			return PageData{}, ErrUnsupportedArchive
+		}
 		started := time.Now()
 		var hint comicInfoHint
 		page, err := s.readPageDirect(withComicInfoHint(ctx, &hint), cand, pageNumber)
@@ -410,28 +424,8 @@ func (s *Service) ReadPage(
 }
 
 func (s *Service) Prefetch(book database.Book, afterPage, count int) {
-	if count <= 0 || IsPDF(book.Name) {
-		return
-	}
-	if s.store != nil {
-		if sources, _, err := s.store.UnionBookSourceBooks(context.Background(), book.ID); err == nil && len(sources) > 0 {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-				defer cancel()
-				for page := afterPage + 1; page <= afterPage+count; page++ {
-					if _, err := s.ReadPage(WithoutComicInfoCaching(ctx), book, page); err != nil {
-						return
-					}
-				}
-			}()
-			return
-		}
-	}
-	switch s.effectiveFormat(context.Background(), book) {
-	case formatZIP:
-		s.zip.Prefetch(book, afterPage, count)
-	case formatRAR:
-		s.rar.Prefetch(book, afterPage, count)
+	if count > 0 && !IsPDF(book.Name) {
+		s.pagePrefetch.start(book, afterPage, count)
 	}
 }
 
@@ -443,6 +437,7 @@ func (s *Service) PrefetchNextVolumeIndex(
 }
 
 func (s *Service) Close() {
+	s.pagePrefetch.close()
 	if s.pdf != nil {
 		s.pdf.renderer.close()
 	}

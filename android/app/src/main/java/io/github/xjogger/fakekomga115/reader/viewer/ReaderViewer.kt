@@ -3,10 +3,14 @@
 package io.github.xjogger.fakekomga115.reader.viewer
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.view.Gravity
 import android.view.View
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.ColorUtils
@@ -73,6 +77,7 @@ internal interface ReaderViewer {
 
 internal interface ViewerEvents {
     val transitionAppearance: ChapterTransitionAppearance
+    fun selected(page: Int?) = Unit
     fun viewed(page: Int, pageFinished: Boolean = true)
     fun tap(x: Float, y: Float)
     fun longPress(target: LongPressPageTarget)
@@ -98,6 +103,17 @@ internal fun createReaderViewer(
 
 internal fun Context.dp(value: Int): Int = (resources.displayMetrics.density * value + .5f).toInt()
 
+internal fun View.containsTouch(parent: View, x: Float, y: Float): Boolean {
+    if (!isShown || width == 0 || height == 0) return false
+    val parentLocation = IntArray(2)
+    val location = IntArray(2)
+    parent.getLocationInWindow(parentLocation)
+    getLocationInWindow(location)
+    val localX = parentLocation[0] + x - location[0]
+    val localY = parentLocation[1] + y - location[1]
+    return localX >= 0 && localX < width && localY >= 0 && localY < height
+}
+
 internal fun RecyclerView.updateTransitionAppearance() {
     children.filterIsInstance<ReaderTransitionView>().forEach { it.updateAppearance() }
 }
@@ -108,6 +124,13 @@ internal class ReaderTransitionView(context: Context, private val events: Viewer
     private val adjacentHeading = label(15, bold = true)
     private val adjacentTitle = label(20)
     private val labels = listOf(currentHeading, currentTitle, adjacentHeading, adjacentTitle)
+    private var forward = true
+    private val action = Button(context).apply {
+        isAllCaps = false
+        minimumHeight = context.dp(48)
+        setPadding(context.dp(16), 0, context.dp(16), 0)
+        setOnClickListener { events.transition(forward) }
+    }
     private var appearance: ChapterTransitionAppearance? = null
 
     init {
@@ -118,7 +141,7 @@ internal class ReaderTransitionView(context: Context, private val events: Viewer
         addView(currentTitle)
         addView(adjacentHeading, LayoutParams(-1, -2).apply { topMargin = context.dp(16) })
         addView(adjacentTitle)
-        setOnClickListener { events.toggleControls() }
+        addView(action, LayoutParams(-2, -2).apply { topMargin = context.dp(20) })
         updateAppearance()
     }
 
@@ -128,6 +151,7 @@ internal class ReaderTransitionView(context: Context, private val events: Viewer
     }
 
     fun bind(forward: Boolean, alwaysShow: Boolean = true) {
+        this.forward = forward
         val info = events.transitionInfo(forward)
         val show = alwaysShow || info.adjacentTitle == null
         currentHeading.text = "已完成："
@@ -142,7 +166,11 @@ internal class ReaderTransitionView(context: Context, private val events: Viewer
         currentTitle.visibility = if (show) VISIBLE else INVISIBLE
         adjacentHeading.visibility = if (show) VISIBLE else INVISIBLE
         adjacentTitle.visibility = if (info.adjacentTitle == null) GONE else currentTitle.visibility
+        action.text = if (forward) "阅读下一卷" else "阅读上一卷"
+        action.visibility = if (show && info.adjacentTitle != null) VISIBLE else GONE
     }
+
+    fun hitsAction(parent: View, x: Float, y: Float) = action.containsTouch(parent, x, y)
 
     fun updateAppearance() {
         val current = events.transitionAppearance
@@ -155,6 +183,13 @@ internal class ReaderTransitionView(context: Context, private val events: Viewer
         // Only the viewport is filtered. Neutral colors also survive its grayscale matrix unchanged.
         val foreground = if (darkText != current.invertedColors) Color.BLACK else Color.WHITE
         val shadow = if (current.invertedColors) Color.WHITE else Color.BLACK
+        val inverse = if (foreground == Color.WHITE) Color.BLACK else Color.WHITE
+        action.setTextColor(inverse)
+        action.background = RippleDrawable(ColorStateList.valueOf(ColorUtils.setAlphaComponent(inverse, 64)),
+            GradientDrawable().apply {
+                cornerRadius = context.dp(8).toFloat()
+                setColor(foreground)
+            }, null)
         labels.forEach {
             it.setTextColor(foreground)
             it.setShadowLayer(if (darkText) 0f else context.dp(2).toFloat(), 0f, 1f, shadow)

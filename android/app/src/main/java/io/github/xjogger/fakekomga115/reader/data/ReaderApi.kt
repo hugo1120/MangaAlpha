@@ -8,6 +8,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -60,6 +61,7 @@ internal class ReaderPage(val number: Int, initialSize: PageSize?) {
     @Volatile var size = initialSize
     @Volatile var croppedSize: PageSize? = null
     val downloadLock = Mutex()
+    var cacheRevision = 0 // Guarded by the page store cache lock.
     val inspectLock = Mutex()
 }
 
@@ -135,11 +137,10 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
         request("/admin/api/books/${Uri.encode(bookId)}/cover", "POST", body) { }
     }
 
-    suspend fun <T> image(id: String, page: Int, transfer: (InputStream, Long) -> T): T {
-        // Komga's page GET records inferred progress even during prefetch. MangaAlpha's
-        // standard OPDS page route can serve the same bytes with both progress writes disabled.
+    suspend fun <T> image(id: String, page: Int, background: Boolean, transfer: (InputStream, Long) -> T): T {
+        // The reader reports progress separately as pages become visible.
         val path = "/opds/v1.2/books/${Uri.encode(id)}/pages/$page?zero_based=false&updateProgress=false"
-        return request(path, accept = "image/*, application/octet-stream") { response ->
+        return request(path, accept = "image/*, application/octet-stream", background = background) { response ->
             val body = response.body ?: throw IOException("Missing page body")
             transfer(body.byteStream(), body.contentLength())
         }
@@ -157,6 +158,7 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
         method: String = "GET",
         body: RequestBody? = null,
         accept: String = "application/json",
+        background: Boolean = false,
         consume: (Response) -> T,
     ): T {
         val address = origin.url + path
@@ -173,7 +175,7 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
         } else {
             userId?.let { request.header("X-FK115-User-Id", it) }
         }
-        val call = client.newCall(request.method(method, body).build())
+        val call = (if (background) backgroundClient else client).newCall(request.method(method, body).build())
         if (method == "PATCH") call.timeout().timeout(6, TimeUnit.SECONDS)
         return suspendCancellableCoroutine { waiting ->
             waiting.invokeOnCancellation { call.cancel() }
@@ -224,5 +226,6 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
             .readTimeout(90, TimeUnit.SECONDS)
             .callTimeout(120, TimeUnit.SECONDS)
             .build()
+        private val backgroundClient = client.newBuilder().dispatcher(Dispatcher()).build()
     }
 }

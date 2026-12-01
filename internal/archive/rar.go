@@ -369,21 +369,6 @@ func (r *RARService) ReadPage(
 	return PageData{Entry: entry, Data: data, TotalPages: len(pages)}, err
 }
 
-func (r *RARService) Prefetch(book database.Book, afterPage, count int) {
-	if count <= 0 {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		for page := afterPage + 1; page <= afterPage+count; page++ {
-			if _, err := r.ReadPage(ctx, book, page); err != nil {
-				return
-			}
-		}
-	}()
-}
-
 func (r *RARService) listFiles(
 	ctx context.Context,
 	book database.Book,

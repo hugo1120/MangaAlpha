@@ -733,10 +733,13 @@ func (s *Server) komgaPageImage(w http.ResponseWriter, r *http.Request) {
 	if _, err := w.Write(page.Data); err != nil {
 		return
 	}
+	s.thumbs.MaybeGenerate(book, pageNumber, page.Data)
+	if isExplicitPagePrefetch(r) {
+		return
+	}
 	if err := s.store.RecordBookPageProgress(r.Context(), book, pageNumber, page.TotalPages); err != nil {
 		s.logger.Warn("record inferred page progress", "error", err, "book_id", book.ID)
 	}
-	s.thumbs.MaybeGenerate(book, pageNumber, page.Data)
 	s.archive.Prefetch(book, pageNumber, int(s.store.Int64Setting(r.Context(), "page_prefetch_count", 2)))
 	s.archive.PrefetchNextVolumeIndex(book, pageNumber, page.TotalPages)
 }

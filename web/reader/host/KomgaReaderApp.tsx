@@ -144,10 +144,14 @@ const KomgaEntryRedirect: React.FC = () => {
             seriesId,
             bookId,
             pageNum && !Number.isNaN(pageNum) && pageNum >= 1 ? pageNum : undefined,
+            searchParams.has('incognito'),
         )
             .then(({ mangaId, sourceOrder }) => {
                 if (cancelled) return;
-                navigate(`/manga/${mangaId}/chapter/${sourceOrder}`, {
+                navigate({
+                    pathname: `/manga/${mangaId}/chapter/${sourceOrder}`,
+                    search: searchParams.has('incognito') ? '?incognito=1' : '',
+                }, {
                     replace: true,
                     state: {
                         resumeMode: ReaderResumeMode.LAST_READ,

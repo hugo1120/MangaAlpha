@@ -358,21 +358,6 @@ func (z *ZIPService) ReadPage(ctx context.Context, book database.Book, pageNumbe
 	return PageData{Entry: entry, Data: data, TotalPages: len(pages)}, err
 }
 
-func (z *ZIPService) Prefetch(book database.Book, afterPage, count int) {
-	if count <= 0 {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		for page := afterPage + 1; page <= afterPage+count; page++ {
-			if _, err := z.ReadPage(ctx, book, page); err != nil {
-				return
-			}
-		}
-	}()
-}
-
 func (z *ZIPService) readEntryWithPassword(
 	ctx context.Context,
 	book database.Book,

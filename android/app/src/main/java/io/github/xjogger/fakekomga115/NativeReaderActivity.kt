@@ -150,6 +150,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var opening: Job? = null
     private var inspecting: Job? = null
     private var prefetch: Job? = null
+    private var selectedPage: Int? = null
+    private var inspectedWebtoon = false
     private var neighbors: Job? = null
     private var changingVolume: Job? = null
     private var exportingPage: Job? = null
@@ -425,8 +427,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         dismissSheet()
         pageActionsTarget = null
         opening?.cancel()
-        inspecting?.cancel()
-        prefetch?.cancel()
+        cancelPageBackground()
         neighbors?.cancel()
         stopFlash()
         viewport.visibility = View.INVISIBLE
@@ -447,7 +448,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     current to availablePages
                 }
                 if (loadedPages.isEmpty()) {
-                    showError("此卷没有可阅读的页面。")
+                    showError("此卷没有可阅读的页面。", retry)
                     return@launch
                 }
                 val firstVolume = book == null
@@ -465,12 +466,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 previousKnown = false
                 nextKnown = false
                 inferredWebtoon = false
+                inspectedWebtoon = false
                 detectedBackground = null
                 status = null
                 viewport.visibility = View.VISIBLE
                 renderViewer()
                 loadNeighbors(loadedBook)
-                inspectWebtoon()
                 applyAppearance()
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -522,27 +523,31 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private fun inspectWebtoon() {
         val current = book ?: return
-        if (!detectWebtoon || inferredWebtoon || config?.mode != ReadingMode.DEFAULT || inspecting?.isActive == true) return
+        if (!resumed || !ready || selectedPage != page || inspectedWebtoon || !detectWebtoon ||
+            config?.mode != ReadingMode.DEFAULT || inspecting?.isActive == true
+        ) return
+        val sample = pages[page - 1]
+        val nearby = pages.getOrNull(page) ?: pages.getOrNull(page - 2)
         inspecting = readerScope.launch {
-            val samples = coroutineScope {
-                pages.take(5).map { sample ->
-                    async {
-                        try {
-                            val size = store.size(current, sample)
-                            size.height.toFloat() / size.width.coerceAtLeast(1)
-                        } catch (cancel: CancellationException) {
-                            throw cancel
-                        } catch (_: Exception) {
-                            0f
-                        } catch (_: LinkageError) {
-                            0f
-                        }
-                    }
-                }.map { it.await() }
+            val ratios = listOfNotNull(sample, nearby).mapNotNull { entry ->
+                try {
+                    store.probeSize(current, entry)?.ratio
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    null
+                } catch (_: LinkageError) {
+                    null
+                } catch (_: OutOfMemoryError) {
+                    null
+                }
             }
-            if (book == current && (samples.any { it >= 3.5f } || samples.count { it >= 2.5f } >= 2)) {
-                inferredWebtoon = true
-                renderViewer()
+            if (book == current && config?.mode == ReadingMode.DEFAULT) {
+                inspectedWebtoon = ratios.isNotEmpty()
+                if (ratios.any { it >= 3.5f } || ratios.count { it >= 2.5f } >= 2) {
+                    inferredWebtoon = true
+                    renderViewer()
+                }
             }
         }
     }
@@ -588,6 +593,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     override fun transition(forward: Boolean) {
         val current = book ?: return
         if (closing || opening?.isActive == true || changingVolume?.isActive == true || status != null) return
+        cancelPageBackground()
         changingVolume = readerScope.launch {
             try {
                 val known = if (forward) nextKnown else previousKnown
@@ -601,7 +607,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                toast(errorText(error))
+                showError(errorText(error)) {
+                    status = null
+                    viewport.visibility = View.VISIBLE
+                    applyAppearance()
+                    transition(forward)
+                }
             }
         }
     }
@@ -654,6 +665,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     }
 
     private fun removeViewer() {
+        cancelPageBackground()
+        selectedPage = null
         viewerScope?.cancel()
         viewerScope = null
         viewer?.recycle()
@@ -664,11 +677,31 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         viewport.removeAllViews()
     }
 
+    override fun selected(page: Int?) {
+        if (selectedPage == page) return
+        selectedPage = page
+        cancelPageBackground()
+    }
+
+    private fun cancelPageBackground() {
+        prefetch?.cancel()
+        prefetch = null
+        inspecting?.cancel()
+        inspecting = null
+    }
+
     override fun viewed(page: Int, pageFinished: Boolean) {
         val current = book ?: return
         if (closing || status != null || page !in 1..pages.size) return
-        if (ready && this.page == page && this.pageFinished == pageFinished) return
-        val shouldPrefetch = !ready || this.page != page
+        selected(page)
+        if (ready && this.page == page && this.pageFinished == pageFinished) {
+            if (resumed && prefetch == null) {
+                inspectWebtoon()
+                prefetchNext()
+            }
+            return
+        }
+        val shouldPrefetch = !ready || this.page != page || prefetch == null
         val turned = ready && this.page != page
         this.page = page
         this.pageFinished = pageFinished
@@ -676,7 +709,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (resumed) {
             if (turned) flashOnTurn()
             progress?.viewed(current, page, pages.size, pageFinished)
-            if (shouldPrefetch) prefetchNext()
+            if (shouldPrefetch) {
+                inspectWebtoon()
+                prefetchNext()
+            }
         }
     }
 
@@ -698,7 +734,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     }
 
     private fun seek(target: Int) {
-        if (!closing && status == null && target in 1..pages.size) viewer?.seek(target)
+        if (!closing && status == null && target in 1..pages.size) {
+            cancelPageBackground()
+            viewer?.seek(target)
+        }
     }
 
     override fun tap(x: Float, y: Float) {
@@ -811,8 +850,6 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         } else if (error is ReaderHttpError && error.status in SESSION_ERRORS) {
             removeViewer()
             showError(errorText(error))
-        } else if (!ready) {
-            showError(errorText(error), ::recoverViewer)
         }
     }
 
@@ -821,12 +858,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         viewport.visibility = View.VISIBLE
         renderViewer(force = true)
         loadNeighbors(book ?: return)
-        inspectWebtoon()
         applyAppearance()
     }
 
     private fun showError(message: String, retry: (() -> Unit)? = null) {
-        prefetch?.cancel()
+        cancelPageBackground()
         stopFlash()
         sheet = null
         colorPreview = null
@@ -1105,8 +1141,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             return
         }
         val current = book
-        if (ready && current != null && status == null) {
+        if (ready && current != null && status == null && selectedPage == page) {
             progress?.viewed(current, page, pages.size, pageFinished)
+            inspectWebtoon()
             prefetchNext()
         }
         applyAppearance()
@@ -1114,7 +1151,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     override fun onPause() {
         resumed = false
-        prefetch?.cancel()
+        cancelPageBackground()
         stopFlash()
         progress?.flush()
         super.onPause()
@@ -1150,8 +1187,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         sheet = null
         pageActionsTarget = null
         opening?.cancel()
-        inspecting?.cancel()
-        prefetch?.cancel()
+        cancelPageBackground()
         neighbors?.cancel()
         changingVolume?.cancel()
         exportingPage?.cancel()

@@ -7,6 +7,7 @@ import android.graphics.Rect
 import io.github.xjogger.fakekomga115.reader.model.PageActionsHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
@@ -20,6 +21,7 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
+import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
 
 internal enum class PageHalf {
@@ -35,12 +37,19 @@ internal enum class PageHalf {
 internal data class ExportedPageImage(val bytes: ByteArray, val mimeType: String, val extension: String)
 
 /** A temporary LRU owned by one reader window. Every fetch stays scoped to its authenticated API. */
-internal class ReaderPageStore(cacheDir: File, private val api: ReaderApi) {
+internal class ReaderPageStore(
+    cacheDir: File,
+    private val sessionCurrent: () -> Boolean,
+    private val fetchPage: suspend (String, Int, Boolean, (InputStream, Long) -> Unit) -> Unit,
+) {
+    constructor(cacheDir: File, api: ReaderApi) : this(cacheDir, api.session::current, api::image)
+
     private val directory = Files.createTempDirectory(cacheDir.toPath(), "reader-pages-").toFile()
     private data class Cached(val file: File, val bytes: Long)
 
     private val files = LinkedHashMap<Pair<String, Int>, Cached>(16, 0.75f, true)
-    private val fetches = Semaphore(3)
+    private val visibleFetches = Semaphore(3)
+    private val backgroundFetches = Semaphore(1)
     private var bytes = 0L
     private var closed = false
 
@@ -52,28 +61,41 @@ internal class ReaderPageStore(cacheDir: File, private val api: ReaderApi) {
         }
     }
 
-    suspend fun open(book: ReaderBook, page: ReaderPage): InputStream {
-        var opened: InputStream? = null
-        try {
-            return withPageStream(book, page) { it.also { stream -> opened = stream } }
-        } catch (error: Throwable) {
-            runCatching { opened?.close() }
-            throw error
-        }
-    }
+    suspend fun open(book: ReaderBook, page: ReaderPage): InputStream = openFile(book, page)
 
     suspend fun prefetch(book: ReaderBook, page: ReaderPage) {
-        read(book, page) { }
+        openFile(book, page, background = true).close()
+    }
+
+    suspend fun probeSize(book: ReaderBook, page: ReaderPage): PageSize? =
+        page.size ?: withPageStream(book, page, background = true, consume = ::imageBounds)
+
+    suspend fun evict(book: ReaderBook, page: ReaderPage) {
+        withContext(Dispatchers.IO) {
+            page.inspectLock.withLock {
+                synchronized(files) {
+                    page.cacheRevision++
+                    files.remove(book.id to page.number)?.let { entry ->
+                        bytes -= entry.bytes
+                        entry.file.delete()
+                    }
+                    page.size = null
+                    page.croppedSize = null
+                }
+            }
+        }
     }
 
     suspend fun size(book: ReaderBook, page: ReaderPage): PageSize = page.inspectLock.withLock {
         page.size?.let { return it }
-        val size = read(book, page) { stream ->
-            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeStream(stream, null, options)
-            if (options.outWidth > 0 && options.outHeight > 0) PageSize(options.outWidth, options.outHeight) else null
-        } ?: decodedSize(book, page, cropBorders = false)
+        val size = read(book, page, ::imageBounds) ?: decodedSize(book, page, cropBorders = false)
         return size.also { page.size = it }
+    }
+
+    private fun imageBounds(stream: InputStream): PageSize? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeStream(stream, null, options)
+        return if (options.outWidth > 0 && options.outHeight > 0) PageSize(options.outWidth, options.outHeight) else null
     }
 
     suspend fun croppedSize(book: ReaderBook, page: ReaderPage): PageSize = page.inspectLock.withLock {
@@ -92,7 +114,7 @@ internal class ReaderPageStore(cacheDir: File, private val api: ReaderApi) {
         }
 
     suspend fun <T> read(book: ReaderBook, page: ReaderPage, consume: (InputStream) -> T): T =
-        withPageStream(book, page) { stream -> stream.use(consume) }
+        withPageStream(book, page, consume = consume)
 
     suspend fun exportImage(
         book: ReaderBook,
@@ -101,9 +123,9 @@ internal class ReaderPageStore(cacheDir: File, private val api: ReaderApi) {
         cropBorders: Boolean = false,
         forCover: Boolean = false,
     ): ExportedPageImage = withPageStream(book, page) { input ->
-        input.use { export(it, half, cropBorders, forCover) }
+        export(input, half, cropBorders, forCover)
     }.also {
-        if (!api.session.current()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
+        if (!sessionCurrent()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
     }
 
     private fun export(input: FileInputStream, half: PageHalf, cropBorders: Boolean, forCover: Boolean): ExportedPageImage {
@@ -249,72 +271,91 @@ internal class ReaderPageStore(cacheDir: File, private val api: ReaderApi) {
         )
     }
 
-    private suspend fun <T> withPageStream(book: ReaderBook, page: ReaderPage, consume: (FileInputStream) -> T): T =
-        withContext(Dispatchers.IO) {
-            page.downloadLock.withLock {
+    private suspend fun <T> withPageStream(
+        book: ReaderBook, page: ReaderPage, background: Boolean = false, consume: (FileInputStream) -> T,
+    ): T = openFile(book, page, background).use { input ->
+        withContext(if (background) backgroundDecodes else visibleDecodes) { consume(input) }
+    }
+
+    private suspend fun openFile(book: ReaderBook, page: ReaderPage, background: Boolean = false): FileInputStream {
+        var opened: FileInputStream? = null
+        try {
+            return withContext(Dispatchers.IO) {
                 val key = book.id to page.number
-                val cached = synchronized(files) {
-                    checkOpen()
-                    files[key]?.let { entry ->
-                        try {
-                            entry.file.inputStream()
-                        } catch (_: FileNotFoundException) {
-                            bytes -= entry.bytes
-                            files.remove(key)
-                            null
+                val stream = if (background) {
+                    // Background work never owns a lock that visible requests need.
+                    cachedStream(key) ?: fetchFile(key, page, background = true)
+                } else {
+                    page.downloadLock.withLock { cachedStream(key) ?: fetchFile(key, page, background = false) }
+                }
+                stream.also { opened = it }
+            }
+        } catch (error: Throwable) {
+            runCatching { opened?.close() }
+            throw error
+        }
+    }
+
+    private fun cachedStream(key: Pair<String, Int>): FileInputStream? = synchronized(files) {
+        checkOpen()
+        val entry = files[key] ?: return@synchronized null
+        try {
+            entry.file.inputStream()
+        } catch (_: FileNotFoundException) {
+            bytes -= entry.bytes
+            files.remove(key)
+            null
+        }
+    }
+
+    private suspend fun fetchFile(key: Pair<String, Int>, page: ReaderPage, background: Boolean): FileInputStream {
+        val fetches = if (background) backgroundFetches else visibleFetches
+        return fetches.withPermit {
+            cachedStream(key)?.let { return@withPermit it }
+            val (temporary, revision) = synchronized(files) {
+                checkOpen()
+                File.createTempFile("page-", ".part", directory) to page.cacheRevision
+            }
+            try {
+                fetchPage(key.first, key.second, background) { input, length ->
+                    if (length > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
+                    temporary.outputStream().buffered().use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count == -1) break
+                            total += count
+                            if (total > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
+                            output.write(buffer, 0, count)
                         }
+                        if (length >= 0 && total != length) throw IOException("Incomplete page download")
+                        if (total == 0L) throw IOException("Empty page")
                     }
                 }
-                if (cached != null) return@withLock consume(cached)
-
-                // Start transfers only when a slot is available. Visible loads and speculative
-                // requests for the same page share a single file.
-                fetches.withPermit {
-                    val temporary = synchronized(files) {
-                        checkOpen()
-                        File.createTempFile("page-", ".part", directory)
-                    }
-                    try {
-                        api.image(book.id, page.number) { input, length ->
-                            if (length > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
-                            temporary.outputStream().buffered().use { output ->
-                                val buffer = ByteArray(32 * 1024)
-                                var total = 0L
-                                while (true) {
-                                    val count = input.read(buffer)
-                                    if (count == -1) break
-                                    total += count
-                                    if (total > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
-                                    output.write(buffer, 0, count)
-                                }
-                                if (total == 0L) throw IOException("Empty page")
-                            }
-                        }
-                        val stream = synchronized(files) {
-                            checkOpen()
-                            val input = temporary.inputStream()
-                            val entry = Cached(temporary, temporary.length())
-                            files.put(key, entry)?.let { previous ->
-                                bytes -= previous.bytes
-                                previous.file.delete()
-                            }
-                            bytes += entry.bytes
-                            trim()
-                            input
-                        }
-                        consume(stream)
-                    } finally {
-                        synchronized(files) {
-                            if (files[key]?.file != temporary) temporary.delete()
-                        }
-                    }
+                coroutineContext.ensureActive()
+                synchronized(files) {
+                    checkOpen()
+                    if (page.cacheRevision != revision) throw CancellationException("Page invalidated")
+                    cachedStream(key)?.let { return@synchronized it }
+                    val input = temporary.inputStream()
+                    val entry = Cached(temporary, temporary.length())
+                    files[key] = entry
+                    bytes += entry.bytes
+                    trim()
+                    input
+                }
+            } finally {
+                synchronized(files) {
+                    if (files[key]?.file != temporary) temporary.delete()
                 }
             }
         }
+    }
 
     private fun checkOpen() {
         if (closed) throw CancellationException("Reader closed")
-        if (!api.session.current()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
+        if (!sessionCurrent()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
     }
 
     private fun trim() {
@@ -336,6 +377,8 @@ internal class ReaderPageStore(cacheDir: File, private val api: ReaderApi) {
     }
 
     companion object {
+        private val visibleDecodes = Dispatchers.IO.limitedParallelism(2)
+        private val backgroundDecodes = Dispatchers.IO.limitedParallelism(1)
         private const val MAX_PAGE_BYTES = 96L * 1024 * 1024
         private const val MAX_CACHE_BYTES = 192L * 1024 * 1024
         private const val MAX_EXPORT_PIXELS = 16L * 1024 * 1024

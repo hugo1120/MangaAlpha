@@ -410,8 +410,11 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 		return
 	}
 
+	s.thumbs.MaybeGenerate(book, page1, page.Data)
+	if isExplicitPagePrefetch(r) {
+		return
+	}
 	rawUpd := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("updateProgress")))
-	isExplicitPrefetch := rawUpd == "false" || rawUpd == "0"
 	shouldRecordReadProgress := rawUpd == "true" || rawUpd == "1"
 	if !requireExplicitUpdateFlag && rawUpd == "" {
 		// Standard OPDS-PSE clients without updateProgress parameter still record inferred progress below,
@@ -422,15 +425,16 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 	if shouldRecordReadProgress {
 		s.recordOPDSReadProgress(r.Context(), book, page1, page.TotalPages)
 	}
-	if !isExplicitPrefetch {
-		if err := s.store.RecordBookPageProgress(r.Context(), book, page1, page.TotalPages); err != nil {
-			s.logger.Warn("record opds inferred page progress", "error", err, "book_id", book.ID)
-		}
+	if err := s.store.RecordBookPageProgress(r.Context(), book, page1, page.TotalPages); err != nil {
+		s.logger.Warn("record opds inferred page progress", "error", err, "book_id", book.ID)
 	}
-
-	s.thumbs.MaybeGenerate(book, page1, page.Data)
 	s.archive.Prefetch(book, page1, int(s.store.Int64Setting(r.Context(), "page_prefetch_count", 2)))
 	s.archive.PrefetchNextVolumeIndex(book, page1, page.TotalPages)
+}
+
+func isExplicitPagePrefetch(r *http.Request) bool {
+	value := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("updateProgress")))
+	return value == "false" || value == "0"
 }
 
 func (s *Server) recordOPDSReadProgress(ctx context.Context, book database.Book, page1, totalPages int) {

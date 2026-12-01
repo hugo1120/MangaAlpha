@@ -222,7 +222,7 @@ function readerBrowser() {
     const window = new EventTarget();
     const document = new EventTarget();
     const context = vm.createContext({
-      window, document, localStorage, Headers, fetch: server.fetch.bind(server),
+      window, document, localStorage, Headers, URLSearchParams, fetch: server.fetch.bind(server),
     });
     bridgeScript.runInContext(context);
     const { bridge } = context;
@@ -233,7 +233,7 @@ function readerBrowser() {
     return {
       bridge,
       document,
-      reconnect: () => resumable(window, 'online'),
+      reconnect: () => bridge.refreshReaderMetadata(),
       foreground: () => resumable(document, 'visibilitychange'),
     };
   }
@@ -300,4 +300,46 @@ test('foreground refresh clears remote deletions from an already-open reader cac
   assert.deepEqual(JSON.parse(storage.get(seriesCache)), { fk115_local: '1' });
   assert.deepEqual(JSON.parse(storage.get(otherUser)), { remove: 'another user' });
   assert.equal(server.requests.some(({ method }) => method === 'PATCH'), false);
+});
+
+test('foreground sync compares applied metadata independent of JSON key order and shared storage', async () => {
+  const { openReader, server, storage } = readerBrowser();
+  const storageKey = 'fk115_reader_global_meta_v2:u:reader';
+  server.remote = { [globalSetting]: { first: 'one', second: 'two' } };
+  const { bridge } = openReader();
+  await bridge.executeOperation('GET_GLOBAL_METADATAS', {});
+
+  const changed = [];
+  bridge.onReaderMetadataRefreshed = (globalKeys) => changed.push(...globalKeys);
+  server.remote[globalSetting] = { second: 'two', first: 'one' };
+  await bridge.refreshReaderMetadata();
+  assert.deepEqual(changed, []);
+
+  server.remote[globalSetting].second = 'updated';
+  storage.set(storageKey, JSON.stringify(server.remote[globalSetting]));
+  await bridge.refreshReaderMetadata();
+  assert.deepEqual(changed, ['second']);
+});
+
+test('reader metadata mutation results preserve unrelated fields refreshed during the edit', async () => {
+  const { openReader, server } = readerBrowser();
+  server.remote = {
+    [globalSetting]: { other: 'original' },
+    [seriesSetting]: { other: 'original' },
+  };
+  const { bridge } = openReader();
+  await bridge.executeOperation('GET_GLOBAL_METADATAS', {});
+  const mangaId = bridge.getOrCreateMangaId('example');
+
+  server.remote[globalSetting].other = 'remote global edit';
+  const global = await bridge.executeOperation('UPDATE_GLOBAL_METADATA', {
+    hasUpdates: true, updateInput: { metas: [{ key: 'local', value: 'global edit' }] },
+  });
+  assert.equal(global.updatedMeta.metas.find(({ key }) => key === 'other')?.value, 'remote global edit');
+
+  server.remote[seriesSetting].other = 'remote series edit';
+  const series = await bridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true, updateInput: { metas: [{ mangaId, key: 'local', value: 'series edit' }] },
+  });
+  assert.equal(series.updatedMeta.metas.find(({ key }) => key === 'other')?.value, 'remote series edit');
 });

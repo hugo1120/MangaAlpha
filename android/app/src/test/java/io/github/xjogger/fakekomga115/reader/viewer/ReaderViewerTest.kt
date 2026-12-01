@@ -1,0 +1,325 @@
+package io.github.xjogger.fakekomga115.reader.viewer
+
+import android.app.Activity
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Rect
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import androidx.viewpager2.widget.ViewPager2
+import io.github.xjogger.fakekomga115.reader.data.PageSize
+import io.github.xjogger.fakekomga115.reader.data.ReaderBook
+import io.github.xjogger.fakekomga115.reader.data.ReaderPage
+import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
+import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.ScaleType
+import io.github.xjogger.fakekomga115.reader.model.TapAction
+import io.github.xjogger.fakekomga115.reader.model.TapInvert
+import io.github.xjogger.fakekomga115.reader.model.TapLayout
+import io.github.xjogger.fakekomga115.reader.model.ZoomStart
+import java.io.IOException
+import java.time.Duration
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w393dp-h820dp-mdpi")
+class ReaderViewerTest {
+    @get:Rule val temporary = TemporaryFolder()
+
+    @Test
+    fun pagerAndWebtoonTransitionTapsNavigateAndButtonDoesNotToggleControls() {
+        assertTrue(ReaderConfigSnapshot().alwaysShowChapterTransition)
+        for (mode in listOf(ReadingMode.LEFT_TO_RIGHT, ReadingMode.RIGHT_TO_LEFT, ReadingMode.VERTICAL, ReadingMode.WEBTOON)) {
+            withViewer(mode) { viewer, events, _ ->
+                for (forward in listOf(true, false)) {
+                    showTransition(viewer, forward)
+                    val outward = if (forward == (mode != ReadingMode.RIGHT_TO_LEFT)) .9f else .1f
+                    tap(viewer.view, outward, .25f)
+                    assertEquals(listOf(forward), events.advances)
+                    events.advances.clear()
+
+                    tap(viewer.view, .5f, .25f)
+                    assertEquals(1, events.menuTaps)
+                    events.menuTaps = 0
+
+                    val transition = checkNotNull(row(viewer, if (forward) 2 else 0)) as ReaderTransitionView
+                    val action = (0 until transition.childCount).map(transition::getChildAt).filterIsInstance<Button>().single()
+                    assertEquals(if (forward) "阅读下一卷" else "阅读上一卷", action.text.toString())
+                    val button = IntArray(2).also(action::getLocationInWindow)
+                    val viewport = IntArray(2).also(viewer.view::getLocationInWindow)
+                    tap(viewer.view,
+                        (button[0] - viewport[0] + action.width / 2f) / viewer.view.width,
+                        (button[1] - viewport[1] + action.height / 2f) / viewer.view.height)
+                    assertEquals(listOf(forward), events.advances)
+                    assertEquals(0, events.menuTaps)
+                    events.advances.clear()
+
+                    tap(viewer.view, 1f - outward, .25f)
+                    assertTrue(events.advances.isEmpty())
+                    assertEquals(1, events.selectedPage)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun upwardSwipeCanAdvanceFromAPartiallyVisibleWebtoonTransition() {
+        withViewer(ReadingMode.WEBTOON) { viewer, events, _ ->
+            val list = (viewer.view as ViewGroup).getChildAt(0) as RecyclerView
+            val manager = list.layoutManager as LinearLayoutManager
+            manager.scrollToPositionWithOffset(2, 260)
+            layout(viewer.view)
+            assertTrue(list.canScrollVertically(1))
+            assertTrue(checkNotNull(row(viewer, 2)).top > 180)
+
+            val time = SystemClock.uptimeMillis()
+            val x = viewer.view.width * .9f
+            for ((index, event) in listOf(
+                MotionEvent.ACTION_DOWN to 570f,
+                MotionEvent.ACTION_MOVE to 510f,
+                MotionEvent.ACTION_MOVE to 350f,
+                MotionEvent.ACTION_MOVE to 270f,
+                MotionEvent.ACTION_UP to 260f,
+            ).withIndex()) {
+                MotionEvent.obtain(time, time + index * 16, event.first, x, event.second, 0).also {
+                    viewer.view.dispatchTouchEvent(it)
+                    it.recycle()
+                }
+            }
+            assertEquals(listOf(true), events.advances)
+        }
+    }
+
+    @Test
+    fun unchangedPagerRepageRestartsAReleasedAttachedHolder() {
+        val downloads = AtomicInteger()
+        withViewer(ReadingMode.LEFT_TO_RIGHT, fetch = { downloads.incrementAndGet(); awaitCancellation() }) { viewer, _, _ ->
+            eventually { downloads.get() == 1 }
+            val pager = (viewer.view as ViewGroup).getChildAt(0) as ViewPager2
+            val list = pager.getChildAt(0) as RecyclerView
+            val holder = checkNotNull(list.findViewHolderForAdapterPosition(1))
+            holder.javaClass.getDeclaredMethod("release").invoke(holder)
+            PagerViewer::class.java.getDeclaredMethod("requestRepage").apply { isAccessible = true }.invoke(viewer)
+            eventually { downloads.get() == 2 }
+            val overlay = (holder.itemView as ViewGroup).getChildAt(1)
+            assertTrue(overlay is ProgressBar && overlay.visibility == View.VISIBLE)
+        }
+    }
+
+    @Test
+    fun stretchLayoutLeavesFiniteTransformsWhenMeasurementsAreZero() {
+        withViewer(ReadingMode.LEFT_TO_RIGHT, scale = ScaleType.STRETCH) { viewer, _, context ->
+            val type = PagerViewer::class.java.declaredClasses.single { it.simpleName == "TiledPage" }
+            val page = type.getDeclaredConstructor(PagerViewer::class.java, Context::class.java)
+                .apply { isAccessible = true }.newInstance(viewer, context) as ViewGroup
+            type.getDeclaredField("stretchSize").apply { isAccessible = true }.set(page, PageSize(100, 200))
+            page.measure(exact(0), exact(0))
+            page.layout(0, 0, 100, 100)
+            val image = page.getChildAt(0)
+            assertTrue(image.scaleX.isFinite())
+            assertTrue(image.scaleY.isFinite())
+        }
+    }
+
+    @Test
+    fun webtoonOverlaysFollowTheVisiblePortionOfATallPage() {
+        val fail = CompletableDeferred<Unit>()
+        withViewer(ReadingMode.WEBTOON, page = ReaderPage(1, PageSize(100, 3500)), fetch = {
+            fail.await()
+            throw IOException("fixture download failed")
+        }) { viewer, _, _ ->
+            val list = (viewer.view as ViewGroup).getChildAt(0) as RecyclerView
+            (list.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(1, -4_000)
+            layout(viewer.view)
+            val strip = checkNotNull(row(viewer, 1)) as ViewGroup
+            assertTrue(strip.height > 10_000)
+
+            fun assertFloating(overlay: View) {
+                val visible = Rect()
+                assertTrue(strip.getLocalVisibleRect(visible))
+                assertTrue(visible.top >= 4_000)
+                assertEquals(View.VISIBLE, overlay.visibility)
+                assertEquals(visible.exactCenterY(), overlay.y + overlay.height / 2f, 1f)
+            }
+            assertFloating(strip.getChildAt(1) as ProgressBar)
+            fail.complete(Unit)
+            val error = strip.getChildAt(2) as TextView
+            eventually { error.visibility == View.VISIBLE }
+            assertFloating(error)
+            assertEquals(View.INVISIBLE, strip.getChildAt(1).visibility)
+        }
+    }
+
+    @Test
+    fun webtoonWaitsForLayoutAndEveryVisibleStripAfterScrollingAndZoom() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val image = StripImageView(activity.get())
+            image.measure(exact(200), exact(0))
+            image.layout(0, 0, 200, image.measuredHeight)
+            image.setSize(PageSize(800, 7000))
+            image.showRegion(Rect(0, 0, 200, 750))
+            assertNull(image.plan())
+
+            fun reflow(width: Int, top: Int) {
+                image.measure(exact(width), exact(0))
+                image.layout(0, 0, width, image.measuredHeight)
+                image.showRegion(Rect(0, top, width, top + 750))
+            }
+            fun add(plan: StripImageView.Plan, index: Int) {
+                image.put(index, plan, Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+            }
+
+            reflow(200, 0)
+            val initial = checkNotNull(image.plan())
+            assertTrue(initial.indices.count() > 1)
+            add(initial, initial.indices.first)
+            assertFalse(image.visibleTilesReady())
+            initial.indices.drop(1).forEach { add(initial, it) }
+            assertTrue(image.visibleTilesReady())
+
+            reflow(200, 850)
+            assertFalse(image.visibleTilesReady())
+            val scrolled = checkNotNull(image.plan())
+            scrolled.indices.forEach { add(scrolled, it) }
+            assertTrue(image.visibleTilesReady())
+
+            reflow(350, 850)
+            assertNotNull(image.plan())
+            assertFalse(image.visibleTilesReady())
+            image.clear()
+        } finally {
+            activity.destroy()
+        }
+    }
+
+    private fun withViewer(
+        mode: ReadingMode,
+        scale: ScaleType = ScaleType.FIT_SCREEN,
+        page: ReaderPage = ReaderPage(1, null),
+        fetch: suspend () -> Unit = { awaitCancellation() },
+        exercise: (ReaderViewer, TestEvents, Context) -> Unit,
+    ) {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val store = ReaderPageStore(temporary.newFolder(), { true }) { _, _, _, _ -> fetch() }
+        val spec = ViewerSpec(
+            mode, scale, ZoomStart.AUTOMATIC, false, false, false,
+            false, false, false, false, false, false, 0, false, false, false, true, false,
+        )
+        val events = TestEvents()
+        val viewer = createReaderViewer(activity, scope, store, ReaderBook("book", "series", "Volume", "1", 1),
+            listOf(page), spec, events, 1)
+        events.viewer = viewer
+        try {
+            activity.setContentView(viewer.view)
+            layout(viewer.view)
+            exercise(viewer, events, activity)
+        } finally {
+            scope.cancel()
+            viewer.recycle()
+            store.close()
+            controller.destroy()
+        }
+    }
+
+    private fun showTransition(viewer: ReaderViewer, forward: Boolean) {
+        val position = if (forward) 2 else 0
+        when (val child = (viewer.view as ViewGroup).getChildAt(0)) {
+            is ViewPager2 -> child.setCurrentItem(position, false)
+            is RecyclerView -> (child.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(position, 0)
+        }
+        layout(viewer.view)
+    }
+
+    private fun row(viewer: ReaderViewer, position: Int): View? {
+        val child = (viewer.view as ViewGroup).getChildAt(0)
+        val list = if (child is ViewPager2) child.getChildAt(0) as RecyclerView else child as RecyclerView
+        return list.layoutManager?.findViewByPosition(position)
+    }
+
+    private fun layout(view: View) {
+        view.measure(exact(393), exact(720))
+        view.layout(0, 0, 393, 720)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun tap(view: View, fractionalX: Float, fractionalY: Float) {
+        val now = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            MotionEvent.obtain(now, now, action, fractionalX * view.width, fractionalY * view.height, 0).also {
+                val handled = view.dispatchTouchEvent(it)
+                it.recycle()
+                if (action == MotionEvent.ACTION_DOWN) assertTrue(handled)
+            }
+        }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        layout(view)
+    }
+
+    private fun eventually(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos()
+        while (!condition() && System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertTrue(condition())
+    }
+
+    private fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
+
+    private class TestEvents : ViewerEvents {
+        lateinit var viewer: ReaderViewer
+        val advances = mutableListOf<Boolean>()
+        var menuTaps = 0
+        var selectedPage: Int? = null
+        override val transitionAppearance = ChapterTransitionAppearance(Color.BLACK, false)
+        override fun selected(page: Int?) { selectedPage = page }
+        override fun viewed(page: Int, pageFinished: Boolean) = Unit
+        override fun tap(x: Float, y: Float) {
+            when (TapLayout.DEFAULT.action(x, y, TapInvert.NONE)) {
+                TapAction.LEFT -> viewer.moveSide(false)
+                TapAction.RIGHT -> viewer.moveSide(true)
+                TapAction.MENU -> toggleControls()
+                TapAction.PREVIOUS -> viewer.move(false)
+                TapAction.NEXT -> viewer.move(true)
+            }
+        }
+        override fun longPress(target: LongPressPageTarget) = Unit
+        override fun toggleControls() { menuTaps++ }
+        override fun pageError(error: Throwable) = Unit
+        override fun transition(forward: Boolean) { advances += forward }
+        override fun transitionInfo(forward: Boolean) = ChapterTransitionInfo("Volume", "Adjacent volume", forward)
+        override fun pageBackgroundDetected(color: Int) = Unit
+    }
+}

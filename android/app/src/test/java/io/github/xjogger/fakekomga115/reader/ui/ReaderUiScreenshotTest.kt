@@ -10,6 +10,7 @@ import android.graphics.Rect as AndroidRect
 import android.view.View
 import android.view.WindowInsetsController
 import android.view.inspector.WindowInspector
+import android.widget.Button
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -224,7 +225,13 @@ class ReaderUiScreenshotTest {
                 image.captureRoboImage(screenshot(name))
                 for (index in 0 until transition.childCount) {
                     val label = transition.getChildAt(index)
-                    assertReadable(image, AndroidRect(label.left, label.top, label.right, label.bottom), background, "$name label $index")
+                    val bounds = AndroidRect(label.left, label.top, label.right, label.bottom)
+                    assertReadable(image, bounds, background, "$name label $index")
+                    if (label is Button) {
+                        val fill = image.getPixel(label.left + 8, bounds.centerY())
+                        bounds.inset(12, 8)
+                        assertReadable(image, bounds, fill, "$name action text")
+                    }
                 }
             }
         }

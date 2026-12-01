@@ -117,6 +117,19 @@ const SERIES_META_SETTING_PREFIX = 'webui.reader.series.';
 
 type MetaChanges = Record<string, string | null>;
 type PendingMeta = Record<string, MetaChanges>;
+type ReaderMeta = Record<string, string>;
+
+interface ProgressWrite {
+    pending?: { page: number; completed: boolean } | null;
+    timer?: ReturnType<typeof setTimeout>;
+    inFlight: boolean;
+    ready: boolean;
+}
+
+function changedMetaKeys(previous: ReaderMeta, next: ReaderMeta): string[] {
+    return [...new Set([...Object.keys(previous), ...Object.keys(next)])]
+        .filter((key) => previous[key] !== next[key]);
+}
 
 function parseClientMeta(value: string | undefined): Record<string, string> | undefined {
     if (value === undefined) return undefined;
@@ -249,15 +262,20 @@ class KomgaBridgeImpl {
 
     private bookKeyToChapterId = new Map<string, number>();
 
-    private pendingProgressTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    private progressWrites = new Map<string, ProgressWrite>();
 
-    private pendingProgressPayloads = new Map<string, { page: number; completed: boolean }>();
+    private livePages = new Map<number, number>();
+
+    private incognito = new URLSearchParams(window.location?.search).has('incognito');
 
     private clientSettingsLoaded = false;
 
-    private clientSettingsSyncPromise: Promise<boolean> | null = null;
+    private clientSettingsSyncPromise: Promise<void> | null = null;
 
-    public onReaderMetadataRefreshed?: () => void;
+    // Tabs share localStorage, while each Apollo cache has its own applied settings.
+    private appliedReaderMetadata = new Map<string, ReaderMeta>();
+
+    public onReaderMetadataRefreshed?: (globalKeys: string[], mangaIds: number[]) => void;
 
     private currentUserId: string | null = null;
 
@@ -382,9 +400,8 @@ class KomgaBridgeImpl {
     }
 
     private cancelAllPendingProgress(): void {
-        this.pendingProgressTimers.forEach((t) => clearTimeout(t));
-        this.pendingProgressTimers.clear();
-        this.pendingProgressPayloads.clear();
+        this.progressWrites.forEach(({ timer }) => clearTimeout(timer));
+        this.progressWrites.clear();
     }
 
     private async revalidateUserContext(): Promise<void> {
@@ -408,12 +425,15 @@ class KomgaBridgeImpl {
 
     constructor() {
         window.addEventListener('pagehide', () => this.flushAllProgress());
+        window.addEventListener('beforeunload', () => this.flushAllProgress());
         window.addEventListener('pageshow', (e) => {
             if (e.persisted) {
                 void this.refreshReaderMetadata();
             }
         });
-        window.addEventListener('online', () => void this.refreshReaderMetadata());
+        window.addEventListener('online', () => {
+            void this.refreshReaderMetadata().then(() => this.flushAllProgress());
+        });
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) {
                 this.flushAllProgress();
@@ -462,14 +482,7 @@ class KomgaBridgeImpl {
     public isAutoWebtoonDetected(mangaId: number): boolean {
         const seriesId = this.mangaIdToSeries.get(mangaId);
         if (!seriesId) return false;
-        const storageKey = this.seriesMetaKey(seriesId);
-        if (!storageKey) return false;
-        const metaMap = readJSONStorageWithLegacy<Record<string, string>>(
-            storageKey,
-            this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${seriesId}` : null,
-            {},
-        );
-        return metaMap.fk115_autoWebtoonDetected === '1';
+        return this.readSeriesMeta(seriesId).fk115_autoWebtoonDetected === '1';
     }
 
     public markAutoWebtoonDetected(mangaId: number): void {
@@ -478,14 +491,9 @@ class KomgaBridgeImpl {
         if (!seriesId) return;
         const storageKey = this.seriesMetaKey(seriesId);
         if (!storageKey) return;
-        const metaMap = readJSONStorageWithLegacy<Record<string, string>>(
-            storageKey,
-            this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${seriesId}` : null,
-            {},
-        );
+        const metaMap = this.readSeriesMeta(seriesId);
         if (metaMap.fk115_autoWebtoonDetected === '1') return;
-        metaMap.fk115_autoWebtoonDetected = '1';
-        writeJSONStorage(storageKey, metaMap);
+        this.applyReaderMeta(storageKey, { ...metaMap, fk115_autoWebtoonDetected: '1' });
     }
 
     private pendingMetaKey(): string {
@@ -498,14 +506,14 @@ class KomgaBridgeImpl {
 
     private async refreshReaderMetadata(): Promise<void> {
         await this.revalidateUserContext();
-        if (await this.ensureClientSettingsSynced(true)) this.onReaderMetadataRefreshed?.();
+        await this.ensureClientSettingsSynced(true);
     }
 
-    private async ensureClientSettingsSynced(refresh = false): Promise<boolean> {
+    private async ensureClientSettingsSynced(refresh = false): Promise<void> {
         const uid = await this.ensureUserContext();
-        if (!uid || this.identityMismatch) return false;
+        if (!uid || this.identityMismatch) return;
         if (this.clientSettingsSyncPromise) return this.clientSettingsSyncPromise;
-        if (this.clientSettingsLoaded && !refresh) return false;
+        if (this.clientSettingsLoaded && !refresh) return;
         this.clientSettingsSyncPromise = this.loadAndFlushClientSettings();
         try {
             return await this.clientSettingsSyncPromise;
@@ -514,23 +522,29 @@ class KomgaBridgeImpl {
         }
     }
 
-    private async loadAndFlushClientSettings(): Promise<boolean> {
+    private async loadAndFlushClientSettings(): Promise<void> {
         const headers = this.userBoundHeaders();
         try {
             const remote = await komgaFetch<Record<string, { value?: string }>>(
                 '/api/v1/client-settings/user/list',
                 { cache: 'no-store', headers },
             );
-            if (this.identityMismatch) return false;
+            if (this.identityMismatch) return;
 
             const pending = this.readPendingMeta();
             const globalMeta = parseClientMeta(remote?.[GLOBAL_META_SETTING_KEY]?.value) ?? {};
             applyMetaChanges(globalMeta, pending[GLOBAL_META_SETTING_KEY] ?? {});
-            writeJSONStorage(this.globalMetaKey(), globalMeta);
+            const globalKeys = this.applyReaderMeta(this.globalMetaKey(), globalMeta);
+            const mangaIds: number[] = [];
 
             // Include cached series that were removed entirely on another device.
             const prefix = this.seriesMetaKey('');
             const seriesKeys = new Set([...Object.keys(remote ?? {}), ...Object.keys(pending)]);
+            for (const key of this.appliedReaderMetadata.keys()) {
+                if (key.startsWith(prefix)) {
+                    seriesKeys.add(SERIES_META_SETTING_PREFIX + key.slice(prefix.length));
+                }
+            }
             for (let i = 0; i < localStorage.length; i += 1) {
                 const key = localStorage.key(i);
                 if (key?.startsWith(prefix)) seriesKeys.add(SERIES_META_SETTING_PREFIX + key.slice(prefix.length));
@@ -547,9 +561,16 @@ class KomgaBridgeImpl {
                 );
                 const meta = filterSeriesMeta(parseClientMeta(remote[key]?.value) ?? {}, false);
                 applyMetaChanges(meta, pending[key] ?? {});
-                writeJSONStorage(storageKey, { ...meta, ...filterSeriesMeta(local, true) });
+                const changedKeys = this.applyReaderMeta(storageKey, { ...meta, ...filterSeriesMeta(local, true) });
+                const mangaId = this.seriesToMangaId.get(sid);
+                if (changedKeys.length > 0 && mangaId !== undefined) {
+                    mangaIds.push(mangaId);
+                }
             }
             this.clientSettingsLoaded = true;
+            if (globalKeys.length > 0 || mangaIds.length > 0) {
+                this.onReaderMetadataRefreshed?.(globalKeys, mangaIds);
+            }
 
             await Promise.all(Object.entries(pending).map(async ([key, changes]) => {
                 try {
@@ -564,11 +585,77 @@ class KomgaBridgeImpl {
                     // Keep the field changes for the next foreground sync or edit.
                 }
             }));
-            return !this.identityMismatch;
         } catch {
             // The last local view and unsent edits stay usable offline.
-            return false;
         }
+    }
+
+    private readReaderMeta(storageKey: string, legacyKey: string | null = null): ReaderMeta {
+        if (!storageKey) {
+            return {};
+        }
+        const applied = this.appliedReaderMetadata.get(storageKey);
+        if (applied) {
+            return applied;
+        }
+        const local = readJSONStorageWithLegacy<ReaderMeta>(storageKey, legacyKey, {});
+        this.appliedReaderMetadata.set(storageKey, local);
+        return local;
+    }
+
+    private applyReaderMeta(storageKey: string, meta: ReaderMeta): string[] {
+        const changedKeys = changedMetaKeys(this.readReaderMeta(storageKey), meta);
+        if (changedKeys.length > 0) {
+            this.appliedReaderMetadata.set(storageKey, meta);
+        }
+        const stored = readJSONStorageWithLegacy<ReaderMeta | undefined>(storageKey, null, undefined);
+        if (!stored || changedMetaKeys(stored, meta).length > 0) {
+            writeJSONStorage(storageKey, meta);
+        }
+        return changedKeys;
+    }
+
+    private readGlobalMeta(): ReaderMeta {
+        return this.readReaderMeta(this.globalMetaKey(), this.isPrimaryAdmin() ? LEGACY_GLOBAL_META_KEY : null);
+    }
+
+    private readSeriesMeta(seriesId: string): ReaderMeta {
+        return this.readReaderMeta(
+            this.seriesMetaKey(seriesId),
+            this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${seriesId}` : null,
+        );
+    }
+
+    public getGlobalMetadata(key: string) {
+        const meta = this.readGlobalMeta();
+        return { meta: Object.hasOwn(meta, key) ? { __typename: 'GlobalMetaType', key, value: meta[key] } : null };
+    }
+
+    public getGlobalMetadatas() {
+        const nodes = Object.entries(this.readGlobalMeta()).map(([key, value]) => ({
+            __typename: 'GlobalMetaType', key, value,
+        }));
+        return {
+            metas: {
+                __typename: 'GlobalMetaNodeList',
+                nodes,
+                pageInfo: {
+                    __typename: 'PageInfo',
+                    endCursor: null,
+                    hasNextPage: false,
+                    hasPreviousPage: false,
+                    startCursor: null,
+                },
+                totalCount: nodes.length,
+            },
+        };
+    }
+
+    public getMangaMeta(mangaId: number) {
+        const seriesId = this.mangaIdToSeries.get(mangaId) ?? String(mangaId);
+        return Object.entries(this.readSeriesMeta(seriesId)).map(([key, value]) => ({
+            __typename: 'MangaMetaType', mangaId, key, value,
+        }));
     }
 
     private acknowledgeMetaChanges(key: string, sent: MetaChanges): void {
@@ -598,7 +685,12 @@ class KomgaBridgeImpl {
         seriesId: string,
         bookId: string,
         pageOneBased?: number,
+        incognito = false,
     ): Promise<{ mangaId: number; sourceOrder: number }> {
+        if (incognito && !this.incognito) {
+            this.flushAllProgress();
+            this.incognito = true;
+        }
         await this.ensureClientSettingsSynced();
         const bundle = await this.loadSeriesBundle(seriesId, true);
         const found = bundle.chaptersDesc.find((c) => c.bookId === bookId) ?? bundle.chaptersDesc[bundle.chaptersDesc.length - 1];
@@ -607,6 +699,7 @@ class KomgaBridgeImpl {
         }
         if (pageOneBased !== undefined && pageOneBased >= 1) {
             found.lastPageRead = Math.max(0, pageOneBased - 1);
+            this.livePages.delete(found.chapterId);
         }
         return { mangaId: bundle.mangaId, sourceOrder: found.sourceOrder };
     }
@@ -677,39 +770,88 @@ class KomgaBridgeImpl {
         return this.loadSeriesBundle(seriesId, false);
     }
 
-    private scheduleProgressSync(bookId: string, pageOneBased: number, completed: boolean): void {
-        if (this.identityMismatch || !this.currentUserId) return;
-        const prevTimer = this.pendingProgressTimers.get(bookId);
-        if (prevTimer) {
-            clearTimeout(prevTimer);
-            this.pendingProgressTimers.delete(bookId);
-        }
-        const payload = { page: Math.max(1, pageOneBased), completed };
-        if (completed) {
-            this.pendingProgressPayloads.delete(bookId);
-            komgaFetch(`/api/v1/books/${encodeURIComponent(bookId)}/read-progress`, {
-                method: 'PATCH',
-                headers: this.userBoundHeaders(),
-                body: JSON.stringify(payload),
-                keepalive: true,
-            }).catch(() => {});
+    public getLivePage(chapterId: number): number | undefined {
+        return this.livePages.get(chapterId);
+    }
+
+    public setLivePage(chapterId: number, pageIndex: number): void {
+        this.livePages.set(chapterId, pageIndex);
+    }
+
+    public recordViewportPage(chapterId: number, pageIndex: number, endReached: boolean): void {
+        const chapter = this.chaptersById.get(chapterId);
+        if (!chapter?.pageCount || pageIndex < 0 || pageIndex >= chapter.pageCount) {
             return;
         }
-        this.pendingProgressPayloads.set(bookId, payload);
-        const timer = setTimeout(() => {
-            this.pendingProgressTimers.delete(bookId);
-            if (this.identityMismatch || !this.currentUserId) return;
-            const item = this.pendingProgressPayloads.get(bookId);
-            if (!item) return;
-            this.pendingProgressPayloads.delete(bookId);
-            komgaFetch(`/api/v1/books/${encodeURIComponent(bookId)}/read-progress`, {
-                method: 'PATCH',
+
+        this.setLivePage(chapterId, pageIndex);
+        if (this.incognito || this.identityMismatch || !this.currentUserId) {
+            return;
+        }
+
+        const lastPageRead = endReached ? chapter.pageCount - 1 : pageIndex;
+        const completed = chapter.isRead || lastPageRead === chapter.pageCount - 1;
+        if (chapter.lastPageRead === lastPageRead && chapter.isRead === completed) {
+            return;
+        }
+
+        chapter.lastPageRead = lastPageRead;
+        chapter.isRead = completed;
+        this.queueProgressWrite(chapter.bookId, { page: lastPageRead + 1, completed }, completed);
+    }
+
+    private queueProgressWrite(bookId: string, payload: { page: number; completed: boolean } | null, flush: boolean): void {
+        if (this.incognito || this.identityMismatch || !this.currentUserId) {
+            return;
+        }
+
+        const write = this.progressWrites.get(bookId) ?? { inFlight: false, ready: false };
+        this.progressWrites.set(bookId, write);
+        write.pending = payload;
+        clearTimeout(write.timer);
+
+        if (flush || write.ready || document.hidden) {
+            // A flush stays ready while an older request is in flight.
+            write.ready = true;
+            void this.sendProgressWrite(bookId);
+        } else {
+            write.timer = setTimeout(() => {
+                write.ready = true;
+                void this.sendProgressWrite(bookId);
+            }, 350);
+        }
+    }
+
+    private async sendProgressWrite(bookId: string): Promise<void> {
+        const write = this.progressWrites.get(bookId);
+        if (!write || write.inFlight || !write.ready || write.pending === undefined || this.identityMismatch) {
+            return;
+        }
+
+        const payload = write.pending;
+        write.pending = undefined;
+        write.ready = false;
+        write.inFlight = true;
+        try {
+            await komgaFetch(`/api/v1/books/${encodeURIComponent(bookId)}/read-progress`, {
+                method: payload === null ? 'DELETE' : 'PATCH',
                 headers: this.userBoundHeaders(),
-                body: JSON.stringify(item),
+                body: payload === null ? undefined : JSON.stringify(payload),
                 keepalive: true,
-            }).catch(() => {});
-        }, 350);
-        this.pendingProgressTimers.set(bookId, timer);
+            });
+        } catch {
+            // Retry on reconnect or the next flush unless a newer position has already replaced it.
+            if (write.pending === undefined) {
+                write.pending = payload;
+            }
+        } finally {
+            write.inFlight = false;
+            if (write.pending === undefined) {
+                this.progressWrites.delete(bookId);
+            } else if (write.ready) {
+                void this.sendProgressWrite(bookId);
+            }
+        }
     }
 
     public flushAllProgress(): void {
@@ -717,40 +859,18 @@ class KomgaBridgeImpl {
             this.cancelAllPendingProgress();
             return;
         }
-        this.pendingProgressTimers.forEach((t) => clearTimeout(t));
-        this.pendingProgressTimers.clear();
-        this.pendingProgressPayloads.forEach((payload, bookId) => {
-            fetch(`/api/v1/books/${encodeURIComponent(bookId)}/read-progress`, {
-                method: 'PATCH',
-                credentials: 'same-origin',
-                keepalive: true,
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-FK115-UI': '1',
-                    ...this.userBoundHeaders(),
-                },
-                body: JSON.stringify(payload),
-            }).catch(() => {});
-        });
-        this.pendingProgressPayloads.clear();
+        for (const [bookId, write] of this.progressWrites) {
+            clearTimeout(write.timer);
+            if (write.pending !== undefined) {
+                write.ready = true;
+                void this.sendProgressWrite(bookId);
+            }
+        }
     }
 
     private buildMangaGql(bundle: SeriesBundle) {
         const s = bundle.series;
-        const smKey = this.seriesMetaKey(bundle.seriesId);
-        const metaMap = smKey
-            ? readJSONStorageWithLegacy<Record<string, string>>(
-                  smKey,
-                  this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${bundle.seriesId}` : null,
-                  {},
-              )
-            : {};
-        const metaNodes = Object.entries(metaMap).map(([key, value]) => ({
-            __typename: 'MangaMetaType',
-            mangaId: bundle.mangaId,
-            key,
-            value,
-        }));
+        const metaNodes = this.getMangaMeta(bundle.mangaId);
         const authors = (s.booksMetadata?.authors ?? []).map((a) => a.name).join(', ');
         const unreadCount = bundle.chaptersDesc.filter((c) => !c.isRead).length;
         const genreSet = new Set<string>();
@@ -832,64 +952,18 @@ class KomgaBridgeImpl {
         switch (operationName) {
             case 'GET_GLOBAL_METADATAS': {
                 await this.ensureClientSettingsSynced();
-                const gKey = this.globalMetaKey();
-                const globalMap = gKey
-                    ? readJSONStorageWithLegacy<Record<string, string>>(
-                          gKey,
-                          this.isPrimaryAdmin() ? LEGACY_GLOBAL_META_KEY : null,
-                          {},
-                      )
-                    : {};
-                const nodes = Object.entries(globalMap).map(([key, value]) => ({
-                    __typename: 'GlobalMetaType',
-                    key,
-                    value,
-                }));
-                return {
-                    metas: {
-                        __typename: 'GlobalMetaNodeList',
-                        nodes,
-                        pageInfo: {
-                            __typename: 'PageInfo',
-                            endCursor: null,
-                            hasNextPage: false,
-                            hasPreviousPage: false,
-                            startCursor: null,
-                        },
-                        totalCount: nodes.length,
-                    },
-                };
+                return this.getGlobalMetadatas();
             }
 
             case 'GET_GLOBAL_METADATA': {
                 await this.ensureClientSettingsSynced();
-                const gKey = this.globalMetaKey();
-                const globalMap = gKey
-                    ? readJSONStorageWithLegacy<Record<string, string>>(
-                          gKey,
-                          this.isPrimaryAdmin() ? LEGACY_GLOBAL_META_KEY : null,
-                          {},
-                      )
-                    : {};
-                const key = String(variables?.key ?? '');
-                return {
-                    meta:
-                        key in globalMap
-                            ? { __typename: 'GlobalMetaType', key, value: globalMap[key] }
-                            : null,
-                };
+                return this.getGlobalMetadata(String(variables?.key ?? ''));
             }
 
             case 'UPDATE_GLOBAL_METADATA': {
                 await this.ensureClientSettingsSynced();
                 const gKey = this.globalMetaKey();
-                const globalMap = gKey
-                    ? readJSONStorageWithLegacy<Record<string, string>>(
-                          gKey,
-                          this.isPrimaryAdmin() ? LEGACY_GLOBAL_META_KEY : null,
-                          {},
-                      )
-                    : {};
+                const globalMap = { ...this.readGlobalMeta() };
                 const changes: MetaChanges = Object.create(null);
                 const applyDeletes = (input?: { keys?: string[]; prefixes?: string[] }) => {
                     deleteMetaEntries(globalMap, changes, input?.keys, input?.prefixes);
@@ -905,17 +979,13 @@ class KomgaBridgeImpl {
                 if (variables?.hasPostUpdateDeletions) applyDeletes(variables.postUpdateDeleteInput);
                 if (variables?.isMigration) applySets(variables.migrateInput?.metas);
                 if (gKey) {
-                    writeJSONStorage(gKey, globalMap);
+                    this.applyReaderMeta(gKey, globalMap);
                     if (Object.keys(changes).length > 0) {
                         await this.syncClientSettings({ [GLOBAL_META_SETTING_KEY]: changes });
                     }
                 }
 
-                const nodes = Object.entries(globalMap).map(([key, value]) => ({
-                    __typename: 'GlobalMetaType',
-                    key,
-                    value,
-                }));
+                const { metas: { nodes } } = this.getGlobalMetadatas();
                 return {
                     ...(variables?.hasPreUpdateDeletions ? { preUpdateDeletedMeta: { __typename: 'DeleteGlobalMetasPayload', metas: nodes } } : {}),
                     ...(variables?.hasUpdates ? { updatedMeta: { __typename: 'SetGlobalMetasPayload', metas: nodes } } : {}),
@@ -1037,14 +1107,7 @@ class KomgaBridgeImpl {
                     const existing = updatedByManga.get(mangaId);
                     if (existing) return existing;
                     const seriesId = this.mangaIdToSeries.get(mangaId) ?? String(mangaId);
-                    const storageKey = this.seriesMetaKey(seriesId);
-                    const meta = storageKey
-                        ? readJSONStorageWithLegacy<Record<string, string>>(
-                              storageKey,
-                              this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${seriesId}` : null,
-                              {},
-                          )
-                        : {};
+                    const meta = { ...this.readSeriesMeta(seriesId) };
                     const update = { meta, changes: Object.create(null) as MetaChanges };
                     updatedByManga.set(mangaId, update);
                     return update;
@@ -1056,75 +1119,67 @@ class KomgaBridgeImpl {
                         changes[m.key] = m.value;
                     });
                 };
-                const collectNodes = (mangaId: number) => {
-                    return Object.entries(getUpdate(mangaId).meta).map(([key, value]) => ({
-                        __typename: 'MangaMetaType',
-                        mangaId,
-                        key,
-                        value,
-                    }));
-                };
-
-                const handleDeleteInput = (input: any): any[] => {
-                    const nodes: any[] = [];
+                const handleDeleteInput = (input: any): number[] => {
+                    const ids: number[] = [];
                     if (Array.isArray(input?.items)) {
                         input.items.forEach((item: { mangaIds?: number[]; keys?: string[]; prefixes?: string[] }) => {
                             (item.mangaIds ?? []).forEach((mid) => {
                                 const id = Number(mid);
                                 const { meta, changes } = getUpdate(id);
                                 deleteMetaEntries(meta, changes, item.keys, item.prefixes);
-                                nodes.push(...collectNodes(id));
+                                ids.push(id);
                             });
                         });
                     } else if (input?.mangaId !== undefined) {
                         const id = Number(input.mangaId);
                         const { meta, changes } = getUpdate(id);
                         deleteMetaEntries(meta, changes, input.keys, input.prefixes);
-                        nodes.push(...collectNodes(id));
+                        ids.push(id);
                     }
-                    return nodes;
+                    return ids;
                 };
 
-                const handleSetInput = (input: any): any[] => {
-                    const nodes: any[] = [];
+                const handleSetInput = (input: any): number[] => {
+                    const ids: number[] = [];
                     if (Array.isArray(input?.items)) {
                         input.items.forEach((item: { mangaIds?: number[]; metas?: { key: string; value: string }[] }) => {
                             (item.mangaIds ?? []).forEach((mid) => {
                                 const id = Number(mid);
                                 applySets(id, item.metas);
-                                nodes.push(...collectNodes(id));
+                                ids.push(id);
                             });
                         });
                     } else if (Array.isArray(input?.metas) && input.metas.length > 0) {
                         const id = Number(input.metas[0].mangaId);
                         applySets(id, input.metas);
-                        nodes.push(...collectNodes(id));
+                        ids.push(id);
                     }
-                    return nodes;
+                    return ids;
                 };
 
-                const preDeletedNodes = variables?.hasPreUpdateDeletions ? handleDeleteInput(variables.preUpdateDeleteInput) : [];
-                const updatedNodes = variables?.hasUpdates ? handleSetInput(variables.updateInput) : [];
-                const postDeletedNodes = variables?.hasPostUpdateDeletions ? handleDeleteInput(variables.postUpdateDeleteInput) : [];
-                const migrationNodes = variables?.isMigration ? handleSetInput(variables.migrateInput) : [];
+                const preDeletedIds = variables?.hasPreUpdateDeletions ? handleDeleteInput(variables.preUpdateDeleteInput) : [];
+                const updatedIds = variables?.hasUpdates ? handleSetInput(variables.updateInput) : [];
+                const postDeletedIds = variables?.hasPostUpdateDeletions ? handleDeleteInput(variables.postUpdateDeleteInput) : [];
+                const migrationIds = variables?.isMigration ? handleSetInput(variables.migrateInput) : [];
 
                 const edits: PendingMeta = {};
                 for (const [mangaId, { meta, changes }] of updatedByManga) {
                     const seriesId = this.mangaIdToSeries.get(mangaId) ?? String(mangaId);
                     const storageKey = this.seriesMetaKey(seriesId);
                     if (storageKey) {
-                        writeJSONStorage(storageKey, meta);
+                        this.applyReaderMeta(storageKey, meta);
                         const remoteChanges = filterSeriesMeta(changes, false);
                         if (Object.keys(remoteChanges).length > 0) edits[SERIES_META_SETTING_PREFIX + seriesId] = remoteChanges;
                     }
                 }
                 await this.syncClientSettings(edits);
 
+                const collectNodes = (ids: number[]) => ids.flatMap((id) => this.getMangaMeta(id));
                 return {
-                    ...(variables?.hasPreUpdateDeletions ? { preUpdateDeletedMeta: { __typename: 'DeleteMangaMetasPayload', metas: preDeletedNodes } } : {}),
-                    ...(variables?.hasUpdates ? { updatedMeta: { __typename: 'SetMangaMetasPayload', metas: updatedNodes } } : {}),
-                    ...(variables?.hasPostUpdateDeletions ? { postUpdateDeletedMeta: { __typename: 'DeleteMangaMetasPayload', metas: postDeletedNodes } } : {}),
-                    ...(variables?.isMigration ? { migrationMeta: { __typename: 'SetMangaMetasPayload', metas: migrationNodes } } : {}),
+                    ...(variables?.hasPreUpdateDeletions ? { preUpdateDeletedMeta: { __typename: 'DeleteMangaMetasPayload', metas: collectNodes(preDeletedIds) } } : {}),
+                    ...(variables?.hasUpdates ? { updatedMeta: { __typename: 'SetMangaMetasPayload', metas: collectNodes(updatedIds) } } : {}),
+                    ...(variables?.hasPostUpdateDeletions ? { postUpdateDeletedMeta: { __typename: 'DeleteMangaMetasPayload', metas: collectNodes(postDeletedIds) } } : {}),
+                    ...(variables?.isMigration ? { migrationMeta: { __typename: 'SetMangaMetasPayload', metas: collectNodes(migrationIds) } } : {}),
                 };
             }
 
@@ -1221,12 +1276,13 @@ class KomgaBridgeImpl {
                     ? (variables?.input?.ids ?? []).map(Number)
                     : [Number(variables?.input?.id)];
                 const patch = variables?.input?.patch ?? {};
+                const resetProgress = patch.isRead === false && patch.lastPageRead === undefined;
                 const updatedChapters = ids
                     .map((id) => this.chaptersById.get(id))
                     .filter((c): c is ChapterRecord => Boolean(c))
                     .map((c) => {
-                        if (typeof patch.lastPageRead === 'number') {
-                            c.lastPageRead = Math.max(0, patch.lastPageRead);
+                        if (resetProgress || typeof patch.lastPageRead === 'number') {
+                            c.lastPageRead = resetProgress ? 0 : Math.max(0, patch.lastPageRead);
                         }
                         if (typeof patch.isRead === 'boolean') {
                             c.isRead = patch.isRead;
@@ -1237,16 +1293,12 @@ class KomgaBridgeImpl {
 
                         if (patch.isRead === true) {
                             const finalPage = c.pageCount > 0 ? c.pageCount : c.lastPageRead + 1;
-                            this.scheduleProgressSync(c.bookId, finalPage, true);
-                        } else if (patch.isRead === false && patch.lastPageRead === undefined) {
-                            if (!this.identityMismatch && this.currentUserId) {
-                                komgaFetch(`/api/v1/books/${encodeURIComponent(c.bookId)}/read-progress`, {
-                                    method: 'DELETE',
-                                    headers: this.userBoundHeaders(),
-                                }).catch(() => {});
-                            }
+                            this.queueProgressWrite(c.bookId, { page: finalPage, completed: true }, true);
+                        } else if (resetProgress) {
+                            this.livePages.delete(c.chapterId);
+                            this.queueProgressWrite(c.bookId, null, true);
                         } else if (typeof patch.lastPageRead === 'number') {
-                            this.scheduleProgressSync(c.bookId, c.lastPageRead + 1, c.isRead);
+                            this.queueProgressWrite(c.bookId, { page: c.lastPageRead + 1, completed: c.isRead }, c.isRead);
                         }
 
                         const bundle = this.bundles.get(c.mangaId);

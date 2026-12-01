@@ -374,7 +374,10 @@ export class SubpathUtil {
     replace_exact(
         gql_client,
         "import { BaseClient } from '@/lib/requests/client/BaseClient.ts';",
-        "import { BaseClient } from '@/lib/requests/client/BaseClient.ts';\nimport { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';",
+        """import { BaseClient } from '@/lib/requests/client/BaseClient.ts';
+import { GET_GLOBAL_METADATA, GET_GLOBAL_METADATAS } from '@/lib/graphql/metadata/GlobalMetadataQuery.ts';
+import { GET_MANGA_META } from '@/lib/graphql/manga/MangaQuery.ts';
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     )
     replace_exact(
         gql_client,
@@ -412,15 +415,29 @@ export class SubpathUtil {
             devtools: { enabled: false },
             link: KomgaHostBridge.createApolloLink(),
         });
-        const client = this.client;
-        const metadataQueries = new Set([
-            'GET_GLOBAL_METADATAS', 'GET_GLOBAL_METADATA', 'GET_MANGA_READER', 'GET_MANGA_SCREEN', 'GET_MANGA_META',
-        ]);
-        KomgaHostBridge.onReaderMetadataRefreshed = () => {
-            void client.refetchQueries({
-                include: 'active',
-                onQueryUpdated: (query) => metadataQueries.has(query.queryName ?? '') ? query.refetch() : false,
-            }).catch(() => {});
+        const { cache } = this.client;
+        KomgaHostBridge.onReaderMetadataRefreshed = (globalKeys, mangaIds) => {
+            cache.batch({
+                update: () => {
+                    if (globalKeys.length) {
+                        cache.writeQuery({ query: GET_GLOBAL_METADATAS, data: KomgaHostBridge.getGlobalMetadatas() });
+                    }
+                    for (const key of globalKeys) {
+                        cache.writeQuery({
+                            query: GET_GLOBAL_METADATA,
+                            variables: { key },
+                            data: KomgaHostBridge.getGlobalMetadata(key),
+                        });
+                    }
+                    for (const id of mangaIds) {
+                        cache.writeQuery({
+                            query: GET_MANGA_META,
+                            variables: { id },
+                            data: { manga: { __typename: 'MangaType', id, meta: KomgaHostBridge.getMangaMeta(id) } },
+                        });
+                    }
+                },
+            });
         };
     }""",
     )
@@ -1037,6 +1054,15 @@ export const ReaderGeneralSettings = (""",
         "    useReaderResetStates();",
         "    useEffect(() => () => ReaderService.exitFullscreen(), []);\n    useReaderResetStates();",
     )
+    replace_exact(
+        reader_screen,
+        """        mangaResponse.loading ||
+        (chaptersResponse.loading && chaptersResponse.dataState !== 'complete') ||
+        defaultSettingsResponse.loading;""",
+        """        (mangaResponse.loading && manga?.id !== mangaId) ||
+        (chaptersResponse.loading && currentChapter?.mangaId !== mangaId);""",
+    )
+    replace_exact(reader_screen, "    if (error) {", "    if (error && (!manga || !currentChapter || !areSettingsSet)) {")
 
     # Keep only toolbar actions backed by the MangaAlpha host.
     reader_overlay = root / "src/features/reader/overlay"
@@ -1112,18 +1138,35 @@ export const ReaderGeneralSettings = (""",
     replace_exact(
         reader_viewer,
         "import { useLocation } from 'react-router-dom';",
-        """import { useLocation } from 'react-router-dom';
+        """import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     )
     replace_exact(
         reader_viewer,
         "    const { resumeMode = ReaderResumeMode.START } = useLocation<RouteStateReader>().state ?? STABLE_EMPTY_OBJECT;",
-        """    const { pathname, state } = useLocation<RouteStateReader>();
-    const { resumeMode = ReaderResumeMode.START } = state ?? STABLE_EMPTY_OBJECT;
+        """    const { pathname, search, hash, state } = useLocation<RouteStateReader>();
+    const { chapterSourceOrder, mangaId } = useParams();
+    const navigate = useNavigate();
+    const { resumeMode = ReaderResumeMode.LAST_READ } = state ?? STABLE_EMPTY_OBJECT;
     const [settingsReturnPage] = useState(() => {
         const page = KomgaHostBridge.settingsReturnPage;
         return page?.pathname === pathname ? page : undefined;
     });
+
+    useEffect(() => {
+        if (
+            isCurrentChapterReady &&
+            currentChapter &&
+            currentChapter.mangaId === Number(mangaId) &&
+            currentChapter.sourceOrder === Number(chapterSourceOrder) &&
+            resumeMode === ReaderResumeMode.START
+        ) {
+            navigate({ pathname, search, hash }, {
+                replace: true,
+                state: { ...state, resumeMode: ReaderResumeMode.LAST_READ },
+            });
+        }
+    }, [isCurrentChapterReady, currentChapter, chapterSourceOrder, mangaId, resumeMode, navigate, pathname, search, hash, state]);
 
     useEffect(() => {
         if (settingsReturnPage && settingsReturnPage === KomgaHostBridge.settingsReturnPage) {
@@ -1144,12 +1187,81 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     replace_exact(
         reader_viewer,
         "lastPageRead={coerceIn(chapter.lastPageRead, 0, chapter.pageCount - 1)}",
-        "lastPageRead={coerceIn(returnPageIndex ?? chapter.lastPageRead, 0, chapter.pageCount - 1)}",
+        "lastPageRead={returnPageIndex ?? KomgaHostBridge.getLivePage(chapter.id) ?? chapter.lastPageRead}",
     )
+    replace_exact(reader_viewer, "import { coerceIn, noOp }", "import { noOp }")
     replace_exact(
         reader_viewer,
         "                        resumeMode={getReaderChapterViewResumeMode(",
         "                        resumeMode={returnPageIndex !== undefined ? ReaderResumeMode.LAST_READ : getReaderChapterViewResumeMode(",
+    )
+
+    reader_controls = root / "src/features/reader/services/ReaderControls.ts"
+    replace_exact(
+        reader_controls,
+        "import { Chapters } from '@/features/chapter/services/Chapters.ts';",
+        """import { Chapters } from '@/features/chapter/services/Chapters.ts';
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+    )
+    replace_exact(reader_controls, "    getReaderChapterFromCache,\n", "")
+    replace_exact(reader_controls, "    private updateCurrentPageTimeout: NodeJS.Timeout | undefined;\n\n", "")
+    replace_exact(reader_controls, "        const updateChapter = ReaderService.useUpdateChapter();\n", "")
+    replace_exact(
+        reader_controls,
+        "            (pageIndex, debounceChapterUpdate = true, endReached = false) => {",
+        "            (pageIndex, _debounceChapterUpdate = true, endReached = false) => {",
+    )
+    replace_exact(
+        reader_controls,
+        """                const { currentChapter, chapters, previousChapter, nextChapter, visibleChapters } =
+                    getReaderChaptersStore();""",
+        """                const { currentChapter, chapters, previousChapter, nextChapter, visibleChapters, isCurrentChapterReady } =
+                    getReaderChaptersStore();""",
+    )
+    replace_exact(
+        reader_controls,
+        """                if (!currentChapter) {
+                    return;
+                }
+
+                const nextChapters""",
+        """                if (!currentChapter || !isCurrentChapterReady) {
+                    return;
+                }
+
+                KomgaHostBridge.recordViewportPage(currentChapter.id, pageIndex, endReached);
+
+                const nextChapters""",
+    )
+    replace_section(
+        reader_controls,
+        "\n\n                const handleCurrentPageIndexChange = ",
+        "            },\n            [downloadAheadLimit],",
+        "\n",
+    )
+
+    chapters_state = root / "src/features/reader/hooks/useReaderSetChaptersState.ts"
+    replace_exact(
+        chapters_state,
+        "    const locationState = useLocation<RouteStateReader>().state;",
+        "    const { state: locationState, search, hash } = useLocation<RouteStateReader>();",
+    )
+    replace_exact(chapters_state, "            navigate('', {", "            navigate({ search, hash }, {")
+
+    pages_state = root / "src/features/reader/viewer/hooks/useReaderSetPagesState.ts"
+    replace_exact(
+        pages_state,
+        "import { UrlUtil } from '@/lib/UrlUtil.ts';",
+        """import { UrlUtil } from '@/lib/UrlUtil.ts';
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+    )
+    replace_exact(
+        pages_state,
+        "        setCurrentPageIndex(initialReaderPageIndex);",
+        """        if (isCurrentChapter) {
+            KomgaHostBridge.setLivePage(pagesPayload.chapter.id, initialReaderPageIndex);
+        }
+        setCurrentPageIndex(initialReaderPageIndex);""",
     )
 
     # 8b. Never auto-pop tap-zone overlay or reading-mode toast on initial reader open
@@ -1177,6 +1289,15 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     )
 
     # 9. ReaderService.useExit: return cleanly to /series/{seriesId} on fake-komga-115 Bookshelf
+    replace_exact(
+        reader_service,
+        "        ReactRouter.navigate(AppRoutes.reader.path(chapter.mangaId, chapter.sourceOrder), {\n            replace: true,",
+        """        ReactRouter.navigate({
+            pathname: AppRoutes.reader.path(chapter.mangaId, chapter.sourceOrder),
+            search: window.location.search,
+        }, {
+            replace: true,""",
+    )
     replace_exact(
         reader_service,
         "import { useNavigate } from 'react-router-dom';\n",

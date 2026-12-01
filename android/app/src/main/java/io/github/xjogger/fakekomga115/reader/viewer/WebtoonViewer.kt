@@ -84,8 +84,9 @@ internal class WebtoonViewer(
     private var skipScheduled = false
     private var skippedTransition: Boolean? = null
     private var lastColor: Int? = null
+    private var tappedTransition: Boolean? = null
     private val recycler = WebtoonRecyclerView(
-        context, layout, spec, events, ::updateViewport, ::isErrorOverlayAt, ::longPressTarget, ::swipePastEdge,
+        context, layout, spec, events, ::updateViewport, ::hitsActionAt, ::longPressTarget, ::swipePastEdge, ::tap,
     )
     override val view: View get() = recycler
 
@@ -141,7 +142,9 @@ internal class WebtoonViewer(
     override fun move(forward: Boolean) {
         val direction = if (forward) 1 else -1
         val list = recycler.list
-        if (!list.canScrollVertically(direction) || (skipsTransition(forward) && seesTransition(forward))) {
+        if (tappedTransition == forward || !list.canScrollVertically(direction) ||
+            (skipsTransition(forward) && seesTransition(forward))
+        ) {
             events.transition(forward)
             return
         }
@@ -183,9 +186,7 @@ internal class WebtoonViewer(
     }
 
     private fun swipePastEdge(forward: Boolean) {
-        val skip = skipsTransition(forward)
-        if (skip && !seesTransition(forward)) return
-        if (!skip && recycler.list.canScrollVertically(if (forward) 1 else -1)) return
+        if (!seesTransition(forward)) return
         skippedTransition = forward
         events.transition(forward)
     }
@@ -219,17 +220,18 @@ internal class WebtoonViewer(
         val list = recycler.list
         for (i in 0 until list.childCount) {
             val child = list.getChildAt(i)
+            val holder = list.getChildViewHolder(child) as? StripHolder
             if (child is ReaderTransitionView && recycler.height > 0 && child.minimumHeight != recycler.height) {
                 child.minimumHeight = recycler.height
             }
-            val holder = list.getChildViewHolder(child) as? StripHolder ?: continue
-            val onScreen = holder.image.getLocalVisibleRect(visible)
-            holder.image.showRegion(if (onScreen) visible else null)
+            val onScreen = child.getLocalVisibleRect(visible)
+            holder?.showRegion(if (onScreen) visible else null)
             if (onScreen && visible.height() >= primaryHeight) {
                 primaryHeight = visible.height()
                 primary = holder
             }
         }
+        events.selected(primary?.strip?.page?.number)
         primary?.let {
             it.failure?.let(events::pageError)
             if (it.ready) {
@@ -256,7 +258,24 @@ internal class WebtoonViewer(
         return list.getChildViewHolder(child) as? StripHolder
     }
 
-    private fun isErrorOverlayAt(x: Float, y: Float): Boolean = holderAt(x, y)?.hitsError(recycler, x, y) == true
+    private fun hitsActionAt(x: Float, y: Float): Boolean {
+        val list = recycler.list
+        return when (val child = list.findChildViewUnder(x - list.translationX, y)) {
+            is ReaderTransitionView -> child.hitsAction(recycler, x, y)
+            else -> (child?.let(list::getChildViewHolder) as? StripHolder)?.hitsError(recycler, x, y) == true
+        }
+    }
+
+    private fun tap(x: Float, y: Float) {
+        val list = recycler.list
+        val child = list.findChildViewUnder(x * recycler.width - list.translationX, y * recycler.height)
+        tappedTransition = if (child is ReaderTransitionView) child === transitionView(true) else null
+        try {
+            events.tap(x, y)
+        } finally {
+            tappedTransition = null
+        }
+    }
 
     private inner class Pages : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         override fun getItemCount() = strips.size + 2
@@ -305,16 +324,14 @@ internal class WebtoonViewer(
             setPadding(context.dp(16), context.dp(16), context.dp(16), context.dp(16))
             setOnClickListener {
                 release()
-                load()
-                recycler.post { updateViewport() }
+                load(retry = true)
             }
         }
         var strip: StripPage? = null
             private set
         var edgeColor: Int? = null
             private set
-        var ready = false
-            private set
+        val ready: Boolean get() = failure == null && image.visibleTilesReady()
         var failure: Throwable? = null
             private set
         private var job: Job? = null
@@ -323,8 +340,10 @@ internal class WebtoonViewer(
         init {
             frame.layoutParams = RecyclerView.LayoutParams(-1, -2)
             frame.addView(image, FrameLayout.LayoutParams(-1, -2))
-            frame.addView(loading, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
-            frame.addView(error, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+            frame.addView(loading, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
+            frame.addView(error, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
+            error.visibility = View.INVISIBLE
+            image.onViewportLayout = { if (frame.isAttachedToWindow) updateViewport() }
         }
 
         fun bind(value: StripPage) {
@@ -340,11 +359,11 @@ internal class WebtoonViewer(
             if (frame.isAttachedToWindow) load()
         }
 
-        fun load() {
+        fun load(retry: Boolean = false) {
             val current = strip ?: return
             val page = current.page
             if (job != null || closed) return
-            error.visibility = View.GONE
+            error.visibility = View.INVISIBLE
             loading.visibility = View.VISIBLE
             val demand = Channel<Unit>(Channel.CONFLATED)
             requests = demand
@@ -352,8 +371,14 @@ internal class WebtoonViewer(
             job = scope.launch {
                 var decoder: ImageDecoder? = null
                 try {
+                    if (retry) {
+                        sizes.keys.removeAll { it.page == page }
+                        store.evict(book, page)
+                    }
                     val original = if (spec.dualPageSplit || spec.dualPageRotateToFit) store.size(book, page) else page.size
-                    if (spec.dualPageSplit && current.half == PageHalf.FULL && original?.wide == true) {
+                    if (spec.dualPageSplit && (current.half != PageHalf.FULL) != (original?.wide == true) &&
+                        buildStrips() != strips
+                    ) {
                         requestRepage()
                         return@launch
                     }
@@ -371,14 +396,12 @@ internal class WebtoonViewer(
                     if (size.width <= 0 || size.height <= 0) throw IOException("Invalid image dimensions")
                     sizes[current] = size
                     image.setSize(size)
-                    if (frame.isAttachedToWindow) {
-                        updateViewport()
-                        if (image.plan() == null) recycler.post { updateViewport() }
-                    }
+                    // Until the new size is laid out, plan() rejects the placeholder geometry.
+                    updateViewport()
                     demand.trySend(Unit)
+                    var sampledBackground = false
                     for (change in demand) {
                         val plan = image.plan() ?: continue
-                        image.retain(plan)
                         for (index in plan.indices) {
                             if (image.has(index, plan)) continue
                             var bitmap: Bitmap? = null
@@ -391,11 +414,10 @@ internal class WebtoonViewer(
                                 if (!image.accepts(index, plan)) break
                                 image.put(index, plan, checkNotNull(bitmap))
                                 bitmap = null
-                                if (!ready) {
-                                    ready = true
-                                    loading.visibility = View.GONE
-                                    updateViewport()
-                                    if (spec.autoBackground) launch {
+                                updateViewport()
+                                if (ready && spec.autoBackground && !sampledBackground) {
+                                    sampledBackground = true
+                                    launch {
                                         edgeColor = try {
                                             store.edgeColor(book, page, current.half, spec.cropBorders)
                                         } catch (cancel: CancellationException) {
@@ -403,6 +425,8 @@ internal class WebtoonViewer(
                                         } catch (_: Exception) {
                                             null
                                         } catch (_: LinkageError) {
+                                            null
+                                        } catch (_: OutOfMemoryError) {
                                             null
                                         }
                                         updateViewport()
@@ -419,6 +443,8 @@ internal class WebtoonViewer(
                     fail(problem)
                 } catch (problem: LinkageError) {
                     fail(problem)
+                } catch (problem: OutOfMemoryError) {
+                    fail(problem)
                 } finally {
                     decoder?.recycle()
                 }
@@ -426,25 +452,21 @@ internal class WebtoonViewer(
             if (frame.isAttachedToWindow) recycler.post { updateViewport() }
         }
 
-        fun hitsError(parent: View, x: Float, y: Float): Boolean {
-            if (error.visibility != View.VISIBLE || !error.isShown || error.width <= 0 || error.height <= 0) {
-                return false
+        fun showRegion(visible: Rect?) {
+            image.showRegion(visible)
+            loading.visibility = if (visible != null && failure == null && !ready) View.VISIBLE else View.INVISIBLE
+            error.visibility = if (visible != null && failure != null) View.VISIBLE else View.INVISIBLE
+            if (visible != null) {
+                val overlay = if (failure == null) loading else error
+                overlay.translationX = viewportOverlayOffset(visible.left, visible.right, overlay.width, frame.width)
+                overlay.translationY = viewportOverlayOffset(visible.top, visible.bottom, overlay.height, frame.height)
             }
-            val parentLoc = IntArray(2)
-            val errorLoc = IntArray(2)
-            parent.getLocationInWindow(parentLoc)
-            error.getLocationInWindow(errorLoc)
-            val winX = parentLoc[0] + x
-            val winY = parentLoc[1] + y
-            return winX >= errorLoc[0] && winX <= errorLoc[0] + error.width &&
-                winY >= errorLoc[1] && winY <= errorLoc[1] + error.height
         }
 
+        fun hitsError(parent: View, x: Float, y: Float) = error.containsTouch(parent, x, y)
+
         private fun fail(problem: Throwable) {
-            ready = false
             failure = problem
-            loading.visibility = View.GONE
-            error.visibility = View.VISIBLE
             updateViewport()
         }
 
@@ -455,9 +477,10 @@ internal class WebtoonViewer(
             requests = null
             image.onRegionChanged = null
             image.clear()
-            ready = false
             edgeColor = null
             failure = null
+            loading.visibility = View.VISIBLE
+            error.visibility = View.INVISIBLE
         }
     }
 
@@ -485,9 +508,10 @@ private class WebtoonRecyclerView(
     private val spec: ViewerSpec,
     private val events: ViewerEvents,
     private val changed: () -> Unit,
-    private val isErrorOverlayAt: (Float, Float) -> Boolean,
+    private val hitsActionAt: (Float, Float) -> Boolean,
     private val longPressTarget: (Float, Float) -> LongPressPageTarget?,
     private val swipePastEdge: (Boolean) -> Unit,
+    private val tap: (Float, Float) -> Unit,
 ) : FrameLayout(context) {
     val list = RecyclerView(context).apply {
         layoutManager = layout
@@ -527,18 +551,17 @@ private class WebtoonRecyclerView(
         override fun onDown(e: MotionEvent) = true
 
         override fun onLongPress(e: MotionEvent) {
-            if (!isAttachedToWindow || suppressTap || isErrorOverlayAt(e.x, e.y)) return
+            if (!isAttachedToWindow || suppressTap || hitsActionAt(e.x, e.y)) return
             val target = longPressTarget(e.x, e.y) ?: return
             suppressTap = true
             events.longPress(target)
         }
 
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-            val child = list.findChildViewUnder(e.x - offset, e.y)
-            if (isAttachedToWindow && child !is ReaderTransitionView && !suppressTap &&
-                !isErrorOverlayAt(e.x, e.y) && width > 0 && height > 0
+            if (isAttachedToWindow && !suppressTap &&
+                !hitsActionAt(e.x, e.y) && width > 0 && height > 0
             ) {
-                events.tap(e.x / width, e.y / height)
+                tap(e.x / width, e.y / height)
             }
             return true
         }
@@ -571,7 +594,7 @@ private class WebtoonRecyclerView(
             MotionEvent.ACTION_DOWN -> {
                 scaling = false
                 panning = false
-                suppressTap = isErrorOverlayAt(event.x, event.y)
+                suppressTap = hitsActionAt(event.x, event.y)
                 downX = event.x
                 downY = event.y
                 lastX = downX
@@ -589,11 +612,12 @@ private class WebtoonRecyclerView(
                 }
             }
             MotionEvent.ACTION_UP -> {
-                if (isErrorOverlayAt(event.x, event.y)) suppressTap = true
+                if (hitsActionAt(event.x, event.y)) suppressTap = true
                 if (!wasGesturing && !suppressTap) {
                     val dy = event.y - downY
                     if (abs(dy) > abs(event.x - downX) && abs(dy) > slop * 4 &&
-                        ((atStart && dy > 0) || (atEnd && dy < 0))
+                        ((dy > 0 && (atStart || atChapterEdge(false))) ||
+                            (dy < 0 && (atEnd || atChapterEdge(true))))
                     ) {
                         suppressTap = true
                         swipePastEdge(dy < 0)
@@ -619,7 +643,9 @@ private class WebtoonRecyclerView(
         val position = if (forward) (list.adapter?.itemCount ?: 0) - 1 else 0
         val row = layout.findViewByPosition(position) ?: return false
         if (row.bottom <= 0 || row.top >= height) return false
+        val visibleHeight = minOf(row.bottom, height) - maxOf(row.top, 0)
         return !list.canScrollVertically(if (forward) 1 else -1) ||
+            visibleHeight >= minOf(row.height, height) * 3 / 4 ||
             (!spec.alwaysShowChapterTransition && events.transitionInfo(forward).adjacentTitle != null)
     }
 
@@ -653,12 +679,16 @@ private class WebtoonRecyclerView(
 }
 
 /** Decodes only the strips that intersect the viewport and keeps their GPU textures small. */
-private class StripImageView(context: Context) : View(context) {
+internal fun viewportOverlayOffset(start: Int, end: Int, overlaySize: Int, itemSize: Int): Float =
+    ((start + end - overlaySize) / 2f).coerceIn(0f, (itemSize - overlaySize).coerceAtLeast(0).toFloat())
+
+internal class StripImageView(context: Context) : View(context) {
     data class Plan(val sample: Int, val stride: Int, val lastStrip: Int, val indices: IntRange) {
         fun endOf(index: Int, imageHeight: Int) = if (index == lastStrip) imageHeight else (index + 1) * stride
     }
 
     var onRegionChanged: (() -> Unit)? = null
+    var onViewportLayout: (() -> Unit)? = null
     private var imageSize: PageSize? = null
     private var top = 0
     private var bottom = 0
@@ -670,6 +700,7 @@ private class StripImageView(context: Context) : View(context) {
     fun setSize(size: PageSize?) {
         if (imageSize != size) {
             imageSize = size
+            clearTiles()
             requestLayout()
         }
     }
@@ -678,6 +709,11 @@ private class StripImageView(context: Context) : View(context) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
         val height = (width * (imageSize?.ratio ?: 1.4f)).roundToInt().coerceIn(1, 1_000_000)
         setMeasuredDimension(width, height)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        post { onViewportLayout?.invoke() }
     }
 
     fun showRegion(rect: Rect?) {
@@ -694,7 +730,7 @@ private class StripImageView(context: Context) : View(context) {
 
     fun plan(): Plan? {
         val size = imageSize ?: return null
-        if (bottom <= top || width == 0 || height == 0) return null
+        if (isLayoutRequested || bottom <= top || width == 0 || height == 0 || size.width <= 0 || size.height <= 0) return null
         val goalWidth = width.coerceAtMost(2048)
         var sample = 1
         while (size.width / sample / 2 >= goalWidth && size.height / sample >= 2) sample *= 2
@@ -729,6 +765,8 @@ private class StripImageView(context: Context) : View(context) {
         val now = lastPlan ?: return false
         return now.sample == plan.sample && now.stride == plan.stride && index in now.indices
     }
+
+    fun visibleTilesReady(): Boolean = lastPlan?.let { plan -> plan.indices.all { has(it, plan) } } == true
 
     fun has(index: Int, plan: Plan) = accepts(index, plan) && bitmaps.containsKey(index)
 

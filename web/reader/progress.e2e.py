@@ -1,0 +1,425 @@
+"""Run against a freshly embedded Go server: python progress.e2e.py /path/to/server."""
+
+import argparse
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import re
+import secrets
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlsplit
+import zlib
+from zipfile import ZipFile
+
+from playwright.sync_api import expect, sync_playwright
+
+
+PAGE_COUNT = 30
+GLOBAL_SETTING = "webui.reader.globalMeta"
+PAGE_NUMBER = re.compile(rf"^\d+/{PAGE_COUNT}$")
+
+
+def png_page(number):
+    width, height = 320, 600
+
+    def chunk(kind, content):
+        return (struct.pack(">I", len(content)) + kind + content
+                + struct.pack(">I", zlib.crc32(kind + content)))
+
+    # Alternating stripes give each page visible content without external fixtures.
+    pixels = b"".join(
+        b"\0" + bytes((number * 7, 25 + y // 20, 130)) * width for y in range(height)
+    )
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
+@contextmanager
+def temporary_server(binary, root):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    with (root / "server.log").open("w") as log:
+        server = subprocess.Popen([
+            "env", "-u", "FK115_ADMIN_USERNAME", "-u", "FK115_ADMIN_PASSWORD",
+            str(binary), "--host=127.0.0.1", f"--port={port}", f"--data-dir={root / 'data'}",
+            "--open-browser=false", "--no-tray",
+        ], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            for _ in range(100):
+                if server.poll() is not None:
+                    raise RuntimeError(f"temporary server exited with status {server.returncode}")
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                raise RuntimeError("temporary server did not start")
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+
+class ReaderFixture:
+    def __init__(self, context, origin, comic_dir):
+        self.context = context
+        self.origin = origin
+        self.api = context.request
+        self.headers = {"Origin": origin, "X-FK115-UI": "1"}
+        self.call("POST", "/admin/api/auth/setup", {
+            "username": "reader-test", "password": secrets.token_urlsafe(24),
+        })
+
+        pages = [png_page(number) for number in range(1, PAGE_COUNT + 1)]
+        for series, volumes in {"Paged": 1, "Volumes": 2, "Direct": 1, "Webtoon": 1}.items():
+            folder = comic_dir / series
+            folder.mkdir(parents=True)
+            for volume in range(1, volumes + 1):
+                with ZipFile(folder / f"Volume {volume:02}.cbz", "w") as archive:
+                    for number, png in enumerate(pages, 1):
+                        archive.writestr(f"{number:03}.png", png)
+        library = self.call("POST", "/api/agent/v1/libraries", {
+            "name": "Reader regression fixtures", "providerType": "local", "rootPath": str(comic_dir),
+        })
+        self.call("POST", f"/api/agent/v1/libraries/{library['id']}/scan")
+        deadline = time.monotonic() + 10
+        while True:
+            series = self.call("GET", "/api/agent/v1/series")["items"]
+            if len(series) == 4:
+                break
+            assert time.monotonic() < deadline, "scan did not index fixture series"
+            time.sleep(0.05)
+        self.series = {item["folderName"]: item["id"] for item in series}
+
+    def call(self, method, path, data=None):
+        response = self.api.fetch(path, method=method, data=data, headers=self.headers)
+        assert response.ok, f"{method} {path} returned HTTP {response.status}"
+        return response.json() if response.status != 204 else None
+
+    def settings(self, changes, key=GLOBAL_SETTING):
+        self.call("PATCH", "/api/v1/client-settings/user", {key: {"changes": changes}})
+
+    def books(self, name):
+        return self.call("GET", f"/api/v1/series/{self.series[name]}/books?unpaged=true&sort=metadata.numberSort,asc")[
+            "content"
+        ]
+
+    def entry(self, name, book):
+        return f"/reader/series/{self.series[name]}/book/{book['id']}"
+
+    def progress(self, book):
+        return f"/api/v1/books/{book['id']}/read-progress"
+
+    def assert_saved(self, book, number):
+        actual = self.call("GET", self.progress(book))
+        assert actual and actual["page"] == number and not actual["completed"], actual
+
+
+@contextmanager
+def reader_page(fixture):
+    page = fixture.context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        yield page
+        assert not errors, errors
+    finally:
+        page.close()
+
+
+def expect_page(page, number):
+    expect(page.get_by_text(f"{number}/{PAGE_COUNT}", exact=True).last).to_be_visible()
+
+
+def turn_to(page, start, end):
+    for number in range(start + 1, end + 1):
+        page.keyboard.press("ArrowRight")
+        expect_page(page, number)
+
+
+def wait_saved(page, fixture, book, start, end):
+    path = fixture.progress(book)
+    with page.expect_response(lambda response: (
+        urlsplit(response.url).path == path and response.request.method == "PATCH"
+        and response.request.post_data_json["page"] == end
+    )) as saved:
+        turn_to(page, start, end)
+    assert saved.value.ok
+    fixture.assert_saved(book, end)
+
+
+def visibility(page, hidden):
+    page.evaluate("""hidden => {
+        Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+        Object.defineProperty(document, 'visibilityState', {
+            configurable: true, value: hidden ? 'hidden' : 'visible'
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""", hidden)
+
+
+def refresh(page, event="visibilitychange"):
+    with page.expect_response(lambda response: response.url.endswith("/api/v1/client-settings/user/list")) as settings:
+        if event == "visibilitychange":
+            visibility(page, False)
+        else:
+            page.evaluate("""name => window.dispatchEvent(name === 'pageshow'
+                ? new PageTransitionEvent(name, { persisted: true }) : new Event(name))""", event)
+    assert settings.value.ok
+
+
+class ViewerWatch:
+    def __init__(self, page):
+        self.page = page
+        self.requests = []
+        page.on("request", lambda request: self.requests.append(urlsplit(request.url).path))
+        page.evaluate("""() => {
+            const image = [...document.images].find(img => img.src.includes('/pages/') && img.offsetWidth);
+            let viewer = image;
+            while (getComputedStyle(viewer).overflowY !== 'scroll' &&
+                   getComputedStyle(viewer).overflowY !== 'auto') viewer = viewer.parentElement;
+            window.readerWatch = { viewer, indexOverlay: false };
+            const observer = new MutationObserver(records => {
+                for (const record of records) {
+                    for (const node of record.addedNodes) {
+                        if (node.textContent?.includes('正在打开漫画章节')) window.readerWatch.indexOverlay = true;
+                    }
+                }
+            });
+            observer.observe(document.querySelector('#root'), { subtree: true, childList: true });
+        }""")
+
+    def assert_stable(self):
+        assert self.page.evaluate("window.readerWatch.viewer.isConnected"), "viewer unmounted"
+        assert not self.page.evaluate("window.readerWatch.indexOverlay"), "chapter loading overlay appeared"
+        assert not [path for path in self.requests if path.endswith("/pages")], self.requests
+
+
+def paged_switch(fixture):
+    book, = fixture.books("Paged")
+    with reader_page(fixture) as page:
+        page.goto(fixture.entry("Paged", book))
+        expect_page(page, 1)
+        wait_saved(page, fixture, book, 1, 6)
+        watch = ViewerWatch(page)
+        for _ in range(3):
+            visibility(page, True)
+            refresh(page)
+            expect_page(page, 6)
+            fixture.assert_saved(book, 6)
+        refresh(page, "pageshow")
+        refresh(page, "online")
+
+        # A changed setting should reach the mounted reader through the Apollo cache.
+        fixture.settings({"webUI_shouldShowPageNumber": "false"})
+        refresh(page)
+        expect(page.get_by_text(PAGE_NUMBER)).to_have_count(0)
+        series_setting = f"webui.reader.series.{fixture.series['Paged']}"
+        fixture.settings({"webUI_shouldShowPageNumber": "true"})
+        fixture.settings({"webUI_readingDirection": "1"}, series_setting)
+        refresh(page)
+        expect(page.get_by_text(f"{PAGE_COUNT}/6", exact=True).last).to_be_visible()
+        fixture.settings({"webUI_readingDirection": None}, series_setting)
+        refresh(page)
+        expect_page(page, 6)
+        watch.assert_stable()
+        fixture.assert_saved(book, 6)
+    print("PASS paged switch and changed global/series settings (page 6, zero index overlays or page-list reloads)")
+
+
+def next_volume(fixture):
+    first, second = fixture.books("Volumes")
+    fixture.call("PATCH", fixture.progress(second), {"page": 6, "completed": False})
+    with reader_page(fixture) as page:
+        page.goto(fixture.entry("Volumes", first))
+        expect_page(page, 1)
+        page.keyboard.press(".")
+        expect(page).to_have_url(re.compile(r"/chapter/2$"))
+        expect_page(page, 1)
+        # ReaderResumeMode.LAST_READ is 2 in the pinned upstream.
+        page.wait_for_function("history.state?.usr?.resumeMode === 2")
+        wait_saved(page, fixture, second, 1, 12)
+        watch = ViewerWatch(page)
+        visibility(page, True)
+        refresh(page)
+        expect_page(page, 12)
+        watch.assert_stable()
+        fixture.assert_saved(second, 12)
+    print("PASS next volume (START consumed, page 12, zero index overlays or page-list reloads)")
+
+
+def direct_url(fixture):
+    book, = fixture.books("Direct")
+    fixture.call("PATCH", fixture.progress(book), {"page": 4, "completed": False})
+    with reader_page(fixture) as entry:
+        entry.goto(fixture.entry("Direct", book))
+        expect_page(entry, 4)
+        direct = entry.url
+    with reader_page(fixture) as page:
+        page.add_init_script("window.initialReaderState = history.state?.usr ?? null")
+        page.goto(direct)
+        expect_page(page, 4)
+        assert page.evaluate("window.initialReaderState === null")
+        wait_saved(page, fixture, book, 4, 11)
+        watch = ViewerWatch(page)
+        visibility(page, True)
+        refresh(page)
+        expect_page(page, 11)
+        watch.assert_stable()
+        fixture.assert_saved(book, 11)
+    print("PASS direct chapter URL (resumed page 4, retained page 11, zero index overlays or page-list reloads)")
+
+
+def rapid_webtoon_scroll(fixture):
+    book, = fixture.books("Webtoon")
+    fixture.settings({"webUI_readingMode": "4"})
+    with reader_page(fixture) as page:
+        held = []
+        writes = []
+        responses_seen = []
+        progress_path = fixture.progress(book)
+
+        def monitor_response(response):
+            request = response.request
+            if urlsplit(response.url).path == progress_path and request.method == "PATCH":
+                responses_seen.append(request.post_data_json["page"])
+
+        def intercept(route):
+            request = route.request
+            if request.method != "PATCH":
+                route.continue_()
+                return
+            writes.append(request.post_data_json)
+            if len(writes) == 1:
+                held.append(route)
+            else:
+                assert responses_seen == [writes[0]["page"]], responses_seen
+                route.continue_()
+
+        page.route(f"**{progress_path}", intercept)
+        page.on("response", monitor_response)
+        page.goto(fixture.entry("Webtoon", book))
+        expect_page(page, 1)
+        watch = ViewerWatch(page)
+        page.wait_for_function("readerWatch.viewer.scrollHeight > readerWatch.viewer.clientHeight * 15")
+        page.evaluate("readerWatch.viewer.scrollTop = readerWatch.viewer.clientHeight * 2")
+        for _ in range(100):
+            if held:
+                break
+            page.wait_for_timeout(20)
+        assert len(held) == 1 and not fixture.call("GET", progress_path)
+        assert writes[0]["page"] < 10, writes
+
+        elapsed = page.evaluate("""() => {
+            const start = performance.now();
+            const viewer = readerWatch.viewer;
+            for (const fraction of [0.15, 0.3, 0.55]) {
+                viewer.scrollTop = viewer.scrollHeight * fraction;
+                viewer.dispatchEvent(new Event('scroll'));
+            }
+            Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+            document.dispatchEvent(new Event('visibilitychange'));
+            return performance.now() - start;
+        }""")
+        assert elapsed < 500, elapsed
+        indicator = page.get_by_text(PAGE_NUMBER).last
+        scrolled = int(indicator.inner_text().split("/")[0])
+        assert 10 < scrolled < PAGE_COUNT, scrolled
+        refresh(page)
+        assert len(writes) == 1, writes
+        assert fixture.call("GET", progress_path) is None
+
+        with page.expect_response(lambda response: (
+            urlsplit(response.url).path == progress_path and response.request.method == "PATCH"
+            and response.request.post_data_json["page"] == scrolled
+        )) as saved:
+            held.pop().continue_()
+        assert saved.value.ok
+        assert writes == [
+            {"page": writes[0]["page"], "completed": False}, {"page": scrolled, "completed": False},
+        ], writes
+        expect_page(page, scrolled)
+        watch.assert_stable()
+        fixture.assert_saved(book, scrolled)
+    print(f"PASS webtoon scroll ({elapsed:.1f} ms before hide, PATCH pages {writes[0]['page']} then {scrolled})")
+
+
+def unload_and_incognito(fixture):
+    first, second = fixture.books("Volumes")
+    fixture.settings({"webUI_readingMode": "0"})
+    with reader_page(fixture) as page:
+        page.goto(fixture.entry("Volumes", first))
+        expect_page(page, 1)
+        for number, event in [(2, "beforeunload"), (3, "pagehide")]:
+            with page.expect_response(lambda response: (
+                urlsplit(response.url).path == fixture.progress(first) and response.request.method == "PATCH"
+            )) as saved:
+                turn_to(page, number - 1, number)
+                page.evaluate("name => window.dispatchEvent(new Event(name))", event)
+            assert saved.value.ok
+            fixture.assert_saved(first, number)
+
+    with reader_page(fixture) as page:
+        page.goto(fixture.entry("Volumes", first) + "?incognito=1")
+        expect_page(page, 3)
+        page.keyboard.press(".")
+        expect(page).to_have_url(re.compile(r"/chapter/2\?incognito=1$"))
+        expect_page(page, 1)
+        page.reload()
+        expect_page(page, 12)
+        turn_to(page, 12, PAGE_COUNT)
+        visibility(page, True)
+        page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+        refresh(page)
+        fixture.assert_saved(second, 12)
+
+    with reader_page(fixture) as page:
+        page.goto(fixture.entry("Volumes", second))
+        expect_page(page, 12)
+        with page.expect_response(lambda response: (
+            urlsplit(response.url).path == fixture.progress(second) and response.request.method == "PATCH"
+            and response.request.post_data_json["completed"]
+        )) as saved:
+            turn_to(page, 12, PAGE_COUNT)
+        assert saved.value.ok
+        progress = fixture.call("GET", fixture.progress(second))
+        assert progress["page"] == PAGE_COUNT and progress["completed"], progress
+    print("PASS unload events, incognito across chapter navigation and reload, and final-page completion")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("server", type=Path, help="Go server binary embedding the freshly built reader")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="reader-e2e-") as directory, sync_playwright() as playwright:
+        root = Path(directory)
+        with temporary_server(args.server.resolve(), root) as origin:
+            browser = playwright.chromium.launch()
+            context = browser.new_context(base_url=origin, viewport={"width": 1100, "height": 800})
+            fixture = ReaderFixture(context, origin, root / "comic")
+            fixture.settings({
+                "webUI_readingMode": "0", "webUI_readingDirection": "0",
+                "webUI_shouldUseAutoWebtoonMode": "false", "webUI_shouldShowPageNumber": "true",
+            })
+            paged_switch(fixture)
+            next_volume(fixture)
+            direct_url(fixture)
+            rapid_webtoon_scroll(fixture)
+            unload_and_incognito(fixture)
+            context.close()
+            browser.close()
+
+
+if __name__ == "__main__":
+    main()

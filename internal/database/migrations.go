@@ -43,6 +43,22 @@ func ensureLowBandwidthPreference(db *sql.DB) error {
 	return tx.Commit()
 }
 
+func ensureUserDevices(db *sql.DB) error {
+	_, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS user_devices (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  is_eink INTEGER NOT NULL DEFAULT 0,
+  user_agent TEXT NOT NULL DEFAULT '',
+  last_seen_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, device_id)
+)`)
+	return err
+}
+
 func ensureUserHiddenLibraries(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -137,6 +153,9 @@ func applyMigrations(db *sql.DB) error {
 		return err
 	}
 	if err := ensureMultiUserMigration(db); err != nil {
+		return err
+	}
+	if err := ensureUserDevices(db); err != nil {
 		return err
 	}
 	if err := ensureLowBandwidthPreference(db); err != nil {

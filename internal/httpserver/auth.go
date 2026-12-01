@@ -424,6 +424,12 @@ func (s *Server) authStatusHandler(w http.ResponseWriter, r *http.Request) {
 		"method":        principal.Method,
 	}
 	if authed {
+		device, err := s.store.UserDeviceProfile(r.Context(), principal.UserID, requestDeviceID(r))
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		resp["einkDevice"] = device != nil && device.IsEink
 		libraries, err := s.store.AuthorizedVisibleLibrariesBasic(r.Context())
 		if err != nil {
 			s.writeDBError(w, r, err)

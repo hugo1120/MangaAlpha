@@ -41,7 +41,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
-//go:embed static/web_*.html static/web.css static/ui static/reader_dist static/mangaalpha-bangumi.user.js
+//go:embed static/web_*.html static/web.css static/ui static/eink static/reader_dist static/mangaalpha-bangumi.user.js
 var staticFiles embed.FS
 
 type Server struct {
@@ -222,9 +222,9 @@ func (s *Server) routes() chi.Router {
 	r.Get("/favicon.ico", s.serveFavicon)
 
 	// Embedded Bookshelf + Auth + Admin SPA routes
-	r.Get("/", s.serveSPA)
+	r.Get("/", s.serveHome)
 	r.Get("/setup", s.serveSPA)
-	r.Get("/login", s.serveSPA)
+	r.Get("/login", s.serveLogin)
 	r.Get("/libraries", s.serveSPA)
 	r.Get("/libraries/{libraryID}", s.serveLibraryPageOrSPA)
 	r.Get("/collections", s.serveSPA)
@@ -249,6 +249,10 @@ func (s *Server) routes() chi.Router {
 	})
 	r.Get("/ui/*", s.serveUIAsset)
 	r.Get("/assets/web.css", s.webStyles)
+	r.Get("/ui/eink-login.css", s.serveEinkCSS)
+	r.Get("/ui/eink-login.js", s.serveEinkJS)
+	r.Get("/eink", s.serveEink)
+	r.Route("/eink", s.einkRoutes)
 
 	// Built-in Suwayomi Reader routes (/reader/*)
 	r.Get("/reader", func(w http.ResponseWriter, r *http.Request) {

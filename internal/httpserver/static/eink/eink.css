@@ -1,0 +1,143 @@
+html, body {
+  height: 100%;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  display: flex;
+  flex-direction: column;
+  background: #FFFFFF;
+  color: #000000;
+  font: 16px/1.25 sans-serif;
+}
+
+a, button, input {
+  color: #000000;
+  background: #FFFFFF;
+  border: 2px solid #000000;
+  border-radius: 0;
+  font: inherit;
+  padding: 4px 6px;
+  min-width: 0;
+}
+a { text-decoration: none; }
+button { cursor: pointer; }
+button:disabled {
+  border-style: dashed;
+  color: #000000;
+  cursor: default;
+}
+input::placeholder { color: #000000; }
+a:focus, button:focus, input:focus {
+  outline: 2px solid #000000;
+  outline-offset: -4px;
+}
+a[aria-current] { color: #FFFFFF; background: #000000; }
+
+#header, #pager { flex: 0 0 auto; }
+#header, #grid, #pager { margin: 0 8px; }
+nav {
+  display: flex;
+  margin: 6px 0;
+  white-space: nowrap;
+}
+nav a {
+  flex: 1 1 auto;
+  text-align: center;
+  margin-right: 4px;
+  padding: 8px 2px;
+}
+nav a:last-child { margin-right: 0; }
+
+#view-bar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-bottom: 4px;
+}
+#home-views { display: flex; flex-shrink: 0; }
+#home-views a { margin-right: 4px; padding: 5px 3px; }
+#view-title {
+  flex: 1 1 auto;
+  font-size: 17px;
+  margin: 0 4px 0 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#search { display: flex; width: 175px; min-width: 0; margin-left: auto; }
+#search input { width: 100%; }
+#search button { flex-shrink: 0; margin-left: 4px; padding-left: 3px; padding-right: 3px; }
+#series-meta { margin: 0 0 5px; font-size: 14px; }
+
+#grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  align-items: flex-start;
+}
+.tile {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  overflow: hidden;
+  padding: 4px 8px;
+}
+.tile strong, .tile span, .truncate {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tile span { font-size: 14px; }
+
+#pager {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 0;
+  border-top: 2px solid #000000;
+  white-space: nowrap;
+}
+#pager button, #pager input { height: 40px; }
+#jump { display: flex; align-items: center; margin: 0 3px; }
+#page-number { width: 4em; margin: 0 3px; padding: 3px; }
+#jump button { margin-left: 4px; }
+
+#modal {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #FFFFFF;
+}
+.dialog {
+  width: 90%;
+  max-width: 420px;
+  padding: 16px;
+  border: 2px solid #000000;
+}
+.dialog p { margin: 0 0 12px; }
+.dialog a, .dialog button { display: inline-block; margin: 2px 4px 2px 0; }
+
+.login { width: 100%; max-width: 360px; margin: 16px auto; }
+.login label, .login input { display: block; width: 100%; }
+.login input { margin: 4px 0 10px; }
+
+@media (max-width: 390px) {
+  nav, #view-bar, #pager { font-size: 14px; }
+  nav a { margin-right: 3px; }
+  #page-number { width: 3.5em; }
+}

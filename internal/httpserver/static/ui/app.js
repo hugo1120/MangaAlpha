@@ -11568,6 +11568,117 @@
     return '<a class="btn btn-sm" href="/__android/settings">手机端设置</a>';
   }
 
+  function browserDeviceLabel() {
+    const ua = navigator.userAgent;
+    const platform = /Android/.test(ua) ? 'Android'
+      : /iPad|iPhone|iPod/.test(ua) ? 'iOS'
+      : /Windows/.test(ua) ? 'Windows'
+      : /Macintosh/.test(ua) ? 'macOS'
+      : /Linux/.test(ua) ? 'Linux' : '';
+    const browser = /Edg\//.test(ua) ? 'Edge'
+      : /Firefox\//.test(ua) ? 'Firefox'
+      : /Chrome\//.test(ua) ? 'Chrome'
+      : /Safari\//.test(ua) ? 'Safari' : '';
+    if (window.MangaAlphaAndroid) return 'MangaAlpha Android';
+    return [platform, browser].filter(Boolean).join(' · ') || '网页浏览器';
+  }
+
+  async function renderAccountDevices(panel, currentDevice, isCurrent) {
+    const url = '/admin/api/me/devices';
+    let devices;
+    try {
+      const deviceId = currentDevice?.deviceId ||
+        (document.cookie || '').match(/(?:^|;\s*)fk115_device_id=([A-Za-z0-9._-]{4,64})(?:;|$)/)?.[1];
+      const body = { deviceId, label: currentDevice ? '' : browserDeviceLabel() };
+      await api(url + '/register', { method: 'POST', body, isCurrent });
+      devices = await api(url, { isCurrent });
+      if (!Array.isArray(devices)) throw new Error('设备列表响应格式错误');
+    } catch (err) {
+      if (isCurrent()) panel.textContent = '设备加载失败，请重新打开账号设置。';
+      return;
+    }
+
+    const standardKey = 'fk115_standard:' + state.auth.userId;
+    function allowEinkRedirect() {
+      try { sessionStorage.removeItem(standardKey); } catch (_) {}
+    }
+
+    function render() {
+      if (!isCurrent()) return;
+      const current = devices.find((device) => device.current);
+      state.auth.einkDevice = Boolean(current?.isEink);
+      panel.innerHTML = `
+        <div class="inline-action-bar">
+          ${current ? `<button type="button" class="btn btn-sm" id="acc-eink-toggle">
+            ${current.isEink ? '将本设备设为标准版' : '将本设备设为电纸书模式'}
+          </button>` : ''}
+          <a href="/eink" class="btn btn-sm" id="acc-eink-open">进入电纸书界面</a>
+        </div>
+        ${devices.length ? `
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>设备名称</th><th>电纸书模式</th><th>最近活跃</th><th>操作</th></tr></thead>
+            <tbody>
+              ${devices.map((device) => `
+                <tr data-device-id="${esc(device.deviceId)}">
+                  <td>
+                    <form class="inline-action-bar" data-device-label>
+                      <input type="text" aria-label="设备名称" value="${esc(device.label)}">
+                      <button type="submit" class="btn btn-sm">保存</button>
+                    </form>
+                    ${device.current ? '<span class="badge badge-accent">当前设备</span>' : ''}
+                  </td>
+                  <td><label class="check-row">
+                    <input type="checkbox" aria-label="电纸书模式" ${device.isEink ? 'checked' : ''}>
+                    ${device.isEink ? '已开启' : '已关闭'}
+                  </label></td>
+                  <td>${fmtTime(device.lastSeenAt * 1000)}</td>
+                  <td><button type="button" class="btn btn-sm" data-device-delete>删除</button></td>
+                </tr>`).join('')}
+            </tbody>
+          </table></div>` : '<p>暂无已注册设备。</p>'}`;
+      panel.querySelector('#acc-eink-open').onclick = allowEinkRedirect;
+      if (current) panel.querySelector('#acc-eink-toggle').onclick = () => update(current, { isEink: !current.isEink });
+      panel.querySelectorAll('[data-device-id]').forEach((row) => {
+        const device = devices.find((item) => item.deviceId === row.dataset.deviceId);
+        const form = row.querySelector('[data-device-label]');
+        form.onsubmit = (event) => {
+          event.preventDefault();
+          update(device, { label: form.querySelector('input').value });
+        };
+        const toggle = row.querySelector('input[type="checkbox"]');
+        toggle.onchange = () => update(device, { isEink: toggle.checked });
+        row.querySelector('[data-device-delete]').onclick = async () => {
+          if (await confirmModal(`删除设备「${device.label || device.deviceId}」？`, { confirmText: '删除' })) {
+            await update(device);
+          }
+        };
+      });
+    }
+
+    async function update(device, body) {
+      if (!isCurrent()) return;
+      panel.querySelectorAll('button, input').forEach((control) => { control.disabled = true; });
+      try {
+        const updated = await api(url + '/' + encodeURIComponent(device.deviceId), {
+          method: body ? 'PATCH' : 'DELETE', body, isCurrent,
+        });
+        if (!isCurrent()) return;
+        if (body) {
+          devices = devices.map((item) => item.deviceId === device.deviceId ? updated : item);
+          if (updated.current && body.isEink === true) allowEinkRedirect();
+        } else {
+          devices = devices.filter((item) => item.deviceId !== device.deviceId);
+        }
+      } catch (err) {
+        if (isCurrent()) toast(err.message, 'error');
+      } finally {
+        render();
+      }
+    }
+
+    render();
+  }
+
   async function renderAccountPage() {
     const seq = routeSeq;
     const uid = state.auth?.userId || '';
@@ -11875,6 +11986,11 @@
         </div>` : ''}
 
         <div class="card">
+          <h3>设备与电纸书模式</h3>
+          <div id="acc-devices">正在加载设备…</div>
+        </div>
+
+        <div class="card">
           <h3>我的活跃登录会话（${(sessions || []).length}）</h3>
           <div class="table-wrap"><table class="data-table">
             <thead><tr><th>会话标识</th><th>浏览器 / 客户端</th><th>最近活跃</th><th>过期时间</th><th>操作</th></tr></thead>
@@ -11895,6 +12011,9 @@
           </table></div>
         </div>
       `;
+
+      void renderAccountDevices(document.getElementById('acc-devices'), me?.currentDevice,
+        () => seq === routeSeq && state.auth?.userId === uid);
 
       const bandwidthToggle = document.getElementById('acc-low-bandwidth');
       const bandwidthHint = document.getElementById('acc-low-bandwidth-hint');
@@ -12839,6 +12958,14 @@
     }
 
     if (p === '/' || p === '') {
+      if (state.auth.einkDevice && new URLSearchParams(location.search).get('standard') !== '1') {
+        let standard = false;
+        try { standard = sessionStorage.getItem('fk115_standard:' + state.auth.userId) === '1'; } catch (_) {}
+        if (!standard) {
+          location.replace('/eink');
+          return;
+        }
+      }
       await renderHome();
       return;
     }

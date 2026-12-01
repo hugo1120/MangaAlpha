@@ -163,6 +163,7 @@ func (s *Server) adminDeleteUser(w http.ResponseWriter, r *http.Request) {
 // --- Authenticated Self-Service Handlers (/admin/api/me*) ---
 
 func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	principal, _ := s.currentPrincipal(r)
 	user, err := s.store.UserByID(r.Context(), principal.UserID)
 	if err != nil {
@@ -207,7 +208,12 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 	if baseURL == "" {
 		baseURL = localURL
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	device, err := s.store.UserDeviceProfile(r.Context(), principal.UserID, requestDeviceID(r))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	result := map[string]any{
 		"user": user,
 		"preferences": accountPreferences(database.UserPreferences{
 			AllowNSFW: user.AllowNSFW, ShowNSFW: user.ShowNSFW,
@@ -226,7 +232,11 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 			"koreaderOpdsUrl": strings.TrimRight(baseURL, "/") + "/api/opds/v1.2",
 			"komgaOpdsUrl":    strings.TrimRight(baseURL, "/") + "/opds/v1.2/catalog",
 		},
-	})
+	}
+	if device != nil {
+		result["currentDevice"] = device
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) putMyPreferences(w http.ResponseWriter, r *http.Request) {

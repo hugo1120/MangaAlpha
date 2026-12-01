@@ -47,6 +47,10 @@ func (s *Server) adminRoutes(r chi.Router) {
 	// Personal account overview & preferences
 	r.Get("/me", s.getMyAccount)
 	r.Put("/me/preferences", s.putMyPreferences)
+	r.Get("/me/devices", s.listMyDevices)
+	r.Post("/me/devices/register", s.registerMyDevice)
+	r.Patch("/me/devices/{deviceID}", s.patchMyDevice)
+	r.Delete("/me/devices/{deviceID}", s.deleteMyDevice)
 
 	// Built-in bookshelf & reader endpoints available to any authorized user (library & NSFW visibility enforced per user)
 	r.Get("/bookshelf/series", s.bookshelfSeries)

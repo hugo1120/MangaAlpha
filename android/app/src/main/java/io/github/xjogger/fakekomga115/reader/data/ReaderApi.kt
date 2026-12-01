@@ -140,7 +140,7 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
     suspend fun <T> image(id: String, page: Int, background: Boolean, transfer: (InputStream, Long) -> T): T {
         // The reader reports progress separately as pages become visible.
         val path = "/opds/v1.2/books/${Uri.encode(id)}/pages/$page?zero_based=false&updateProgress=false"
-        return request(path, accept = "image/*, application/octet-stream", background = background) { response ->
+        return request(path, accept = PAGE_ACCEPT, background = background) { response ->
             val body = response.body ?: throw IOException("Missing page body")
             transfer(body.byteStream(), body.contentLength())
         }
@@ -216,10 +216,21 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
     companion object {
         const val GLOBAL = "android.reader.global"
         fun seriesKey(id: String) = "android.reader.series.$id"
+        private const val PAGE_ACCEPT = "image/*, application/octet-stream"
         private const val SETTINGS = "/api/v1/client-settings/user"
         private const val MAX_JSON_BYTES = 8 * 1024 * 1024
         private val jsonType = "application/json; charset=utf-8".toMediaType()
         private val client = OkHttpClient.Builder()
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                val response = chain.proceed(request)
+                // OkHttp follows a 503 with Retry-After: 0 automatically.
+                if (response.code == 503 && (request.method == "PATCH" || request.header("Accept") == PAGE_ACCEPT)) {
+                    response.newBuilder().removeHeader("Retry-After").build()
+                } else {
+                    response
+                }
+            }
             .followRedirects(false)
             .followSslRedirects(false)
             .connectTimeout(12, TimeUnit.SECONDS)

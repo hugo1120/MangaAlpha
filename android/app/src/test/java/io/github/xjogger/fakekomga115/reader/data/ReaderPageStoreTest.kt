@@ -6,6 +6,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -22,6 +23,90 @@ import org.junit.rules.TemporaryFolder
 class ReaderPageStoreTest {
     @get:Rule val temporary = TemporaryFolder()
     private val book = ReaderBook("book", "series", "Volume", "1", 1)
+
+    @Test
+    fun visible502RetriesSilently() = visiblePageRetry(502)
+
+    @Test
+    fun visible503RetriesSilently() = visiblePageRetry(503)
+
+    private fun visiblePageRetry(status: Int) {
+        runBlocking {
+            var attempts = 0
+            val delays = mutableListOf<Long>()
+            val store = ReaderPageStore(temporary.root, { true }, { delays.add(it) }) { _, _, background, transfer ->
+                assertEquals(false, background)
+                if (++attempts == 1) throw ReaderHttpError(status, "TRANSIENT")
+                transfer(byteArrayOf(42).inputStream(), 1)
+            }
+            try {
+                val page = ReaderPage(1, null)
+                repeat(2) { assertEquals(42, store.open(book, page).use { it.read() }) }
+                assertEquals(2, attempts)
+                assertEquals(listOf(400L), delays)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
+    fun prefetch502SurfacesFirstFailure() {
+        assertPageFailure(background = true, expectedAttempts = 1)
+    }
+
+    @Test
+    fun visibleRepeated502SurfacesSecondFailure() {
+        assertPageFailure(background = false, expectedAttempts = 2)
+    }
+
+    private fun assertPageFailure(background: Boolean, expectedAttempts: Int) {
+        runBlocking {
+            var attempts = 0
+            val store = ReaderPageStore(temporary.root, { true }, {}) { _, _, lowPriority, _ ->
+                assertEquals(background, lowPriority)
+                throw ReaderHttpError(502, "FAILURE_${++attempts}")
+            }
+            try {
+                val page = ReaderPage(1, null)
+                val failure = runCatching {
+                    if (background) store.prefetch(book, page) else store.open(book, page).close()
+                }.exceptionOrNull() as ReaderHttpError
+                assertEquals(502, failure.status)
+                assertEquals("FAILURE_$expectedAttempts", failure.code)
+                assertEquals(expectedAttempts, attempts)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
+    fun cancellationDuringBackoffStopsVisibleRequest() {
+        runBlocking {
+            var attempts = 0
+            val inBackoff = CompletableDeferred<Unit>()
+            val store = ReaderPageStore(temporary.root, { true }, {
+                inBackoff.complete(Unit)
+                awaitCancellation()
+            }) { _, _, _, _ ->
+                attempts++
+                throw ReaderHttpError(502, "TRANSIENT")
+            }
+            try {
+                val load = launch { store.open(book, ReaderPage(1, null)).close() }
+                withTimeout(5_000) {
+                    inBackoff.await()
+                    load.cancelAndJoin()
+                }
+                assertTrue(load.isCancelled)
+                assertEquals(1, attempts)
+                assertTrue(temporary.root.walkTopDown().none { it.isFile && it.extension == "part" })
+            } finally {
+                store.close()
+            }
+        }
+    }
 
     @Test
     fun visibleRequestsPassActiveAndQueuedBackgroundRequests() {

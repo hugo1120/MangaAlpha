@@ -751,7 +751,7 @@ func (s *Server) komgaPageImage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "INVALID_PAGE", "Page numbers start at 1.")
 		return
 	}
-	page, err := s.archive.ReadPage(r.Context(), book, pageNumber)
+	page, err := s.archive.ReadPage(database.WithOptionalCacheWrites(r.Context(), s.logger), book, pageNumber)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, 404, "NOT_FOUND", "Page not found.")
@@ -771,7 +771,7 @@ func (s *Server) komgaPageImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.RecordBookPageProgress(r.Context(), book, pageNumber, page.TotalPages); err != nil {
-		s.logger.Warn("record inferred page progress", "error", err, "book_id", book.ID)
+		s.logger.Warn("record inferred page progress", "error", err, "sqlite_code", database.SQLiteErrorCode(err), "book_id", book.ID)
 	}
 	s.archive.Prefetch(book, pageNumber, int(s.store.Int64Setting(r.Context(), "page_prefetch_count", 2)))
 	s.archive.PrefetchNextVolumeIndex(book, pageNumber, page.TotalPages)

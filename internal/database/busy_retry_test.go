@@ -3,11 +3,16 @@ package database
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 func TestIsBusyError(t *testing.T) {
@@ -94,4 +99,241 @@ func TestRetryOnBusy(t *testing.T) {
 			t.Fatalf("attempts=%d err=%v", attempts, err)
 		}
 	})
+}
+
+func progressWALStore(t *testing.T, connections int) *Store {
+	t.Helper()
+	store, err := Open(filepath.Join(t.TempDir(), "progress.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.ftsStopCancel()
+	store.ftsWG.Wait()
+	ctx := t.Context()
+	if _, err := store.ClaimAdmin(ctx, "owner", "test-password"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, Library{ID: "fixture", Name: "Fixture", RootCID: "fixture", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"native", "web"} {
+		seedV33Book(t, store, "fixture", "series", id)
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(store.Path())+"?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(0)&_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(connections)
+	db.SetMaxIdleConns(connections)
+	// Warm every connection before entering synctest so users of the pool
+	// cannot block on the opener goroutine outside the test bubble.
+	warm := make([]*sql.Conn, 0, connections)
+	defer func() {
+		for _, conn := range warm {
+			_ = conn.Close()
+		}
+	}()
+	for range connections {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		warm = append(warm, conn)
+	}
+	return &Store{db: db}
+}
+
+func TestBookReadProgressRetriesWALWriterContention(t *testing.T) {
+	store := progressWALStore(t, 3)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		writer, err := store.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Rollback()
+
+		result := make(chan error, 2)
+		page := 2
+		go func() { result <- store.UpdateBookReadProgress(ctx, Book{ID: "native"}, nil, &page) }()
+		ordered := WithBookProgressOrder(ctx, "reader-tab", 1)
+		go func() { result <- store.UpdateBookReadProgress(ordered, Book{ID: "web"}, nil, &page) }()
+
+		synctest.Wait() // Both writes must reach their retry timers while the writer holds the lock.
+		select {
+		case err := <-result:
+			t.Fatalf("progress write finished while the WAL writer held the lock: %v", err)
+		default:
+		}
+		if err := writer.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, id := range []string{"native", "web"} {
+			progress, ok, err := store.BookReadProgress(ctx, id)
+			if err != nil || !ok || progress.Page == nil || *progress.Page != page {
+				t.Fatalf("book %s progress: %+v, found=%v, err=%v", id, progress, ok, err)
+			}
+		}
+		if err := store.UpdateBookReadProgress(ordered, Book{ID: "web"}, nil, &page); !errors.Is(err, ErrStaleBookProgressWrite) {
+			t.Fatalf("same web sequence accepted twice: %v", err)
+		}
+	})
+}
+
+func TestBookProgressRetryRollsBackOrder(t *testing.T) {
+	store := progressWALStore(t, 2)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := WithBookProgressOrder(t.Context(), "reader-tab", 1)
+		writer, err := store.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Rollback()
+		unexpected, busy := store.db.BeginTx(ctx, nil)
+		if !IsBusyError(busy) {
+			if unexpected != nil {
+				_ = unexpected.Rollback()
+			}
+			t.Fatalf("expected a competing writer to return SQLite busy: %v", busy)
+		}
+		if err := writer.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		attempts := 0
+		write := func(tx *sql.Tx) error {
+			attempts++
+			if err := acceptBookProgressWrite(ctx, tx, PrimaryAdminUserID, "web", nowText()); err != nil {
+				return err
+			}
+			if attempts == 1 {
+				return busy
+			}
+			return nil
+		}
+		if err := store.writeBookProgress(ctx, "test ordered write", write); err != nil || attempts != 2 {
+			t.Fatalf("retry rejected its own rolled-back order: attempts=%d err=%v", attempts, err)
+		}
+		page := 2
+		if err := store.UpdateBookReadProgress(ctx, Book{ID: "web"}, nil, &page); !errors.Is(err, ErrStaleBookProgressWrite) {
+			t.Fatalf("same web sequence accepted after commit: %v", err)
+		}
+	})
+}
+
+var (
+	registerCancelWALQuery sync.Once
+	cancelWALQueries       sync.Map
+)
+
+func TestCanceledSQLiteQueriesReleaseWALSnapshot(t *testing.T) {
+	registerCancelWALQuery.Do(func() {
+		sqlite.MustRegisterScalarFunction("cancel_wal_query_for_test", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			fn, ok := cancelWALQueries.Load(args[0])
+			if !ok {
+				return nil, errors.New("unknown WAL cancellation fixture")
+			}
+			fn.(func())()
+			return args[0], nil
+		})
+	})
+	for _, rowOnly := range []bool{false, true} {
+		name := "QueryContext"
+		if rowOnly {
+			name = "QueryRowContext"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := progressWALStore(t, 8)
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				conn, err := store.db.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				queryCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				started := make(chan struct{})
+				written := make(chan error, 1)
+				cancelWALQueries.Store(name, func() {
+					close(started)
+					writeErr := <-written // Advance WAL after the reader owns its snapshot.
+					written <- writeErr
+					cancel()
+					synctest.Wait() // Deliver sqlite3_interrupt before SQLite returns the first row.
+				})
+				defer cancelWALQueries.Delete(name)
+
+				book := Book{ID: "native"}
+				go func() {
+					<-started
+					page := 1
+					written <- errors.Join(
+						store.UpdateBookReadProgress(ctx, book, nil, &page),
+						store.RecordBookDownload(ctx, book, 512, time.Millisecond),
+						upsertTestCacheEntry(ctx, store.db),
+					)
+				}()
+				const query = "SELECT cancel_wal_query_for_test(?) FROM books"
+				var queryErr error
+				if rowOnly {
+					var value string
+					queryErr = conn.QueryRowContext(queryCtx, query, name).Scan(&value)
+				} else {
+					var rows *sql.Rows
+					rows, queryErr = conn.QueryContext(queryCtx, query, name)
+					if rows != nil {
+						_ = rows.Close()
+					}
+				}
+				if !errors.Is(queryErr, context.Canceled) {
+					t.Fatalf("query returned %v, want cancellation", queryErr)
+				}
+				if err := <-written; err != nil {
+					t.Fatalf("concurrent writes failed (SQLite code %d): %v", SQLiteErrorCode(err), err)
+				}
+
+				// Check while the canceled reader is still checked out. A pool
+				// that discards the bad connection would otherwise mask the leak.
+				var busy, frames, checkpointed int
+				if err := store.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &checkpointed); err != nil {
+					t.Fatal(err)
+				}
+				if busy != 0 || frames == 0 || frames != checkpointed {
+					t.Fatalf("canceled query still pins WAL: busy=%d frames=%d checkpointed=%d", busy, frames, checkpointed)
+				}
+				if err := upsertTestCacheEntry(ctx, conn); err != nil {
+					t.Fatalf("reuse canceled query connection (SQLite code %d): %v", SQLiteErrorCode(err), err)
+				}
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+				page := 2
+				if err := errors.Join(
+					store.UpdateBookReadProgress(ctx, book, nil, &page),
+					store.RecordBookDownload(ctx, book, 512, time.Millisecond),
+					upsertTestCacheEntry(ctx, store.db),
+				); err != nil {
+					t.Fatalf("pool reuse failed (SQLite code %d): %v", SQLiteErrorCode(err), err)
+				}
+			})
+		})
+	}
+}
+
+func upsertTestCacheEntry(ctx context.Context, conn interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}) error {
+	_, err := conn.ExecContext(ctx, `
+INSERT INTO cache_entries(cache_key,cache_type,path,size,last_access_at,created_at)
+VALUES('fixture','range','fixture.cache',1,?,?)
+ON CONFLICT(cache_key) DO UPDATE SET size=cache_entries.size+1`, nowText(), nowText())
+	return err
 }

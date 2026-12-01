@@ -214,7 +214,7 @@ ON CONFLICT(cache_key) DO UPDATE SET
  url=excluded.url,user_agent=excluded.user_agent,expire_at=excluded.expire_at,created_at=excluded.created_at`,
 		key, r.book.PickCode, uaHash, item.URL, item.UserAgent,
 		now.Add(ttl).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
-	return item, err
+	return item, database.OptionalCacheWriteError(ctx, "upsert downurl_cache", err)
 }
 
 func (r *RemoteReaderAt) invalidateDownloadURL(ctx context.Context) {

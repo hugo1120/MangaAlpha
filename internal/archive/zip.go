@@ -175,9 +175,10 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 	if err != nil {
 		return nil, err
 	}
-	if err := z.store.RecordArchiveIndexBuild(
+	err = z.store.RecordArchiveIndexBuild(
 		ctx, book.ID, version, string(encoded), len(pages), time.Since(started),
-	); err != nil {
+	)
+	if err := database.OptionalCacheWriteError(ctx, "upsert ZIP zip_indexes", err); err != nil {
 		return nil, err
 	}
 	diagnostics.Default().RecordVerbose(diagnostics.Event{

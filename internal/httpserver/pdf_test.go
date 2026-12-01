@@ -3,12 +3,15 @@ package httpserver
 import (
 	"bytes"
 	"fmt"
+	"image/jpeg"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -234,5 +237,95 @@ func TestPDFOPDSRescanHidesStalePageCount(t *testing.T) {
 	fresh := f.request(t, "owner", http.MethodGet, detail+"/read", "", http.StatusOK)
 	if !strings.Contains(fresh.Body.String(), `pse:count="1"`) {
 		t.Fatalf("explicit read did not index replacement PDF: %s", fresh.Body.String())
+	}
+}
+
+func TestPageEndpointsServeImageDuringSQLiteContention(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint string
+		warmIndex      bool
+		remote         bool
+		upstreamFails  bool
+	}{
+		{name: "PDF index upsert", endpoint: "/opds/v1.2/books/book/pages/1"},
+		{name: "rendered PDF cache", endpoint: "/api/v1/books/book/pages/2", warmIndex: true},
+		{name: "WebDAV range cache", endpoint: "/opds/v1.2/books/book/pages/1", warmIndex: true, remote: true},
+		{name: "genuine upstream failure", endpoint: "/opds/v1.2/books/book/pages/1", warmIndex: true, remote: true, upstreamFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newV33HTTPFixture(t, true, false)
+			f.library(t, "fixture", "Fixture library", true)
+			f.book(t, "fixture", "series", "book", false)
+			raw := pdffixture.Blank(2)
+			f.exec(t, "UPDATE books SET name='book.pdf',file_id='series/book.pdf',size=? WHERE id='book'", len(raw))
+			filename := filepath.Join(f.dir, "fixture", "series", "book.pdf")
+			if err := os.MkdirAll(filepath.Dir(filename), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filename, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.warmIndex {
+				f.request(t, "owner", http.MethodGet, "/api/v1/books/book/pages", "", http.StatusOK)
+			}
+
+			ctx := t.Context()
+			var rangeRequests atomic.Int32
+			if tc.remote {
+				dav := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("Range") != "" {
+						rangeRequests.Add(1)
+					}
+					if tc.upstreamFails {
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					http.ServeContent(w, r, "book.pdf", time.Time{}, bytes.NewReader(raw))
+				}))
+				t.Cleanup(dav.Close)
+				account, err := f.store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{WebDAVAccount: database.WebDAVAccount{
+					Name: "Fixture WebDAV", BaseURL: dav.URL, RatePerSecond: 100,
+				}}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.exec(t, "UPDATE libraries SET provider_type='webdav',webdav_account_id=?,root_path='/' WHERE id='fixture'", account.ID)
+			}
+			f.lockSQLiteWriter(t)
+
+			status := http.StatusOK
+			if tc.upstreamFails {
+				status = http.StatusBadGateway
+			}
+			page := f.request(t, "owner", http.MethodGet, tc.endpoint+"?updateProgress=false", "", status)
+			if tc.remote && rangeRequests.Load() == 0 {
+				t.Fatal("page read never requested a remote range")
+			}
+			if tc.upstreamFails {
+				if !strings.Contains(page.Body.String(), "REMOTE_READ_FAILED") {
+					t.Fatalf("upstream error response: %s", page.Body.String())
+				}
+				return
+			}
+			if page.Header().Get("Content-Type") != "image/jpeg" ||
+				page.Header().Get("Cache-Control") != "private, no-store" ||
+				page.Header().Get("Content-Length") != strconv.Itoa(page.Body.Len()) {
+				t.Fatalf("page headers: %v", page.Header())
+			}
+			if _, err := jpeg.Decode(bytes.NewReader(page.Body.Bytes())); err != nil {
+				t.Fatalf("page is not valid JPEG: %v", err)
+			}
+			if _, indexed, err := f.store.ArchiveIndexRaw(ctx, "book"); err != nil || indexed != tc.warmIndex {
+				t.Fatalf("PDF index persisted=%v, err=%v", indexed, err)
+			}
+			if err := filepath.WalkDir(filepath.Join(f.dir, "cache"), func(path string, item fs.DirEntry, err error) error {
+				if err == nil && !item.IsDir() {
+					return fmt.Errorf("failed persistence left %s in the cache", item.Name())
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

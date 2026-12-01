@@ -601,7 +601,7 @@ func (s *Server) writeDBErrorMessage(w http.ResponseWriter, r *http.Request, err
 		if r != nil {
 			method, urlPath = r.Method, r.URL.Path
 		}
-		s.logger.Error("database error", "method", method, "path", urlPath, "error", err)
+		s.logger.Error("database error", "method", method, "path", urlPath, "error", err, "sqlite_code", database.SQLiteErrorCode(err))
 	}
 	if message == "" {
 		message = "Internal database error."

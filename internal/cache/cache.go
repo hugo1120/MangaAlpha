@@ -25,9 +25,15 @@ type Manager struct {
 	store *database.Store
 	root  string
 
-	pageWrites sync.Mutex
-	mu         sync.Mutex
-	inflight   map[string]*flight
+	pageWrites  sync.Mutex
+	rangeWrites sync.Mutex
+	mu          sync.Mutex
+	inflight    map[flightKey]*flight
+}
+
+type flightKey struct {
+	cacheType, key string
+	optional       bool
 }
 
 type flight struct {
@@ -42,7 +48,7 @@ func New(store *database.Store, root string) (*Manager, error) {
 			return nil, err
 		}
 	}
-	return &Manager{store: store, root: root, inflight: make(map[string]*flight)}, nil
+	return &Manager{store: store, root: root, inflight: make(map[flightKey]*flight)}, nil
 }
 
 func (m *Manager) GetOrLoad(
@@ -68,7 +74,7 @@ func (m *Manager) getOrLoad(
 	if data, ok, err := m.Get(ctx, cacheType, key); err != nil || ok {
 		return data, ok, false, err
 	}
-	flightKey := cacheType + ":" + key
+	flightKey := flightKey{cacheType, key, database.OptionalCacheWrites(ctx)}
 	m.mu.Lock()
 	if existing := m.inflight[flightKey]; existing != nil {
 		m.mu.Unlock()
@@ -76,6 +82,9 @@ func (m *Manager) getOrLoad(
 		case <-ctx.Done():
 			return nil, false, true, ctx.Err()
 		case <-existing.done:
+			if err := ctx.Err(); err != nil {
+				return nil, false, true, err
+			}
 			return existing.data, false, true, existing.err
 		}
 	}
@@ -89,7 +98,7 @@ func (m *Manager) getOrLoad(
 	if err == nil && !hit {
 		data, err = loader(ctx)
 		if err == nil {
-			err = m.Put(ctx, cacheType, key, data, maxBytes)
+			err = m.put(ctx, cacheType, key, data, maxBytes, true)
 		}
 	}
 	current.data, current.err = data, err
@@ -101,6 +110,9 @@ func (m *Manager) getOrLoad(
 }
 
 func (m *Manager) Get(ctx context.Context, cacheType, key string) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	path := m.path(cacheType, key)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -113,10 +125,14 @@ func (m *Manager) Get(ctx context.Context, cacheType, key string) ([]byte, bool,
 	_, _ = m.store.DB().ExecContext(ctx, `
 UPDATE cache_entries SET last_access_at=? WHERE cache_key=? AND cache_type=?`,
 		now, key, cacheType)
-	return data, true, nil
+	return data, true, ctx.Err()
 }
 
 func (m *Manager) Put(ctx context.Context, cacheType, key string, data []byte, maxBytes int64) error {
+	return m.put(ctx, cacheType, key, data, maxBytes, false)
+}
+
+func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, maxBytes int64, fromLoad bool) error {
 	if cacheType == TypePage || cacheType == TypePDFPage {
 		m.pageWrites.Lock()
 		defer m.pageWrites.Unlock()
@@ -146,6 +162,20 @@ func (m *Manager) Put(ctx context.Context, cacheType, key string, data []byte, m
 	if err := temp.Close(); err != nil {
 		return err
 	}
+	if cacheType == TypeRange {
+		m.rangeWrites.Lock()
+		defer m.rangeWrites.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fromLoad {
+		// Strict and best-effort loads do not share a flight. Keep an entry
+		// published by the other load even if this caller cannot write to SQLite.
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+	}
 	if err := os.Rename(tempName, path); err != nil {
 		return err
 	}
@@ -158,9 +188,16 @@ ON CONFLICT(cache_key) DO UPDATE SET
 		key, cacheType, path, len(data), now, now)
 	if err != nil {
 		_ = os.Remove(path)
+		if fromLoad {
+			return database.OptionalCacheWriteError(ctx, "upsert "+cacheType+" cache entry", err)
+		}
 		return err
 	}
-	return m.enforceLimit(ctx, cacheType, maxBytes)
+	err = m.enforceLimit(ctx, cacheType, maxBytes)
+	if fromLoad {
+		return database.OptionalCacheWriteError(ctx, "enforce "+cacheType+" cache limit", err)
+	}
+	return err
 }
 
 func (m *Manager) Clear(ctx context.Context, cacheType string) error {
@@ -173,6 +210,10 @@ func (m *Manager) Clear(ctx context.Context, cacheType string) error {
 	if cacheType != TypeRange {
 		m.pageWrites.Lock()
 		defer m.pageWrites.Unlock()
+	}
+	if cacheType == TypeRange || cacheType == "" || cacheType == "all" {
+		m.rangeWrites.Lock()
+		defer m.rangeWrites.Unlock()
 	}
 	for _, item := range types {
 		if item != TypeRange && item != TypePage && item != TypePDFPage {
@@ -225,6 +266,8 @@ func (m *Manager) EnforceLimit(ctx context.Context, cacheType string, maxBytes i
 		m.pageWrites.Lock()
 		defer m.pageWrites.Unlock()
 	case TypeRange:
+		m.rangeWrites.Lock()
+		defer m.rangeWrites.Unlock()
 	default:
 		return fmt.Errorf("unknown cache type %q", cacheType)
 	}
@@ -331,11 +374,11 @@ WHERE cache_type IN (?,?) ORDER BY last_access_at ASC`, cacheType, other)
 		return err
 	}
 	for _, item := range victims {
-		_ = os.Remove(item.path)
 		if _, err := m.store.DB().ExecContext(ctx,
 			`DELETE FROM cache_entries WHERE cache_key=? AND cache_type IN (?,?)`, item.key, cacheType, other); err != nil {
-			return err
+			return fmt.Errorf("evict cache entry: %w", err)
 		}
+		_ = os.Remove(item.path)
 	}
 	return nil
 }

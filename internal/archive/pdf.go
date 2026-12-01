@@ -60,7 +60,8 @@ func (s *pdfService) index(ctx context.Context, book database.Book) (pdfIndex, e
 	if err != nil || ok {
 		return pdfIndex{pages: pages, size: book.Size}, err
 	}
-	flight := s.indexFlights.DoChan(book.ID+":"+bookVersion(book), func() (any, error) {
+	flightKey := fmt.Sprintf("%t:%s:%s", database.OptionalCacheWrites(ctx), book.ID, bookVersion(book))
+	flight := s.indexFlights.DoChan(flightKey, func() (any, error) {
 		if pages, ok, err := s.cachedIndex(ctx, book); err != nil || ok {
 			return pdfIndex{pages: pages, size: book.Size}, err
 		}
@@ -106,7 +107,7 @@ func (s *pdfService) buildAndStore(ctx context.Context, book database.Book, sour
 		return pdfIndex{}, err
 	}
 	err = s.store.RecordArchiveIndexBuild(ctx, book.ID, bookVersion(book), string(encoded), len(pages), time.Since(started))
-	if err != nil {
+	if err := database.OptionalCacheWriteError(ctx, "upsert PDF zip_indexes", err); err != nil {
 		return pdfIndex{}, err
 	}
 	reportLoadPagesFound(ctx, len(pages))

@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -407,44 +408,40 @@ func (s *Store) UpdateBookReadProgress(
 ) error {
 	userID := UserIDFromContext(ctx)
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := acceptBookProgressWrite(ctx, tx, userID, book.ID, now); err != nil {
-		return err
-	}
-	// Use only persisted index metadata and read it in the progress write transaction.
-	var pageCount int
-	var seriesID string
-	if err := tx.QueryRowContext(ctx, `
+	return s.writeBookProgress(ctx, "update book read progress", func(tx *sql.Tx) error {
+		if err := acceptBookProgressWrite(ctx, tx, userID, book.ID, now); err != nil {
+			return err
+		}
+		// Use only persisted index metadata and read it in the progress write transaction.
+		var pageCount int
+		var seriesID string
+		if err := tx.QueryRowContext(ctx, `
 SELECT b.series_id,COALESCE(z.page_count,0) FROM books b LEFT JOIN zip_indexes z ON z.book_id=b.id
 WHERE b.id=?`, book.ID).Scan(&seriesID, &pageCount); err != nil {
-		return err
-	}
-	var pageValue any
-	completedValue := false
-	if page != nil && *page > 0 {
-		currentPage := *page
-		if pageCount > 0 {
-			currentPage = min(currentPage, pageCount)
-			completedValue = currentPage == pageCount
+			return err
 		}
-		pageValue = currentPage
-	}
-	if completed != nil {
-		completedValue = *completed
-		if page == nil && completedValue && pageCount > 0 {
-			pageValue = pageCount
+		var pageValue any
+		completedValue := false
+		if page != nil && *page > 0 {
+			currentPage := *page
+			if pageCount > 0 {
+				currentPage = min(currentPage, pageCount)
+				completedValue = currentPage == pageCount
+			}
+			pageValue = currentPage
 		}
-	}
-	completedInt := boolInt(completedValue)
-	var completedAt any
-	if completedValue {
-		completedAt = now
-	}
-	if _, err := tx.ExecContext(ctx, `
+		if completed != nil {
+			completedValue = *completed
+			if page == nil && completedValue && pageCount > 0 {
+				pageValue = pageCount
+			}
+		}
+		completedInt := boolInt(completedValue)
+		var completedAt any
+		if completedValue {
+			completedAt = now
+		}
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_read_progress(
  user_id,book_id,series_id,completed,page,read_date,completed_at,updated_at
 ) VALUES(?,?,?,?,?,?,?,?)
@@ -455,11 +452,11 @@ ON CONFLICT(user_id,book_id) DO UPDATE SET
  read_date=excluded.read_date,
  completed_at=excluded.completed_at,
  updated_at=excluded.updated_at`,
-		userID, book.ID, seriesID, completedInt, pageValue, now, completedAt, now); err != nil {
-		return err
-	}
-	// Mirror union book progress back to physical replica books for this user.
-	if _, err := tx.ExecContext(ctx, `
+			userID, book.ID, seriesID, completedInt, pageValue, now, completedAt, now); err != nil {
+			return err
+		}
+		// Mirror union book progress back to physical replica books for this user.
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_read_progress(
  user_id,book_id,series_id,completed,page,read_date,completed_at,updated_at
 )
@@ -474,48 +471,77 @@ ON CONFLICT(user_id,book_id) DO UPDATE SET
  read_date=excluded.read_date,
  completed_at=excluded.completed_at,
  updated_at=excluded.updated_at`,
-		userID, completedInt, pageValue, now, completedAt, now, book.ID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
+			userID, completedInt, pageValue, now, completedAt, now, book.ID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
 DELETE FROM book_read_progress_tombstones
 WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_book_sources WHERE union_book_id=?))`,
-		userID, book.ID, book.ID); err != nil {
-		return err
-	}
-	return tx.Commit()
+			userID, book.ID, book.ID); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *Store) DeleteBookReadProgress(ctx context.Context, bookID string) error {
 	userID := UserIDFromContext(ctx)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	now := nowText()
-	if err := acceptBookProgressWrite(ctx, tx, userID, bookID, now); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
+	return s.writeBookProgress(ctx, "delete book read progress", func(tx *sql.Tx) error {
+		now := nowText()
+		if err := acceptBookProgressWrite(ctx, tx, userID, bookID, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at)
 SELECT user_id,book_id,series_id,? FROM book_read_progress
 WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_book_sources WHERE union_book_id=?))
 ON CONFLICT(user_id,book_id) DO UPDATE SET
  series_id=excluded.series_id,
  deleted_at=excluded.deleted_at`, now, userID, bookID, bookID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
 DELETE FROM book_read_progress
 WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_book_sources WHERE union_book_id=?))`,
-		userID, bookID, bookID); err != nil {
+			userID, bookID, bookID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE deleted_at<?`, tombstoneCutoffText()); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *Store) writeBookProgress(ctx context.Context, operation string, write func(*sql.Tx) error) error {
+	err := RetryOnBusyDefault(ctx, func() error {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := write(tx); err != nil {
+			return err
+		}
+		err = tx.Commit()
+		if IsBusyError(err) {
+			// SQLite leaves a busy COMMIT transaction open. database/sql
+			// has already closed tx, so roll it back on the same connection.
+			if _, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rollbackErr != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+		}
 		return err
+	})
+	if err != nil && !errors.Is(err, ErrStaleBookProgressWrite) {
+		return fmt.Errorf("%s: %w", operation, err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE deleted_at<?`, tombstoneCutoffText()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return err
 }
 
 type bookProgressOrderKey struct{}
@@ -567,12 +593,8 @@ func (s *Store) RecordBookPageProgress(
 	}
 	userID := UserIDFromContext(ctx)
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `
+	return s.writeBookProgress(ctx, "record book page progress", func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_page_progress(
  user_id,book_id,series_id,last_loaded_page,max_loaded_page,page_count,updated_at
 ) SELECT ?,id,series_id,?,?,?,? FROM books WHERE id=?
@@ -582,10 +604,10 @@ ON CONFLICT(user_id,book_id) DO UPDATE SET
  max_loaded_page=MAX(book_page_progress.max_loaded_page, excluded.max_loaded_page),
  page_count=excluded.page_count,
  updated_at=excluded.updated_at`,
-		userID, pageNumber, pageNumber, pageCount, now, book.ID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
+			userID, pageNumber, pageNumber, pageCount, now, book.ID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_page_progress(
  user_id,book_id,series_id,last_loaded_page,max_loaded_page,page_count,updated_at
 )
@@ -599,10 +621,11 @@ ON CONFLICT(user_id,book_id) DO UPDATE SET
  max_loaded_page=MAX(book_page_progress.max_loaded_page, excluded.max_loaded_page),
  page_count=excluded.page_count,
  updated_at=excluded.updated_at`,
-		userID, pageNumber, pageNumber, pageCount, now, book.ID); err != nil {
-		return err
-	}
-	return tx.Commit()
+			userID, pageNumber, pageNumber, pageCount, now, book.ID); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *Store) BookPageProgress(

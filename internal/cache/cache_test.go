@@ -2,17 +2,20 @@ package cache
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
-func TestGetOrLoadRetriesAfterBackgroundDeadline(t *testing.T) {
+func TestGetOrLoadRetriesAfterBackgroundCancellation(t *testing.T) {
 	store, err := database.Open(filepath.Join(t.TempDir(), "cache.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +31,7 @@ func TestGetOrLoadRetriesAfterBackgroundDeadline(t *testing.T) {
 	backgroundDone := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	prefetchCtx, cancelPrefetch := context.WithTimeout(ctx, time.Millisecond)
+	prefetchCtx, cancelPrefetch := context.WithCancel(ctx)
 	defer cancelPrefetch()
 	go func() {
 		_, _, err := manager.GetOrLoad(prefetchCtx, TypePage, "page", 0, func(loadCtx context.Context) ([]byte, error) {
@@ -38,7 +41,7 @@ func TestGetOrLoadRetriesAfterBackgroundDeadline(t *testing.T) {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-			<-loadCtx.Done()
+			cancelPrefetch()
 			return nil, fmt.Errorf("read prefetched page: %w", loadCtx.Err())
 		})
 		backgroundDone <- err
@@ -52,7 +55,7 @@ func TestGetOrLoadRetriesAfterBackgroundDeadline(t *testing.T) {
 	if string(data) != "foreground page" || hit || err != nil {
 		t.Fatalf("foreground load: data=%q hit=%v err=%v", data, hit, err)
 	}
-	if err := <-backgroundDone; !errors.Is(err, context.DeadlineExceeded) {
+	if err := <-backgroundDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("background load: %v", err)
 	}
 	if data, hit, err := manager.Get(ctx, TypePage, "page"); string(data) != "foreground page" || !hit || err != nil {
@@ -162,4 +165,79 @@ func TestPDFPagesSharePageCacheLimitAndCleanup(t *testing.T) {
 	if _, ok, err := manager.Get(ctx, TypePDFPage, "pdf:render-v1:1"); ok || err != nil {
 		t.Fatalf("clear all left the PDF page: hit=%v err=%v", ok, err)
 	}
+}
+
+func TestGetOrLoadKeepsBytesAfterBusyCacheWrite(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.DB().SetMaxOpenConns(1)
+	if _, err := store.DB().ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := sql.Open("sqlite", "file:"+filepath.ToSlash(store.Path())+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	tx, err := writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	manager, err := New(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logs strings.Builder
+	optional := database.WithOptionalCacheWrites(ctx, slog.New(slog.NewTextHandler(&logs, nil)))
+	load := func(context.Context) ([]byte, error) { return []byte("downloaded bytes"), nil }
+	data, hit, err := manager.GetOrLoad(optional, TypeRange, "block", 0, load)
+	if err != nil || hit || string(data) != "downloaded bytes" {
+		t.Fatalf("optional cache: data=%q hit=%v err=%v", data, hit, err)
+	}
+	if log := logs.String(); !strings.Contains(log, "upsert range cache entry") || !strings.Contains(log, "sqlite_code=5") {
+		t.Fatalf("missing cache operation and SQLite code in warning: %s", log)
+	}
+	_, _, err = manager.GetOrLoad(ctx, TypeRange, "block", 0, load)
+	if !database.IsBusyError(err) {
+		t.Fatalf("strict cache load: %v", err)
+	}
+	if err := manager.Put(optional, TypeRange, "block", []byte("explicit write"), 0); !database.IsBusyError(err) {
+		t.Fatalf("explicit cache write: %v", err)
+	}
+	files, err := os.ReadDir(filepath.Dir(manager.path(TypeRange, "block")))
+	if err != nil || len(files) != 0 {
+		t.Fatalf("failed cache writes left files: %v, err=%v", files, err)
+	}
+
+	// Busy from the loader itself must propagate even on a page request.
+	busy := errFromBusyCacheWrite(t, store.DB())
+	_, _, err = manager.GetOrLoad(optional, TypeRange, "block", 0, func(context.Context) ([]byte, error) {
+		return nil, busy
+	})
+	if !errors.Is(err, busy) {
+		t.Fatalf("loader error was swallowed: %v", err)
+	}
+	canceled, cancel := context.WithCancel(optional)
+	_, _, err = manager.GetOrLoad(canceled, TypeRange, "block", 0, func(context.Context) ([]byte, error) {
+		cancel()
+		return load(ctx)
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled write was swallowed: %v", err)
+	}
+}
+
+func errFromBusyCacheWrite(t *testing.T, db *sql.DB) error {
+	t.Helper()
+	_, err := db.ExecContext(t.Context(), "DELETE FROM cache_entries")
+	if !database.IsBusyError(err) {
+		t.Fatalf("expected busy write: %v", err)
+	}
+	return err
 }

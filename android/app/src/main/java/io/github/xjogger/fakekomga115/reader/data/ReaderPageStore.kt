@@ -7,6 +7,7 @@ import android.graphics.Rect
 import io.github.xjogger.fakekomga115.reader.model.PageActionsHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -40,9 +41,10 @@ internal data class ExportedPageImage(val bytes: ByteArray, val mimeType: String
 internal class ReaderPageStore(
     cacheDir: File,
     private val sessionCurrent: () -> Boolean,
+    private val retryDelay: suspend (Long) -> Unit = { delay(it) },
     private val fetchPage: suspend (String, Int, Boolean, (InputStream, Long) -> Unit) -> Unit,
 ) {
-    constructor(cacheDir: File, api: ReaderApi) : this(cacheDir, api.session::current, api::image)
+    constructor(cacheDir: File, api: ReaderApi) : this(cacheDir, api.session::current, fetchPage = api::image)
 
     private val directory = Files.createTempDirectory(cacheDir.toPath(), "reader-pages-").toFile()
     private data class Cached(val file: File, val bytes: Long)
@@ -339,7 +341,7 @@ internal class ReaderPageStore(
                 File.createTempFile("page-", ".part", directory) to page.cacheRevision
             }
             try {
-                fetchPage(key.first, key.second, background) { input, length ->
+                val transfer: (InputStream, Long) -> Unit = { input, length ->
                     if (length > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
                     temporary.outputStream().buffered().use { output ->
                         val buffer = ByteArray(32 * 1024)
@@ -354,6 +356,15 @@ internal class ReaderPageStore(
                         if (length >= 0 && total != length) throw IOException("Incomplete page download")
                         if (total == 0L) throw IOException("Empty page")
                     }
+                }
+                try {
+                    fetchPage(key.first, key.second, background, transfer)
+                } catch (error: ReaderHttpError) {
+                    if (background || (error.status != 502 && error.status != 503)) throw error
+                    retryDelay(VISIBLE_PAGE_RETRY_DELAY_MS)
+                    coroutineContext.ensureActive()
+                    synchronized(files) { checkOpen() }
+                    fetchPage(key.first, key.second, background, transfer)
                 }
                 coroutineContext.ensureActive()
                 synchronized(files) {
@@ -401,6 +412,7 @@ internal class ReaderPageStore(
     companion object {
         private val visibleDecodes = Dispatchers.IO.limitedParallelism(2)
         private val backgroundDecodes = Dispatchers.IO.limitedParallelism(1)
+        private const val VISIBLE_PAGE_RETRY_DELAY_MS = 400L
         private const val MAX_PAGE_BYTES = 96L * 1024 * 1024
         private const val MAX_CACHE_BYTES = 192L * 1024 * 1024
         private const val MAX_EXPORT_PIXELS = 16L * 1024 * 1024

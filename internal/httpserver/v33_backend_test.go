@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
@@ -103,6 +105,25 @@ func (f v33HTTPFixture) exec(t *testing.T, query string, args ...any) {
 	if _, err := f.store.DB().Exec(query, args...); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// lockSQLiteWriter makes writes on the fixture's pooled connection return
+// SQLITE_BUSY immediately while an independent connection owns the WAL write lock.
+func (f v33HTTPFixture) lockSQLiteWriter(t *testing.T) *sql.Tx {
+	t.Helper()
+	f.store.DB().SetMaxOpenConns(1)
+	f.exec(t, "PRAGMA busy_timeout=0")
+	writer, err := sql.Open("sqlite", "file:"+filepath.ToSlash(f.store.Path())+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	tx, err := writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	return tx
 }
 
 func (f v33HTTPFixture) library(t *testing.T, id, name string, enabled bool) {
@@ -720,4 +741,49 @@ VALUES('indexed',0,'replica','member',100)`)
 	if _, found, err := f.store.BookReadProgress(ctx, "indexed"); err != nil || found {
 		t.Fatalf("PATCH wrote to the wrong user: found=%v err=%v", found, err)
 	}
+}
+
+func TestKomgaProgressRetriesWALContentionWithAndWithoutOrderHeader(t *testing.T) {
+	f := newV33HTTPFixture(t, false, false)
+	f.library(t, "fixture", "Fixture", true)
+	for _, id := range []string{"native", "web"} {
+		f.book(t, "fixture", "series", id, false)
+	}
+	writer := f.lockSQLiteWriter(t)
+	synctest.Test(t, func(t *testing.T) {
+		results := make(chan *httptest.ResponseRecorder, 2)
+		for _, id := range []string{"native", "web"} {
+			go func() {
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPatch,
+					"/api/v1/books/"+id+"/read-progress", strings.NewReader(`{"page":2}`))
+				request.SetBasicAuth("owner", v33TestPassword)
+				if id == "web" {
+					request.Header.Set("X-FK115-Progress-Order", strings.Repeat("a", 32)+":1")
+				}
+				result := httptest.NewRecorder()
+				f.handler.ServeHTTP(result, request)
+				results <- result
+			}()
+		}
+		synctest.Wait()
+		select {
+		case result := <-results:
+			t.Fatalf("PATCH finished with the writer lock held: %d %s", result.Code, result.Body)
+		default:
+		}
+		if err := writer.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if result := <-results; result.Code != http.StatusNoContent {
+				t.Fatalf("PATCH returned %d: %s", result.Code, result.Body)
+			}
+		}
+		for _, id := range []string{"native", "web"} {
+			got, found, err := f.store.BookReadProgress(t.Context(), id)
+			if err != nil || !found || got.Page == nil || *got.Page != 2 {
+				t.Fatalf("book %s progress: %+v, found=%v, err=%v", id, got, found, err)
+			}
+		}
+	})
 }

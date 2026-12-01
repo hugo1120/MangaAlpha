@@ -387,7 +387,7 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 		return
 	}
 
-	page, err := s.archive.ReadPage(r.Context(), book, page1)
+	page, err := s.archive.ReadPage(database.WithOptionalCacheWrites(r.Context(), s.logger), book, page1)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Page not found.")
@@ -426,7 +426,7 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 		s.recordOPDSReadProgress(r.Context(), book, page1, page.TotalPages)
 	}
 	if err := s.store.RecordBookPageProgress(r.Context(), book, page1, page.TotalPages); err != nil {
-		s.logger.Warn("record opds inferred page progress", "error", err, "book_id", book.ID)
+		s.logger.Warn("record opds inferred page progress", "error", err, "sqlite_code", database.SQLiteErrorCode(err), "book_id", book.ID)
 	}
 	s.archive.Prefetch(book, page1, int(s.store.Int64Setting(r.Context(), "page_prefetch_count", 2)))
 	s.archive.PrefetchNextVolumeIndex(book, page1, page.TotalPages)
@@ -450,7 +450,7 @@ func (s *Server) recordOPDSReadProgress(ctx context.Context, book database.Book,
 	}
 	pageVal := page1
 	if err := s.store.UpdateBookReadProgress(ctx, book, &completed, &pageVal); err != nil {
-		s.logger.Warn("record opds read progress", "error", err, "book_id", book.ID)
+		s.logger.Warn("record opds read progress", "error", err, "sqlite_code", database.SQLiteErrorCode(err), "book_id", book.ID)
 		return
 	}
 	userID := database.UserIDFromContext(ctx)

@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -30,6 +31,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +57,69 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], qualifiers = "w393dp-h820dp-mdpi")
 class ReaderViewerTest {
     @get:Rule val temporary = TemporaryFolder()
+
+    @Test
+    fun webtoonMovesBy85PercentAndClampsAtBothChapterEdges() {
+        assertEquals(850, webtoonStepDelta(1000, forward = true))
+        assertEquals(-850, webtoonStepDelta(1000, forward = false))
+        assertEquals(851, webtoonStepDelta(1001, forward = true))
+        assertEquals(37, webtoonStepDelta(1000, forward = true, remainingPixels = 37))
+        assertEquals(-42, webtoonStepDelta(1000, forward = false, remainingPixels = 42))
+        assertEquals(0, webtoonStepDelta(1000, forward = true, remainingPixels = 0))
+        assertEquals(0, webtoonStepDelta(1000, forward = false, remainingPixels = -2))
+        assertEquals(0, webtoonStepDelta(0, forward = true))
+    }
+
+    @Test
+    fun einkWebtoonStepsImmediatelyAndTurnsChapterAfterTheClampedStep() {
+        withViewer(ReadingMode.WEBTOON, page = ReaderPage(1, PageSize(100, 3500)), einkMode = true) { viewer, events, _ ->
+            val list = (viewer.view as ViewGroup).getChildAt(0) as RecyclerView
+            val strip = checkNotNull(row(viewer, 1))
+            val start = strip.top
+            val step = (list.height * .85f).roundToInt()
+            viewer.move(true)
+            assertEquals(start - step, strip.top)
+            assertEquals(RecyclerView.SCROLL_STATE_IDLE, list.scrollState)
+            assertEquals(1, events.turns)
+            viewer.move(false)
+            assertEquals(start, strip.top)
+
+            showTransition(viewer, forward = true)
+            val transition = checkNotNull(row(viewer, 2))
+            list.scrollBy(0, transition.bottom - list.height - 40)
+            assertEquals(40, transition.bottom - list.height)
+            viewer.move(true)
+            assertEquals(list.height, transition.bottom)
+            assertTrue(events.advances.isEmpty())
+            viewer.move(true)
+            assertEquals(listOf(true), events.advances)
+        }
+    }
+
+    @Test
+    fun hardwareKeyMappingRespectsReadingDirectionAndVolumePreference() {
+        val ltr = ReadingMode.LEFT_TO_RIGHT
+        val rtl = ReadingMode.RIGHT_TO_LEFT
+        val webtoon = ReadingMode.WEBTOON
+        fun direction(key: Int, mode: ReadingMode, eink: Boolean = true, volume: Boolean = false, invert: Boolean = false) =
+            readerKeyDirection(key, mode, eink, volume, invert)
+
+        for (mode in listOf(ltr, rtl, webtoon)) {
+            for (key in listOf(KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN)) {
+                assertEquals(true, direction(key, mode))
+            }
+            for (key in listOf(KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_VOLUME_UP)) {
+                assertEquals(false, direction(key, mode))
+            }
+            assertEquals(mode != rtl, direction(KeyEvent.KEYCODE_DPAD_RIGHT, mode, eink = false))
+            assertEquals(mode == rtl, direction(KeyEvent.KEYCODE_DPAD_LEFT, mode, eink = false))
+        }
+        assertNull(direction(KeyEvent.KEYCODE_VOLUME_DOWN, ltr, eink = false))
+        assertEquals(false, direction(KeyEvent.KEYCODE_VOLUME_UP, ltr, eink = false, volume = true))
+        assertEquals(true, direction(KeyEvent.KEYCODE_VOLUME_UP, rtl, invert = true))
+        assertEquals(true, direction(KeyEvent.KEYCODE_PAGE_DOWN, rtl, eink = false))
+        assertEquals(false, direction(KeyEvent.KEYCODE_PAGE_UP, rtl, eink = false))
+    }
 
     @Test
     fun detectsWebtoonAfterTwoRegularCoversUsingOnlyBackgroundFetches() = runBlocking {
@@ -259,6 +324,7 @@ class ReaderViewerTest {
         scale: ScaleType = ScaleType.FIT_SCREEN,
         page: ReaderPage = ReaderPage(1, null),
         fetch: suspend () -> Unit = { awaitCancellation() },
+        einkMode: Boolean = false,
         exercise: (ReaderViewer, TestEvents, Context) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
@@ -268,6 +334,7 @@ class ReaderViewerTest {
         val spec = ViewerSpec(
             mode, scale, ZoomStart.AUTOMATIC, false, false, false,
             false, false, false, false, false, false, 0, false, false, false, true, false,
+            einkMode = einkMode,
         )
         val events = TestEvents()
         val viewer = createReaderViewer(activity, scope, store, ReaderBook("book", "series", "Volume", "1", 1),
@@ -334,6 +401,8 @@ class ReaderViewerTest {
         lateinit var viewer: ReaderViewer
         val advances = mutableListOf<Boolean>()
         var menuTaps = 0
+        var turns = 0
+        override fun turned() { turns++ }
         var selectedPage: Int? = null
         override val transitionAppearance = ChapterTransitionAppearance(Color.BLACK, false)
         override fun selected(page: Int?) { selectedPage = page }

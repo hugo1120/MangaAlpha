@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.view.KeyEvent
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -55,6 +56,7 @@ internal data class ViewerSpec(
     val alwaysShowChapterTransition: Boolean,
     val autoBackground: Boolean,
     val downsampleFilter: DownsampleFilter = DownsampleFilter.MITCHELL,
+    val einkMode: Boolean = false,
 ) {
     fun pageHalves(): List<PageHalf> =
         if ((effectiveMode == ReadingMode.RIGHT_TO_LEFT) != dualPageInvert) {
@@ -64,6 +66,22 @@ internal data class ViewerSpec(
         }
 
     fun finishesPage(half: PageHalf): Boolean = half == PageHalf.FULL || half != pageHalves().first()
+}
+
+internal fun readerKeyDirection(
+    keyCode: Int,
+    mode: ReadingMode,
+    einkMode: Boolean,
+    volumeKeys: Boolean,
+    invertVolumeKeys: Boolean,
+): Boolean? = when (keyCode) {
+    KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_DPAD_DOWN -> true
+    KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_DPAD_UP -> false
+    KeyEvent.KEYCODE_DPAD_RIGHT -> mode != ReadingMode.RIGHT_TO_LEFT
+    KeyEvent.KEYCODE_DPAD_LEFT -> mode == ReadingMode.RIGHT_TO_LEFT
+    KeyEvent.KEYCODE_VOLUME_DOWN -> if (einkMode || volumeKeys) !invertVolumeKeys else null
+    KeyEvent.KEYCODE_VOLUME_UP -> if (einkMode || volumeKeys) invertVolumeKeys else null
+    else -> null
 }
 
 internal interface ReaderViewer {
@@ -80,6 +98,7 @@ internal interface ReaderViewer {
 internal interface ViewerEvents {
     val transitionAppearance: ChapterTransitionAppearance
     fun selected(page: Int?) = Unit
+    fun turned() = Unit
     fun viewed(page: Int, pageFinished: Boolean = true)
     fun tap(x: Float, y: Float)
     fun longPress(target: LongPressPageTarget)

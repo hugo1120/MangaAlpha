@@ -27,8 +27,9 @@ public final class ReaderLaunchInterceptor {
         public final String bookId;
         public final int page;
         public final boolean incognito;
+        public final boolean einkMode;
 
-        Request(ReaderPreferences.Session session, String seriesId, String bookId, int page, boolean incognito) {
+        Request(ReaderPreferences.Session session, String seriesId, String bookId, int page, boolean incognito, boolean einkMode) {
             this.origin = session.origin.url;
             this.local = session.local;
             this.sessionKey = session.key;
@@ -36,6 +37,7 @@ public final class ReaderLaunchInterceptor {
             this.bookId = bookId;
             this.page = page;
             this.incognito = incognito;
+            this.einkMode = einkMode;
         }
     }
 
@@ -47,12 +49,12 @@ public final class ReaderLaunchInterceptor {
         return launcher != null;
     }
 
-    public boolean open(Activity host, ServerOrigin origin, Uri uri, boolean local) {
+    public boolean open(Activity host, ServerOrigin origin, Uri uri, boolean local, boolean einkMode) {
         if (launcher == null || origin == null || !origin.contains(uri)) return false;
         ReaderPreferences.Session session = new ReaderPreferences.Session(origin, local);
-        Request request = parse(session, uri);
+        Request request = parse(session, uri, einkMode);
         if (request == null) return false;
-        if (!request.incognito && ReaderPreferences.useWebReader(session)) return false;
+        if (!einkMode && !request.incognito && ReaderPreferences.useWebReader(session)) return false;
         if (active != null) return true;
         try {
             if (!launcher.launch(host, REQUEST_CODE, request)) return false;
@@ -64,7 +66,13 @@ public final class ReaderLaunchInterceptor {
         }
     }
 
-    private static Request parse(ReaderPreferences.Session session, Uri uri) {
+    public static boolean isShortBookLink(Uri uri) {
+        List<String> parts = uri.getPathSegments();
+        return parts.size() == 3 && "reader".equals(parts.get(0)) && "book".equals(parts.get(1))
+                && parts.get(2).matches("[A-Za-z0-9_-]+");
+    }
+
+    private static Request parse(ReaderPreferences.Session session, Uri uri, boolean einkMode) {
         List<String> parts = uri.getPathSegments();
         if (parts.size() != 5 || !"reader".equals(parts.get(0)) || !"series".equals(parts.get(1))
                 || !"book".equals(parts.get(3)) || !parts.get(2).matches("[A-Za-z0-9_-]+")
@@ -74,7 +82,7 @@ public final class ReaderLaunchInterceptor {
         catch (NumberFormatException ignored) {}
         String privateMode = uri.getQueryParameter("incognito");
         return new Request(session, parts.get(2), parts.get(4), page,
-                "1".equals(privateMode) || "true".equalsIgnoreCase(privateMode));
+                "1".equals(privateMode) || "true".equalsIgnoreCase(privateMode), einkMode);
     }
 
     public Uri dispatchReturn(ServerOrigin origin, WebView web, boolean local, int result, Intent data) {
@@ -99,7 +107,7 @@ public final class ReaderLaunchInterceptor {
         } catch (JSONException ignored) {}
         Uri destination = data.getData();
         if (destination != null && origin.contains(destination)) {
-            Request target = parse(session, destination);
+            Request target = parse(session, destination, request.einkMode);
             if (target != null && target.seriesId.equals(request.seriesId)) return destination;
         }
         return null;
@@ -117,8 +125,10 @@ public final class ReaderLaunchInterceptor {
           const open = (target) => {
             try {
               const url = new URL(target, location.href);
-              return url.origin === location.origin &&
-                /^\\/reader\\/series\\/[^/]+\\/book\\/[^/]+\\/?$/.test(url.pathname) &&
+              const canonical = /^\\/reader\\/series\\/[^/]+\\/book\\/[^/]+\\/?$/.test(url.pathname);
+              const shortEink = window.MangaAlphaAndroid?.isEinkMode() &&
+                /^\\/reader\\/book\\/[^/]+\\/?$/.test(url.pathname);
+              return url.origin === location.origin && (canonical || shortEink) &&
                 window.prompt('mangaalpha:open-reader', url.href) === 'handled';
             } catch (_) { return false; }
           };

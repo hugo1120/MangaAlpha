@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 
 public final class ServerHttp {
+    public static final String DEVICE_ID_HEADER = "X-FK115-Device-Id";
     public static final String GUARD = "fk115_mobile_guard";
     public static final String LOOPBACK = "http://127.0.0.1";
 

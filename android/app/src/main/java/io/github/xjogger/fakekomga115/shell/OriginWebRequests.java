@@ -25,13 +25,15 @@ public final class OriginWebRequests {
     private final ServerOrigin origin;
     private final boolean local;
     private final String userAgent;
+    private final String deviceId;
     private final Navigation navigation;
     private volatile boolean closed;
 
-    public OriginWebRequests(ServerOrigin origin, boolean local, String userAgent, Navigation navigation) {
+    public OriginWebRequests(ServerOrigin origin, boolean local, String userAgent, String deviceId, Navigation navigation) {
         this.origin = origin;
         this.local = local;
         this.userAgent = userAgent;
+        this.deviceId = deviceId;
         this.navigation = navigation;
     }
 
@@ -64,6 +66,7 @@ public final class OriginWebRequests {
                 for (Map.Entry<String, String> header : request.getRequestHeaders().entrySet()) {
                     if (forward(header.getKey())) conn.setRequestProperty(header.getKey(), header.getValue());
                 }
+                conn.setRequestProperty(ServerHttp.DEVICE_ID_HEADER, deviceId);
                 String cookies = ServerHttp.cookies(address, local);
                 if (!cookies.isEmpty()) conn.setRequestProperty("Cookie", cookies);
                 int status = conn.getResponseCode();

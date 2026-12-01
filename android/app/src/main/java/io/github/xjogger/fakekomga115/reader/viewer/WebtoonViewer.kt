@@ -74,6 +74,12 @@ private data class StripRegion(val bounds: Rect, val rotation: Int) {
     }
 }
 
+internal fun webtoonStepDelta(viewportHeight: Int, forward: Boolean, remainingPixels: Int? = null): Int {
+    val step = (viewportHeight.coerceAtLeast(0) * .85f).roundToInt()
+    val distance = remainingPixels?.let { step.coerceAtMost(it.coerceAtLeast(0)) } ?: step
+    return if (forward) distance else -distance
+}
+
 internal class WebtoonViewer(
     context: Context,
     private val scope: CoroutineScope,
@@ -98,7 +104,7 @@ internal class WebtoonViewer(
     private var lastColor: Int? = null
     private var tappedTransition: Boolean? = null
     private val recycler = WebtoonRecyclerView(
-        context, layout, spec, events, ::updateViewport, ::hitsActionAt, ::longPressTarget, ::swipePastEdge, ::tap,
+        context, layout, spec, events, ::updateViewport, ::hitsActionAt, ::longPressTarget, ::swipePastEdge, ::tap, ::stepPage,
     )
     override val view: View get() = recycler
 
@@ -151,7 +157,9 @@ internal class WebtoonViewer(
         }
     }
 
-    override fun move(forward: Boolean) {
+    override fun move(forward: Boolean) = stepPage(forward)
+
+    private fun stepPage(forward: Boolean) {
         val direction = if (forward) 1 else -1
         val list = recycler.list
         if (tappedTransition == forward || !list.canScrollVertically(direction) ||
@@ -160,8 +168,19 @@ internal class WebtoonViewer(
             events.transition(forward)
             return
         }
-        val distance = direction * (recycler.height * .85f).roundToInt()
-        if (spec.pageTransitions) list.smoothScrollBy(0, distance) else list.scrollBy(0, distance)
+        val edge = if (spec.einkMode) transitionView(forward) else null
+        val remaining = edge?.let {
+            if (forward) layout.getDecoratedBottom(it) - (list.height - list.paddingBottom)
+            else list.paddingTop - layout.getDecoratedTop(it)
+        }
+        val distance = webtoonStepDelta(list.height - list.paddingTop - list.paddingBottom, forward, remaining)
+        if (distance == 0) return
+        if (spec.pageTransitions && !spec.einkMode) {
+            list.smoothScrollBy(0, distance)
+        } else {
+            list.scrollBy(0, distance)
+            if (spec.einkMode) events.turned()
+        }
     }
 
     override fun moveSide(right: Boolean) = move(right)
@@ -545,8 +564,15 @@ private class WebtoonRecyclerView(
     private val longPressTarget: (Float, Float) -> LongPressPageTarget?,
     private val swipePastEdge: (Boolean) -> Unit,
     private val tap: (Float, Float) -> Unit,
+    private val stepPage: (Boolean) -> Unit,
 ) : FrameLayout(context) {
-    val list = RecyclerView(context).apply {
+    val list: RecyclerView = object : RecyclerView(context) {
+        override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
+            !spec.einkMode && super.onInterceptTouchEvent(event)
+
+        override fun onTouchEvent(event: MotionEvent): Boolean =
+            !spec.einkMode && super.onTouchEvent(event)
+    }.apply {
         layoutManager = layout
         setItemViewCacheSize(0)
         itemAnimator = null
@@ -648,12 +674,15 @@ private class WebtoonRecyclerView(
                 if (hitsActionAt(event.x, event.y)) suppressTap = true
                 if (!wasGesturing && !suppressTap) {
                     val dy = event.y - downY
-                    if (abs(dy) > abs(event.x - downX) && abs(dy) > slop * 4 &&
-                        ((dy > 0 && (atStart || atChapterEdge(false))) ||
-                            (dy < 0 && (atEnd || atChapterEdge(true))))
-                    ) {
-                        suppressTap = true
-                        swipePastEdge(dy < 0)
+                    if (abs(dy) > abs(event.x - downX) && abs(dy) > slop * 4) {
+                        val forward = dy < 0
+                        if (spec.einkMode) {
+                            suppressTap = true
+                            stepPage(forward)
+                        } else if (if (forward) atEnd || atChapterEdge(true) else atStart || atChapterEdge(false)) {
+                            suppressTap = true
+                            swipePastEdge(forward)
+                        }
                     }
                 }
             }

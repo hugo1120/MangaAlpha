@@ -3,7 +3,13 @@
 package io.github.xjogger.fakekomga115.reader.ui
 
 import android.content.res.Configuration
+import android.view.View
+import android.view.Window
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ColorScheme
@@ -17,6 +23,7 @@ import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.compositionLocalWithComputedDefaultOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -100,6 +107,27 @@ internal val ReaderMihonLightColors = lightColorScheme(
     surfaceContainerHighest = Color(0xFFFCF7FF),
 )
 
+internal val ReaderEinkColors = lightColorScheme(
+    primary = Color.Black, onPrimary = Color.White,
+    primaryContainer = Color.Black, onPrimaryContainer = Color.White, inversePrimary = Color.White,
+    secondary = Color.Black, onSecondary = Color.White,
+    secondaryContainer = Color.Black, onSecondaryContainer = Color.White,
+    tertiary = Color.Black, onTertiary = Color.White,
+    tertiaryContainer = Color.Black, onTertiaryContainer = Color.White,
+    background = Color.White, onBackground = Color.Black,
+    surface = Color.White, onSurface = Color.Black,
+    surfaceVariant = Color.White, onSurfaceVariant = Color.Black, surfaceTint = Color.White,
+    surfaceBright = Color.White, surfaceDim = Color.White,
+    surfaceContainerLowest = Color.White, surfaceContainerLow = Color.White,
+    surfaceContainer = Color.White, surfaceContainerHigh = Color.White, surfaceContainerHighest = Color.White,
+    inverseSurface = Color.Black, inverseOnSurface = Color.White,
+    outline = Color.Black, outlineVariant = Color.Black,
+    error = Color.Black, onError = Color.White,
+    errorContainer = Color.Black, onErrorContainer = Color.White, scrim = Color.Black,
+)
+
+internal val LocalReaderEinkMode = compositionLocalOf { false }
+
 internal val LocalReaderDarkTheme = compositionLocalWithComputedDefaultOf {
     (LocalConfiguration.currentValue.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
         Configuration.UI_MODE_NIGHT_YES
@@ -109,9 +137,35 @@ internal fun readerBarBackgroundColor(colorScheme: ColorScheme, isDark: Boolean)
     colorScheme.surfaceColorAtElevation(3.dp).copy(alpha = if (isDark) 0.90f else 0.95f)
 
 @Composable
-internal fun ReaderTheme(content: @Composable () -> Unit) {
-    val isDark = isSystemInDarkTheme()
-    ReaderTheme(if (isDark) ReaderMihonDarkColors else ReaderMihonLightColors, isDark, content)
+internal fun readerChromeBackgroundColor(): Color = if (LocalReaderEinkMode.current) Color.White
+else readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current)
+
+@Composable
+internal fun ReaderChromeVisibility(
+    visible: Boolean,
+    modifier: Modifier,
+    enter: EnterTransition,
+    exit: ExitTransition,
+    content: @Composable () -> Unit,
+) {
+    if (LocalReaderEinkMode.current) {
+        if (visible) Box(modifier) { content() }
+    } else {
+        AnimatedVisibility(visible, modifier, enter, exit) { content() }
+    }
+}
+
+@Composable
+internal fun ReaderTheme(einkMode: Boolean = false, content: @Composable () -> Unit) {
+    val isDark = !einkMode && isSystemInDarkTheme()
+    val colors = when {
+        einkMode -> ReaderEinkColors
+        isDark -> ReaderMihonDarkColors
+        else -> ReaderMihonLightColors
+    }
+    CompositionLocalProvider(LocalReaderEinkMode provides einkMode) {
+        ReaderTheme(colors, isDark, content)
+    }
 }
 
 @Composable
@@ -125,18 +179,24 @@ internal fun ReaderTheme(colors: ColorScheme, isDark: Boolean, content: @Composa
     }
 }
 
+internal fun applyReaderSystemBarAppearance(window: Window, view: View, lightBars: Boolean) {
+    WindowCompat.getInsetsController(window, view).apply {
+        isAppearanceLightNavigationBars = lightBars
+        isAppearanceLightStatusBars = lightBars
+    }
+}
+
 @Composable
 internal fun ReaderSheetSystemBars(clearDim: Boolean = false) {
     val view = LocalView.current
     val window = (view.parent as? DialogWindowProvider)?.window
-    val lightBars = !LocalReaderDarkTheme.current
+    val einkMode = LocalReaderEinkMode.current
+    val lightBars = einkMode || !LocalReaderDarkTheme.current
     SideEffect {
         if (window != null) {
-            if (clearDim) window.setDimAmount(0f)
-            WindowCompat.getInsetsController(window, view).apply {
-                isAppearanceLightNavigationBars = lightBars
-                isAppearanceLightStatusBars = lightBars
-            }
+            if (clearDim || einkMode) window.setDimAmount(0f)
+            if (einkMode) window.setWindowAnimations(0)
+            applyReaderSystemBarAppearance(window, view, lightBars)
         }
     }
 }

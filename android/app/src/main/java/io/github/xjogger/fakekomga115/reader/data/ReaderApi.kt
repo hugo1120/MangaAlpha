@@ -79,7 +79,7 @@ internal class ReaderPage(val number: Int, val initialSize: PageSize?, val sizeB
     val transfer = MutableStateFlow<PageTransfer?>(null)
 }
 
-internal class ReaderApi(val session: ReaderPreferences.Session) {
+internal class ReaderApi(val session: ReaderPreferences.Session, private val deviceId: String? = null) {
     val origin: ServerOrigin = requireNotNull(session.origin)
     var userId: String? = null
         private set
@@ -232,6 +232,7 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
             .header("Accept", accept)
             .header("Cookie", cookie)
             .header("X-FK115-UI", "1")
+        deviceId?.let { request.header(ServerHttp.DEVICE_ID_HEADER, it) }
         if (body != null) {
             request.header("Origin", origin.url)
                 .header("X-FK115-User-Id", requireNotNull(userId))

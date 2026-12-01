@@ -2,7 +2,11 @@
 // Reader settings sheet adapted from Mihon v0.21.3 (Mihon Open Source Project).
 package io.github.xjogger.fakekomga115.reader.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -16,7 +20,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
@@ -38,6 +44,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
@@ -88,15 +96,10 @@ internal fun ReaderSettingsSheet(
 ) {
     val colorPreview = selectedTab == ReaderColorTab
     val height = LocalConfiguration.current.screenHeightDp.dp * if (colorPreview) 0.55f else 0.82f
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        scrimColor = if (colorPreview) Color.Transparent else Color.Black.copy(alpha = 0.48f),
+    ReaderModalSheet(
+        onDismiss, scrim = if (colorPreview) Color.Transparent else Color.Black.copy(alpha = 0.48f),
+        clearDim = true,
     ) {
-        ReaderSheetSystemBars(clearDim = true)
-
         Column(Modifier.fillMaxWidth().heightIn(max = height)) {
             ScopeControls(controls)
             PrimaryTabRow(
@@ -149,13 +152,7 @@ internal fun ReaderQuickSettingsSheet(
     val isMode = setting == ReaderQuickSetting.MODE
     val label = if (isMode) "阅读模式" else "屏幕旋转"
     val current = if (isMode) effectiveMode.label else effectiveOrientation.label
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-    ) {
-        ReaderSheetSystemBars()
+    ReaderModalSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
             Text(label, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleLarge)
             Text(
@@ -172,6 +169,41 @@ internal fun ReaderQuickSettingsSheet(
                     Choices(null, "orientation", config.orientation, ReaderOrientation.entries, { it.label }, controls, onDismiss)
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ReaderModalSheet(
+    onDismiss: () -> Unit,
+    scrim: Color = Color.Black.copy(alpha = 0.32f),
+    clearDim: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    if (LocalReaderEinkMode.current) {
+        Dialog(onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+            ReaderSheetSystemBars()
+            Box(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().clickable(onClickLabel = "关闭设置", onClick = onDismiss))
+                Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), color = Color.White) {
+                    Column(Modifier.safeDrawingPadding()) {
+                        HorizontalDivider(thickness = 1.dp, color = Color.Black)
+                        content()
+                    }
+                }
+            }
+        }
+    } else {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            scrimColor = scrim,
+        ) {
+            ReaderSheetSystemBars(clearDim)
+            content()
         }
     }
 }
@@ -273,15 +305,16 @@ private fun LowBandwidthToggle(state: LowBandwidthState?, saving: Boolean, onCha
 
 @Composable
 private fun GeneralSettingsPage(config: ReaderConfigSnapshot, controls: ReaderSettingControls) {
-    Choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
+    val einkMode = LocalReaderEinkMode.current
+    if (!einkMode) Choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
     Choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
     Toggle("显示底部页码", "showPageNumber", config.showPageNumber, controls)
     Toggle("全屏沉浸模式", "fullscreen", config.fullscreen, controls)
     if (config.fullscreen) Toggle("延伸至刘海/挖孔区域", "drawUnderCutout", config.drawUnderCutout, controls)
     Toggle("保持屏幕常亮", "keepScreenOn", config.keepScreenOn, controls)
-    Toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
+    if (!einkMode) Toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
     Toggle("始终显示切卷过渡页", "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
-    Toggle("显示点击区彩色引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
+    Toggle(if (einkMode) "显示点击区引导" else "显示点击区彩色引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
     Choices("进度滑块位置", "navBarMode", config.navBarMode, NavBarMode.entries, { it.label }, controls)
     if (config.navBarMode != NavBarMode.BOTTOM) {
         NumberSetting("侧面滑块高度", "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
@@ -289,14 +322,19 @@ private fun GeneralSettingsPage(config: ReaderConfigSnapshot, controls: ReaderSe
             Toggle("侧面滑块靠右", "verticalNavSideRight", config.verticalNavSideRight, controls)
         }
     }
-    Toggle("音量键翻页", "volumeKeys", config.volumeKeys, controls)
-    if (config.volumeKeys) Toggle("反转音量键", "invertVolumeKeys", config.invertVolumeKeys, controls)
-    Toggle("墨水屏刷新消残影", "flashOnPageChange", config.flashOnPageChange, controls)
+    if (!einkMode) Toggle("音量键翻页", "volumeKeys", config.volumeKeys, controls)
+    if (einkMode || config.volumeKeys) Toggle("反转音量键", "invertVolumeKeys", config.invertVolumeKeys, controls)
+    Toggle(if (einkMode) "自定义全刷间隔" else "墨水屏刷新消残影", "flashOnPageChange", config.flashOnPageChange, controls)
     if (config.flashOnPageChange) {
-        Choices("闪屏颜色", "flashColor", config.flashColor, FlashColor.entries, { it.label }, controls)
-        NumberSetting("闪屏时长", "flashDurationMillis", config.flashDurationMillis, 100..1500, controls, step = 50, suffix = " ms")
-        NumberSetting("闪屏间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
+        if (!einkMode) {
+            Choices("闪屏颜色", "flashColor", config.flashColor, FlashColor.entries, { it.label }, controls)
+            NumberSetting("闪屏时长", "flashDurationMillis", config.flashDurationMillis, 100..1500, controls, step = 50, suffix = " ms")
+        }
+        NumberSetting(if (einkMode) "全刷间隔" else "闪屏间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
+    } else if (einkMode) {
+        Text("默认每 5 次翻页全刷一次。", style = MaterialTheme.typography.bodySmall)
     }
+    if (einkMode) return
     Text("默认阅读器", style = MaterialTheme.typography.titleSmall)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         FilterChip(

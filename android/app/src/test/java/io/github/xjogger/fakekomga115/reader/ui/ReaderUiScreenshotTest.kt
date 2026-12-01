@@ -19,13 +19,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -87,6 +90,64 @@ class ReaderUiScreenshotTest {
 
     @Test
     fun lightChromeHasReadableForegrounds() = checkChrome(light)
+
+    @Test
+    fun einkChromeHasOpaqueBlackAndWhiteContrastAndDarkSystemIcons() {
+        lateinit var scheme: ColorScheme
+        compose.setContent {
+            ReaderTheme(einkMode = true) {
+                val view = LocalView.current
+                val colors = MaterialTheme.colorScheme
+                SideEffect {
+                    scheme = colors
+                    applyReaderSystemBarAppearance((view.context as ComponentActivity).window, view, lightBars = true)
+                }
+                Box(Modifier.fillMaxSize().background(pageColor)) {
+                    ReaderTopBar(true, seriesTitle, bookTitle, false, {}, null, Modifier.align(Alignment.TopCenter))
+                    Column(Modifier.align(Alignment.BottomCenter)) {
+                        ReaderBottomBar(false, {}, {}, {}, {})
+                    }
+                }
+            }
+        }
+        val file = screenshot("eink-bars")
+        compose.onRoot().captureRoboImage(file)
+        val image = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
+        assertEquals(AndroidColor.WHITE, image.getPixel(image.width - 4, 10))
+        assertEquals(AndroidColor.WHITE, image.getPixel(image.width - 4, image.height - 10))
+        for (title in listOf(seriesTitle, bookTitle)) {
+            assertReadable(image, compose.onNodeWithText(title), AndroidColor.WHITE, title, minimumContrast = 7.0)
+        }
+        for (label in listOf("返回", "阅读模式", "阅读设置")) {
+            assertReadable(image, compose.onNodeWithContentDescription(label), AndroidColor.WHITE, label, minimumContrast = 7.0)
+        }
+        image.recycle()
+        assertEquals(Color.White, scheme.background)
+        assertEquals(Color.Black, scheme.onSurface)
+        for ((foreground, background) in listOf(
+            scheme.onSurface to scheme.surface, scheme.onBackground to scheme.background,
+            scheme.onPrimary to scheme.primary, scheme.onSecondaryContainer to scheme.secondaryContainer,
+            scheme.onSurface to scheme.surfaceContainerHigh,
+        )) {
+            assertTrue(ColorUtils.calculateContrast(foreground.toArgb(), background.toArgb()) >= 7.0)
+        }
+        val bars = WindowInspector.getGlobalWindowViews().last().windowInsetsController?.systemBarsAppearance ?: 0
+        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        assertEquals(mask, bars and mask)
+    }
+
+    @Test
+    fun einkSettingsSheetUsesDarkSystemIconsAndBlackText() {
+        compose.setContent {
+            ReaderTheme(einkMode = true) {
+                ReaderQuickSettingsSheet(
+                    ReaderQuickSetting.ORIENTATION, config, ReadingMode.RIGHT_TO_LEFT,
+                    config.orientation, ReadingMode.RIGHT_TO_LEFT, controls, {},
+                )
+            }
+        }
+        captureSheet(Theme("eink", ReaderEinkColors, isDark = false), "orientation", listOf("屏幕旋转"))
+    }
 
     private fun checkChrome(theme: Theme) {
         val vertical = mutableStateOf(false)
@@ -339,7 +400,9 @@ class ReaderUiScreenshotTest {
         )
     }
 
-    private fun assertReadable(image: Bitmap, node: SemanticsNodeInteraction, background: Int, label: String) {
+    private fun assertReadable(
+        image: Bitmap, node: SemanticsNodeInteraction, background: Int, label: String, minimumContrast: Double = 4.5,
+    ) {
         val bounds = node.fetchSemanticsNode().boundsInRoot
         assertReadable(
             image,
@@ -349,18 +412,21 @@ class ReaderUiScreenshotTest {
             ),
             background,
             label,
+            minimumContrast,
         )
     }
 
-    private fun assertReadable(image: Bitmap, bounds: AndroidRect, background: Int, label: String) {
+    private fun assertReadable(
+        image: Bitmap, bounds: AndroidRect, background: Int, label: String, minimumContrast: Double = 4.5,
+    ) {
         assertTrue("$label bounds $bounds outside screenshot", bounds.intersect(0, 0, image.width, image.height))
         var readablePixels = 0
         for (y in bounds.top until bounds.bottom) {
             for (x in bounds.left until bounds.right) {
-                if (ColorUtils.calculateContrast(image.getPixel(x, y), background) >= 4.5) readablePixels++
+                if (ColorUtils.calculateContrast(image.getPixel(x, y), background) >= minimumContrast) readablePixels++
             }
         }
-        assertTrue("$label has only $readablePixels pixels with 4.5:1 contrast", readablePixels >= 4)
+        assertTrue("$label has only $readablePixels pixels with $minimumContrast:1 contrast", readablePixels >= 4)
     }
 
     private fun screenshot(name: String) = File(screenshotDirectory, "$name.png")

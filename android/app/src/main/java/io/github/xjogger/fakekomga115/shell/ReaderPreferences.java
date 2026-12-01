@@ -17,6 +17,7 @@ import java.util.Map;
 
 /** Native requests share the WebView session and pin writes to the user shown in Settings. */
 public final class ReaderPreferences {
+    private static final String REGISTER_DEVICE = "/admin/api/me/devices/register";
     private static final String SETTINGS = "/api/v1/client-settings/user";
     private static final String LIST = SETTINGS + "/list";
     private static final String KEY = "android.reader.global";
@@ -125,6 +126,18 @@ public final class ReaderPreferences {
         if (sessionValues.size() > 32) sessionValues.remove(sessionValues.keySet().iterator().next());
     }
 
+    public static boolean registerDevice(Session session, String deviceId, String label, boolean einkMode) {
+        try {
+            String userId = userId(session);
+            JSONObject body = new JSONObject().put("deviceId", deviceId)
+                    .put("label", label).put("isEink", einkMode);
+            request(session, "POST", REGISTER_DEVICE, body.toString(), userId, deviceId);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private static String userId(Session session) throws Exception {
         String id = new JSONObject(request(session, "GET", "/api/v1/users/me", null, null)).getString("id");
         if (id.isEmpty()) throw new IOException("请先登录");
@@ -132,6 +145,11 @@ public final class ReaderPreferences {
     }
 
     private static String request(Session session, String method, String path, String body, String userId) throws IOException {
+        return request(session, method, path, body, userId, null);
+    }
+
+    private static String request(Session session, String method, String path, String body, String userId,
+            String deviceId) throws IOException {
         if (session.origin == null) throw new IOException("服务器尚未连接");
         String address = session.origin.url + path;
         String cookie = session.cookie(path);
@@ -141,6 +159,7 @@ public final class ReaderPreferences {
             conn.setRequestMethod(method);
             conn.setRequestProperty("Cookie", cookie);
             conn.setRequestProperty("Accept", "application/json");
+            if (deviceId != null) conn.setRequestProperty(ServerHttp.DEVICE_ID_HEADER, deviceId);
             if (userId != null) conn.setRequestProperty("X-FK115-User-Id", userId);
             if (body != null) {
                 byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
@@ -154,6 +173,7 @@ public final class ReaderPreferences {
             }
             int status = conn.getResponseCode();
             if (status == HttpURLConnection.HTTP_NO_CONTENT) return "";
+            if (REGISTER_DEVICE.equals(path) && ((status >= 200 && status < 300) || status == 404)) return "";
             if (status != HttpURLConnection.HTTP_OK) throw new IOException("HTTP " + status);
             if (LIST.equals(path)) return readGlobal(conn.getInputStream());
             return ServerHttp.readText(conn.getInputStream(), 64 * 1024);

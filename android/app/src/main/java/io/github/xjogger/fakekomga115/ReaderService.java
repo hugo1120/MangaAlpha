@@ -8,6 +8,9 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Binder;
 import android.os.Handler;
@@ -42,6 +45,15 @@ public final class ReaderService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final LocalBinder binder = new LocalBinder();
     private final CopyOnWriteArrayList<Observer> observers = new CopyOnWriteArrayList<>();
+
+    private ConnectivityManager connectivity;
+    private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) { networkChanged(); }
+        @Override public void onLost(Network network) { networkChanged(); }
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+            networkChanged();
+        }
+    };
 
     private volatile Instance server;
     private volatile boolean stopping;
@@ -266,11 +278,41 @@ public final class ReaderService extends Service {
         return START_NOT_STICKY;
     }
 
+    private void networkChanged() {
+        if (stopping) return;
+        ENGINE.execute(() -> {
+            if (!stopping && isLocalMode()) reportMeteredNetwork();
+        });
+    }
+
+    private void reportMeteredNetwork() {
+        boolean metered = CellularNetworkGuard.isMetered(this);
+        Mobile.setNetworkMetered(metered);
+        Instance running = server;
+        if (running != null) running.setNetworkMetered(metered);
+    }
+
+    private void watchNetwork() {
+        if (connectivity != null) return;
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        if (manager != null) {
+            manager.registerDefaultNetworkCallback(networkCallback, main);
+            connectivity = manager;
+        }
+    }
+
+    private void unwatchNetwork() {
+        if (connectivity == null) return;
+        connectivity.unregisterNetworkCallback(networkCallback);
+        connectivity = null;
+    }
+
     private void startEngine() {
         starting = true;
         message = "正在启动本机书库…";
         publish();
         startForeground(1, buildNotification());
+        watchNetwork();
         DiagnosticsLog.append(this, "info", "android_service", "start", "STARTING", "foreground service started");
         ENGINE.execute(() -> {
             if (stopping || !isLocalMode()) {
@@ -278,6 +320,7 @@ public final class ReaderService extends Service {
                 return;
             }
             try {
+                reportMeteredNetwork();
                 int port = prefs().getInt(KEY_PORT, 0);
                 String dataDir = new File(getFilesDir(), "library").getAbsolutePath();
                 String cacheDir = getCacheDir().getAbsolutePath();
@@ -289,6 +332,7 @@ public final class ReaderService extends Service {
                     server = Mobile.start(dataDir, cacheDir, documents, 0);
                 }
                 if (stopping || !isLocalMode()) return;
+                reportMeteredNetwork();
                 prefs().edit().putInt(KEY_PORT, Uri.parse(server.origin()).getPort()).apply();
                 String appVersion = resolveAppVersionTag();
                 if (!appVersion.isEmpty()) {
@@ -382,6 +426,7 @@ public final class ReaderService extends Service {
     private void stopEngine(String reason) {
         if (stopping) return;
         stopping = true;
+        unwatchNetwork();
         starting = false;
         message = reason;
         DiagnosticsLog.append(this, "info", "android_service", "stop", "STOPPED", reason);

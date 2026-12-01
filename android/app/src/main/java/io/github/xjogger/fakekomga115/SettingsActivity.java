@@ -68,6 +68,7 @@ public final class SettingsActivity extends Activity {
     private AppBootstrapPrefs bootstrap;
     private AppBootstrapPrefs.Mode mode;
     private String remoteAddress;
+    private boolean einkMode;
     private TextView modeStatus;
     private EditText remoteInput;
     private LinearLayout serviceCard;
@@ -178,25 +179,17 @@ public final class SettingsActivity extends Activity {
         remoteInput.setHint("https://manga.example.com");
         modeCard.addView(remoteInput);
 
-        Button useRemote = makeRowButton("连接远端服务器");
-        useRemote.setOnClickListener(v -> {
-            try {
-                bootstrap.useRemote(remoteInput.getText().toString());
-                remoteInput.clearFocus();
-                remoteInput.setText(bootstrap.remoteUrl());
-                openViewer();
-            } catch (IllegalArgumentException e) {
-                remoteInput.setError(e.getMessage());
-            }
-        });
-        Button useLocal = makeRowButton("使用本机服务端");
-        useLocal.setOnClickListener(v -> {
-            bootstrap.useLocal();
-            openViewer();
-        });
-        LinearLayout modeActions = makeButtonRow();
-        addRowButtons(modeActions, useRemote, useLocal);
-        modeCard.addView(modeActions);
+        addModeOption(modeCard, "电纸书模式（连接远程服务器）",
+                "黑白分页书架，原生阅读支持全刷、实体键和条漫按屏步进。",
+                mutedColor, () -> connectRemote(true));
+        addModeOption(modeCard, "阅读器模式（连接远程服务器）",
+                "常规书架与原生 Mihon 阅读器，无需启动本机服务。",
+                mutedColor, () -> connectRemote(false));
+        addModeOption(modeCard, "服务器 + 阅读器模式（本机内嵌服务）",
+                "管理本机目录（SAF）、115 和 WebDAV 书库，可向局域网共享。", mutedColor, () -> {
+                    bootstrap.useLocal();
+                    openViewer();
+                });
         container.addView(modeCard);
 
         LinearLayout preferenceCard = makeCard(cardColor);
@@ -435,6 +428,31 @@ public final class SettingsActivity extends Activity {
         applyMode();
     }
 
+    private void addModeOption(LinearLayout card, String title, String description, int color, Runnable action) {
+        Button button = makeRowButton(title);
+        button.setSingleLine(false);
+        button.setOnClickListener(v -> action.run());
+        card.addView(button, new LinearLayout.LayoutParams(-1, -2));
+        TextView summary = new TextView(this);
+        summary.setText(description);
+        summary.setTextColor(color);
+        summary.setPadding(dp(8), 0, dp(8), dp(8));
+        card.addView(summary);
+    }
+
+    private void connectRemote(boolean eink) {
+        try {
+            String address = remoteInput.getText().toString();
+            if (eink) bootstrap.useEinkRemote(address);
+            else bootstrap.useRemote(address);
+            remoteInput.clearFocus();
+            remoteInput.setText(bootstrap.remoteUrl());
+            openViewer();
+        } catch (IllegalArgumentException e) {
+            remoteInput.setError(e.getMessage());
+        }
+    }
+
     private boolean isLocal() {
         return mode == AppBootstrapPrefs.Mode.LOCAL;
     }
@@ -442,16 +460,19 @@ public final class SettingsActivity extends Activity {
     private void applyMode() {
         AppBootstrapPrefs.Mode next = bootstrap.mode();
         String address = bootstrap.remoteUrl();
-        if (mode == next && address.equals(remoteAddress)) return;
+        boolean nextEink = bootstrap.isEinkMode();
+        if (mode == next && address.equals(remoteAddress) && einkMode == nextEink) return;
         if (isLocal() && next != AppBootstrapPrefs.Mode.LOCAL) {
             if (service != null) service.stopNow();
             else stopService(new Intent(this, ReaderService.class));
             disconnectLocal();
         }
         mode = next;
+        einkMode = nextEink;
         remoteAddress = address;
         modeStatus.setText(isLocal() ? "当前在手机本机运行"
-                : mode == AppBootstrapPrefs.Mode.REMOTE ? "当前连接远端服务器" : "请选择运行模式");
+                : einkMode ? "当前使用电纸书模式"
+                : mode == AppBootstrapPrefs.Mode.REMOTE ? "当前使用阅读器模式" : "请选择运行模式");
         remoteInput.setText(address);
         serviceCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
         lanCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
@@ -499,8 +520,15 @@ public final class SettingsActivity extends Activity {
         preferenceSession = session;
         preferenceUserId = null;
         int sequence = ++preferenceSequence;
-        readerStatus.setText("正在读取阅读器偏好…");
         webReaderSwitch.setEnabled(false);
+        if (einkMode) {
+            updatingUi = true;
+            webReaderSwitch.setChecked(false);
+            updatingUi = false;
+            readerStatus.setText("电纸书模式始终使用原生阅读器。");
+            return;
+        }
+        readerStatus.setText("正在读取阅读器偏好…");
         preferenceExecutor.execute(() -> {
             ReaderPreferences.State state = ReaderPreferences.load(session);
             runOnUiThread(() -> applyReaderPreference(sequence, session, state));

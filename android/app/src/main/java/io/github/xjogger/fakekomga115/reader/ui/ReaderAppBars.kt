@@ -2,7 +2,6 @@
 // Reader bars and chapter navigation adapted from Mihon v0.21.3 (Mihon Open Source Project).
 package io.github.xjogger.fakekomga115.reader.ui
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -29,6 +28,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -48,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
@@ -79,14 +80,14 @@ internal fun ReaderTopBar(
     onWeb: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    AnimatedVisibility(
+    ReaderChromeVisibility(
         visible = visible,
         modifier = modifier,
         enter = slideInVertically(tween(ChromeAnimationMillis)) { -it } + fadeIn(tween(ChromeAnimationMillis)),
         exit = slideOutVertically(tween(ChromeAnimationMillis)) { -it } + fadeOut(tween(ChromeAnimationMillis)),
     ) {
         Surface(
-            color = readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current),
+            color = readerChromeBackgroundColor(),
             contentColor = MaterialTheme.colorScheme.onSurface,
         ) {
             Column(
@@ -130,6 +131,7 @@ internal fun ReaderTopBar(
                         }
                     }
                 }
+                if (LocalReaderEinkMode.current) HorizontalDivider(thickness = 1.dp, color = Color.Black)
             }
         }
     }
@@ -144,29 +146,32 @@ internal fun ReaderBottomBar(
     onSettings: () -> Unit,
 ) {
     Surface(
-        color = readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current),
+        color = readerChromeBackgroundColor(),
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().windowInsetsPadding(
-                WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
-            ).height(56.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ChromeButton(ReaderIcons.ReadingMode, "阅读模式", onMode)
-            ChromeButton(ReaderIcons.ScreenRotation, "屏幕旋转", onOrientation)
-            IconButton(
-                onClick = onCrop,
-                modifier = Modifier.semantics { stateDescription = if (cropBorders) "已开启" else "已关闭" },
+        Column {
+            if (LocalReaderEinkMode.current) HorizontalDivider(thickness = 1.dp, color = Color.Black)
+            Row(
+                modifier = Modifier.fillMaxWidth().windowInsetsPadding(
+                    WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
+                ).height(56.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    if (cropBorders) ReaderIcons.CropBorders else ReaderIcons.CropBordersOff,
-                    contentDescription = "自动裁切白边",
-                    tint = if (cropBorders) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                )
+                ChromeButton(ReaderIcons.ReadingMode, "阅读模式", onMode)
+                ChromeButton(ReaderIcons.ScreenRotation, "屏幕旋转", onOrientation)
+                IconButton(
+                    onClick = onCrop,
+                    modifier = Modifier.semantics { stateDescription = if (cropBorders) "已开启" else "已关闭" },
+                ) {
+                    Icon(
+                        if (cropBorders) ReaderIcons.CropBorders else ReaderIcons.CropBordersOff,
+                        contentDescription = "自动裁切白边",
+                        tint = if (cropBorders) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                ChromeButton(ReaderIcons.Settings, "阅读设置", onSettings)
             }
-            ChromeButton(ReaderIcons.Settings, "阅读设置", onSettings)
         }
     }
 }
@@ -198,7 +203,7 @@ internal fun ChapterNavigator(
                 Surface(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(24.dp),
-                    color = readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current),
+                    color = readerChromeBackgroundColor(),
                     contentColor = MaterialTheme.colorScheme.onSurface,
                 ) {
                     CompositionLocalProvider(
@@ -240,7 +245,7 @@ internal fun VerticalChapterNavigator(
             Surface(
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(24.dp),
-                color = readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current),
+                color = readerChromeBackgroundColor(),
                 contentColor = MaterialTheme.colorScheme.onSurface,
             ) {
                 Column(Modifier.width(48.dp).padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -334,7 +339,7 @@ private fun VolumeButton(
     pointsForward: Boolean = next,
 ) {
     val colors = MaterialTheme.colorScheme
-    val background = readerBarBackgroundColor(colors, LocalReaderDarkTheme.current)
+    val background = readerChromeBackgroundColor()
     FilledIconButton(
         onClick = { onVolume(next) },
         enabled = enabled,

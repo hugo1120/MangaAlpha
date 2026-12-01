@@ -141,9 +141,17 @@ internal class PagerViewer(
                     val delta = (coordinate - down) * if (mode == ReadingMode.RIGHT_TO_LEFT) 1 else -1
                     if (!suppressTap && transition == pager.currentItem && abs(delta) > touchSlop * 4 &&
                         abs(delta) > abs(across - downAcross) &&
-                        ((transition == 0 && delta < 0) || (transition == spreads.size + 1 && delta > 0))
+                        (spec.einkMode || (transition == 0 && delta < 0) || (transition == spreads.size + 1 && delta > 0))
                     ) {
-                        events.transition(delta > 0)
+                        if (spec.einkMode) {
+                            val holder = currentPageHolder()
+                            if (holder?.canPan(mode == ReadingMode.VERTICAL, coordinate < down) != true) {
+                                suppressTap = true
+                                move(delta > 0)
+                            }
+                        } else {
+                            events.transition(delta > 0)
+                        }
                     }
                 }
             }
@@ -177,6 +185,7 @@ internal class PagerViewer(
     init {
         pager.orientation = if (mode == ReadingMode.VERTICAL) ViewPager2.ORIENTATION_VERTICAL else ViewPager2.ORIENTATION_HORIZONTAL
         pager.layoutDirection = if (mode == ReadingMode.RIGHT_TO_LEFT) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        pager.isUserInputEnabled = !spec.einkMode
         pager.offscreenPageLimit = 1
         (recycler.layoutManager as? LinearLayoutManager)?.isItemPrefetchEnabled = false
         recycler.itemAnimator = null
@@ -284,12 +293,13 @@ internal class PagerViewer(
         if (target !in 0 until adapter.itemCount || (enteringTransition && skipsTransition(forward))) {
             events.transition(forward)
         } else {
-            pager.setCurrentItem(target, spec.pageTransitions)
+            pager.setCurrentItem(target, spec.pageTransitions && !spec.einkMode)
+            if (spec.einkMode) events.turned()
         }
     }
 
     override fun moveSide(right: Boolean) {
-        if (spec.navigateToPan && currentPageHolder()?.panSide(right) == true) return
+        if (!spec.einkMode && spec.navigateToPan && currentPageHolder()?.panSide(right) == true) return
         move(right != (mode == ReadingMode.RIGHT_TO_LEFT))
     }
 
@@ -562,6 +572,8 @@ internal class PagerViewer(
         }
 
         fun panSide(right: Boolean): Boolean = images.any { it.panSide(right) }
+
+        fun canPan(vertical: Boolean, forward: Boolean): Boolean = images.any { it.canPan(vertical, forward) }
     }
 
     private data class BaseRequest(val width: Int, val height: Int, val filter: DownsampleFilter)
@@ -820,7 +832,7 @@ internal class PagerViewer(
             return true
         }
 
-        private fun canPan(vertical: Boolean, forward: Boolean): Boolean {
+        fun canPan(vertical: Boolean, forward: Boolean): Boolean {
             if (!image.isReady) return false
             image.getPanRemaining(remaining)
             return (if (vertical) {

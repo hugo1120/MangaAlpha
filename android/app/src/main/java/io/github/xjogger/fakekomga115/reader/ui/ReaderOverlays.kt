@@ -7,7 +7,6 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.os.Build
 import android.view.View
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -54,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -158,7 +158,8 @@ internal fun ReaderTapZonesOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    AnimatedVisibility(visible, modifier, enter = fadeIn(), exit = fadeOut()) {
+    val einkMode = LocalReaderEinkMode.current
+    ReaderChromeVisibility(visible, modifier, enter = fadeIn(), exit = fadeOut()) {
         val regions = remember(layout, invert) { layout.normalizedRegions(invert) }
         val measurer = rememberTextMeasurer()
         Box(
@@ -180,10 +181,15 @@ internal fun ReaderTapZonesOverlay(
                     val top = rect.top * size.height
                     val width = rect.width() * size.width
                     val height = rect.height() * size.height
-                    drawRect(color.copy(alpha = 0.78f), Offset(left, top), Size(width, height))
+                    if (einkMode) {
+                        drawRect(Color.White, Offset(left, top), Size(width, height))
+                        drawRect(Color.Black, Offset(left, top), Size(width, height), style = Stroke(2.dp.toPx()))
+                    } else {
+                        drawRect(color.copy(alpha = 0.78f), Offset(left, top), Size(width, height))
+                    }
                     val text = measurer.measure(
                         label,
-                        TextStyle(color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                        TextStyle(color = if (einkMode) Color.Black else Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                     )
                     if (text.size.width <= width && text.size.height <= height) {
                         drawText(

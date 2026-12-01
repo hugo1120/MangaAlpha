@@ -18,7 +18,6 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -84,6 +83,8 @@ import io.github.xjogger.fakekomga115.reader.model.SpreadCombineMode
 import io.github.xjogger.fakekomga115.reader.model.TapAction
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.ui.ChapterNavigator
+import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
+import io.github.xjogger.fakekomga115.reader.ui.ReaderChromeVisibility
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBottomBar
 import io.github.xjogger.fakekomga115.reader.ui.ReaderColorOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderColorTab
@@ -103,6 +104,7 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderTopBar
 import io.github.xjogger.fakekomga115.reader.ui.ReaderUnlockDialog
 import io.github.xjogger.fakekomga115.reader.ui.VerticalChapterNavigator
 import io.github.xjogger.fakekomga115.reader.ui.applyReaderColorMatrix
+import io.github.xjogger.fakekomga115.reader.ui.applyReaderSystemBarAppearance
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
 import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
@@ -110,6 +112,8 @@ import io.github.xjogger.fakekomga115.reader.viewer.ReaderViewer
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerEvents
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerSpec
 import io.github.xjogger.fakekomga115.reader.viewer.createReaderViewer
+import io.github.xjogger.fakekomga115.reader.viewer.readerKeyDirection
+import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import kotlinx.coroutines.CancellationException
@@ -141,6 +145,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var seriesId = ""
     private var seriesTitle by mutableStateOf("")
     private var incognito = false
+    private var einkMode = false
+    private val pageKeys = mutableSetOf<Int>()
     private var book by mutableStateOf<ReaderBook?>(null)
     private var pages by mutableStateOf(emptyList<ReaderPage>())
     private var page by mutableIntStateOf(1)
@@ -230,7 +236,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             super.finish()
             return
         }
-        api = ReaderApi(session)
+        einkMode = intent.getBooleanExtra("einkMode", false)
+        api = ReaderApi(session, AppBootstrapPrefs(this).deviceId())
         incognito = intent.getBooleanExtra("incognito", false)
         progress = ReaderProgress(api, incognito)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -268,7 +275,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         root.addView(
             ComposeView(this).apply {
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-                setContent { ReaderTheme { ReaderScreenOverlay() } }
+                setContent { ReaderTheme(einkMode = einkMode) { ReaderScreenOverlay() } }
             },
             FrameLayout.LayoutParams(-1, -1),
         )
@@ -334,10 +341,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             }
             ReaderTopBar(
                 visible, seriesTitle, currentBook?.let { it.title.ifBlank { it.numberLabel } }.orEmpty(),
-                incognito, ::finish, if (currentBook != null && !incognito) ::switchToWeb else null,
+                incognito, ::finish, if (currentBook != null && !incognito && !einkMode) ::switchToWeb else null,
                 Modifier.align(Alignment.TopCenter),
             )
-            AnimatedVisibility(
+            ReaderChromeVisibility(
                 visible = visible && total > 0,
                 modifier = Modifier.align(Alignment.BottomCenter),
                 enter = slideInVertically(tween(200)) { it } + fadeIn(tween(200)),
@@ -366,7 +373,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 }
             }
             if (verticalNav && snapshot != null) {
-                AnimatedVisibility(
+                ReaderChromeVisibility(
                     visible = visible && total > 0,
                     modifier = Modifier.align(if (rightSide) AbsoluteAlignment.CenterRight else AbsoluteAlignment.CenterLeft)
                         .windowInsetsPadding(systemBars.union(cutout))
@@ -733,9 +740,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             webtoonSidePadding = snapshot.webtoonSidePadding,
             webtoonDoubleTapZoom = snapshot.webtoonDoubleTapZoom,
             webtoonDisableZoomOut = snapshot.webtoonDisableZoomOut,
-            pageTransitions = snapshot.pageTransitions,
+            pageTransitions = !einkMode && snapshot.pageTransitions,
+            einkMode = einkMode,
             alwaysShowChapterTransition = snapshot.alwaysShowChapterTransition,
-            autoBackground = snapshot.background == ReaderBackground.AUTO,
+            autoBackground = !einkMode && snapshot.background == ReaderBackground.AUTO,
         )
         val previousSpec = viewerSpec
         if (!force && previousSpec != null && previousSpec.copy(downsampleFilter = spec.downsampleFilter) == spec) {
@@ -802,7 +810,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         this.pageFinished = pageFinished
         ready = true
         if (resumed) {
-            if (turned) flashOnTurn()
+            if (turned && !einkMode) flashOnTurn()
             progress?.viewed(current, page, pages.size, pageFinished)
             if (shouldPrefetch) {
                 inspectWebtoon()
@@ -1114,12 +1122,24 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         pageTurns = 0
     }
 
+    override fun turned() {
+        if (einkMode && resumed && !closing && status == null) flashOnTurn()
+    }
+
     private fun flashOnTurn() {
         val snapshot = config ?: return
-        if (!snapshot.flashOnPageChange) return
+        if (!einkMode && !snapshot.flashOnPageChange) return
+        val interval = if (snapshot.flashOnPageChange) snapshot.flashEveryPages.coerceIn(1, 10) else 5
         pageTurns++
-        if (pageTurns < snapshot.flashEveryPages.coerceIn(1, 10)) return
+        if (pageTurns < interval) return
         stopFlash()
+        if (einkMode) {
+            val refresh = EinkRefreshHelper.process
+            if (refresh.refresh(root) == EinkRefreshHelper.Strategy.SOFTWARE_DOUBLE_FLASH) {
+                flashJob = readerScope.launch { refresh.doubleFlash { flashColor = it } }
+            }
+            return
+        }
         val duration = snapshot.flashDurationMillis.coerceIn(100, 1500).toLong()
         flashJob = readerScope.launch {
             when (snapshot.flashColor) {
@@ -1156,7 +1176,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun applyAppearance() {
         if (!::root.isInitialized || closing) return
         val snapshot = config
-        val background = snapshot?.background?.let {
+        val background = if (einkMode) AndroidColor.WHITE else snapshot?.background?.let {
             if (it == ReaderBackground.AUTO) detectedBackground ?: it.fallbackColor(resources.configuration)
             else it.fallbackColor(resources.configuration)
         } ?: AndroidColor.BLACK
@@ -1195,28 +1215,34 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
         val insets = WindowCompat.getInsetsController(window, root)
         insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        val darkIcons = if (chromeVisible) {
+        val darkIcons = einkMode || if (chromeVisible) {
             (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES
         } else {
             AndroidColor.luminance(background) > .5f
         }
-        insets.isAppearanceLightStatusBars = darkIcons
-        insets.isAppearanceLightNavigationBars = darkIcons
+        applyReaderSystemBarAppearance(window, root, darkIcons)
         if (snapshot?.fullscreen == true && !chromeVisible && status == null) insets.hide(WindowInsetsCompat.Type.systemBars())
         else insets.show(WindowInsetsCompat.Type.systemBars())
         ViewCompat.requestApplyInsets(root)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP && pageKeys.remove(event.keyCode)) return true
         val snapshot = config
-        val up = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP
-        if ((up || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) && viewer != null && status == null &&
-            pendingUnlock == null && sheet == null && pageActionsTarget == null && snapshot?.volumeKeys == true
+        val current = viewer
+        if (event.action == KeyEvent.ACTION_DOWN && current != null && snapshot != null && status == null &&
+            pendingUnlock == null && sheet == null && pageActionsTarget == null && !closing
         ) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                viewer?.move(up == snapshot.invertVolumeKeys)
+            val forward = readerKeyDirection(
+                event.keyCode, effectiveMode, einkMode, snapshot.volumeKeys, snapshot.invertVolumeKeys,
+            )
+            if (forward != null) {
+                if (event.repeatCount == 0) {
+                    pageKeys.add(event.keyCode)
+                    current.move(forward)
+                }
+                return true
             }
-            return true
         }
         return super.dispatchKeyEvent(event)
     }
@@ -1267,7 +1293,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     }
 
     private fun switchToWeb() {
-        if (incognito || !api.session.current()) return
+        if (einkMode || incognito || !api.session.current()) return
         launchWeb = true
         finish()
     }
@@ -1350,12 +1376,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         @JvmStatic
         fun launch(
             host: Activity, requestCode: Int, origin: String, local: Boolean, sessionKey: String,
-            seriesId: String, bookId: String, page: Int, incognito: Boolean,
+            seriesId: String, bookId: String, page: Int, incognito: Boolean, einkMode: Boolean,
         ): Boolean {
             val intent = Intent(host, NativeReaderActivity::class.java)
                 .putExtra("origin", origin).putExtra("local", local).putExtra("sessionKey", sessionKey)
                 .putExtra("seriesId", seriesId).putExtra("bookId", bookId).putExtra("page", page)
-                .putExtra("incognito", incognito)
+                .putExtra("incognito", incognito).putExtra("einkMode", einkMode)
             host.startActivityForResult(intent, requestCode)
             return true
         }

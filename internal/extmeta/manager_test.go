@@ -954,3 +954,58 @@ func TestScheduledSourceSyncSkipsMeteredNetwork(t *testing.T) {
 		t.Fatal("metered scheduled sync started a download")
 	}
 }
+
+func TestMappingSyncStopsWhenNetworkBecomesMetered(t *testing.T) {
+	defer netguard.SetMetered(false)
+	for _, tc := range []struct {
+		name, switchAfter string
+		permission        bool
+		wantStatus        string
+		wantRequests      int32
+	}{
+		{"after-manifest", "/index.json", false, "skipped", 1},
+		{"after-first-pack", "/first.ndjson", false, "skipped", 2},
+		{"cellular-enabled", "/first.ndjson", true, "success", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			netguard.SetMetered(false)
+			var requests atomic.Int32
+			client := &http.Client{Transport: managerTransport(func(r *http.Request) (*http.Response, error) {
+				requests.Add(1)
+				if r.URL.Path == tc.switchAfter {
+					netguard.SetMetered(true)
+				}
+				body := ""
+				if r.URL.Path == "/index.json" {
+					body = `{"packs":["first.ndjson","second.ndjson"]}`
+				}
+				return managerResponse(r, http.StatusOK, strings.NewReader(body)), nil
+			})}
+			_, m, _ := newTestManager(t, ManagerOptions{HTTPClient: client})
+			src := addManagerSource(t, m, database.MetadataSource{
+				Name: "Fixture", Kind: KindMappingPack, ManifestURL: "https://source.example.test/index.json",
+			})
+			ctx := t.Context()
+			if tc.permission {
+				ctx = netguard.WithCellularPermission(ctx)
+			}
+			run, err := m.StartSourceSync(ctx, src.ID, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var finished SyncRun
+			waitForManager(t, func() bool {
+				for _, item := range m.Syncs() {
+					if item.ID == run.ID && item.CompletedAt != "" {
+						finished = item
+						return true
+					}
+				}
+				return false
+			})
+			if finished.Status != tc.wantStatus || requests.Load() != tc.wantRequests {
+				t.Fatalf("status=%+v, requests=%d; want %s, %d", finished, requests.Load(), tc.wantStatus, tc.wantRequests)
+			}
+		})
+	}
+}

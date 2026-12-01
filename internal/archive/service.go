@@ -244,16 +244,6 @@ func (s *Service) listPagesDirect(ctx context.Context, book database.Book) ([]Pa
 	}
 }
 
-func (s *Service) listZIPPages(ctx context.Context, book database.Book) ([]PageEntry, error) {
-	pages, err := s.zip.ListPages(ctx, book)
-	if err == nil || pages != nil {
-		if unlockErr := s.zip.ensureEncryptedPagesUnlocked(ctx, book, pages); unlockErr != nil {
-			return nil, unlockErr
-		}
-	}
-	return pages, err
-}
-
 func (s *Service) buildPageIndex(ctx context.Context, book database.Book) ([]PageEntry, error) {
 	primary := s.effectiveFormat(ctx, book)
 	var (
@@ -262,7 +252,7 @@ func (s *Service) buildPageIndex(ctx context.Context, book database.Book) ([]Pag
 	)
 	switch primary {
 	case formatZIP:
-		pages, err = s.listZIPPages(ctx, book)
+		pages, err = s.zip.ListPages(ctx, book)
 	case formatRAR:
 		pages, err = s.rar.ListPages(ctx, book)
 	default:
@@ -284,7 +274,7 @@ func (s *Service) buildPageIndex(ctx context.Context, book database.Book) ([]Pag
 			})
 			switch detected {
 			case formatZIP:
-				return s.listZIPPages(ctx, book)
+				return s.zip.ListPages(ctx, book)
 			case formatRAR:
 				return s.rar.ListPages(ctx, book)
 			}

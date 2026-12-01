@@ -9,11 +9,13 @@ import (
 	"math"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
 
 type koboBookmark struct {
@@ -39,7 +41,7 @@ type koboReadingState struct {
 	Statistics        json.RawMessage `json:"Statistics,omitempty"`
 }
 
-func (i koboItem) readingState(progress database.BookReadProgress) json.RawMessage {
+func (s *Server) koboReadingState(i koboItem, device database.KoboDevice, progress database.BookReadProgress) json.RawMessage {
 	created, updated := i.created(), i.created()
 	status := "ReadyToRead"
 	percent, page := 0.0, 0
@@ -62,12 +64,21 @@ func (i koboItem) readingState(progress database.BookReadProgress) json.RawMessa
 			page = *progress.Page
 			status = "Reading"
 		}
-		if i.book.PageCount > 0 {
-			percent = min(100, 100*float64(page)/float64(i.book.PageCount))
+		total := i.book.PageCount
+		if page > 0 || progress.Completed {
+			if pages := s.kobo.CachedComicPageMap(i.book, device); len(pages) > 0 {
+				total = len(pages)
+				// A source page with two halves resumes at the first half.
+				index, _ := slices.BinarySearch(pages, page)
+				page = min(index+1, total)
+			}
+		}
+		if total > 0 {
+			percent = min(100, 100*float64(page)/float64(total))
 		}
 		if progress.Completed {
 			status, percent = "Finished", 100
-			page = max(page, i.book.PageCount)
+			page = max(page, total)
 		}
 		if page > 0 {
 			location, _ = json.Marshal(map[string]string{
@@ -96,13 +107,24 @@ func (s *Server) koboGetState(w http.ResponseWriter, r *http.Request) {
 	}
 	var progress database.BookReadProgress
 	if i.book.ID != "" {
-		progress, _, err = s.store.BookReadProgress(r.Context(), i.book.ID)
+		var found bool
+		ctx := r.Context()
+		progress, found, err = s.store.BookReadProgress(ctx, i.book.ID)
+		if err == nil && !found {
+			var stamp string
+			err = s.store.DB().QueryRowContext(ctx, `SELECT deleted_at FROM book_read_progress_tombstones WHERE user_id=? AND book_id=?`,
+				database.UserIDFromContext(ctx), i.book.ID).Scan(&stamp)
+			if errors.Is(err, sql.ErrNoRows) {
+				err = nil
+			}
+			progress.UpdatedAt, _ = time.Parse(time.RFC3339Nano, stamp)
+		}
 		if err != nil {
 			s.writeDBError(w, r, err)
 			return
 		}
 	}
-	writeJSON(w, 200, []json.RawMessage{i.readingState(progress)})
+	writeJSON(w, 200, []json.RawMessage{s.koboReadingState(i, koboDevice(r), progress)})
 }
 
 func (s *Server) koboPutState(w http.ResponseWriter, r *http.Request) {
@@ -132,12 +154,12 @@ func (s *Server) koboPutState(w http.ResponseWriter, r *http.Request) {
 	status := state.StatusInfo.Status
 	state.LastModified = state.LastModified.UTC()
 	if len(request.ReadingStates) > 1 || (state.EntitlementID != "" && state.EntitlementID != i.id() && state.EntitlementID != i.book.ID) ||
-		state.LastModified.Unix() <= 0 || percent < 0 || percent > 100 ||
+		state.LastModified.Unix() <= 0 || percent < 0 ||
 		(status != "ReadyToRead" && status != "Reading" && status != "Finished") {
 		writeError(w, 400, "INVALID_KOBO_STATE", "Invalid Kobo reading state.")
 		return
 	}
-	if status == "Finished" {
+	if status == "Finished" || percent >= 100 {
 		percent = 100
 	}
 	if status == "ReadyToRead" {
@@ -162,7 +184,7 @@ func (s *Server) koboPutState(w http.ResponseWriter, r *http.Request) {
 		err = s.updateKoboUploadState(ctx, koboDevice(r).ID, i.upload.ID, state, percent)
 	} else {
 		var updated, finished bool
-		updated, finished, err = s.updateKoboComicState(ctx, i.book, state, percent)
+		updated, finished, err = s.updateKoboComicState(ctx, i.book, koboDevice(r), state, percent)
 		if err == nil && updated {
 			userID := database.UserIDFromContext(ctx)
 			s.sse.PublishForUser(userID, "ReadProgressChanged", map[string]any{"bookId": i.book.ID, "userId": userID})
@@ -187,15 +209,60 @@ func koboLocationPage(raw json.RawMessage) int {
 	if json.Unmarshal(raw, &location) != nil {
 		_ = json.Unmarshal(raw, &location.Value)
 	}
-	if stem, ok := strings.CutPrefix(strings.TrimSuffix(path.Base(location.Source), ".xhtml"), "page-"); ok {
-		n, _ := strconv.Atoi(stem)
-		return n
+	for _, value := range []string{location.Source, location.Value} {
+		filename, _, _ := strings.Cut(value, "#")
+		if stem, ok := strings.CutPrefix(strings.TrimSuffix(path.Base(filename), ".xhtml"), "page-"); ok {
+			if n, err := strconv.Atoi(stem); err == nil && n > 0 {
+				return n
+			}
+		}
 	}
 	n, _ := strconv.Atoi(location.Value)
 	return n
 }
 
-func (s *Server) updateKoboComicState(ctx context.Context, book database.Book, state koboReadingState, percent float64) (bool, bool, error) {
+func (s *Server) updateKoboComicState(ctx context.Context, book database.Book, device database.KoboDevice, state koboReadingState, percent float64) (bool, bool, error) {
+	status, stamp := state.StatusInfo.Status, state.LastModified.Format(time.RFC3339Nano)
+	page := koboLocationPage(state.CurrentBookmark.Location)
+	completed := status == "Finished" || percent >= 100
+	total := book.PageCount
+	if status != "ReadyToRead" {
+		pages := s.kobo.CachedComicPageMap(book, device)
+		switch {
+		case len(pages) > 0:
+			total = pages[len(pages)-1]
+			if page >= 1 && page <= len(pages) {
+				completed = completed || page == len(pages)
+				page = pages[page-1]
+			} else if state.CurrentBookmark.ProgressPercent != nil {
+				generated := int(math.Round(percent * float64(len(pages)) / 100))
+				page = pages[max(1, generated)-1]
+			} else {
+				page = 0
+			}
+		case kobo.ComicSplitsSpreads(device):
+			// Without a generated map, the reported percentage is the safer estimate.
+			if state.CurrentBookmark.ProgressPercent != nil && total > 0 {
+				page = int(math.Round(percent * float64(total) / 100))
+			}
+		default:
+			completed = completed || total > 0 && page == total
+			if state.CurrentBookmark.ProgressPercent != nil && (page <= 0 || page > total) && total > 0 {
+				page = int(math.Round(percent * float64(total) / 100))
+			}
+		}
+		if total > 0 {
+			page = min(max(1, page), total)
+		}
+	}
+	var pageValue, completedAt any
+	if completed {
+		completedAt = stamp
+		page = max(page, total)
+	}
+	if page > 0 {
+		pageValue = page
+	}
 	tx, err := s.store.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, false, err
@@ -241,25 +308,6 @@ LEFT JOIN book_read_progress_tombstones d ON d.book_id=t.id AND d.user_id=?`,
 		return false, false, sql.ErrNoRows
 	}
 
-	status, stamp := state.StatusInfo.Status, state.LastModified.Format(time.RFC3339Nano)
-	page := koboLocationPage(state.CurrentBookmark.Location)
-	if book.PageCount > 0 {
-		if state.CurrentBookmark.ProgressPercent != nil && (page <= 0 || page > book.PageCount) {
-			page = int(math.Round(percent * float64(book.PageCount) / 100))
-		}
-		page = min(max(page, 1), book.PageCount)
-	}
-	var pageValue, completedAt any
-	completed := status == "Finished"
-	if completed {
-		completedAt = stamp
-		if book.PageCount > 0 {
-			page = book.PageCount
-		}
-	}
-	if page > 0 && status != "ReadyToRead" {
-		pageValue = page
-	}
 	userID := database.UserIDFromContext(ctx)
 	for index, t := range targets {
 		updated, _ := time.Parse(time.RFC3339Nano, t.updated.String)
@@ -267,6 +315,18 @@ LEFT JOIN book_read_progress_tombstones d ON d.book_id=t.id AND d.user_id=?`,
 		if !state.LastModified.After(updated) || !state.LastModified.After(deleted) {
 			if index == 0 {
 				return false, false, nil
+			}
+			continue
+		}
+		if status == "ReadyToRead" {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at) VALUES(?,?,?,?)
+ON CONFLICT(user_id,book_id) DO UPDATE SET series_id=excluded.series_id,deleted_at=excluded.deleted_at`,
+				userID, t.id, t.series, stamp); err != nil {
+				return false, false, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress WHERE user_id=? AND book_id=?`, userID, t.id); err != nil {
+				return false, false, err
 			}
 			continue
 		}

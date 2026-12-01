@@ -84,7 +84,7 @@ func (s *Service) visitIndexedConversionPages(ctx context.Context, book database
 	return ctx.Err()
 }
 
-// RenderPDFPages holds one PDFium document for the entire batch. A zero
+// RenderPDFPages reuses the source and parsed cross-reference across pages. A zero
 // maxEdge uses the reader's 170 DPI and 2200 pixel limit.
 func (s *Service) RenderPDFPages(ctx context.Context, book database.Book, maxEdge int,
 	beforePage func(context.Context) error, visit func(ConversionPage) error,
@@ -125,48 +125,45 @@ func (s *pdfService) renderBatch(ctx context.Context, book database.Book, maxEdg
 	if maxEdge <= 0 {
 		maxEdge, scale = 2200, 170.0/72
 	}
-	return s.renderer.document(reader, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT) error {
-		total, err := pdfiumPageCount(instance, doc)
-		if err != nil {
+	total, err := s.renderer.count(reader)
+	if err != nil {
+		return err
+	}
+	if total == 0 {
+		return ErrInvalidPDF
+	}
+	for number := 1; number <= total; number++ {
+		// A throttled conversion must release the worker between pages.
+		if err := beforePage(ctx); err != nil {
 			return err
 		}
-		if total == 0 {
-			return ErrInvalidPDF
+		reader.remaining, reader.calls = pdfParseBudget, 0
+		if remote, ok := source.(*pdfRangeReader); ok {
+			remote.remaining = 256 << 20
 		}
-		for number := 1; number <= total; number++ {
-			if err := beforePage(ctx); err != nil {
-				return err
+		if direct != nil && !direct.encrypted {
+			directReader.remaining, directReader.calls, directReader.err = pdfParseBudget, 0, nil
+			data, _, err := extractPDFPage(direct, &pdfPageIndex{Lazy: true}, number)
+			// The cross-reference remains useful across pages. Parsed
+			// objects can include large page-specific resource dictionaries.
+			clear(direct.objects)
+			if directReader.err != nil && !errors.Is(directReader.err, ErrPageTooLarge) {
+				return directReader.err
 			}
-			reader.remaining, reader.calls = pdfParseBudget, 0
-			if remote, ok := source.(*pdfRangeReader); ok {
-				remote.remaining = 256 << 20
-			}
-			if direct != nil && !direct.encrypted {
-				directReader.remaining, directReader.calls, directReader.err = pdfParseBudget, 0, nil
-				data, _, err := extractPDFPage(direct, &pdfPageIndex{Lazy: true}, number)
-				// The cross-reference remains useful across pages. Parsed
-				// objects can include large page-specific resource dictionaries.
-				clear(direct.objects)
-				if directReader.err != nil && !errors.Is(directReader.err, ErrPageTooLarge) {
-					return directReader.err
+			if err == nil {
+				if err := visit(ConversionPage{Data: data}); err != nil {
+					return err
 				}
-				if err == nil {
-					if err := visit(ConversionPage{Data: data}); err != nil {
-						return err
-					}
-					continue
-				}
+				continue
 			}
-			err := renderPDFPage(instance, doc, number, maxEdge, scale, func(img image.Image) error {
+		}
+		if err := s.renderer.document(reader, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT) error {
+			return renderPDFPage(instance, doc, number, maxEdge, scale, func(img image.Image) error {
 				return visit(ConversionPage{Rendered: img})
 			})
-			if reader.err != nil {
-				return reader.err
-			}
-			if err != nil {
-				return err
-			}
+		}); err != nil {
+			return err
 		}
-		return ctx.Err()
-	})
+	}
+	return ctx.Err()
 }

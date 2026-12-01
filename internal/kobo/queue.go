@@ -31,11 +31,13 @@ type QueueStatus struct {
 }
 
 type conversionTask struct {
-	job     Job
-	element *list.Element
-	done    chan struct{}
-	path    string
-	err     error
+	job      Job
+	element  *list.Element
+	done     chan struct{}
+	urgent   chan struct{}
+	promoted bool // guarded by Queue.mu
+	path     string
+	err      error
 }
 
 type Queue struct {
@@ -111,11 +113,14 @@ func (q *Queue) submit(job Job, urgent bool) (*conversionTask, string, error) {
 		return nil, "", ErrQueueClosed
 	}
 	if task := q.tasks[job.Key]; task != nil {
-		if urgent && task.element != nil {
-			if job.Convert != nil {
-				task.job = job
+		if urgent {
+			task.promote()
+			if task.element != nil {
+				if job.Convert != nil {
+					task.job = job
+				}
+				q.pending.MoveToFront(task.element)
 			}
-			q.pending.MoveToFront(task.element)
 		}
 		return task, "", nil
 	}
@@ -125,8 +130,9 @@ func (q *Queue) submit(job Job, urgent bool) (*conversionTask, string, error) {
 	if job.Key.BookID == "" || job.Key.ProfileHash == "" || job.Convert == nil {
 		return nil, "", errors.New("invalid Kobo conversion job")
 	}
-	task := &conversionTask{job: job, done: make(chan struct{})}
+	task := &conversionTask{job: job, done: make(chan struct{}), urgent: make(chan struct{})}
 	if urgent {
+		task.promote()
 		task.element = q.pending.PushFront(task)
 	} else {
 		task.element = q.pending.PushBack(task)
@@ -199,7 +205,9 @@ func (q *Queue) run() {
 		task.element, q.active = nil, task
 		q.mu.Unlock()
 		path, err := q.cache.Write(q.ctx, task.job.Key, func(out io.Writer) error {
-			return task.job.Convert(q.ctx, out, q.waitPage)
+			return task.job.Convert(q.ctx, out, func(ctx context.Context) error {
+				return q.waitPage(ctx, task)
+			})
 		})
 		q.mu.Lock()
 		q.active, task.path, task.err = nil, path, err
@@ -214,12 +222,23 @@ func (q *Queue) run() {
 	}
 }
 
-func (q *Queue) waitPage(ctx context.Context) error {
+func (t *conversionTask) promote() {
+	if !t.promoted {
+		t.promoted = true
+		close(t.urgent)
+	}
+}
+
+func (q *Queue) waitPage(ctx context.Context, task *conversionTask) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		q.mu.Lock()
+		if task.promoted {
+			q.mu.Unlock()
+			return ctx.Err()
+		}
 		now := time.Now()
 		reservation := q.limiter.ReserveN(now, 1)
 		delay := reservation.DelayFrom(now)
@@ -235,6 +254,9 @@ func (q *Queue) waitPage(ctx context.Context) error {
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-task.urgent:
 			timer.Stop()
 			return ctx.Err()
 		case <-changed:

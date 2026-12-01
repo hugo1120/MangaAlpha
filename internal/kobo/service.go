@@ -92,7 +92,21 @@ func comicTitle(book database.Book) string {
 
 func comicKey(book database.Book, device database.KoboDevice) CacheKey {
 	revision := hashRevision(archive.BookVersion(book), comicTitle(book))
+	if ComicSplitsSpreads(device) {
+		revision = hashRevision(revision, "comic-page-map-v1")
+	}
 	return CacheKey{BookID: book.ID, ProfileHash: ProfileHash(device), Revision: revision}
+}
+
+// CachedComicPageMap maps generated pages (slice index + 1) to source pages.
+func (s *Service) CachedComicPageMap(book database.Book, device database.KoboDevice) []int {
+	if !ComicSplitsSpreads(device) && book.PageCount > 0 {
+		return nil
+	}
+	if file, ok := s.Cache.Get(comicKey(book, device)); ok {
+		return readComicPageMap(file)
+	}
+	return nil
 }
 
 func hashRevision(parts ...string) string {
@@ -217,6 +231,7 @@ type SyncPlan struct {
 	PreviousPoint string
 	Books         []database.Book
 	Uploads       []database.KoboUpload
+	Active        []database.KoboEntitlement
 	Changes       []database.KoboEntitlement
 	Progress      map[string]database.BookReadProgress
 	StateOnly     map[string]bool
@@ -283,7 +298,7 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 		}
 	}
 	return SyncPlan{PreviousPoint: device.SyncPointJSON, Books: books, Uploads: uploads,
-		Changes: changes, Progress: progress, StateOnly: stateOnly}, nil
+		Active: desired, Changes: changes, Progress: progress, StateOnly: stateOnly}, nil
 }
 
 func diffEntitlements(previous, desired []database.KoboEntitlement) []database.KoboEntitlement {

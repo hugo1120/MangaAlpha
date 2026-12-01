@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -60,7 +62,7 @@ func (f koboHTTPFixture) request(method, path, username string, body io.Reader, 
 	}
 	w := httptest.NewRecorder()
 	f.server.Handler().ServeHTTP(w, r)
-	if w.Code != status {
+	if status >= 0 && w.Code != status {
 		f.t.Fatalf("%s returned %d, want %d: %.400s", method, w.Code, status, w.Body.String())
 	}
 	return w
@@ -378,7 +380,7 @@ func TestKoboHTTPSendUploadIsolationProgressAndRemoval(t *testing.T) {
 	w := f.upload(reader, bytes.NewReader(raw), device, 201)
 	u := koboTestDecode[map[string]any](t, w)
 	if u["title"] != "Fixture Novel" || u["authors"] != "Fixture Author" || u["isKepub"] != true || u["hasCover"] != true ||
-		u["sizeBytes"] != float64(len(raw)) || strings.Contains(w.Body.String(), "filePath") {
+		u["sizeBytes"].(float64) <= float64(len(raw)) || strings.Contains(w.Body.String(), "filePath") {
 		t.Fatal("incorrect upload metadata")
 	}
 	id := u["id"].(string)
@@ -416,7 +418,7 @@ func TestKoboHTTPSendUploadIsolationProgressAndRemoval(t *testing.T) {
 		t.Fatal("upload state lost LWW ordering or bookmark")
 	}
 	list := koboTestDecode[map[string]any](t, f.jsonRequest("GET", "/admin/api/kobo-send", reader, nil, 200))
-	if list["usedBytes"] != float64(len(raw)) || list["maxBookBytes"] != float64(200*koboMiB) || list["quotaBytes"] != float64(5*koboGiB) {
+	if list["usedBytes"] != u["sizeBytes"] || list["maxBookBytes"] != float64(200*koboMiB) || list["quotaBytes"] != float64(5*koboGiB) {
 		t.Fatal("unexpected upload limits")
 	}
 	f.jsonRequest("DELETE", sendPath, reader, nil, 204)
@@ -589,6 +591,219 @@ SELECT printf('fixture-%03d',n),?,'fixture.epub','Fixture','fixture',1,1,1 FROM 
 		t.Fatal("device checkpoint was not persisted")
 	}
 	f.request("GET", path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": "not_base64"}, 400)
+}
+
+func TestKoboHTTPFullSyncWithoutCursorReplaysAllActiveEntitlements(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	path, deviceID := f.createDevice("fixture-owner", map[string]any{"name": "Fixture device"})
+	f.sql(`WITH RECURSIVE fixture(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixture WHERE n < ?)
+INSERT INTO kobo_uploads(id,user_id,filename,title,file_path,size_bytes,created_at,updated_at)
+SELECT printf('fixture-%03d',n),?,'fixture.epub','Fixture','fixture',1,1,1 FROM fixture`,
+		koboSyncPageSize+2, database.PrimaryAdminUserID)
+	url := path + "/v1/library/sync"
+	first := f.request("GET", url, "", nil, nil, 200)
+	retry := f.request("GET", url, "", nil, nil, 200)
+	if !bytes.Equal(first.Body.Bytes(), retry.Body.Bytes()) || retry.Header().Get("x-kobo-sync") != "" {
+		t.Fatal("cursorless retry did not replay the full entitlement list")
+	}
+	changes := koboTestDecode[[]map[string]json.RawMessage](t, retry)
+	if len(changes) != koboSyncPageSize+2 {
+		t.Fatalf("full sync returned %d items", len(changes))
+	}
+	for _, item := range changes {
+		if item["NewEntitlement"] == nil {
+			t.Fatalf("full sync returned a non-new entitlement: %v", item)
+		}
+	}
+	rows, err := f.store.ListKoboEntitlements(t.Context(), deviceID)
+	if err != nil || len(rows) != len(changes) {
+		t.Fatalf("retry changed committed rows: %d, %v", len(rows), err)
+	}
+	f.sync(path, retry.Header().Get("x-kobo-synctoken"), "", "")
+}
+
+func TestKoboUploadDiskQuotaIncludesAllFilesAndSerializesUploads(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	raw := koboFixtureEPUB(t)
+	w := f.upload(owner, bytes.NewReader(raw), "", 201)
+	sample := koboTestDecode[struct {
+		ID        string
+		SizeBytes int64
+	}](t, w)
+	ctx := t.Context()
+	upload, err := f.store.KoboUploadByID(ctx, sample.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actual int64
+	for _, path := range []string{upload.FilePath, upload.KepubPath, upload.CoverPath} {
+		info, err := os.Stat(path)
+		if err != nil || info.Size() == 0 {
+			t.Fatalf("missing retained upload file: %v", err)
+		}
+		actual += info.Size()
+	}
+	if sample.SizeBytes != actual || upload.SizeBytes != actual || actual <= int64(len(raw)) {
+		t.Fatalf("recorded size %d / %d, disk usage %d", sample.SizeBytes, upload.SizeBytes, actual)
+	}
+	f.sql(`UPDATE kobo_uploads SET size_bytes=? WHERE id=?`, len(raw), sample.ID)
+	f.server.koboUploadAccounts.Delete(database.PrimaryAdminUserID) // Simulate a server opening legacy upload rows.
+	list := koboTestDecode[struct{ UsedBytes int64 }](t, f.request("GET", "/admin/api/kobo-send", owner, nil, nil, 200))
+	if list.UsedBytes != actual {
+		t.Fatalf("legacy upload accounted for %d bytes, want %d", list.UsedBytes, actual)
+	}
+	f.jsonRequest("DELETE", "/admin/api/kobo-send/"+sample.ID, owner, nil, 204)
+	if used, err := f.store.UserKoboUploadBytes(ctx); err != nil || used != 0 {
+		t.Fatalf("deletion left %d reserved bytes: %v", used, err)
+	}
+
+	dir := filepath.Dir(filepath.Dir(upload.FilePath))
+	// Seed a quota balance so the original and cover fit, but conversion does not.
+	balance := 5*koboGiB - actual + 1
+	f.sql(`INSERT INTO kobo_uploads(id,user_id,filename,title,file_path,size_bytes,created_at,updated_at)
+VALUES('quota-fixture',?,'fixture.epub','Fixture','fixture',?,1,1)`, database.PrimaryAdminUserID, balance)
+	rejected := f.upload(owner, bytes.NewReader(raw), "", 413)
+	if !strings.Contains(rejected.Body.String(), "KOBO_QUOTA_EXCEEDED") {
+		t.Fatal("conversion did not enforce quota")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("failed conversion left files: %d directories, %v", len(entries), err)
+	}
+
+	f.sql(`UPDATE kobo_uploads SET size_bytes=? WHERE id='quota-fixture'`, balance-1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	results := make(chan int, 2)
+	go func() {
+		reader := io.MultiReader(koboFixtureReadFunc(func([]byte) (int, error) {
+			close(entered)
+			<-release
+			return 0, io.EOF
+		}), bytes.NewReader(raw))
+		results <- f.upload(owner, reader, "", -1).Code
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		<-results
+		t.Fatal("first upload did not reach the file body")
+	}
+	secondRead := make(chan struct{})
+	go func() {
+		reader := io.MultiReader(koboFixtureReadFunc(func([]byte) (int, error) {
+			close(secondRead)
+			return 0, io.EOF
+		}), bytes.NewReader(raw))
+		results <- f.upload(owner, reader, "", -1).Code
+	}()
+	select {
+	case <-secondRead:
+		t.Error("second upload read its body while the first held the user quota")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	one, two := <-results, <-results
+	if min(one, two) != 201 || max(one, two) != 413 {
+		t.Fatalf("concurrent upload statuses: %d, %d", one, two)
+	}
+	if used, err := f.store.UserKoboUploadBytes(ctx); err != nil || used != 5*koboGiB {
+		t.Fatalf("concurrent accounted usage = %d, err=%v", used, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatalf("unexpected retained upload directories: %v, %v", entries, err)
+	}
+	files, err := os.ReadDir(filepath.Join(dir, entries[0].Name()))
+	if err != nil || len(files) != 3 {
+		t.Fatalf("unexpected retained files: %v, %v", files, err)
+	}
+}
+
+type koboFixtureReadFunc func([]byte) (int, error)
+
+func (f koboFixtureReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestKoboSplitComicProgressRoundTrip(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	book := f.seedComic(false)
+	lib, err := f.store.Library(t.Context(), book.LibraryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wide bytes.Buffer
+	if err := png.Encode(&wide, image.NewGray(image.Rect(0, 0, 90, 45))); err != nil {
+		t.Fatal(err)
+	}
+	comic := koboFixtureZip(t, map[string][]byte{
+		"1.png": wide.Bytes(), "2.png": koboFixturePNG(t), "3.png": wide.Bytes(),
+	})
+	if err := os.WriteFile(filepath.Join(lib.RootPath, book.FileID), comic, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.sql(`UPDATE books SET size=? WHERE id=?`, len(comic), book.ID)
+	path, _ := f.createDevice(owner, map[string]any{"name": "Fixture", "spreadMode": "split"})
+	downloaded := f.request("GET", path+"/v1/books/comic:"+book.ID+"/download", "", nil, nil, 200)
+	assertKoboZipEntry(t, downloaded.Body.Bytes(), "META-INF/mangaalpha-pages.json", "[1,1,2,3,3]")
+	statePath := path + "/v1/library/comic:" + book.ID + "/state"
+	at := time.Now().UTC()
+	for _, step := range []struct {
+		generated, source, resume int
+		finished                  bool
+	}{{2, 1, 1, false}, {3, 2, 3, false}, {4, 3, 4, false}, {5, 3, 5, true}} {
+		at = at.Add(time.Second)
+		f.jsonRequest("PUT", statePath, "", map[string]any{
+			"LastModified": at, "StatusInfo": map[string]string{"Status": "Reading"},
+			"CurrentBookmark": map[string]any{
+				"ProgressPercent": float64(step.generated*20 - 1),
+				"Location":        map[string]string{"Value": fmt.Sprintf("OEBPS/page-%d.xhtml#kobo.1.1", step.generated)},
+			},
+		}, 200)
+		saved, found, err := f.store.BookReadProgress(t.Context(), book.ID)
+		if err != nil || !found || saved.Page == nil || *saved.Page != step.source || saved.Completed != step.finished {
+			t.Fatalf("generated %d produced wrong source progress: %+v (%v)", step.generated, saved, err)
+		}
+		read := koboTestDecode[[]koboReadingState](t, f.request("GET", statePath, "", nil, nil, 200))[0]
+		if page := koboLocationPage(read.CurrentBookmark.Location); page != step.resume ||
+			math.Abs(*read.CurrentBookmark.ProgressPercent-float64(step.resume*20)) > 0.01 ||
+			(read.StatusInfo.Status == "Finished") != step.finished {
+			t.Fatalf("generated %d returned wrong bookmark: %+v", step.generated, read)
+		}
+	}
+}
+
+func TestKoboReadyToReadClearsContinueReadingAndRejectsOlderProgress(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	book := f.seedComic(false)
+	path, _ := f.createDevice(owner, map[string]any{"name": "Fixture device"})
+	statePath := path + "/v1/library/comic:" + book.ID + "/state"
+	list := func() bool {
+		w := f.request("GET", "/api/v1/books?read_status=IN_PROGRESS", owner, nil, nil, 200)
+		return strings.Contains(w.Body.String(), book.ID)
+	}
+	f.jsonRequest("PATCH", "/api/v1/books/"+book.ID+"/read-progress", owner, map[string]int{"page": 2}, 204)
+	if !list() {
+		t.Fatal("in-progress book did not appear in continue reading")
+	}
+	saved, _, err := f.store.BookReadProgress(t.Context(), book.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(at time.Time, status string) {
+		f.jsonRequest("PUT", statePath, "", map[string]any{
+			"LastModified": at, "StatusInfo": map[string]string{"Status": status},
+			"CurrentBookmark": map[string]int{"ProgressPercent": 30},
+		}, 200)
+	}
+	stamp := saved.UpdatedAt.Add(time.Second)
+	write(stamp, "ReadyToRead")
+	write(saved.UpdatedAt.Add(time.Millisecond), "Reading")
+	read := koboTestDecode[[]koboReadingState](t, f.request("GET", statePath, "", nil, nil, 200))[0]
+	if list() || read.StatusInfo.Status != "ReadyToRead" || !read.LastModified.Equal(stamp) {
+		t.Fatalf("reset was lost or still appeared in continue reading: %+v", read)
+	}
 }
 
 func TestKoboHTTPCatalogScopeAndPreconversion(t *testing.T) {

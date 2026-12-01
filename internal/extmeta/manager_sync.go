@@ -948,6 +948,9 @@ func (m *Manager) syncBangumi(ctx context.Context, client *http.Client, src data
 }
 
 func (m *Manager) downloadMappings(ctx context.Context, client *http.Client, src database.MetadataSource, staging string) ([]MappingRecord, error) {
+	if err := netguard.CheckDownload(ctx); err != nil {
+		return nil, err
+	}
 	urls := []string{src.DownloadURL}
 	if src.ManifestURL != "" {
 		var index struct {
@@ -984,6 +987,9 @@ func (m *Manager) downloadMappings(ctx context.Context, client *http.Client, src
 	var records []MappingRecord
 	var size int64
 	for _, packURL := range urls {
+		if err := netguard.CheckDownload(ctx); err != nil {
+			return nil, err
+		}
 		path := filepath.Join(staging, "pack")
 		out, err := downloadAndDecompressToFileWithLimit(ctx, client, packURL, src.Compression, path, maxMappingsStreamBytes, nil)
 		if err != nil {

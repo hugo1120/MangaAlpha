@@ -26,24 +26,24 @@ import (
 const pdfRenderVersion = "pdfium-jpeg-v1"
 
 type pdfRenderer struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	once   sync.Once
-	mu     sync.RWMutex
-	pool   pdfium.Pool
-	err    error
+	ctx     context.Context
+	cancel  context.CancelFunc
+	once    sync.Once
+	mu      sync.RWMutex
+	pool    pdfium.Pool
+	workers int
+	err     error
 }
 
 func newPDFRenderer() *pdfRenderer {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &pdfRenderer{ctx: ctx, cancel: cancel}
+	return &pdfRenderer{ctx: ctx, cancel: cancel, workers: min(2, runtime.NumCPU())}
 }
 
 func (r *pdfRenderer) init() {
-	workers := min(2, runtime.NumCPU())
 	initPool := func(config wazero.RuntimeConfig) (pdfium.Pool, error) {
 		pool, err := webassembly.Init(webassembly.Config{
-			MaxIdle: workers, MaxTotal: workers,
+			MaxIdle: r.workers, MaxTotal: r.workers,
 			FSConfig: wazero.NewFSConfig(), Stdout: io.Discard, Stderr: io.Discard,
 			RuntimeConfig: config.
 				WithCoreFeatures(api.CoreFeaturesV2 | experimental.CoreFeaturesExceptionHandling).

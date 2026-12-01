@@ -239,3 +239,46 @@ func TestKoboQueueTimeBetweenPagesAndHotQPS(t *testing.T) {
 		t.Fatalf("closed queue: %v", err)
 	}
 }
+
+func TestKoboQueueEnsureNowWakesRunningConversion(t *testing.T) {
+	cache, err := NewCache(t.TempDir(), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := NewQueue(cache, 0.01)
+	defer queue.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	waiting := make(chan struct{})
+	job := Job{Key: CacheKey{BookID: "running", ProfileHash: "profile"}, Convert: func(ctx context.Context, w io.Writer, before func(context.Context) error) error {
+		for page := range 4 {
+			if page == 1 {
+				close(waiting)
+			}
+			if err := before(ctx); err != nil {
+				return err
+			}
+		}
+		_, err := io.WriteString(w, "complete")
+		return err
+	}}
+	if err := queue.Enqueue(job); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-time.After(25 * time.Millisecond):
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := queue.EnsureNow(ctx, Job{Key: job.Key}); err != nil {
+		t.Fatalf("running conversion remained throttled: %v", err)
+	}
+	if status := queue.Status(); status.CompletedCount != 1 || status.FailedCount != 0 {
+		t.Fatalf("conversion ran more than once or failed: %+v", status)
+	}
+}

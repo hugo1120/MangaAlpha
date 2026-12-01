@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -24,8 +25,9 @@ import (
 )
 
 const (
-	epubMimetype  = "application/epub+zip"
-	epubContainer = `<?xml version="1.0" encoding="UTF-8"?>
+	comicPageMapEntry = "META-INF/mangaalpha-pages.json"
+	epubMimetype      = "application/epub+zip"
+	epubContainer     = `<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`
 )
 
@@ -85,7 +87,8 @@ func ConvertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 	if err := writeEPUBEntry(zw, "META-INF/container.xml", epubContainer); err != nil {
 		return err
 	}
-	count := 0
+	sourcePage := 0
+	var pageMap []int
 	err = source(ctx, func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -95,6 +98,7 @@ func ConvertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 		}
 		return nil
 	}, func(page archive.ConversionPage) error {
+		sourcePage++
 		src, err := decodeComicPage(page)
 		if err != nil {
 			return err
@@ -108,8 +112,8 @@ func ConvertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 				return err
 			}
 			img := processComicImage(src, part, model, device)
-			count++
-			if err := writeComicPage(zw, count, img, direction); err != nil {
+			pageMap = append(pageMap, sourcePage)
+			if err := writeComicPage(zw, len(pageMap), img, direction); err != nil {
 				return err
 			}
 		}
@@ -121,10 +125,19 @@ func ConvertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if count == 0 {
+	if len(pageMap) == 0 {
 		return errors.New("comic has no pages")
 	}
-	if err := writeComicPackage(zw, meta, count, direction); err != nil {
+	if len(pageMap) != sourcePage {
+		data, err := json.Marshal(pageMap)
+		if err != nil {
+			return err
+		}
+		if err := writeEPUBEntry(zw, comicPageMapEntry, string(data)); err != nil {
+			return err
+		}
+	}
+	if err := writeComicPackage(zw, meta, len(pageMap), direction); err != nil {
 		return err
 	}
 	return zw.Close()
@@ -205,4 +218,46 @@ func writeComicPackage(zw *zip.Writer, meta ComicMeta, count int, direction stri
 	}
 	return writeEPUBEntry(zw, "OEBPS/toc.ncx", fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="%s"/><meta name="dtb:depth" content="1"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head><docTitle><text>%s</text></docTitle><navMap><navPoint id="start" playOrder="1"><navLabel><text>%s</text></navLabel><content src="page-1.xhtml"/></navPoint></navMap></ncx>`, id, title, title))
+}
+
+// readComicPageMap reads only the generated KePub, without opening the source comic.
+func readComicPageMap(file string) []int {
+	zr, err := zip.OpenReader(file)
+	if err != nil {
+		return nil
+	}
+	defer zr.Close()
+	count := 0
+	for _, entry := range zr.File {
+		if strings.HasPrefix(entry.Name, "OEBPS/page-") && strings.HasSuffix(entry.Name, ".xhtml") {
+			count++
+		}
+		if entry.Name != comicPageMapEntry || entry.UncompressedSize64 > 4<<20 {
+			continue
+		}
+		data, err := readEPUBEntry(entry, 4<<20)
+		if err != nil {
+			return nil
+		}
+		var pages []int
+		if json.Unmarshal(data, &pages) != nil || len(pages) == 0 || pages[0] != 1 {
+			return nil
+		}
+		for i := 1; i < len(pages); i++ {
+			if pages[i] < pages[i-1] || pages[i] > pages[i-1]+1 {
+				return nil
+			}
+		}
+		return pages
+	}
+	// An unsplit conversion preserves the original XHTML names and page order.
+	pages := make([]int, count)
+	for i := range pages {
+		pages[i] = i + 1
+	}
+	return pages
+}
+
+func ComicSplitsSpreads(device database.KoboDevice) bool {
+	return device.SpreadMode != "keep" && device.SpreadMode != "rotate"
 }

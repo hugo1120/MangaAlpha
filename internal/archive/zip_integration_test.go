@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -209,7 +210,7 @@ VALUES('book','series','lib','file','folder','book.cbz',?,'fixture','',1,CURRENT
 	return service, book
 }
 
-func TestZIPListPagesReadsOnlyCentralDirectory(t *testing.T) {
+func TestZIPListPagesDefersOffsetsExceptPasswordSample(t *testing.T) {
 	entries := make(map[string][]byte, 50)
 	for i := 1; i <= 50; i++ {
 		var buf bytes.Buffer
@@ -250,18 +251,19 @@ func TestZIPListPagesReadsOnlyCentralDirectory(t *testing.T) {
 				return countingZIPReader{bytes.NewReader(raw), &reads}, int64(len(raw)), nil
 			}
 
-			pages, err := service.zip.ListPages(t.Context(), book)
-			if err != nil || len(pages) != len(entries) {
-				t.Fatalf("ListPages returned %d pages, error %v", len(pages), err)
-			}
-			if count := reads.Load(); count > 3 || count == 0 {
-				t.Fatalf("50-page ListPages made %d ReadAt calls, want at most 3", count)
-			}
-			t.Logf("50-page ListPages used %d ReadAt calls", reads.Load())
+			maxReads := int64(3)
 			if mode != "plain" {
 				if err := service.store.SaveArchivePasswordBinding(t.Context(), book, fixturePassword); err != nil {
 					t.Fatal(err)
 				}
+				maxReads += 2 // Local header and compressed bytes of one encrypted page.
+			}
+			pages, err := service.zip.ListPages(t.Context(), book)
+			if err != nil || len(pages) != len(entries) {
+				t.Fatalf("ListPages returned %d pages, error %v", len(pages), err)
+			}
+			if count := reads.Load(); count > maxReads || count == 0 {
+				t.Fatalf("50-page ListPages made %d ReadAt calls, want at most %d", count, maxReads)
 			}
 			for _, number := range []int{1, 50} {
 				page, err := service.zip.ReadPage(t.Context(), book, number)
@@ -270,7 +272,7 @@ func TestZIPListPagesReadsOnlyCentralDirectory(t *testing.T) {
 					t.Fatalf("page %d differs from original PNG: %v", number, err)
 				}
 			}
-			if count := reads.Load(); count > 7 {
+			if count := reads.Load(); count > maxReads+4 {
 				t.Fatalf("index and two page reads made %d ReadAt calls", count)
 			}
 			// A new service can resolve a page from an index persisted with no data offsets.
@@ -367,5 +369,42 @@ func TestZIPListPagesSharesBuildAfterFirstCallerCancels(t *testing.T) {
 	}
 	if got := opens.Load(); got != 2 {
 		t.Fatalf("expected one index open and one image open, got %d", got)
+	}
+}
+
+func TestZIPColdPasswordValidationRejectsInvalidEntrySizes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		field    int
+		declared uint32
+		want     error
+	}{
+		{"compressed-limit", 20, 1<<20 + 1, ErrPageTooLarge},
+		{"uncompressed-limit", 24, 1<<20 + 1, ErrPageTooLarge},
+		{"outside-archive", 20, 2048, ErrInvalidZIP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const password = "zip-fixture-password"
+			raw := buildEncryptedTestZIP(t, map[string][]byte{"1.png": []byte("fixture image")}, password, "zipcrypto-store")
+			directory := int(binary.LittleEndian.Uint32(raw[len(raw)-6:]))
+			binary.LittleEndian.PutUint32(raw[directory+tc.field:], tc.declared)
+			service, book := zipIndexTestService(t, len(raw))
+			if err := service.store.SetSetting(t.Context(), "max_page_size", "1048576"); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.store.SaveArchivePasswordBinding(t.Context(), book, password); err != nil {
+				t.Fatal(err)
+			}
+			var reads atomic.Int64
+			service.zip.open = func(context.Context, database.Book) (ReaderAtCloser, int64, error) {
+				return countingZIPReader{bytes.NewReader(raw), &reads}, int64(len(raw)), nil
+			}
+			if pages, err := service.zip.ListPages(t.Context(), book); !errors.Is(err, tc.want) || pages != nil {
+				t.Fatalf("ListPages = %v, %v; want %v", pages, err, tc.want)
+			}
+			if _, found, err := service.store.ArchiveIndexRaw(t.Context(), book.ID); err != nil || found {
+				t.Fatalf("invalid entry persisted an index: found=%v, err=%v", found, err)
+			}
+		})
 	}
 }

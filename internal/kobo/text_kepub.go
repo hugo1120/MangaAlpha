@@ -239,11 +239,12 @@ func ExtractEPUBMetadata(epubPath string) (EPUBMeta, error) {
 
 func ConvertTextEPUBToKepub(srcPath, dstPath string) error {
 	return publishFile(dstPath, func(out *os.File) error {
-		return convertTextEPUB(context.Background(), srcPath, out)
+		return WriteTextKepub(context.Background(), srcPath, out)
 	})
 }
 
-func convertTextEPUB(ctx context.Context, srcPath string, out io.Writer) error {
+// WriteTextKepub converts an EPUB into a caller-owned output stream.
+func WriteTextKepub(ctx context.Context, srcPath string, out io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

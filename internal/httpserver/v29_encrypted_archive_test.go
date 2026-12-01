@@ -406,3 +406,39 @@ func TestV29EncryptedArchivesUnlockAutoRetryAndAdminClear(t *testing.T) {
 		t.Fatalf("expected 0 passwords after clear all, got %s", listRec2.Body.String())
 	}
 }
+
+func TestColdZIPPagesRejectStaleRememberedPassword(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	book := f.seedComic(false)
+	lib, err := f.store.Library(t.Context(), book.LibraryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(lib.RootPath, book.FileID)
+	statePath := "/api/v1/books/" + book.ID + "/pages"
+	unlockPath := "/admin/api/books/" + book.ID + "/unlock"
+	writeEncryptedCBZForHTTPTest(t, file, "first-fixture-password", 2, true)
+	firstInfo, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sql(`UPDATE books SET size=? WHERE id=?`, firstInfo.Size(), book.ID)
+	f.jsonRequest("POST", unlockPath, "fixture-owner", map[string]string{"password": "first-fixture-password"}, 200)
+	writeEncryptedCBZForHTTPTest(t, file, "replacement-fixture-password", 3, true)
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sql(`UPDATE books SET size=? WHERE id=?`, info.Size(), book.ID)
+	for range 2 {
+		w := f.request("GET", statePath, "fixture-owner", nil, nil, http.StatusLocked)
+		if got := koboTestDecode[map[string]string](t, w)["error"]; got != "ARCHIVE_PASSWORD_INVALID" {
+			t.Fatalf("stale binding returned %q", got)
+		}
+	}
+	f.jsonRequest("POST", unlockPath, "fixture-owner", map[string]string{"password": "replacement-fixture-password"}, 200)
+	w := f.request("GET", statePath, "fixture-owner", nil, nil, 200)
+	if pages := koboTestDecode[[]json.RawMessage](t, w); len(pages) != 3 {
+		t.Fatalf("replacement archive returned %d pages", len(pages))
+	}
+}

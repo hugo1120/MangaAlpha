@@ -70,10 +70,11 @@ type Server struct {
 	bgmOAuthStates *bangumiOAuthStateStore
 	agentAuth      *agentAuthStore
 
-	placeholder    []byte
-	kobo           *kobo.Service
-	koboSettingsMu sync.Mutex
-	koboHints      chan struct{}
+	placeholder        []byte
+	kobo               *kobo.Service
+	koboSettingsMu     sync.Mutex
+	koboUploadAccounts sync.Map // user ID -> *koboUploadAccount
+	koboHints          chan struct{}
 }
 
 type RuntimeInfo struct {
@@ -781,6 +782,8 @@ func (s *Server) archiveError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "SOLID_RAR_NOT_SUPPORTED", err.Error())
 	case errors.Is(err, archive.ErrArchivePasswordRequired):
 		writeError(w, http.StatusUnprocessableEntity, "ARCHIVE_PASSWORD_REQUIRED", "此压缩包已加密，请输入解压密码。")
+	case errors.Is(err, archive.ErrArchivePasswordBindingInvalid):
+		writeError(w, http.StatusLocked, "ARCHIVE_PASSWORD_INVALID", "解压密码不正确，请重新输入。")
 	case errors.Is(err, archive.ErrArchivePasswordInvalid):
 		writeError(w, http.StatusUnprocessableEntity, "ARCHIVE_PASSWORD_INVALID", "解压密码不正确，请重新输入。")
 	case errors.Is(err, archive.ErrEncryptedRAR):

@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -24,6 +26,68 @@ const (
 )
 
 var errKoboQuota = errors.New("Kobo upload quota exceeded")
+
+type koboUploadAccount struct {
+	sync.Mutex
+	reconciled bool
+}
+
+func (s *Server) koboUploadAccount(ctx context.Context) *koboUploadAccount {
+	id := database.UserIDFromContext(ctx)
+	value, _ := s.koboUploadAccounts.LoadOrStore(id, &koboUploadAccount{})
+	return value.(*koboUploadAccount)
+}
+
+// Older uploads recorded only the original EPUB size. Reconcile each
+// account's existing files once per server process before using its quota.
+func (a *koboUploadAccount) reconcile(ctx context.Context, store *database.Store) error {
+	if a.reconciled {
+		return nil
+	}
+	uploads, err := store.ListKoboUploads(ctx)
+	if err != nil {
+		return err
+	}
+	user := database.UserIDFromContext(ctx)
+	for _, u := range uploads {
+		var size int64
+		for _, path := range []string{u.FilePath, u.KepubPath, u.CoverPath} {
+			if path == "" {
+				continue
+			}
+			info, err := os.Stat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			size += info.Size()
+		}
+		if size > u.SizeBytes {
+			if _, err := store.DB().ExecContext(ctx, `UPDATE kobo_uploads SET size_bytes=? WHERE user_id=? AND id=? AND deleted_at=0`,
+				size, user, u.ID); err != nil {
+				return err
+			}
+		}
+	}
+	a.reconciled = true
+	return nil
+}
+
+type koboQuotaWriter struct {
+	dst       io.Writer
+	remaining int64
+}
+
+func (w *koboQuotaWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.remaining {
+		return 0, errKoboQuota
+	}
+	n, err := w.dst.Write(p)
+	w.remaining -= int64(n)
+	return n, err
+}
 
 func (s *Server) koboUploadLimits(r *http.Request) (maxBook, quota int64) {
 	return s.store.Int64Setting(r.Context(), "kobo_upload_max_book_mib", 200) * koboMiB,
@@ -49,6 +113,14 @@ func (s *Server) koboSendRoutes(r chi.Router) {
 
 func (s *Server) koboSendList(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	account := s.koboUploadAccount(ctx)
+	account.Lock()
+	err := account.reconcile(ctx, s.store)
+	account.Unlock()
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	uploads, err := s.store.ListKoboUploads(ctx)
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -79,6 +151,16 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	account := s.koboUploadAccount(ctx)
+	account.Lock()
+	defer account.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if err := account.reconcile(ctx, s.store); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	maxBook, quota := s.koboUploadLimits(r)
 	used, err := s.store.UserKoboUploadBytes(ctx)
 	if err != nil {
@@ -111,7 +193,9 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 	published := false
 	defer func() {
 		if !published {
-			_ = os.RemoveAll(dir)
+			if err := os.RemoveAll(dir); err != nil {
+				s.logger.Warn("Cannot clean up failed Kobo upload")
+			}
 		}
 	}()
 
@@ -139,9 +223,16 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var copyErr error
-			u.SizeBytes, copyErr = io.Copy(f, io.LimitReader(part, limit+1))
+			u.SizeBytes, copyErr = io.Copy(f, io.LimitReader(part, limit))
 			closeErr := f.Close()
-			if u.SizeBytes > limit {
+			var extra int64
+			if copyErr == nil && u.SizeBytes == limit {
+				extra, copyErr = io.CopyN(io.Discard, part, 1)
+				if errors.Is(copyErr, io.EOF) {
+					copyErr = nil
+				}
+			}
+			if extra > 0 {
 				if limit < maxBook {
 					writeError(w, 413, "KOBO_QUOTA_EXCEEDED", "Kobo upload quota exceeded.")
 				} else {
@@ -201,18 +292,42 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 	u.IsKepub = meta.IsAlreadyKepub || strings.HasSuffix(strings.ToLower(u.Filename), ".kepub.epub")
 	switch http.DetectContentType(meta.Cover) {
 	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp":
+		coverBytes := int64(len(meta.Cover))
+		if coverBytes > quota-used-u.SizeBytes {
+			writeError(w, 413, "KOBO_QUOTA_EXCEEDED", "Kobo upload quota exceeded.")
+			return
+		}
 		u.CoverPath = filepath.Join(dir, "cover")
 		if err := os.WriteFile(u.CoverPath, meta.Cover, 0o600); err != nil {
 			writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot save the EPUB cover.")
 			return
 		}
+		u.SizeBytes += coverBytes
 	}
 	if u.ConvertToKepub && !u.IsKepub {
 		u.KepubPath = filepath.Join(dir, "book.kepub.epub")
-		if err := kobo.ConvertTextEPUBToKepub(u.FilePath, u.KepubPath); err != nil {
+		out, err := os.OpenFile(u.KepubPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot write converted EPUB.")
+			return
+		}
+		budget := quota - used - u.SizeBytes
+		bounded := &koboQuotaWriter{dst: out, remaining: budget}
+		err = kobo.WriteTextKepub(ctx, u.FilePath, bounded)
+		closeErr := out.Close()
+		var pathErr *os.PathError
+		switch {
+		case errors.Is(err, errKoboQuota):
+			writeError(w, 413, "KOBO_QUOTA_EXCEEDED", "Kobo upload quota exceeded.")
+			return
+		case closeErr != nil || errors.As(err, &pathErr):
+			writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot write converted EPUB.")
+			return
+		case err != nil:
 			writeError(w, 422, "KOBO_CONVERSION_FAILED", "Cannot convert the EPUB to KePub.")
 			return
 		}
+		u.SizeBytes += budget - bounded.remaining
 	}
 	u.CreatedAt = time.Now().Unix()
 	if err := s.insertKoboUpload(r, u, quota); err != nil {
@@ -283,16 +398,13 @@ func (s *Server) koboSendCover(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) koboSendDelete(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	account := s.koboUploadAccount(ctx)
+	account.Lock()
+	defer account.Unlock()
 	u, err := s.store.KoboUploadByID(ctx, chi.URLParam(r, "id"))
 	if err != nil {
 		s.writeKoboItemError(w, r, err)
 		return
-	}
-	if u.DeletedAt == 0 {
-		if err := s.store.SoftDeleteKoboUpload(ctx, u.ID); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			s.writeDBError(w, r, err)
-			return
-		}
 	}
 	// Remove individual files so uploads created by earlier versions are also handled.
 	var cleanup error
@@ -306,6 +418,15 @@ func (s *Server) koboSendDelete(w http.ResponseWriter, r *http.Request) {
 	if cleanup != nil {
 		writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot remove Kobo upload files. Retry deletion to finish cleanup.")
 		return
+	}
+	if u.DeletedAt == 0 {
+		// Once the files are gone, finish releasing quota even if the client disconnected.
+		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.store.SoftDeleteKoboUpload(commitCtx, u.ID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			s.writeDBError(w, r, err)
+			return
+		}
 	}
 	if dir := filepath.Dir(u.FilePath); strings.HasPrefix(filepath.Base(dir), "book-") {
 		_ = os.Remove(dir)

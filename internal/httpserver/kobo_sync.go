@@ -47,9 +47,10 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 	}
 	var current koboSyncPoint
 	_ = json.Unmarshal([]byte(plan.PreviousPoint), &current)
+	full := raw == ""
 	replay := current.Cursor != "" && received.Cursor != "" && received.Cursor == current.Previous
 	firstRetry := current.Cursor != "" && current.Previous == "" && raw != ""
-	replay = replay || firstRetry && received.Cursor == ""
+	replay = !full && (replay || firstRetry && received.Cursor == "")
 	if raw != "" && !replay && received.Cursor != current.Cursor {
 		writeError(w, http.StatusConflict, "KOBO_SYNC_CONFLICT", "The Kobo sync cursor is no longer current.")
 		return
@@ -66,14 +67,17 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cs := plan.Changes
-	more := len(cs) > koboSyncPageSize
+	if full {
+		cs = plan.Active
+	}
+	more := !full && len(cs) > koboSyncPageSize
 	if more {
 		cs = cs[:koboSyncPageSize]
 	}
 	next := koboSyncPoint{Cursor: rand.Text(), Previous: current.Cursor, Page: cs, More: more, StateOnly: make(map[string]bool)}
 	for _, c := range cs {
 		id := c.ItemType + ":" + c.ItemID
-		if plan.StateOnly[id] {
+		if !full && plan.StateOnly[id] {
 			next.StateOnly[id] = true
 		}
 	}
@@ -104,13 +108,13 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 				progress.UpdatedAt = now
 			}
 			results = append(results, map[string]any{"ChangedReadingState": map[string]any{
-				"ReadingState": i.readingState(progress),
+				"ReadingState": s.koboReadingState(i, device, progress),
 			}})
 			continue
 		}
 		results = append(results, map[string]any{"NewEntitlement": map[string]any{
 			"BookEntitlement": koboEntitlement(id, i.created(), i.modified(), false),
-			"BookMetadata":    i.metadata(base), "ReadingState": i.readingState(progress),
+			"BookMetadata":    i.metadata(base), "ReadingState": s.koboReadingState(i, device, progress),
 		}})
 		if i.book.ID != "" {
 			newBooks = append(newBooks, i.book)

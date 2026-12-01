@@ -180,6 +180,13 @@ func (i koboItem) metadata(base string) map[string]any {
 	size, format := i.book.Size, "KEPUB"
 	if u := i.upload; u.ID != "" {
 		title, description, language, size = u.Title, u.Summary, u.Language, u.SizeBytes
+		download := u.FilePath
+		if u.KepubPath != "" {
+			download = u.KepubPath
+		}
+		if info, err := os.Stat(download); err == nil {
+			size = info.Size()
+		}
 		if u.Authors != "" {
 			authors = strings.Split(u.Authors, ", ")
 		}

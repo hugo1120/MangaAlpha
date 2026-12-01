@@ -1,6 +1,9 @@
 package archive
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 type archiveDiagnosticError struct {
 	message string
@@ -26,3 +29,6 @@ var (
 	ErrMultiVolumeRAR          = errors.New("multi-volume RAR/CBR archives are not supported")
 	ErrUnsupportedRAR          = errors.New("the RAR/CBR archive uses an unsupported feature")
 )
+
+// ErrArchivePasswordBindingInvalid signals a remembered ZIP password that failed cold validation.
+var ErrArchivePasswordBindingInvalid = fmt.Errorf("remembered password failed verification: %w", ErrArchivePasswordInvalid)

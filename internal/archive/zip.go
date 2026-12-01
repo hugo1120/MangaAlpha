@@ -12,6 +12,7 @@ import (
 	"hash/crc32"
 	"io"
 	"log/slog"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -112,6 +113,9 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 	} else if ok {
 		var pages []PageEntry
 		if json.Unmarshal([]byte(raw), &pages) == nil {
+			if err := z.ensureEncryptedPagesUnlocked(ctx, book, pages, nil, 0); err != nil {
+				return nil, err
+			}
 			return pages, nil
 		}
 	}
@@ -205,6 +209,9 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 	}
 
 	z.rememberDirectory(directory)
+	if err := z.ensureEncryptedPagesUnlocked(ctx, book, pages, readerAt, actualSize); err != nil {
+		return nil, err
+	}
 
 	encoded, err := json.Marshal(pages)
 	if err != nil {
@@ -239,7 +246,7 @@ func firstEncryptedPageEntry(pages []PageEntry) (PageEntry, bool) {
 	return PageEntry{}, false
 }
 
-func (z *ZIPService) ensureEncryptedPagesUnlocked(ctx context.Context, book database.Book, pages []PageEntry) error {
+func (z *ZIPService) ensureEncryptedPagesUnlocked(ctx context.Context, book database.Book, pages []PageEntry, source ReaderAtCloser, size int64) error {
 	sample, hasEnc := firstEncryptedPageEntry(pages)
 	if !hasEnc {
 		return nil
@@ -255,23 +262,29 @@ func (z *ZIPService) ensureEncryptedPagesUnlocked(ctx context.Context, book data
 		return ErrArchivePasswordRequired
 	}
 	// Fast path: already has a direct password binding and not running explicit verification.
-	if !hasExplicit && cands[0].Source == "direct" {
+	if source == nil && !hasExplicit && cands[0].Source == "direct" {
 		return nil
 	}
 	maxPageSize := z.maxPageSize(ctx)
-	hasDirect := false
 	for _, cand := range cands {
-		if cand.Source == "direct" {
-			hasDirect = true
+		var err error
+		if source != nil {
+			_, err = z.readZIPEntry(ctx, book, sample, maxPageSize, cand.Password, source, size)
+		} else {
+			_, err = z.readEntryWithPassword(ctx, book, sample, maxPageSize, cand.Password)
 		}
-		if _, err := z.readEntryWithPassword(ctx, book, sample, maxPageSize, cand.Password); err == nil {
+		if err == nil {
 			maybeAutoBindArchivePassword(ctx, z.store, book, cand)
 			return nil
-		} else if !isArchivePasswordError(err) {
+		}
+		if !isArchivePasswordError(err) {
 			return err
 		}
+		if cand.Source == "direct" {
+			return ErrArchivePasswordBindingInvalid
+		}
 	}
-	if hasExplicit || hasDirect {
+	if hasExplicit {
 		return ErrArchivePasswordInvalid
 	}
 	return ErrArchivePasswordRequired
@@ -364,13 +377,22 @@ func (z *ZIPService) readEntryWithPassword(
 	maxPageSize int64,
 	password string,
 ) ([]byte, error) {
-	compressed := make([]byte, int(entry.CompressedSize))
-	reportLoadBytes(ctx, 0, int64(entry.CompressedSize))
 	readerAt, size, err := z.open(ctx, book)
 	if err != nil {
 		return nil, err
 	}
 	defer readerAt.Close()
+	return z.readZIPEntry(ctx, book, entry, maxPageSize, password, readerAt, size)
+}
+
+func (z *ZIPService) readZIPEntry(ctx context.Context, book database.Book, entry PageEntry,
+	maxPageSize int64, password string, readerAt ReaderAtCloser, size int64,
+) ([]byte, error) {
+	if entry.CompressedSize > uint64(maxPageSize) || entry.UncompressedSize > uint64(maxPageSize) ||
+		entry.CompressedSize > math.MaxInt {
+		return nil, ErrPageTooLarge
+	}
+	var err error
 	offset := entry.DataOffset
 	if offset == 0 {
 		key := comicInfoKey{book.ID, bookVersion(book)}
@@ -394,9 +416,11 @@ func (z *ZIPService) readEntryWithPassword(
 			return nil, fmt.Errorf("%w: data offset for %s: %w", ErrInvalidZIP, entry.Name, err)
 		}
 	}
-	if offset < 0 || offset > size || int64(len(compressed)) > size-offset {
-		return nil, ErrInvalidZIP
+	if offset < 0 || offset > size || entry.CompressedSize > uint64(size-offset) {
+		return nil, fmt.Errorf("%w: entry data is outside archive bounds", ErrInvalidZIP)
 	}
+	compressed := make([]byte, int(entry.CompressedSize))
+	reportLoadBytes(ctx, 0, int64(entry.CompressedSize))
 	if _, err := readerAt.ReadAt(compressed, offset); err != nil {
 		return nil, err
 	}
@@ -422,7 +446,7 @@ func decodeZIPEntryBytes(
 		reader := flate.NewReader(bytes.NewReader(payload))
 		defer reader.Close()
 		var err error
-		data, err = io.ReadAll(io.LimitReader(reader, maxPageSize+1))
+		data, err = io.ReadAll(io.LimitReader(reader, min(maxPageSize, math.MaxInt64-1)+1))
 		if err != nil {
 			if entry.Encrypted {
 				return nil, ErrArchivePasswordInvalid

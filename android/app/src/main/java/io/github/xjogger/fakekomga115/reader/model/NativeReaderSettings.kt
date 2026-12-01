@@ -319,7 +319,7 @@ internal data class SeriesReadingDirection(
     val serverMode: ReadingMode? = null,
     val webtoonTag: Boolean = false,
 ) {
-    // Explicit directions, including locked paged directions, bypass all webtoon inference.
+    // Explicit directions bypass webtoon inference.
     fun detectWebtoon(config: ReaderConfigSnapshot?): Boolean =
         serverMode == null && !webtoonTag &&
             config?.seriesMode.manualMode() == null && config?.globalMode.manualMode() == null
@@ -333,10 +333,14 @@ internal data class SeriesReadingDirection(
     private fun ReadingMode?.manualMode() = takeUnless { it == ReadingMode.DEFAULT }
 
     companion object {
-        fun fromMetadata(metadata: JSONObject): SeriesReadingDirection {
+        fun fromMetadata(metadata: JSONObject, explicitDirectionSupported: Boolean): SeriesReadingDirection {
             val mode = when (metadata.optString("readingDirection").trim().uppercase(Locale.ROOT)) {
-                "WEBTOON", "VERTICAL" -> ReadingMode.WEBTOON
-                "LEFT_TO_RIGHT" -> ReadingMode.LEFT_TO_RIGHT
+                "WEBTOON" -> ReadingMode.WEBTOON
+                "VERTICAL" -> ReadingMode.VERTICAL
+                // Legacy MangaAlpha servers sent unlocked LTR for unset series.
+                "LEFT_TO_RIGHT" -> ReadingMode.LEFT_TO_RIGHT.takeIf {
+                    explicitDirectionSupported || metadata.optBoolean("readingDirectionLock")
+                }
                 "RIGHT_TO_LEFT" -> ReadingMode.RIGHT_TO_LEFT
                 else -> null
             }

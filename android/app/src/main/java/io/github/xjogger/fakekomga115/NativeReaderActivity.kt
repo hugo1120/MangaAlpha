@@ -66,6 +66,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
+import io.github.xjogger.fakekomga115.reader.data.ReaderSeries
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
@@ -508,10 +509,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
     }
 
-    private suspend fun loadConfiguration(series: JSONObject) {
-        val metadata = series.optJSONObject("metadata") ?: JSONObject()
-        seriesTitle = metadata.optString("title").ifBlank { series.optString("name") }
-        readingDirection = SeriesReadingDirection.fromMetadata(metadata)
+    private suspend fun loadConfiguration(series: ReaderSeries) {
+        val metadata = series.data.optJSONObject("metadata") ?: JSONObject()
+        seriesTitle = metadata.optString("title").ifBlank { series.data.optString("name") }
+        readingDirection = SeriesReadingDirection.fromMetadata(metadata, series.explicitDirectionSupported)
 
         val preferences = NativeReaderSettings(api, seriesId)
         try {

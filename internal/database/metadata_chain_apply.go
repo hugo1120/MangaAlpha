@@ -224,6 +224,7 @@ func resetSeriesMatchFields(m *SeriesMetadata) {
 	resetUnlocked(&m.Summary, m.SummaryLock)
 	resetUnlocked(&m.Status, m.StatusLock)
 	resetUnlocked(&m.Publisher, m.PublisherLock)
+	resetSeriesReadingDirection(m)
 	resetUnlocked(&m.Language, m.LanguageLock)
 	resetUnlocked(&m.ReleaseDate, m.ReleaseDateLock)
 	resetUnlocked(&m.TotalBookCount, m.TotalBookCountLock)
@@ -234,6 +235,11 @@ func resetSeriesMatchFields(m *SeriesMetadata) {
 	resetUnlocked(&m.Links, m.LinksLock)
 	resetUnlocked(&m.SharingLabels, m.SharingLabelsLock)
 	resetUnlocked(&m.AlternateTitles, m.AlternateTitlesLock)
+}
+
+func resetSeriesReadingDirection(m *SeriesMetadata) {
+	resetUnlocked(&m.ReadingDirection, m.ReadingDirLock)
+	resetUnlocked(&m.readingDirectionInferred, m.ReadingDirLock)
 }
 
 func resetBookMatchFields(m *BookMetadata) {

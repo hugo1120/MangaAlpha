@@ -34,7 +34,6 @@ interface KomgaSeriesDTO {
 
 export interface SeriesAutoWebtoonPolicy {
     readingDirection: KomgaReadingDirection;
-    readingDirectionLock: boolean;
     forceWebtoon: boolean;
     suppressAutoWebtoon: boolean;
 }
@@ -512,12 +511,10 @@ class KomgaBridgeImpl {
         const raw = String(series?.metadata?.readingDirection ?? '').trim().toUpperCase();
         const dir = raw === 'RIGHT_TO_LEFT' || raw === 'LEFT_TO_RIGHT' || raw === 'VERTICAL' || raw === 'WEBTOON'
             ? raw : '';
-        const locked = Boolean(series?.metadata?.readingDirectionLock);
         return {
             readingDirection: dir,
-            readingDirectionLock: locked,
-            forceWebtoon: dir === 'VERTICAL' || dir === 'WEBTOON',
-            suppressAutoWebtoon: locked && (dir === 'RIGHT_TO_LEFT' || dir === 'LEFT_TO_RIGHT'),
+            forceWebtoon: dir === 'WEBTOON',
+            suppressAutoWebtoon: dir === 'RIGHT_TO_LEFT' || dir === 'LEFT_TO_RIGHT' || dir === 'VERTICAL',
         };
     }
 

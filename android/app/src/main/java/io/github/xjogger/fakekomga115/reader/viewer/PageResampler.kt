@@ -96,6 +96,15 @@ internal object PageResampler {
         }
     }
 
+    fun resizeStrip(
+        decoded: Bitmap, layoutWidth: Int, layoutHeight: Int, filter: DownsampleFilter,
+        rotation: Int, top: Double, bottom: Double,
+    ): Bitmap {
+        val width = layoutWidth.coerceAtMost(MAX_TARGET_EDGE)
+        val height = (layoutHeight.toDouble() * width / layoutWidth).roundToInt().coerceAtLeast(1)
+        return resizeDecoded(decoded, width, height, filter, rotation, top, bottom)
+    }
+
     private external fun resizeNative(
         source: Bitmap, target: Bitmap, filter: Int, top: Double, bottom: Double,
     ): Boolean

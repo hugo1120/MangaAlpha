@@ -99,6 +99,22 @@ class PageResamplerTest {
         assertFalse(PageResampler.supportsTarget(6000, 6000))
     }
 
+    @Test
+    fun webtoonStripAtThreeTimesTabletWidthFitsTheResampler() {
+        val source = bitmap(320, 9) { _, _ -> Color.RED }
+        val result = PageResampler.resizeStrip(
+            source, 2880 * 3, 88, DownsampleFilter.MITCHELL, rotation = 0, top = 0.0, bottom = 9.0,
+        )
+        try {
+            assertEquals(8192, result.width)
+            assertEquals(83, result.height)
+            assertEquals(Color.RED, result.getPixel(result.width - 1, result.height - 1))
+            assertTrue(source.isRecycled)
+        } finally {
+            result.recycle()
+        }
+    }
+
     private fun bitmap(width: Int, height: Int, pixel: (x: Int, y: Int) -> Int): Bitmap =
         Bitmap.createBitmap(
             IntArray(width * height) { pixel(it % width, it / width) }, width, height, Bitmap.Config.ARGB_8888,

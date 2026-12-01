@@ -402,6 +402,8 @@ func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series S
 		}
 	}
 	externalOnly := extSourceID != "" && incoming.SubjectID == 0
+	rebindSubject := !chain && incoming.SubjectID > 0 && prevSubjectID != incoming.SubjectID &&
+		(prevSubjectID > 0 || current.ExtEntryID != "")
 	if !externalOnly {
 		subj := incoming.SubjectID
 		current.BgmSubjectID = &subj
@@ -466,6 +468,8 @@ func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series S
 	}
 	if replace && !legacy {
 		resetSeriesMatchFields(&current)
+	} else if rebindSubject {
+		resetSeriesReadingDirection(&current)
 	}
 	applySeriesFields(&current, incoming, legacy)
 

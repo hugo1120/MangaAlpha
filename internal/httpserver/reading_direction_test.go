@@ -15,7 +15,11 @@ func TestKomgaSeriesReadingDirection(t *testing.T) {
 	const path = "/api/v1/series/series"
 	check := func(want string) {
 		t.Helper()
-		result := decodeV33[struct{ Metadata map[string]any }](t, f.request(t, "owner", http.MethodGet, path, "", http.StatusOK))
+		response := f.request(t, "owner", http.MethodGet, path, "", http.StatusOK)
+		if got := response.Header().Get("X-FK115-Reading-Direction-Explicit"); got != "1" {
+			t.Fatalf("reading direction capability header = %q, want 1", got)
+		}
+		result := decodeV33[struct{ Metadata map[string]any }](t, response)
 		if got := result.Metadata["readingDirection"]; got != want {
 			t.Fatalf("Komga readingDirection = %#v, want %q", got, want)
 		}
@@ -46,6 +50,34 @@ func TestKomgaSeriesReadingDirection(t *testing.T) {
 		t.Fatalf("Agent patch succeeded = %d", reply.Succeeded)
 	}
 	check("")
+}
+
+func TestKomgaReadingDirectionPatchNullAndOmitted(t *testing.T) {
+	f := newV33HTTPFixture(t, false, false)
+	f.library(t, "local", "Local", true)
+	f.book(t, "local", "series", "volume", false)
+	const path = "/api/v1/series/series"
+	for _, tc := range []struct{ name, patch, direction, summary string }{
+		{"omitted", `{"summary":"Updated"}`, "RIGHT_TO_LEFT", "Updated"},
+		{"null", `{"readingDirection":null}`, "", "Original"},
+		{"empty", `{"readingDirection":""}`, "", "Original"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.request(t, "owner", http.MethodPatch, path+"/metadata",
+				`{"readingDirection":"RIGHT_TO_LEFT","readingDirectionLock":true,"summary":"Original"}`, http.StatusNoContent)
+			f.request(t, "owner", http.MethodPatch, path+"/metadata", tc.patch, http.StatusNoContent)
+			result := decodeV33[struct {
+				Metadata struct {
+					ReadingDirection     string
+					ReadingDirectionLock bool
+					Summary              string
+				}
+			}](t, f.request(t, "owner", http.MethodGet, path, "", http.StatusOK))
+			if got := result.Metadata; got.ReadingDirection != tc.direction || !got.ReadingDirectionLock || got.Summary != tc.summary {
+				t.Fatalf("metadata = %+v, want direction %q, lock true, and summary %q", got, tc.direction, tc.summary)
+			}
+		})
+	}
 }
 
 func TestKomgaSeriesFallbackReadingDirection(t *testing.T) {

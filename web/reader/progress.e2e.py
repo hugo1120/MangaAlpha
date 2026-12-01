@@ -586,6 +586,40 @@ def automatic_reading_direction(fixture):
     print("PASS in-reader per-series override takes effect immediately and persists across reload")
 
 
+def metadata_reading_modes(fixture):
+    series = "Webtoon"
+    series_path = f"/api/v1/series/{fixture.series[series]}"
+    book, = fixture.books(series)
+    fixture.settings({
+        "webUI_readingMode": "0", "webUI_readingDirection": "0", "webUI_pageGap": "12",
+    })
+    for direction, page_gap, auto_webtoon in [
+        ("RIGHT_TO_LEFT", None, "true"),
+        ("VERTICAL", "12px", "true"),
+        ("WEBTOON", "0px", "false"),
+        ("", "0px", "true"),
+    ]:
+        fixture.settings({"webUI_shouldUseAutoWebtoonMode": auto_webtoon})
+        fixture.call("PATCH", f"{series_path}/metadata", {
+            "readingDirection": direction, "readingDirectionLock": False, "tags": ["long strip"],
+        })
+        fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+        with reader_page(fixture) as page:
+            page.goto(fixture.entry(series, book))
+            first = page.get_by_role("img", name="Page #1", exact=True)
+            second = page.get_by_role("img", name="Page #2", exact=True)
+            expect(first).to_be_visible()
+            if page_gap is None:
+                expect(second).not_to_be_visible()
+                page.keyboard.press("ArrowLeft")
+                expect(second).to_be_visible()
+                expect(first).not_to_be_visible()
+            else:
+                expect(second).to_be_visible()
+                expect(second).to_have_css("margin-top", page_gap)
+    print("PASS unlocked RTL stays paged with long-strip tags and VERTICAL retains spacing while WEBTOON removes it")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path, help="Go server binary embedding the freshly built reader")
@@ -607,6 +641,7 @@ def main():
             unload_while_patch_in_flight(fixture)
             unload_and_incognito(fixture)
             automatic_reading_direction(fixture)
+            metadata_reading_modes(fixture)
             context.close()
             browser.close()
 

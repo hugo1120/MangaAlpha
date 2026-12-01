@@ -88,3 +88,53 @@ func TestComicInfoReadingDirectionReplacesInference(t *testing.T) {
 		t.Fatalf("ComicInfo direction = %q, inferred = %v, err = %v", current.ReadingDirection, current.readingDirectionInferred, err)
 	}
 }
+
+func TestRematchSeriesReadingDirection(t *testing.T) {
+	for _, tc := range []struct {
+		name, incoming, want string
+		locked, chain        bool
+	}{
+		{name: "chain replaces unlocked", chain: true, incoming: "WEBTOON", want: "WEBTOON"},
+		{name: "chain preserves locked", chain: true, locked: true, incoming: "WEBTOON", want: "RIGHT_TO_LEFT"},
+		{name: "chain clears missing direction", chain: true},
+		{name: "subject rebind replaces unlocked", incoming: "WEBTOON", want: "WEBTOON"},
+		{name: "subject rebind preserves locked", locked: true, incoming: "WEBTOON", want: "RIGHT_TO_LEFT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := openR1AStore(t)
+			r1aLibrary(t, store, "catalog", true)
+			seedV33Book(t, store, "catalog", "work", "volume")
+			series := Series{ID: "work"}
+			if _, err := store.ApplyScrapedMetadata(ctx, series, ScrapedMetadata{
+				SubjectID: 42, ReadingDirection: "RIGHT_TO_LEFT", ReadingDirectionInferred: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.locked {
+				if _, err := store.PatchSeriesMetadata(ctx, series, SeriesMetadataPatch{ReadingDirLock: &tc.locked}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			incoming := ScrapedMetadata{SubjectID: 43, ReadingDirection: tc.incoming, ReadingDirectionInferred: tc.incoming != ""}
+			if tc.chain {
+				_, _, err := store.ApplyMetadataChain(ctx, series, ChainSeriesMatch{Metadata: incoming, Replace: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := store.ApplyScrapedMetadata(ctx, series, incoming); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.SeriesMetadataByID(ctx, series)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.BgmSubjectID == nil || *got.BgmSubjectID != incoming.SubjectID {
+				t.Fatalf("new subject %d was not bound", incoming.SubjectID)
+			}
+			if got.ReadingDirection != tc.want || got.ReadingDirLock != tc.locked || got.readingDirectionInferred != (tc.want != "") {
+				t.Fatalf("direction = %q, locked = %v, inferred = %v", got.ReadingDirection, got.ReadingDirLock, got.readingDirectionInferred)
+			}
+		})
+	}
+}

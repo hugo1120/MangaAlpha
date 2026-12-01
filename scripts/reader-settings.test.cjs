@@ -195,11 +195,14 @@ function readerBrowser() {
   };
   const server = {
     remote: {},
+    seriesMetadata: {},
     rejectPatches: false,
     requests: [],
     async fetch(url, init) {
       this.requests.push({ url, method: init.method });
       if (url === '/api/v2/users/me') return Response.json({ id: 'reader' });
+      if (url === '/api/v1/series/example') return Response.json({ id: 'example', metadata: this.seriesMetadata });
+      if (url.startsWith('/api/v1/series/example/books?')) return Response.json({ content: [{ id: 'book' }] });
       assert.equal(init.headers.get('X-FK115-User-Id'), 'reader');
       if (url.endsWith('/list')) {
         return Response.json(Object.fromEntries(Object.entries(this.remote)
@@ -239,6 +242,25 @@ function readerBrowser() {
   }
   return { openReader, server, storage };
 }
+
+test('series reading directions distinguish vertical from webtoon and suppress inference for explicit paged directions', async () => {
+  const { openReader, server } = readerBrowser();
+  const { bridge } = openReader();
+  for (const [direction, force, suppress] of [
+    ['', false, false],
+    ['LEFT_TO_RIGHT', false, true],
+    ['RIGHT_TO_LEFT', false, true],
+    ['VERTICAL', false, true],
+    ['WEBTOON', true, false],
+  ]) {
+    server.seriesMetadata = { readingDirection: direction, readingDirectionLock: false, tags: ['long strip'] };
+    const { mangaId } = await bridge.prepareEntry('example', 'book');
+    const policy = bridge.getSeriesAutoWebtoonPolicy(mangaId);
+    assert.equal(policy.readingDirection, direction);
+    assert.equal(policy.forceWebtoon, force, direction);
+    assert.equal(policy.suppressAutoWebtoon, suppress, direction);
+  }
+});
 
 test('failed reader PATCH retains per-user edits and tombstones through a reload and reconnect', { timeout: 3000 }, async () => {
   const { openReader, server, storage } = readerBrowser();

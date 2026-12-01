@@ -59,6 +59,8 @@ internal data class PageSize(val width: Int, val height: Int) {
     val ratio: Float get() = height.toFloat() / width
 }
 
+internal data class ReaderSeries(val data: JSONObject, val explicitDirectionSupported: Boolean)
+
 internal class ReaderPage(val number: Int, initialSize: PageSize?) {
     // Original aspect ratio, shared by spread planning and reading-mode detection.
     @Volatile var size = initialSize
@@ -90,7 +92,12 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
 
     suspend fun book(id: String) = ReaderBook(getObject(bookPath(id)))
 
-    suspend fun series(id: String) = getObject("/api/v1/series/${Uri.encode(id)}")
+    suspend fun series(id: String): ReaderSeries = request("/api/v1/series/${Uri.encode(id)}") { response ->
+        ReaderSeries(
+            JSONObject(readText(response, MAX_JSON_BYTES)),
+            explicitDirectionSupported = response.header("X-FK115-Reading-Direction-Explicit") == "1",
+        )
+    }
 
     suspend fun pages(id: String): List<ReaderPage> {
         val response = JSONArray(json(bookPath(id) + "/pages"))

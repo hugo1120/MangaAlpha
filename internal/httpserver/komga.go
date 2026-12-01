@@ -235,6 +235,7 @@ func (s *Server) komgaSeriesByID(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	w.Header().Set("X-FK115-Reading-Direction-Explicit", "1")
 	writeJSON(w, 200, seriesDTOFull(item, progress, meta, booksMeta))
 }
 
@@ -248,12 +249,21 @@ func (s *Server) patchKomgaSeriesMetadata(w http.ResponseWriter, r *http.Request
 		s.writeDBError(w, r, err)
 		return
 	}
-	var patch database.SeriesMetadataPatch
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&patch); err != nil {
+	var patch struct {
+		database.SeriesMetadataPatch
+		ReadingDirection json.RawMessage `json:"readingDirection"`
+	}
+	err = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&patch)
+	if err == nil && patch.ReadingDirection != nil {
+		// JSON null leaves the string empty, which is the stored unset direction.
+		patch.SeriesMetadataPatch.ReadingDirection = new(string)
+		err = json.Unmarshal(patch.ReadingDirection, patch.SeriesMetadataPatch.ReadingDirection)
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	if _, err := s.store.PatchSeriesMetadata(r.Context(), item, patch); err != nil {
+	if _, err := s.store.PatchSeriesMetadata(r.Context(), item, patch.SeriesMetadataPatch); err != nil {
 		if errors.Is(err, database.ErrBookBangumiNSFWConflict) {
 			writeError(w, http.StatusConflict, "BANGUMI_NSFW_CONFLICT", "请先清除手工绑定的 NSFW 单卷，再将所属系列锁定为非 NSFW。")
 		} else {

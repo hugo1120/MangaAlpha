@@ -67,7 +67,7 @@ private data class StripRegion(val bounds: Rect, val rotation: Int) {
         val decoded = source.decode(region, plan.sample) ?: throw IOException("Unable to decode strip")
         val decodedHeight = if (rotation == 0) decoded.height else decoded.width
         val decodedScale = decodedHeight.toDouble() / (endRow - firstRow)
-        return PageResampler.resizeDecoded(
+        return PageResampler.resizeStrip(
             decoded, plan.width, end - start, filter, rotation,
             (top - firstRow) * decodedScale, ((bottom - firstRow) * decodedScale).coerceAtMost(decodedHeight.toDouble()),
         )
@@ -735,7 +735,7 @@ internal class StripImageView(context: Context) : View(context) {
     private var filterRevision = 0
     private val bitmaps = linkedMapOf<Int, Tile>()
     private val destination = Rect()
-    private val paint = Paint()
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     fun setSize(size: PageSize?) {
         if (imageSize != size) {

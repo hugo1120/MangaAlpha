@@ -613,7 +613,7 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
 };""",
     )
 
-    # 8a0b. Respect readingDirection / readingDirectionLock and persisted auto-webtoon detection in isAutoWebtoonMode
+    # 8a0b. Respect series direction and persisted aspect-ratio detection in isAutoWebtoonMode.
     reader_settings_utils = root / "src" / "features" / "reader" / "settings" / "ReaderSettings.utils.tsx"
     replace_exact(
         reader_settings_utils,
@@ -652,7 +652,7 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
 };""",
     )
 
-    # 8a0b2. Resolve server direction after user defaults and per-manga settings.
+    # 8a0b2. Select the reading mode and profile, with per-manga settings taking precedence.
     set_settings_hook = root / "src" / "features" / "reader" / "hooks" / "useReaderSetSettingsState.ts"
     replace_exact(
         set_settings_hook,
@@ -671,16 +671,20 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         const profile = shouldUseWebtoonMode
             ? ReadingMode.WEBTOON
             : settingsWithDefaultProfileFallback.readingMode.value;""",
-        """        const profile = shouldUseWebtoonMode
+        """        const { readingDirection } = KomgaHostBridge.getSeriesAutoWebtoonPolicy(mangaFromResponse.id);
+        const automaticMode = shouldUseWebtoonMode
             ? ReadingMode.WEBTOON
-            : settingsWithDefaultProfileFallback.readingMode.value;
+            : settingsWithDefaultProfileFallback.readingMode.isDefault && readingDirection === 'VERTICAL'
+              ? ReadingMode.CONTINUOUS_VERTICAL
+              : undefined;
+        const profile = automaticMode ?? settingsWithDefaultProfileFallback.readingMode.value;
         const hasExplicitGlobalPageScaleMode = Boolean(
             defaultSettingsMetadata &&
                 Object.keys(defaultSettingsMetadata).some((key) => extractOriginalKey(key) === 'pageScaleMode'),
         );
         const defaultSettingsWithAutoReadingMode = {
             ...defaultSettings,
-            readingMode: shouldUseWebtoonMode ? ReadingMode.WEBTOON : defaultSettings.readingMode,
+            readingMode: automaticMode ?? defaultSettings.readingMode,
             ...(profile === ReadingMode.WEBTOON && !hasExplicitGlobalPageScaleMode
                 ? { pageScaleMode: ReaderPageScaleMode.WIDTH }
                 : {}),
@@ -690,8 +694,10 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         set_settings_hook,
         "        const finalSettings = getReaderSettingsFor(mangaFromResponse, profileSettings);",
         """        const finalSettings = getReaderSettingsFor(mangaFromResponse, profileSettings);
+        if (automaticMode !== undefined) {
+            finalSettings.readingMode.value = automaticMode;
+        }
         if (finalSettings.readingDirection.isDefault) {
-            const { readingDirection } = KomgaHostBridge.getSeriesAutoWebtoonPolicy(mangaFromResponse.id);
             if (readingDirection === 'LEFT_TO_RIGHT') {
                 finalSettings.readingDirection.value = ReadingDirection.LTR;
             } else if (readingDirection === 'RIGHT_TO_LEFT') {

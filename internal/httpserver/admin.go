@@ -1390,6 +1390,11 @@ func (s *Server) patchOneShotSeriesMetadata(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if r.URL.Query().Get("maintOnly") == "1" {
+		s.requireAdmin(http.HandlerFunc(s.seriesMaintDetail)).ServeHTTP(w, r)
+		return
+	}
 	series, err := s.store.SeriesByID(r.Context(), chi.URLParam(r, "seriesID"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1399,19 +1404,23 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	library, _ := s.store.LibraryBasic(r.Context(), series.LibraryID)
-	meta, err := s.store.SeriesMetadataByID(r.Context(), series)
+	ctx := r.Context()
+	q := r.URL.Query()
+	booksOnly := q.Get("booksOnly") == "1"
+	includeMaint := q.Get("includeMaint") != "0" && !booksOnly
+	limit := max(0, min(500, intQuery(r, "booksLimit", 0)))
+	offset := max(0, intQuery(r, "booksOffset", 0))
+	if limit == 0 {
+		offset = 0
+	}
+	query := database.BookQuery{SeriesID: series.ID, DirectSeriesAccess: true, Unpaged: limit == 0, Size: limit, Offset: offset}
+	library, _ := s.store.LibraryBasic(ctx, series.LibraryID)
+	meta, err := s.store.SeriesMetadataByID(ctx, series)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	booksMeta, err := s.store.SeriesBooksMetadataByID(r.Context(), series.ID)
-	if err != nil {
-		s.writeDBError(w, r, err)
-		return
-	}
-	progress, _ := s.store.SeriesReadProgress(r.Context(), series.ID)
-	books, _, err := s.store.BooksPage(r.Context(), database.BookQuery{SeriesID: series.ID, DirectSeriesAccess: true, Unpaged: true})
+	books, total, err := s.store.BooksPage(ctx, query)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
@@ -1425,42 +1434,50 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	coverCandidates, err := s.store.ListBookCoverCandidatesBySeries(r.Context(), series.ID)
+	showNSFW := s.store.ShowNSFW(ctx)
+	var coverCandidates map[string][]database.BookCoverCandidate
+	var externalCovers map[string]bool
+	var pageProgresses map[string]database.BookPageProgress
+	var indexStats map[string]database.ArchiveIndexStats
+	var downloadStats map[string]database.DownloadStats
+	if includeMaint {
+		coverCandidates, err = s.store.ListBookCoverCandidatesBySeries(ctx, series.ID)
+		pageProgresses, _ = s.store.BookPageProgressesBySeries(ctx, series.ID)
+		indexStats, _ = s.store.ArchiveIndexStatsBySeries(ctx, series.ID)
+		downloadStats, _ = s.store.BookDownloadStatsBySeries(ctx, series.ID)
+	} else {
+		externalCovers, err = s.store.BooksWithExternalCover(ctx, bookIDs, showNSFW)
+	}
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	showNSFW := s.store.ShowNSFW(r.Context())
-	bookProgresses, err := s.store.BookReadProgresses(r.Context(), bookIDs)
+	bookProgresses, err := s.store.BookReadProgresses(ctx, bookIDs)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	pageProgresses, _ := s.store.BookPageProgressesBySeries(r.Context(), series.ID)
-	indexStats, _ := s.store.ArchiveIndexStatsBySeries(r.Context(), series.ID)
-	downloadStats, _ := s.store.BookDownloadStatsBySeries(r.Context(), series.ID)
 
 	var unionSeriesSources []database.UnionSeriesSource
 	var unionBookSources map[string][]database.UnionBookSource
 	if library.EffectiveProvider() == database.ProviderUnion {
-		unionSeriesSources, unionBookSources, _ = s.store.UnionSeriesSourceDetails(r.Context(), series.ID)
+		unionSeriesSources, unionBookSources, _ = s.store.UnionSeriesSourceDetails(ctx, series.ID, bookIDs, !booksOnly)
 	}
 
-	var totalSize int64
-	currentVersions := make(map[string]string, len(books))
 	bookDTOList := make([]any, 0, len(books))
 	bookExtras := make(map[string]any, len(books))
 	for _, b := range books {
-		totalSize += b.Size
-		ver := archive.BookVersion(b)
-		currentVersions[b.ID] = ver
 		bm := bookMetas[b.ID]
 		bookProgress, hasProgress := bookProgresses[b.ID]
 		bookDTOList = append(bookDTOList, bookDTOWithProgressAndMeta(b, series, meta, bookProgress, hasProgress, bm))
 		extra := bookMetadataSummary(bm, coverCandidates[b.ID], showNSFW)
-		extra["inferredProgress"] = pageProgressInline(pageProgresses[b.ID])
-		extra["indexStatus"] = indexStatusInline(indexStats[b.ID], ver)
-		extra["downloadStat"] = downloadStatInline(downloadStats[b.ID])
+		if includeMaint {
+			extra["inferredProgress"] = pageProgressInline(pageProgresses[b.ID])
+			extra["indexStatus"] = indexStatusInline(indexStats[b.ID], archive.BookVersion(b))
+			extra["downloadStat"] = downloadStatInline(downloadStats[b.ID])
+		} else if externalCovers[b.ID] {
+			extra["hasExtCover"] = true
+		}
 		if len(unionBookSources) > 0 {
 			if srcs := unionBookSources[b.ID]; len(srcs) > 0 {
 				extra["unionSources"] = srcs
@@ -1468,22 +1485,58 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		}
 		bookExtras[b.ID] = extra
 	}
-	perf, _ := s.store.SeriesPerformance(r.Context(), series.ID, currentVersions)
-	if s.thumbs != nil {
-		if coverStats, hasCover, _ := s.thumbs.SeriesStats(r.Context(), series.ID); hasCover && coverStats.GenerationDuration > 0 {
-			perf.HasCoverDuration = true
-			perf.CoverDuration = coverStats.GenerationDuration
-			perf.CoverCompletedAt = coverStats.UpdatedAt
-		}
+	payload := map[string]any{
+		"books": bookDTOList, "bookExtras": bookExtras,
+		"booksTotal": total, "booksOffset": offset, "booksLimit": limit,
+		"hasMoreBooks": int64(offset) < total-int64(len(books)),
 	}
-	var inferred map[string]any
-	if latest, hasLatest, _ := s.store.LatestBookPageProgressInSeries(r.Context(), series.ID); hasLatest {
-		inferred = map[string]any{
-			"bookId":   latest.BookID,
-			"bookName": latest.BookName,
-			"last":     inferredProgressText(latest.BookName, latest.LastLoadedPage, latest.PageCount),
-			"max":      inferredProgressText(latest.BookName, latest.MaxLoadedPage, latest.PageCount),
-			"updated":  latest.UpdatedAt.UTC().Format(time.RFC3339),
+	if booksOnly {
+		writeJSON(w, http.StatusOK, payload)
+		return
+	}
+	booksMeta, err := s.store.SeriesBooksMetadataByID(ctx, series.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	summary, err := s.store.SeriesDetailSummary(ctx, series.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	progress := summary.Progress
+	targetID := summary.BookID
+	var startTarget map[string]any
+	if targetID != "" {
+		var target database.Book
+		for _, book := range books {
+			if book.ID == targetID {
+				target = book
+				break
+			}
+		}
+		if target.ID == "" {
+			target, err = s.store.BookByID(ctx, targetID)
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+		}
+		bm, ok := bookMetas[targetID]
+		if !ok {
+			bm, _, err = s.store.BookMetadataByID(ctx, targetID)
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+		}
+		dto := bookDTOWithProgressAndMeta(target, series, meta, database.BookReadProgress{}, false, bm)
+		targetMeta := dto["metadata"].(map[string]any)
+		startTarget = map[string]any{
+			"bookId": targetID, "bookName": target.Name, "bookTitle": targetMeta["title"],
+			"number": targetMeta["number"], "page": summary.Page, "pagesCount": target.PageCount,
+			"inProgress": summary.InProgress, "completed": summary.Completed,
+			"allRead": progress.BooksReadCount == progress.BooksCount,
 		}
 	}
 	libPayload := map[string]any{
@@ -1501,7 +1554,7 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 	if s.bangumi != nil && meta.BgmSubjectID != nil && *meta.BgmSubjectID > 0 {
 		trackerSummary = s.bangumi.SeriesTrackerSummary(r.Context(), *meta.BgmSubjectID)
 	}
-	payload := map[string]any{
+	for key, value := range map[string]any{
 		"series":             seriesDTOFull(series, progress, meta, booksMeta),
 		"rawMeta":            meta,
 		"oneShotOverride":    series.OneShotOverride,
@@ -1513,17 +1566,36 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		"relativePath":       series.RelativePath,
 		"library":            libPayload,
 		"unionSeriesSources": unionSeriesSources,
-		"totalSize":          formatBytes(totalSize),
-		"books":              bookDTOList,
-		"bookExtras":         bookExtras,
-		"inferred":           inferred,
-		"indexSummary":       seriesIndexSummary(perf),
-		"coverSummary":       seriesCoverSummary(perf),
-		"downloadStat":       seriesDownloadSummary(perf),
+		"totalSize":          formatBytes(summary.Size),
+		"readBooksCount":     progress.BooksReadCount,
+		"startTarget":        startTarget,
+	} {
+		payload[key] = value
 	}
-	if series.EffectiveOneShot() && len(books) == 1 {
+	if includeMaint {
+		allBooks := books
+		if limit > 0 {
+			allBooks, _, err = s.store.BooksPage(ctx, database.BookQuery{SeriesID: series.ID, DirectSeriesAccess: true, Unpaged: true})
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+		}
+		for key, value := range s.seriesMaintenanceStats(ctx, series.ID, allBooks) {
+			payload[key] = value
+		}
+	}
+	if series.EffectiveOneShot() && total == 1 && len(books) == 1 {
 		book := books[0]
-		detail, err := s.buildBookRichDetail(r, book, series, library, meta, bookMetas[book.ID], coverCandidates[book.ID])
+		candidates := coverCandidates[book.ID]
+		if !includeMaint {
+			candidates, err = s.store.ListBookCoverCandidates(ctx, book.ID)
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+		}
+		detail, err := s.buildBookRichDetail(r, book, series, library, meta, bookMetas[book.ID], candidates)
 		if err != nil {
 			s.writeDBError(w, r, err)
 			return
@@ -1533,7 +1605,56 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, payload)
 }
 
+func (s *Server) seriesMaintDetail(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	series, err := s.store.SeriesByID(ctx, chi.URLParam(r, "seriesID"))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
+		return
+	}
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	books, _, err := s.store.BooksPage(ctx, database.BookQuery{SeriesID: series.ID, DirectSeriesAccess: true, Unpaged: true})
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.seriesMaintenanceStats(ctx, series.ID, books))
+}
+
+func (s *Server) seriesMaintenanceStats(ctx context.Context, seriesID string, books []database.Book) map[string]any {
+	currentVersions := make(map[string]string, len(books))
+	for _, book := range books {
+		currentVersions[book.ID] = archive.BookVersion(book)
+	}
+	perf, _ := s.store.SeriesPerformance(ctx, seriesID, currentVersions)
+	if s.thumbs != nil {
+		if coverStats, hasCover, _ := s.thumbs.SeriesStats(ctx, seriesID); hasCover && coverStats.GenerationDuration > 0 {
+			perf.HasCoverDuration = true
+			perf.CoverDuration = coverStats.GenerationDuration
+			perf.CoverCompletedAt = coverStats.UpdatedAt
+		}
+	}
+	var inferred map[string]any
+	if latest, hasLatest, _ := s.store.LatestBookPageProgressInSeries(ctx, seriesID); hasLatest {
+		inferred = map[string]any{
+			"bookId":   latest.BookID,
+			"bookName": latest.BookName,
+			"last":     inferredProgressText(latest.BookName, latest.LastLoadedPage, latest.PageCount),
+			"max":      inferredProgressText(latest.BookName, latest.MaxLoadedPage, latest.PageCount),
+			"updated":  latest.UpdatedAt.UTC().Format(time.RFC3339),
+		}
+	}
+	return map[string]any{
+		"inferred": inferred, "indexSummary": seriesIndexSummary(perf),
+		"coverSummary": seriesCoverSummary(perf), "downloadStat": seriesDownloadSummary(perf),
+	}
+}
+
 func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

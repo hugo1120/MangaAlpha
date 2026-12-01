@@ -88,6 +88,7 @@ type Service struct {
 	bgmFetcher       CoverFetcher
 	publicBgmFetcher CoverFetcher
 	bgmFlight        singleflight.Group
+	importedFlight   singleflight.Group
 	bgmSem           chan struct{}
 	bgmMu            sync.RWMutex
 	bgmFailures      map[string]time.Time
@@ -599,8 +600,40 @@ func (s *Service) invalidateFallbackCoverCache() {
 }
 
 func (s *Service) importedCover(ref string) Data {
-	raw, mediaType, _ := importedcover.Read(s.importedCoversDir, ref)
-	return Data{Bytes: raw, MediaType: mediaType}
+	// The reference includes the original content hash and format.
+	path, ok := importedcover.ThumbnailPath(s.importedCoversDir, ref)
+	if !ok {
+		return Data{}
+	}
+	if cached, err := os.ReadFile(path); err == nil && len(cached) > 0 {
+		return Data{Bytes: cached, MediaType: "image/jpeg"}
+	}
+	value, _, _ := s.importedFlight.Do(ref, func() (any, error) {
+		if cached, err := os.ReadFile(path); err == nil && len(cached) > 0 {
+			return Data{Bytes: cached, MediaType: "image/jpeg"}, nil
+		}
+		raw, mediaType, err := importedcover.Read(s.importedCoversDir, ref)
+		original := Data{Bytes: raw, MediaType: mediaType}
+		if err != nil {
+			return original, nil
+		}
+		config, _, err := image.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			return original, nil
+		}
+		jpg, width, height, err := compressWithMaxEdge(raw, 420)
+		if err != nil || (len(jpg) >= len(raw) && mediaType != "image/png" && config.Width <= 420 && config.Height <= 420) {
+			return original, nil
+		}
+		if writeAtomic(path, jpg) == nil {
+			originalPath, _ := importedcover.Path(s.importedCoversDir, ref)
+			if _, err := os.Stat(originalPath); os.IsNotExist(err) {
+				_ = os.Remove(path)
+			}
+		}
+		return Data{Bytes: jpg, MediaType: "image/jpeg", Width: width, Height: height}, nil
+	})
+	return value.(Data)
 }
 
 func (s *Service) coverRatingAllowed(ctx context.Context, nsfw, known bool) bool {

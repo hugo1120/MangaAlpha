@@ -3,6 +3,7 @@ package httpserver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -278,16 +280,15 @@ func (s *Server) routes() chi.Router {
 	return r
 }
 
-func (s *Server) serveSPA(w http.ResponseWriter, _ *http.Request) {
-	data, err := staticFiles.ReadFile("static/ui/app.html")
+func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
+	asset, err := loadUIAsset("app.html")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(data)
+	serveValidatedUI(w, r, asset)
 }
 
 func (s *Server) serveLibraryPageOrSPA(w http.ResponseWriter, r *http.Request) {
@@ -391,24 +392,69 @@ func (s *Server) serveBookPageOrSPA(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveUIAsset(w http.ResponseWriter, r *http.Request) {
-	sub, err := fs.Sub(staticFiles, "static/ui")
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
 	rel := strings.TrimPrefix(path.Clean(r.URL.Path), "/ui/")
 	if rel == "" || rel == "." || strings.Contains(rel, "..") {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := fs.ReadFile(sub, rel)
+	asset, err := loadUIAsset(rel)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	setStaticContentType(w, rel)
+	serveValidatedUI(w, r, asset)
+}
+
+type uiAsset struct {
+	data []byte
+	etag string
+}
+
+var embeddedUIAssets sync.Map
+
+func loadUIAsset(name string) (uiAsset, error) {
+	if cached, ok := embeddedUIAssets.Load(name); ok {
+		return cached.(uiAsset), nil
+	}
+	data, err := staticFiles.ReadFile("static/ui/" + name)
+	if err != nil {
+		return uiAsset{}, err
+	}
+	sum := sha256.Sum256(data)
+	asset := uiAsset{data: data, etag: fmt.Sprintf(`"sha256-%x"`, sum[:8])}
+	cached, _ := embeddedUIAssets.LoadOrStore(name, asset)
+	return cached.(uiAsset), nil
+}
+
+func serveValidatedUI(w http.ResponseWriter, r *http.Request, asset uiAsset) {
+	etag := asset.etag
+	if acceptsGzip(r) && isCompressibleContentType(w.Header().Get("Content-Type")) {
+		etag = "W/" + etag
+	}
 	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(data)
+	w.Header().Set("ETag", etag)
+	if matchesETag(r, etag, true) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	_, _ = w.Write(asset.data)
+}
+
+func matchesETag(r *http.Request, etag string, allowGzipSuffix bool) bool {
+	expected := strings.TrimPrefix(etag, "W/")
+	for _, list := range r.Header.Values("If-None-Match") {
+		for tag := range strings.SplitSeq(list, ",") {
+			tag = strings.TrimPrefix(strings.TrimSpace(tag), "W/")
+			if allowGzipSuffix && strings.HasSuffix(tag, `-gzip"`) {
+				tag = strings.TrimSuffix(tag, `-gzip"`) + `"`
+			}
+			if tag == "*" || tag == expected {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {

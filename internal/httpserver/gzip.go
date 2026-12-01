@@ -17,11 +17,15 @@ var gzipWriterPool = sync.Pool{
 
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead || !acceptsGzip(r) || shouldSkipGzipPath(r.URL.Path) {
+		if shouldSkipGzipPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		w.Header().Add("Vary", "Accept-Encoding")
+		if r.Method == http.MethodHead || !acceptsGzip(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		gw := &gzipResponseWriter{ResponseWriter: w}
 		defer gw.Close()
 		next.ServeHTTP(gw, r)

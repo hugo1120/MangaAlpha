@@ -362,11 +362,12 @@ VALUES('first','work','catalog','first.cbz','fixture','first.cbz',?,'',1,?,?,'sc
 	if got := coverCalls.Load(); got != 0 {
 		t.Fatalf("out-of-scope thumbnail attempted external fetch: %d", got)
 	}
-	for _, cover := range []*httptest.ResponseRecorder{
+	for i, cover := range []*httptest.ResponseRecorder{
 		admin("GET", sourcePath+"/entries/101/cover", nil, http.StatusOK),
 		call("GET", thumbnailPath, readerKey, nil, http.StatusOK),
 	} {
-		if cover.Header().Get("Cache-Control") != "private, no-store" || !bytes.Equal(png, cover.Body.Bytes()) {
+		wantCache := []string{"private, no-store", "private, no-cache"}[i]
+		if cover.Header().Get("Cache-Control") != wantCache || !bytes.Equal(png, cover.Body.Bytes()) {
 			t.Fatalf("external cover response: %v", cover.Header())
 		}
 	}

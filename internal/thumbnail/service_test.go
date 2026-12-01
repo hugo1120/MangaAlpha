@@ -781,8 +781,12 @@ VALUES('os',777,'auto',?)`, now); err != nil {
 	}}); err != nil {
 		t.Fatal(err)
 	}
+	manualThumbnail, _, _, err := compressWithMaxEdge(manualBytes, 420)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got, ok, err = service.Get(ctx, "os")
-	if err != nil || !ok || !bytes.Equal(got.Bytes, manualBytes) {
+	if err != nil || !ok || !bytes.Equal(got.Bytes, manualThumbnail) {
 		t.Fatalf("manual series cover did not take precedence: ok=%v err=%v", ok, err)
 	}
 

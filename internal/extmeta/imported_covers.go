@@ -89,7 +89,10 @@ func (m *Manager) removeUnusedImportedCovers(ctx context.Context, refs []string)
 		}
 		used, err := m.store.IsImportedCoverRefReferenced(ctx, ref)
 		if err == nil && !used {
-			_ = os.Remove(path)
+			if err := os.Remove(path); err == nil || os.IsNotExist(err) {
+				thumb, _ := importedcover.ThumbnailPath(m.importedCovers, ref)
+				_ = os.Remove(thumb)
+			}
 		}
 	}
 }

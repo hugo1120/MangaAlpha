@@ -148,7 +148,7 @@ VALUES('cover-series',303,1,'bangumi',?)`, now); err != nil {
 	}
 
 	allowed := get(allowedKey, cover, http.StatusOK)
-	if allowed.Header().Get("Cache-Control") != "private, no-store" ||
+	if allowed.Header().Get("Cache-Control") != "private, no-cache" ||
 		allowed.Header().Get("Content-Type") != "image/jpeg" || downloads.Load() != 1 {
 		t.Fatal("authorized cover was not fetched and served privately")
 	}
@@ -301,7 +301,7 @@ INSERT INTO entries(id,title,cover_url,is_nsfw) VALUES('fixture-entry','Blue Riv
 		w := requestCover(true)
 		isFallback := bytes.Equal(w.Body.Bytes(), png)
 		if w.Code != http.StatusOK || isFallback != (mode != database.CoverSourceBook) ||
-			(isFallback && (w.Header().Get("Cache-Control") != "private, no-store" || w.Header().Get("Content-Type") != "image/png")) {
+			(isFallback && (w.Header().Get("Cache-Control") != "private, no-cache" || w.Header().Get("Content-Type") != "image/png")) {
 			t.Fatalf("mode %s returned status=%d and fallback=%v", mode, w.Code, isFallback)
 		}
 		after, err := store.SeriesMetadataByID(ctx, series)

@@ -230,7 +230,11 @@ VALUES ('union-book','first','lib',1);
 	}
 	assertEffective(allowed, "ext")
 	assertEffective(unionOnly, "placeholder")
-	assertCover(allowed, imported)
+	derived, _, _, err := compressWithMaxEdge(imported, 420)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCover(allowed, derived)
 	if bgmFetches != 0 {
 		t.Fatal("Bangumi cover was fetched before the higher-priority member cover")
 	}

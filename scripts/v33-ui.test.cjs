@@ -11,6 +11,11 @@ const APPLY_HOST_PATH = path.join(ROOT, 'web/reader/apply-host.py');
 const BRIDGE_TS_PATH = path.join(ROOT, 'web/reader/host/KomgaHostBridge.ts');
 
 const appSource = fs.readFileSync(APP_JS_PATH, 'utf8');
+
+const coverURLSource = appSource.slice(
+  appSource.indexOf('  function currentUserId()'),
+  appSource.indexOf('  function isSeriesPath('),
+);
 const cssSource = fs.readFileSync(APP_CSS_PATH, 'utf8');
 const applyHostSource = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
 const bridgeSource = fs.readFileSync(BRIDGE_TS_PATH, 'utf8');
@@ -434,6 +439,7 @@ function createV33Harness(options = {}) {
   };
 
   vm.createContext(ctx);
+  vm.runInContext(coverURLSource, ctx);
   if (options.includeHomeAndLibraries) {
     const helperSlice = extractSlice('  function posterSkeletonHTML(', '  // --- Setup & Login Views ---');
     const homeLibSlice = extractSlice('  function renderHome(', '  // --- Series Detail View (/series/:id) ---');

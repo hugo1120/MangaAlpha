@@ -253,7 +253,7 @@ func TestAdminV34BookCustomCover(t *testing.T) {
 	})
 	f.assertCoverPathsPrivate(t, f.request(t, "owner", http.MethodGet, detail, "", http.StatusOK), uploadedMeta.CustomCoverPath)
 	thumb := f.request(t, "reader", http.MethodGet, thumbnailPath, "", http.StatusOK)
-	if thumb.Header().Get("Cache-Control") != "private, no-store" || thumb.Header().Get("Content-Type") != "image/jpeg" {
+	if thumb.Header().Get("Cache-Control") != "private, no-cache" || thumb.Header().Get("Content-Type") != "image/jpeg" {
 		t.Fatalf("unexpected cover response headers: %v", thumb.Header())
 	}
 	img, _, err := image.Decode(bytes.NewReader(thumb.Body.Bytes()))
@@ -439,7 +439,7 @@ func TestAdminV34BookCustomCoverActivatesFromExternal(t *testing.T) {
 		"coverSource": "custom", "hasCustomCover": true, "customCoverUrl": customURL,
 	})
 	thumb = f.request(t, "reader", http.MethodGet, thumbnailPath, "", http.StatusOK)
-	if !bytes.Equal(thumb.Body.Bytes(), remoteCustom) || thumb.Header().Get("Cache-Control") != "private, no-store" {
+	if !bytes.Equal(thumb.Body.Bytes(), remoteCustom) || thumb.Header().Get("Cache-Control") != "private, no-cache" {
 		t.Fatal("thumbnail did not switch to the URL cover with private caching")
 	}
 }

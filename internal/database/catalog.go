@@ -53,6 +53,7 @@ type BookQuery struct {
 	Page               int
 	Size               int
 	Unpaged            bool
+	Offset             int // Explicit positive row offset for series detail pagination.
 	Sort               string
 }
 
@@ -846,7 +847,11 @@ LEFT JOIN zip_indexes z ON z.book_id=p.id`
 	queryArgs = append(queryArgs, orderArgs...)
 	if !q.Unpaged {
 		query += ` LIMIT ? OFFSET ?`
-		queryArgs = append(queryArgs, q.Size, q.Page*q.Size)
+		offset := q.Offset
+		if offset <= 0 {
+			offset = q.Page * q.Size
+		}
+		queryArgs = append(queryArgs, q.Size, offset)
 	}
 	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {

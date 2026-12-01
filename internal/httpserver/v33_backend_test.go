@@ -399,7 +399,11 @@ func TestV33PersonalHiddenLibrariesAcrossClients(t *testing.T) {
 		"/api/v1/books/read-hidden/pages/1/raw", "/api/v1/books/read-hidden/thumbnail", "/api/v1/series/series-hidden/thumbnail",
 		"/opds/v1.2/books/read-hidden/thumbnail", "/opds/v1.2/books/read-hidden/pages/1", suwayomiBook + "/page/1", suwayomiSeries + "/thumbnail",
 	} {
-		if cacheControl := get(path).Header().Get("Cache-Control"); cacheControl != "private, no-store" {
+		wantCache := "private, no-store"
+		if strings.HasPrefix(path, "/api/v1/") && strings.HasSuffix(path, "/thumbnail") {
+			wantCache = "private, no-cache"
+		}
+		if cacheControl := get(path).Header().Get("Cache-Control"); cacheControl != wantCache {
 			t.Fatalf("%s unexpected Cache-Control=%q", path, cacheControl)
 		}
 	}

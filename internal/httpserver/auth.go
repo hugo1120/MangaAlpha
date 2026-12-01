@@ -404,6 +404,7 @@ func (s *Server) clearSessionCookies(w http.ResponseWriter, r *http.Request) {
 // --- Auth & Claim Handlers ---
 
 func (s *Server) authStatusHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	claimed, err := s.store.HasAdmin(r.Context())
 	if err != nil {
 		s.writeDBError(w, r, err)

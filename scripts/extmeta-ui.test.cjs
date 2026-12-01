@@ -1064,7 +1064,7 @@ test('series match modal switches to ready external source, queries candidates, 
       if (url === '/admin/api/metadata/overview') {
         return sampleOverview();
       }
-      if (url === '/admin/api/series/ser-1/detail') {
+      if (url.split('?')[0] === '/admin/api/series/ser-1/detail') {
         return detail;
       }
       if (url.startsWith('/admin/api/maintenance-jobs')) {

@@ -802,8 +802,8 @@ test('series temporary view override survives /series/A -> /book/b1 -> /series/A
       if (url === '/api/v1/client-settings/user/list') {
         return { 'webui.series.booksView': { value: 'list' } };
       }
-      if (url === '/admin/api/series/A/detail') return makeSeriesDetailPayload('A');
-      if (url === '/admin/api/series/B/detail') return makeSeriesDetailPayload('B');
+      if (url.split('?')[0] === '/admin/api/series/A/detail') return makeSeriesDetailPayload('A');
+      if (url.split('?')[0] === '/admin/api/series/B/detail') return makeSeriesDetailPayload('B');
       if (url === '/admin/api/books/A-b1/detail') return makeBookDetailPayload('A-b1', 'A');
       if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       return {};
@@ -915,14 +915,14 @@ test('series cover mode renders 60 books per batch with IntersectionObserver laz
   assert.equal(h.observers[0].observed.length, 60);
   const firstImg = cards[0].querySelector('img');
   assert.equal(firstImg.getAttribute('src'), null, 'lazy cover must not set src before intersection');
-  assert.match(firstImg.getAttribute('data-src'), /^\/api\/v1\/books\/b-1\/thumbnail\?v=/);
+  assert.match(firstImg.getAttribute('data-src'), /^\/api\/v1\/books\/b-1\/thumbnail\?(?:u=[^&]+&)?v=/);
 
   // Simulate intersecting first 2 images
   h.observers[0].trigger([
     { isIntersecting: true, target: firstImg },
     { isIntersecting: false, target: cards[1].querySelector('img') },
   ]);
-  assert.match(firstImg.getAttribute('src'), /^\/api\/v1\/books\/b-1\/thumbnail\?v=/);
+  assert.match(firstImg.getAttribute('src'), /^\/api\/v1\/books\/b-1\/thumbnail\?(?:u=[^&]+&)?v=/);
   assert.equal(firstImg.getAttribute('data-src'), null);
   assert.equal(cards[1].querySelector('img').getAttribute('src'), null);
 
@@ -979,7 +979,7 @@ test('series cover mode renders 60 books per batch with IntersectionObserver laz
   hNoIO.state.displayPrefs.seriesBooksView = 'cover';
   hNoIO.ctx.paintSeriesDetail('s-long', detail, []);
   const fallbackImg = hNoIO.doc.getElementById('series-books-body').querySelector('img');
-  assert.match(fallbackImg.getAttribute('src'), /^\/api\/v1\/books\/b-1\/thumbnail\?v=/);
+  assert.match(fallbackImg.getAttribute('src'), /^\/api\/v1\/books\/b-1\/thumbnail\?(?:u=[^&]+&)?v=/);
   assert.equal(fallbackImg.getAttribute('loading'), 'lazy');
 });
 
@@ -992,6 +992,7 @@ for (const [cause, method] of [['account change', 'PATCH'], ['logout', 'DELETE']
     vm.runInContext(extractSlice('  async function api(url, opts = {}) {', '  let modalScroll = null;'), h.ctx);
     const requests = [];
     h.ctx.fetch = (url, opts) => {
+      if (url.startsWith('/admin/api/maintenance-jobs?')) return Promise.resolve(Response.json([]));
       const { promise, resolve } = Promise.withResolvers();
       requests.push({ url, opts, resolve });
       if (requests.length > 4) resolve(new Response(null, { status: 204 }));
@@ -1035,8 +1036,8 @@ test('series maintenance repaint preserves loaded batches, selections and an in-
       if (url === '/admin/api/auth/status') return { claimed: true, authenticated: true, isAdmin: true, userId };
       if (url.startsWith('/admin/api/maintenance-jobs')) return [finished];
       if (url.endsWith('/read-progress')) return batchWrite.promise;
-      if (url === '/admin/api/series/work/detail') return makeSeriesFixture(seriesID, 130);
-      if (url === '/admin/api/series/another/detail') return makeSeriesFixture('another', 130);
+      if (url.split('?')[0] === '/admin/api/series/work/detail') return makeSeriesFixture(seriesID, 130);
+      if (url.split('?')[0] === '/admin/api/series/another/detail') return makeSeriesFixture('another', 130);
       return {};
     },
   });
@@ -1143,7 +1144,7 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
     includeSeriesDetail: true,
     pathname: '/series/s-one',
     apiHandler: async (url, opts) => {
-      if (url === '/admin/api/series/s-one/detail') {
+      if (url.split('?')[0] === '/admin/api/series/s-one/detail') {
         return {
           series: { id: 's-one', oneshot: true, booksCount: 1, booksReadCount: 0, booksInProgressCount: 0, metadata: { title: '短篇集', status: 'ENDED', genres: [], tags: [], alternateTitles: [] } },
           rawMeta: { coverSource: 'auto', authors: [] },
@@ -1353,7 +1354,7 @@ test('book detail renders two-column metadata, edits 9 fields + 9 locks + clearN
   const pageHTML = h.doc.getElementById('page-content').innerHTML;
   assert.match(pageHTML, /class="detail-hero"/);
   assert.match(pageHTML, /class="detail-cover-col"/);
-  assert.match(pageHTML, /\/api\/v1\/books\/bk-1\/thumbnail\?v=/);
+  assert.match(pageHTML, /\/api\/v1\/books\/bk-1\/thumbnail\?(?:u=[^&]+&)?v=/);
   assert.match(pageHTML, /ComicInfo：已解析/);
   assert.match(pageHTML, /分组：主线篇章/);
   assert.match(pageHTML, /故事线：东海篇 #1/);
@@ -1394,7 +1395,7 @@ test('book detail renders two-column metadata, edits 9 fields + 9 locks + clearN
   const assertRefreshedCover = (label) => {
     assert.equal(byID('bkc-effective').textContent, label);
     assert.ok(h.state.coverVer > previousVersion);
-    assert.ok(byID('book-cover-img').src.endsWith('/thumbnail?v=' + h.state.coverVer));
+    assert.ok(byID('book-cover-img').src.endsWith('/thumbnail?u=u-admin&v=' + h.state.coverVer));
     previousVersion = h.state.coverVer;
   };
 
@@ -2816,4 +2817,84 @@ test('action menus are positioned within the viewport and close on toggle, outsi
   click(first.trigger);
   click(first.item);
   assert.equal(first.panel.hidden, true);
+});
+
+test('warm detail navigation renders before client preferences or maintenance jobs resolve', async () => {
+  const prefs = Promise.withResolvers();
+  const jobs = Promise.withResolvers();
+  const user = { claimed: true, authenticated: true, isAdmin: true, userId: 'u-admin' };
+  const detail = makeSeriesFixture('work', 60);
+  delete detail.indexSummary;
+  const h = createV34Harness({
+    includeRouter: true,
+    includeSeriesDetail: true,
+    pathname: '/',
+    apiHandler: async (url) => {
+      if (url === '/admin/api/auth/status') return user;
+      if (url === '/api/v1/client-settings/user/list') return prefs.promise;
+      if (url.startsWith('/admin/api/maintenance-jobs?')) return jobs.promise;
+      if (url.includes('includeMaint=0')) return detail;
+      return {};
+    },
+  });
+  await h.ctx.route();
+  h.setLocation('/series/work');
+  await h.ctx.route({ reuseAuth: true });
+  assert.equal(h.apiCalls.filter(({ url }) => url === '/admin/api/auth/status').length, 1);
+  assert.ok(h.doc.getElementById('series-books-body'));
+  assert.ok(h.doc.getElementById('series-maint-jobs'));
+  assert.equal(h.apiCalls.some(({ url }) => url.includes('maintOnly=1')), false);
+  prefs.resolve({ 'webui.series.booksView': { value: 'cover' } });
+  jobs.resolve([]);
+  await flushMicrotasks();
+  assert.ok(h.doc.getElementById('series-books-body').querySelector('.series-books-cover-grid'));
+});
+
+test('paginated series uses the whole-series CTA, fetches additional pages and defers maintenance stats', async () => {
+  const fixture = makeSeriesFixture('work', 130);
+  const stats = Promise.withResolvers();
+  const first = {
+    ...fixture, books: fixture.books.slice(0, 60), booksTotal: 130, hasMoreBooks: true,
+    readBooksCount: 0, startTarget: {
+      bookId: 'work-b82', bookName: '第 82 卷', bookTitle: '第 82 卷', inProgress: true, page: 9,
+    },
+  };
+  delete first.indexSummary;
+  const h = createV34Harness({
+    includeSeriesDetail: true,
+    pathname: '/series/work',
+    apiHandler: async (url) => {
+      const query = new URLSearchParams(url.split('?')[1]);
+      if (query.get('maintOnly') === '1') return stats.promise;
+      if (query.get('booksOnly') === '1') {
+        const offset = Number(query.get('booksOffset'));
+        const limit = Number(query.get('booksLimit'));
+        return { books: fixture.books.slice(offset, offset + limit), hasMoreBooks: offset + limit < 130 };
+      }
+      if (query.get('includeMaint') === '0') return first;
+      return [];
+    },
+  });
+  await h.ctx.renderSeriesDetail('work');
+  const actions = h.doc.getElementById('series-actions');
+  assert.match(actions.innerHTML, /work-b82\?page=9/);
+  assert.match(actions.innerHTML, /继续阅读 · 第 82 卷/);
+  assert.match(h.doc.getElementById('series-books-section').innerHTML, /卷列表（130）/);
+  assert.match(h.doc.getElementById('series-books-more-bar').innerHTML, /<strong>60<\/strong> \/ 130/);
+  await h.doc.getElementById('btn-books-load-more').onclick();
+  assert.match(h.doc.getElementById('series-books-more-bar').innerHTML, /<strong>120<\/strong> \/ 130/);
+  await h.doc.getElementById('btn-books-show-all').onclick();
+  assert.match(h.doc.getElementById('series-books-more-bar').innerHTML, /已显示全部 <strong>130<\/strong>/);
+  assert.deepEqual(h.apiCalls.filter(({ url }) => url.includes('booksOnly=1')).map(({ url }) => url.split('?')[1]), [
+    'booksOnly=1&booksLimit=60&booksOffset=60', 'booksOnly=1&booksLimit=10&booksOffset=120',
+  ]);
+  assert.equal(h.apiCalls.some(({ url }) => url.includes('maintOnly=1')), false);
+  const panel = h.doc.getElementById('series-maint-panel');
+  panel.open = true;
+  const pending = panel.ontoggle();
+  await panel.ontoggle();
+  assert.equal(h.apiCalls.filter(({ url }) => url.includes('maintOnly=1')).length, 1);
+  stats.resolve({ indexSummary: '已有 2 卷索引', coverSummary: '已缓存', downloadStat: '尚无统计' });
+  await pending;
+  assert.match(h.doc.getElementById('series-maint-stats').innerHTML, /已有 2 卷索引/);
 });

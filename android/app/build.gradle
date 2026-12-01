@@ -17,8 +17,8 @@ android {
         applicationId 'io.github.xjogger.mangaalpha'
         minSdk 26
         targetSdk 35
-        versionCode((System.getenv("MANGAALPHA_VERSION_CODE") ?: "3060299").toInteger())
-        versionName(System.getenv("MANGAALPHA_VERSION_NAME") ?: "3.6.2")
+        versionCode((System.getenv("MANGAALPHA_VERSION_CODE") ?: "3060399").toInteger())
+        versionName(System.getenv("MANGAALPHA_VERSION_NAME") ?: "3.6.3")
     }
     sourceSets { main.assets.srcDir("../../docs/licenses") }
     externalNativeBuild {

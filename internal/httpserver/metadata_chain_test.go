@@ -217,7 +217,7 @@ INSERT INTO series_metadata(series_id,is_nsfw,nsfw_lock,updated_at) VALUES ('wor
 	}
 	for _, path := range []string{"/api/v1/series/work/thumbnail", "/api/v1/books/volume/thumbnail"} {
 		cover := request(readerKey, http.MethodGet, path, "", http.StatusOK)
-		if bytes.Equal(cover.Body.Bytes(), raw) {
+		if cover.Header().Get("Cache-Control") != "private, no-store" || cover.Header().Get("ETag") != "" {
 			t.Fatalf("restricted user received imported cover at %s", path)
 		}
 	}
@@ -227,8 +227,8 @@ INSERT INTO series_metadata(series_id,is_nsfw,nsfw_lock,updated_at) VALUES ('wor
 	assertBookCoverSummary(true)
 	for _, path := range []string{"/api/v1/series/work/thumbnail", "/api/v1/books/volume/thumbnail"} {
 		cover := request(readerKey, http.MethodGet, path, "", http.StatusOK)
-		if !bytes.Equal(cover.Body.Bytes(), raw) || cover.Header().Get("Content-Type") != "image/png" ||
-			cover.Header().Get("Cache-Control") != "private, no-store" {
+		if bytes.Equal(cover.Body.Bytes(), raw) || cover.Header().Get("Content-Type") != "image/jpeg" ||
+			cover.Header().Get("Cache-Control") != "private, no-cache" {
 			t.Fatalf("imported image unavailable after deleting source at %s, headers %v", path, cover.Header())
 		}
 	}
@@ -239,5 +239,9 @@ INSERT INTO series_metadata(series_id,is_nsfw,nsfw_lock,updated_at) VALUES ('wor
 	request(adminKey, http.MethodDelete, "/admin/api/libraries/lib", "", http.StatusNoContent)
 	if _, _, err := importedcover.Read(filepath.Join(srv.runtime.DataDir, "imported-covers"), ref); !os.IsNotExist(err) {
 		t.Fatalf("catalog deletion left an orphaned import: %v", err)
+	}
+	thumb, _ := importedcover.ThumbnailPath(filepath.Join(srv.runtime.DataDir, "imported-covers"), ref)
+	if _, err := os.Stat(thumb); !os.IsNotExist(err) {
+		t.Fatalf("catalog deletion left an orphaned derivative: %v", err)
 	}
 }

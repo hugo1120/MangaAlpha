@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -825,6 +826,7 @@ func (s *Server) patchKomgaBookMetadata(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	id := chi.URLParam(r, "bookID")
 	if s.thumbs == nil {
 		s.komgaBookPlaceholderThumbnail(w, r)
@@ -839,7 +841,7 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 		s.writeUncachedPlaceholder(w)
 		return
 	}
-	writeBookCover(w, data)
+	s.writeKomgaCover(w, r, data)
 }
 
 func writeBookCover(w http.ResponseWriter, data thumbnail.Data) {
@@ -862,7 +864,16 @@ func (s *Server) komgaBookPlaceholderThumbnail(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
-	data, ok, err := s.thumbs.Get(r.Context(), chi.URLParam(r, "seriesID"))
+	w.Header().Set("Cache-Control", "private, no-store")
+	id := chi.URLParam(r, "seriesID")
+	var data thumbnail.Data
+	var ok bool
+	var err error
+	if s.thumbs == nil {
+		_, err = s.store.SeriesByID(r.Context(), id)
+	} else {
+		data, ok, err = s.thumbs.Get(r.Context(), id)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
 		return
@@ -876,8 +887,34 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 		s.writeUncachedPlaceholder(w)
 		return
 	}
+	s.writeKomgaCover(w, r, data)
+}
+
+func (s *Server) writeKomgaCover(w http.ResponseWriter, r *http.Request, data thumbnail.Data) {
+	principal, _ := s.currentPrincipal(r)
+	q := r.URL.Query()
+	uid := q.Get("u")
+	w.Header().Add("Vary", "Cookie, Authorization, X-Auth-Token, X-API-Key, X-FK115-User-Id")
+	showNSFW := s.store.ShowNSFW(r.Context())
+	sum := sha256.Sum256(data.Bytes)
+	etag := fmt.Sprintf(`W/"%x-%t"`, sum[:8], showNSFW)
+	w.Header().Set("ETag", etag)
+	if q.Has("u") && (uid == "" || uid != principal.UserID) {
+		writeBookCover(w, data)
+		return
+	}
+
+	cacheControl := "private, no-cache"
+	// An NSFW-enabled account can lose permission while its credentials stay the same.
+	if uid != "" && q.Get("v") != "" && !showNSFW {
+		cacheControl = "private, max-age=300, must-revalidate"
+	}
+	w.Header().Set("Cache-Control", cacheControl)
+	if matchesETag(r, etag, false) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.Header().Set("Content-Type", data.MediaType)
-	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Length", strconv.Itoa(len(data.Bytes)))
 	_, _ = w.Write(data.Bytes)
 }

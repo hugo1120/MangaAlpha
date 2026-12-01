@@ -227,6 +227,39 @@ WHERE b.series_id=? ORDER BY m.book_id,rank_order,source_id`, seriesID, scanBook
 	return grouped, nil
 }
 
+// BooksWithExternalCover returns badge flags for the requested books.
+func (s *Store) BooksWithExternalCover(ctx context.Context, bookIDs []string, showNSFW bool) (map[string]bool, error) {
+	result := make(map[string]bool)
+	for _, chunk := range chunkStrings(bookIDs, sqlInChunkSize) {
+		args := []any{showNSFW, CoverKindImportedFile, CoverKindHTTPURL}
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := s.db.QueryContext(ctx, `
+SELECT DISTINCT book_id FROM book_cover_candidates
+WHERE (? OR (nsfw_known=1 AND is_nsfw=0))
+ AND (cover_kind=? OR (cover_kind=? AND source_id<>'bangumi'))
+ AND cover_ref<>'' AND book_id IN `+Placeholders(len(chunk)), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			result[id] = true
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
 func (s *Store) UpsertBookCoverCandidates(ctx context.Context, rows []BookCoverCandidate) error {
 	return writeMetadataRows(ctx, s.db, rows, upsertBookCoverCandidatesTx)
 }

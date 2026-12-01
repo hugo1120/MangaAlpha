@@ -4,6 +4,11 @@ const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
 
 const appSource = readFileSync('internal/httpserver/static/ui/app.js', 'utf8');
+
+const coverURLSource = appSource.slice(
+  appSource.indexOf('  function currentUserId()'),
+  appSource.indexOf('  function isSeriesPath('),
+);
 const cssSource = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
 
 function extractSlice(startMarker, endMarker) {
@@ -532,7 +537,7 @@ test('v3.6.0 detail-cta buttons on series and book pages share uniform 36px .btn
     renderSeriesDetail: () => {},
     renderBookDetail: () => {},
   });
-  vm.runInContext(actionMenuSlice + '\n' + seriesSlice + '\n' + bookSlice, ctx);
+  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + seriesSlice + '\n' + bookSlice, ctx);
 
   // 1. Series detail .detail-cta
   ctx.paintSeriesDetail('s1', {
@@ -981,7 +986,7 @@ test('v3.6.0 #7A series detail renders first-volume summary fallback with source
     api: async () => ({}),
     renderSeriesDetail: () => {},
   });
-  vm.runInContext(actionMenuSlice + '\n' + seriesSlice, ctx);
+  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + seriesSlice, ctx);
 
   // 1. Series summary present -> no fallback note; book tags merged & deduplicated case-insensitively
   ctx.paintSeriesDetail('s-agg', {
@@ -1065,7 +1070,7 @@ test('v3.6.0 #7B one-shot poster cards keep badge + subtitle even with origDiff 
     esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
     librarySourceText: () => '本地单篇库 · 本地 / SMB',
   });
-  vm.runInContext(cardSlice, ctx);
+  vm.runInContext(coverURLSource + '\n' + cardSlice, ctx);
 
   box.innerHTML = ctx.seriesCardHTML({
     id: 'os-1',
@@ -1143,7 +1148,7 @@ test('v3.6.0 #7B one-shot poster cards keep badge + subtitle even with origDiff 
       return {};
     },
   });
-  vm.runInContext(colSlice, colCtx);
+  vm.runInContext(coverURLSource + '\n' + colSlice, colCtx);
   await colCtx.renderCollectionDetail('c1');
   const colCard = colPage.querySelector('[data-series-id="os-1"]');
   assert.ok(colCard);
@@ -1212,12 +1217,12 @@ test('v3.6.0 #7B one-shot integrated /series/{id} view hides volume list, honors
       requests.push({ url, method: (opts.method || 'GET').toUpperCase(), body: opts.body ? JSON.parse(JSON.stringify(opts.body)) : null });
       if (url === '/admin/api/books/b-os/unlock') return { ok: true, bookId: 'b-os', pageCount: 42 };
       if (url === '/admin/api/books/b-os/comicinfo/refresh') return { status: 'parsed' };
-      if (url === '/admin/api/series/s-os/detail') return oneShotDetailFixture;
+      if (url.split('?')[0] === '/admin/api/series/s-os/detail') return oneShotDetailFixture;
       if (url.startsWith('/admin/api/maintenance-jobs')) return [];
       return {};
     },
   });
-  vm.runInContext(actionMenuSlice + '\n' + seriesSlice + '\n' + bookSlice, ctx);
+  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + seriesSlice + '\n' + bookSlice, ctx);
 
   const oneShotDetailFixture = {
     series: {
@@ -1556,7 +1561,7 @@ test('v3.6.0 #6 mangaalpha:reader-return and __mangaalphaOnReaderReturn silently
         };
       }
       if (url === '/api/v1/series/s1') return updatedSeriesDTO;
-      if (url === '/admin/api/series/s-os/detail') {
+      if (url.split('?')[0] === '/admin/api/series/s-os/detail') {
         return {
           series: { id: 's-os', oneshot: true, booksCount: 1, booksReadCount: 0, booksInProgressCount: 1, metadata: { title: '单篇作品' } },
           rawMeta: { coverSource: 'auto', authors: [] },
@@ -1595,7 +1600,7 @@ test('v3.6.0 #6 mangaalpha:reader-return and __mangaalphaOnReaderReturn silently
       return {};
     },
   });
-  vm.runInContext([cardSlice, homeSlice, actionMenuSlice, seriesSlice, bookSlice, returnSlice].join('\n'), ctx);
+  vm.runInContext([coverURLSource, cardSlice, homeSlice, actionMenuSlice, seriesSlice, bookSlice, returnSlice].join('\n'), ctx);
 
   const dispatchReturn = listeners.get('mangaalpha:reader-return');
   assert.equal(typeof dispatchReturn, 'function', 'must register mangaalpha:reader-return listener');
@@ -1761,7 +1766,7 @@ test('v3.6.0 Review-1 P1-4/P2-1/P1-3: one-shot async callbacks guard route/user 
       if (holdRequests && (url.includes('/comicinfo/refresh') || url === '/admin/api/maintenance-jobs' || url.endsWith('/oneshot'))) {
         return makeDeferred(url);
       }
-      if (url === '/admin/api/series/s-os/detail') {
+      if (url.split('?')[0] === '/admin/api/series/s-os/detail') {
         if (detail404) {
           const err = new Error('Series not found');
           err.status = 404;
@@ -1776,7 +1781,7 @@ test('v3.6.0 Review-1 P1-4/P2-1/P1-3: one-shot async callbacks guard route/user 
       return {};
     },
   });
-  vm.runInContext(actionMenuSlice + '\n' + seriesSlice + '\n' + bookSlice, ctx);
+  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + seriesSlice + '\n' + bookSlice, ctx);
 
   // 1. P1-3 UI: uploading/saving custom book cover on a one-shot with series coverSource='bangumi' switches series coverSource to 'auto'
   ctx.paintSeriesDetail('s-os', baseDetail('bangumi'), []);
@@ -1787,7 +1792,7 @@ test('v3.6.0 Review-1 P1-4/P2-1/P1-3: one-shot async callbacks guard route/user 
   const seriesCoverPatch = requests.find((r) => r.url === '/api/v1/series/s-os/metadata' && r.method === 'PATCH');
   assert.ok(seriesCoverPatch, 'must switch series coverSource from bangumi to auto on one-shot custom cover save');
   assert.deepEqual(seriesCoverPatch.body, { coverSource: 'auto' });
-  assert.match(doc.getElementById('series-cover-img').src, /\/api\/v1\/series\/s-os\/thumbnail\?v=/);
+  assert.match(doc.getElementById('series-cover-img').src, /\/api\/v1\/series\/s-os\/thumbnail\?(?:u=[^&]+&)?v=/);
 
   // 2. P1-4: stale async callbacks after route navigation / user switch must not re-render, poll, or toast
   requests.length = 0;
@@ -1807,7 +1812,7 @@ test('v3.6.0 Review-1 P1-4/P2-1/P1-3: one-shot async callbacks guard route/user 
   await Promise.all([ciPromise, idxPromise, togglePromise]);
   assert.equal(toasts.length, 0, 'stale async responses after navigation must not toast');
   assert.equal(pollCalls, 0, 'stale index rebuild response must not start maintenance polling');
-  assert.equal(requests.some((r) => r.url === '/admin/api/series/s-os/detail'), false, 'stale responses must not trigger renderSeriesDetail');
+  assert.equal(requests.some((r) => r.url.split('?')[0] === '/admin/api/series/s-os/detail'), false, 'stale responses must not trigger renderSeriesDetail');
   holdRequests = false;
 
   // 3. P2-1: marking one-shot as NSFW while showNsfw=false must NOT report "已绑定 Bangumi"
@@ -1950,7 +1955,7 @@ test('v3.6.0 Review-1 P2-2: detail silent refresh rejects out-of-order stale res
     schedulePoll: () => {},
     stopPolling: () => {},
     api: async (url) => {
-      if (url === '/admin/api/series/s-os/detail') {
+      if (url.split('?')[0] === '/admin/api/series/s-os/detail') {
         return new Promise((resolve) => seriesDetailResolvers.push(resolve));
       }
       if (url === '/admin/api/books/b1/detail') {
@@ -1964,7 +1969,7 @@ test('v3.6.0 Review-1 P2-2: detail silent refresh rejects out-of-order stale res
       return [];
     },
   });
-  vm.runInContext([cardSlice, chipsSlice, homeSlice, libsSlice, actionMenuSlice, seriesSlice, bookSlice, returnSlice].join('\n'), ctx);
+  vm.runInContext([coverURLSource, cardSlice, chipsSlice, homeSlice, libsSlice, actionMenuSlice, seriesSlice, bookSlice, returnSlice].join('\n'), ctx);
 
   // 1. Out-of-order concurrent silent refreshes on /series/:id must NOT let older slow response overwrite newer fast response
   curPath = '/series/s-os';

@@ -105,9 +105,13 @@ VALUES('book','series','library','book.cbz','','Book.cbz',1,'',1,'','','scan')`)
 	}
 	for _, path := range []string{thumbPath, "/opds/v1.2/books/book/thumbnail", "/opds/v1.2/books/book/thumbnail/small"} {
 		rec := request(http.MethodGet, path, readerKey, "")
+		wantCache := "private, no-store"
+		if path == thumbPath {
+			wantCache = "private, no-cache"
+		}
 		image, format, err := image.DecodeConfig(bytes.NewReader(rec.Body.Bytes()))
 		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/jpeg" ||
-			rec.Header().Get("Cache-Control") != "private, no-store" || err != nil || format != "jpeg" || image.Width != 52 || image.Height != 79 {
+			rec.Header().Get("Cache-Control") != wantCache || err != nil || format != "jpeg" || image.Width != 52 || image.Height != 79 {
 			t.Fatalf("thumbnail %s status=%d headers=%v size=%dx%d err=%v", path, rec.Code, rec.Header(), image.Width, image.Height, err)
 		}
 	}

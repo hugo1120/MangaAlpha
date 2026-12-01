@@ -100,6 +100,7 @@
     pollTimer: null,
     pollFn: null,
     coverVer: Date.now(),
+    authCheckedAt: 0,
     adminTab: 'overview',
     bgmProxyProbeHTML: '',
     updateStatus: null,
@@ -165,14 +166,21 @@
       return;
     }
     if (state.displayPrefsUserId === uid) return;
-    state.displayPrefs = readLocalDisplayPrefs(uid);
+    const local = readLocalDisplayPrefs(uid);
+    const initial = { ...local };
+    state.displayPrefs = local;
+    state.displayPrefsUserId = uid;
     try {
       const res = await api('/api/v1/client-settings/user/list', {
         headers: { 'X-FK115-User-Id': uid },
       });
-      if (((state.auth && state.auth.userId) || '') !== uid) return;
+      if (((state.auth && state.auth.userId) || '') !== uid || state.displayPrefs !== local) return;
       const next = defaultDisplayPrefs();
       for (const [name, spec] of Object.entries(DISPLAY_PREFS)) {
+        if (local[name] !== initial[name]) {
+          next[name] = local[name];
+          continue;
+        }
         const item = res && res[spec.key];
         const storageKey = displayPrefStorageKey(uid, name);
         if (item && item.value != null && item.value !== '') {
@@ -184,7 +192,21 @@
         }
       }
       state.displayPrefs = next;
-      state.displayPrefsUserId = uid;
+      const changed = (name) => next[name] !== local[name];
+      if (changed('seriesBooksView')) state.seriesBooks?.refreshDisplayPrefs?.();
+      const path = location.pathname;
+      if ((path === '/' && ['homeContinueSize', 'homeUpdatedSize', 'homeAddedSize'].some(changed)) ||
+          ((path === '/libraries' || path.startsWith('/libraries/')) && ['shelfPageSize', 'shelfInfiniteScroll'].some(changed))) {
+        void route({ reuseAuth: true });
+      }
+      if (path === '/account' || path === '/account/') {
+        document.querySelectorAll('[data-display-pref]').forEach((input) => {
+          const name = input.getAttribute('data-display-pref');
+          if (!changed(name)) return;
+          if (DISPLAY_PREFS[name].type === 'bool') input.checked = next[name];
+          else input.value = String(next[name]);
+        });
+      }
     } catch (_) {
       // A failed read must not block the shelf; per-user cached or default values stay in use.
     }
@@ -664,30 +686,33 @@
   }
 
   document.addEventListener('visibilitychange', () => {
+    state.authCheckedAt = 0;
     if (!document.hidden && state.pollFn && !state.pollTimer) {
       state.pollFn();
     }
   });
 
   async function api(url, opts = {}) {
-    const throwIfAborted = () => {
-      if (opts.signal?.aborted || (opts.isCurrent && !opts.isCurrent())) {
-        const err = new Error('Aborted');
-        err.name = 'AbortError';
-        throw err;
-      }
-    };
     const method = (opts.method || 'GET').toUpperCase();
     const headers = Object.assign({ 'X-FK115-UI': '1' }, opts.headers || {});
     if (
       state.auth && state.auth.authenticated && state.auth.userId &&
-      method !== 'GET' && method !== 'HEAD' &&
+      url !== '/admin/api/auth/status' &&
       !url.startsWith('/admin/api/auth/login') &&
       !url.startsWith('/admin/api/auth/logout') &&
       !url.startsWith('/admin/api/auth/setup')
     ) {
       headers['X-FK115-User-Id'] ??= state.auth.userId;
     }
+    const requestUserId = headers['X-FK115-User-Id'];
+    const throwIfAborted = () => {
+      if (opts.signal?.aborted || (opts.isCurrent && !opts.isCurrent()) ||
+          (requestUserId && (!state.auth?.authenticated || state.auth.userId !== requestUserId))) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+    };
     const fetchOpts = {
       method,
       credentials: 'same-origin',
@@ -717,9 +742,11 @@
       throwIfAborted();
       throw recoverUnauthorized(errData);
     }
+    if (resp.status === 401) state.authCheckedAt = 0;
     if (resp.status === 204) return null;
     const ct = resp.headers.get('content-type') || '';
     const data = ct.includes('application/json') ? await resp.json() : await resp.text();
+    throwIfAborted();
     if (!resp.ok) {
       const msg = (data && typeof data === 'object' && (data.message || data.error)) || `请求失败 (${resp.status})`;
       const err = new Error(msg);
@@ -747,8 +774,14 @@
   }
 
   function recoverUserContext() {
+    state.authCheckedAt = 0;
     closeModal();
-    route();
+    if (!state.authRecovering) {
+      const app = document.getElementById('app');
+      if (app) app.innerHTML = '';
+      state.authRecovering = true;
+      void Promise.resolve(route()).catch(() => {}).finally(() => { state.authRecovering = false; });
+    }
     const err = new Error('登录账号已切换，页面已刷新，请重试');
     err.status = 409;
     err.code = 'USER_CONTEXT_MISMATCH';
@@ -756,6 +789,7 @@
   }
 
   function recoverUnauthorized(data) {
+    state.authCheckedAt = 0;
     closeModal();
     if (data?.error === 'SETUP_REQUIRED') {
       navigate('/setup', true);
@@ -1083,7 +1117,7 @@
     } else {
       history.pushState(null, '', target);
     }
-    route();
+    route({ reuseAuth: true });
   }
 
   document.addEventListener('click', (e) => {
@@ -1144,6 +1178,8 @@
     };
     document.getElementById('logout-btn').onclick = async () => {
       try { await api('/admin/api/auth/logout', { method: 'POST', allow401: true }); } catch (_) {}
+      state.authCheckedAt = 0;
+      state.coverVer = Math.max(Date.now(), state.coverVer + 1);
       state.auth = { claimed: true, authenticated: false, userId: '', username: '', role: '', isAdmin: false, allowNsfw: false, showNsfw: false, allLibraries: false, authorizedLibrariesCount: 0, hasHiddenLibraries: false, version: '', codename: '', codenameQuote: '' };
       state.libraries = [];
       state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
@@ -1188,7 +1224,7 @@
     return `
       <a href="${href}" data-nav class="poster-card" data-series-id="${esc(s.id)}"${isOneShot ? ' data-oneshot="1"' : ''}>
         <div class="poster-thumb">
-          <img loading="lazy" src="/api/v1/series/${encodeURIComponent(s.id)}/thumbnail?v=${state.coverVer}" alt="${esc(title)}">
+          <img loading="lazy" src="${coverThumbURL('series', s.id)}" alt="${esc(title)}">
           ${score ? `<span class="poster-badge-top-left" title="Bangumi 评分 ${esc(score)}">★ ${esc(score)}</span>` : ''}
           ${unread > 0 ? `<span class="poster-badge-top-right" title="${unread} 册未读">${unread}</span>` : ''}
           ${isOneShot ? `<span class="poster-badge-bottom-left" title="单篇 (One-shot)">单篇</span>` : ''}
@@ -1306,6 +1342,8 @@
           body: { username, password },
           allow401: true,
         });
+        state.authCheckedAt = 0;
+        state.coverVer = Math.max(Date.now(), state.coverVer + 1);
         state.auth = {
           claimed: true,
           authenticated: true,
@@ -1371,6 +1409,8 @@
           body: { username, password },
           allow401: true,
         });
+        state.authCheckedAt = 0;
+        state.coverVer = Math.max(Date.now(), state.coverVer + 1);
         state.auth = {
           claimed: true,
           authenticated: true,
@@ -1548,7 +1588,7 @@
             return `
               <div class="continue-card">
                 <a href="${seriesURL}" data-nav>
-                  <img loading="lazy" src="/api/v1/series/${encodeURIComponent(b.seriesId)}/thumbnail?v=${state.coverVer}" alt="">
+                  <img loading="lazy" src="${coverThumbURL('series', b.seriesId)}" alt="">
                 </a>
                 <div class="continue-info">
                   <a href="${seriesURL}" data-nav class="continue-series" title="${esc(seriesTitle)}">${esc(seriesTitle)}</a>
@@ -2261,6 +2301,12 @@
     return state.auth?.authenticated ? state.auth.userId || '' : '';
   }
 
+  function coverThumbURL(type, id, version = state.coverVer) {
+    const uid = currentUserId();
+    const scope = uid ? `u=${encodeURIComponent(uid)}&` : '';
+    return `/api/v1/${type}/${encodeURIComponent(id)}/thumbnail?${scope}v=${encodeURIComponent(version)}`;
+  }
+
   function isSeriesPath(seriesID) {
     return location.pathname === `/series/${encodeURIComponent(seriesID)}` || location.pathname === `/series/${seriesID}`;
   }
@@ -2412,10 +2458,27 @@
     });
   }
 
-  function pickStartBook(books) {
-    if (!books || books.length === 0) return null;
-    const bookLabel = (b) => (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
-    const inProg = books.find((b) => b.readProgress && !b.readProgress.completed && b.readProgress.page > 0);
+  function pickStartBook(books, target = null, readCount = 0) {
+    const serverBook = target?.bookId ? {
+      id: target.bookId, name: target.bookName, metadata: { title: target.bookTitle },
+      readProgress: { page: target.page, completed: target.completed },
+    } : null;
+    if (!serverBook && !books?.length) return null;
+    const bookLabel = (b) => b.metadata?.title || b.name;
+    let inProg = serverBook && target.inProgress ? serverBook : null;
+    if (!serverBook) {
+      let latest = -Infinity;
+      for (const book of books) {
+        const progress = book.readProgress;
+        if (!progress || progress.completed || !(progress.page > 0)) continue;
+        const updated = Date.parse(progress.lastModified);
+        const time = Number.isNaN(updated) ? -Infinity : updated;
+        if (!inProg || time > latest) {
+          inProg = book;
+          latest = time;
+        }
+      }
+    }
     if (inProg) {
       const mid = bookLabel(inProg);
       const page = inProg.readProgress.page;
@@ -2428,9 +2491,11 @@
         fullLabel: `继续阅读 · ${mid}（第 ${page} 页）`,
       };
     }
-    const firstUnread = books.find((b) => !b.readProgress || !b.readProgress.completed);
+    const firstUnread = serverBook
+      ? (target.allRead ? null : serverBook)
+      : books.find((b) => !b.readProgress || !b.readProgress.completed);
     if (firstUnread) {
-      const hasAnyRead = books.some((b) => b.readProgress && b.readProgress.completed);
+      const hasAnyRead = serverBook ? readCount > 0 : books.some((b) => b.readProgress?.completed);
       if (hasAnyRead) {
         const mid = bookLabel(firstUnread);
         return {
@@ -2452,7 +2517,7 @@
       };
     }
     return {
-      book: books[0],
+      book: serverBook || books[0],
       page: 1,
       prefix: '从第一卷重读',
       middle: '',
@@ -2461,7 +2526,7 @@
     };
   }
 
-  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false } = {}) {
+  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, booksLimit } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
     const uid = currentUserId();
@@ -2471,17 +2536,30 @@
     if (!silent) {
       renderShell('libraries', `<div class="boot-splash" style="min-height:45vh"><div class="spinner"></div><p>正在读取作品详情…</p></div>`);
     }
-    const opts = uid ? { headers: { 'X-FK115-User-Id': uid } } : {};
+    const isCurrent = () => reqSeq === state.seriesDetailReqSeq && seq === routeSeq && uid === currentUserId();
+    const opts = { isCurrent };
+    if (typeof Image === 'function') new Image().src = coverThumbURL('series', seriesID);
     try {
-      const [detail, maintJobs] = await Promise.all([
-        api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail`, opts),
-        isAdminUser()
-          ? api(`/admin/api/maintenance-jobs?targetType=series&targetId=${encodeURIComponent(seriesID)}&limit=6`, opts).catch(() => [])
-          : Promise.resolve([]),
-      ]);
-      if (reqSeq !== state.seriesDetailReqSeq || seq !== routeSeq || uid !== currentUserId()) return false;
-      if (silent && !isSeriesPath(seriesID)) return false;
-      paintSeriesDetail(seriesID, detail, maintJobs || []);
+      const visibleCount = booksLimit ?? (silent && state.seriesBooks?.seriesId === seriesID
+        ? state.seriesBooks.seriesBooksBatchLimit : SERIES_BOOKS_BATCH_SIZE);
+      const limit = Math.min(500, Math.max(SERIES_BOOKS_BATCH_SIZE, visibleCount));
+      const detail = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?booksLimit=${limit}&booksOffset=0&includeMaint=0`, opts);
+      while (isCurrent() && detail.hasMoreBooks && detail.books.length < visibleCount) {
+        const offset = detail.books.length;
+        const size = Math.min(500, visibleCount - offset);
+        const slice = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?booksOnly=1&booksLimit=${size}&booksOffset=${offset}`, opts);
+        if (!isCurrent()) return false;
+        detail.books.push(...slice.books);
+        Object.assign(detail.bookExtras, slice.bookExtras);
+        detail.hasMoreBooks = Boolean(slice.books.length && slice.hasMoreBooks);
+      }
+      if (!isCurrent() || (silent && !isSeriesPath(seriesID))) return false;
+      if (booksLimit !== undefined && state.seriesBooks?.seriesId === seriesID && state.seriesBooks.userId === uid) {
+        state.seriesBooks.seriesBooksBatchLimit = Math.min(
+          detail.books.length, Math.max(state.seriesBooks.seriesBooksBatchLimit, booksLimit),
+        );
+      }
+      paintSeriesDetail(seriesID, detail, []);
       if (silent) {
         const panel = document.getElementById('series-maint-panel');
         if (maintOpen && panel) panel.open = true;
@@ -2511,6 +2589,12 @@
     const rawMeta = detail.rawMeta || {};
     const books = detail.books || [];
     const extras = detail.bookExtras || {};
+    let bookMaint = {};
+    const booksTotal = detail.booksTotal ?? books.length;
+    let hasMoreBooks = Boolean(detail.hasMoreBooks);
+    let booksLoading = false;
+    let startTarget = detail.startTarget;
+    let readBooksCount = detail.readBooksCount ?? books.filter((book) => book.readProgress?.completed).length;
     const lib = detail.library || {};
     const title = meta.title || detail.originalName;
     document.title = `${title} · MangaAlpha`;
@@ -2661,10 +2745,10 @@
     let useSeriesProgressCounts = true;
 
     const renderSeriesActions = () => {
-      const startTarget = pickStartBook(books);
-      const readCount = books.filter((book) => book.readProgress?.completed).length;
-      const allRead = books.length > 0 && readCount >= books.length;
+      const actionTarget = pickStartBook(books, startTarget, readBooksCount);
+      const allRead = booksTotal > 0 && readBooksCount >= booksTotal;
       const hasAnyProgress = (useSeriesProgressCounts && (s.booksReadCount > 0 || s.booksInProgressCount > 0)) ||
+        readBooksCount > 0 || startTarget?.inProgress ||
         books.some((book) => book.readProgress && (book.readProgress.completed || book.readProgress.page > 0));
       const resetAction = hasAnyProgress && !allRead ? actionMenuItem('重置未读', 'id="btn-reset-series-read"') : '';
       const retryTrackerAction = detail.tracker?.status === 'failed' ? actionMenuItem('重试 Bangumi 追番同步', 'id="btn-retry-bgm-tracker"') : '';
@@ -2703,7 +2787,7 @@
           `, '管理', '') : resetAction || retryTrackerAction ? renderActionMenu('⋯', resetAction + retryTrackerAction, '作品操作', '') : ''}`;
       }
       return `
-        ${startTarget ? `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(startTarget.book.id)}?page=${startTarget.page}" class="btn btn-primary btn-cta-read" title="${esc(startTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(startTarget.prefix)}</span>${startTarget.middle ? `<span class="btn-part-ellipsis">${esc(startTarget.middle)}</span>` : ''}${startTarget.suffix ? `<span class="btn-part-fixed">${esc(startTarget.suffix)}</span>` : ''}</a>` : ''}
+        ${actionTarget ? `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(actionTarget.book.id)}?page=${actionTarget.page}" class="btn btn-primary btn-cta-read" title="${esc(actionTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(actionTarget.prefix)}</span>${actionTarget.middle ? `<span class="btn-part-ellipsis">${esc(actionTarget.middle)}</span>` : ''}${actionTarget.suffix ? `<span class="btn-part-fixed">${esc(actionTarget.suffix)}</span>` : ''}</a>` : ''}
         <button type="button" class="btn" id="btn-series-collections">+ 收藏夹</button>
         ${allRead
           ? '<button type="button" class="btn" id="btn-reset-series-read">标为未读</button>'
@@ -2769,6 +2853,11 @@
 
     const hasAnyMatchBadge = bgmID > 0 || hasExtBind || (isOneShotView && (oneShotBookBgmID > 0 || Boolean(oneShotBookExtSrcID && oneShotBookExtEntryID)));
 
+    const maintenanceStatsHTML = (stats) => `
+      ${stats.inferred ? `<div><strong>页面流推断进度：</strong>最近 ${esc(stats.inferred.last)} · 最大 ${esc(stats.inferred.max)}</div>` : ''}
+      <div><strong>归档索引统计：</strong>${esc(isOneShotView && oneShotBookDetail?.indexStatus ? `${oneShotBookDetail.indexStatus}${oneShotBookDetail.indexDuration ? ` (${oneShotBookDetail.indexDuration})` : ''}` : stats.indexSummary)}</div>
+      <div><strong>系列封面统计：</strong>${esc(stats.coverSummary)}</div>
+      <div><strong>真实 Range 下载统计：</strong>${esc(isOneShotView && oneShotBookDetail?.downloadSpeed ? `${oneShotBookDetail.downloadSpeed}${oneShotBookDetail.downloadBytes ? ` · ${oneShotBookDetail.downloadBytes}` : ''}` : stats.downloadStat)}</div>`;
     content.innerHTML = `
       <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted);overflow-wrap:anywhere;word-break:break-word">
         <a href="/libraries/${encodeURIComponent(lib.id || '')}" data-nav style="color:var(--accent)">${esc(lib.name || '书库')}</a>
@@ -2779,7 +2868,7 @@
       <section class="detail-hero"${isOneShotView ? ` data-oneshot-detail="1" data-oneshot-book-id="${esc(oneShotBook.id)}"` : ''}>
         <div class="detail-cover-col">
           <div class="detail-cover-frame">
-            <img id="series-cover-img" src="/api/v1/series/${encodeURIComponent(seriesID)}/thumbnail?v=${state.coverVer}" alt="${esc(title)}">
+            <img id="series-cover-img" src="${coverThumbURL('series', seriesID)}" alt="${esc(title)}">
           </div>
           ${admin ? `
             <div class="segmented" title="切换封面显示来源">
@@ -2898,10 +2987,8 @@
         <summary style="cursor:pointer;font-weight:600;user-select:none">归档索引、推断阅读进度与真实下载统计（Mihon / 维护面板）</summary>
         <div style="margin-top:14px;display:grid;gap:10px;font-size:13px">
           <div><strong>Mihon / Komga 同步进度：</strong>已读 ${s.booksReadCount} / ${s.booksCount} 本${s.booksInProgressCount > 0 ? `（阅读中 ${s.booksInProgressCount} 本）` : ''}</div>
-          ${detail.inferred ? `<div><strong>页面流推断进度：</strong>最近 ${esc(detail.inferred.last)} · 最大 ${esc(detail.inferred.max)}</div>` : ''}
-          <div><strong>归档索引统计：</strong>${esc(isOneShotView && oneShotBookDetail?.indexStatus ? `${oneShotBookDetail.indexStatus}${oneShotBookDetail.indexDuration ? ` (${oneShotBookDetail.indexDuration})` : ''}` : detail.indexSummary)}</div>
-          <div><strong>系列封面统计：</strong>${esc(detail.coverSummary)}</div>
-          <div><strong>真实 Range 下载统计：</strong>${esc(isOneShotView && oneShotBookDetail?.downloadSpeed ? `${oneShotBookDetail.downloadSpeed}${oneShotBookDetail.downloadBytes ? ` · ${oneShotBookDetail.downloadBytes}` : ''}` : detail.downloadStat)}</div>
+          <div id="series-maint-stats" aria-live="polite">${detail.indexSummary !== undefined
+            ? maintenanceStatsHTML(detail) : '展开后加载维护统计…'}</div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">
             <button type="button" class="btn btn-sm" data-maint="series_index" data-force="false">${isOneShotView ? '生成归档索引' : '生成全部缺失索引'}</button>
             <button type="button" class="btn btn-sm" data-maint="series_index" data-force="true">${isOneShotView ? '强制重建归档索引' : '强制重建全部索引'}</button>
@@ -2916,7 +3003,7 @@
       <section class="card" id="series-books-section">
         <div class="series-books-head">
           <div class="section-head" style="margin-bottom:0">
-            <h2>卷列表（${books.length}）</h2>
+            <h2>卷列表（${booksTotal}）</h2>
           </div>
           <div class="series-books-toolbar">
             ${books.length > 0 ? `<button type="button" class="btn btn-sm${seriesBooks.batchSelectMode ? ' btn-primary' : ''}" id="btn-books-batch-toggle">${seriesBooks.batchSelectMode ? '退出批量选择' : '批量选择'}</button>` : ''}
@@ -2959,15 +3046,22 @@
     const renderSeriesBooksBody = () => {
       if (!booksBody) return;
       disconnectBookCoverObserver();
+      const { seriesBooksBatchLimit, batchSelectMode, batchBusy } = seriesBooks;
+      const visibleBooks = books.slice(0, seriesBooksBatchLimit);
+      if (selectedBookIds.size > 0) {
+        const visibleIds = new Set(visibleBooks.map((book) => book.id));
+        for (const id of selectedBookIds) {
+          if (!visibleIds.has(id)) selectedBookIds.delete(id);
+        }
+      }
       if (books.length === 0) {
         booksBody.innerHTML = `<div class="empty-box">该系列暂无漫画文件。</div>`;
         return;
       }
       const mode = resolveSeriesBooksViewMode(seriesID);
-      const { seriesBooksBatchLimit, batchSelectMode, batchBusy } = seriesBooks;
-      const visibleBooks = books.slice(0, seriesBooksBatchLimit);
       const visibleCount = visibleBooks.length;
-      const remaining = Math.max(0, books.length - visibleCount);
+      const available = hasMoreBooks ? booksTotal : books.length;
+      const remaining = Math.max(0, available - visibleCount);
       const nextStep = Math.min(SERIES_BOOKS_BATCH_SIZE, remaining);
 
       const batchBarHTML = batchSelectMode ? `
@@ -3004,7 +3098,7 @@
                 <div class="poster-card book-poster-card${isSelected ? ' is-selected' : ''}" data-book-card="${esc(b.id)}">
                   <div class="poster-thumb">
                     <a href="/book/${encodeURIComponent(b.id)}" data-nav class="book-poster-link">
-                      <img class="book-cover-lazy" data-src="/api/v1/books/${encodeURIComponent(b.id)}/thumbnail?v=${state.coverVer}" loading="lazy" alt="${esc(bookTitle)}">
+                      <img class="book-cover-lazy" data-src="${coverThumbURL('books', b.id)}" loading="lazy" alt="${esc(bookTitle)}">
                     </a>
                     ${batchSelectMode ? `<label class="book-poster-select" title="选择此卷"><input type="checkbox" data-book-select="${esc(b.id)}" ${isSelected ? 'checked' : ''}></label>` : ''}
                     ${volNum ? `<span class="poster-badge-top-left book-vol-badge${batchSelectMode ? ' has-batch-check' : ''}">#${esc(volNum)}</span>` : ''}
@@ -3062,9 +3156,9 @@
 
       const moreBarHTML = remaining > 0 ? `
         <div class="series-books-more-bar" id="series-books-more-bar">
-          <span>已显示 <strong>${visibleCount}</strong> / ${books.length} 卷</span>
-          <button type="button" class="btn btn-sm btn-primary" id="btn-books-load-more">加载更多 ${nextStep} 卷</button>
-          <button type="button" class="btn btn-sm" id="btn-books-show-all">显示全部</button>
+          <span>已显示 <strong>${visibleCount}</strong> / ${available} 卷</span>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-books-load-more" ${booksLoading ? 'disabled' : ''}>${booksLoading ? '加载中…' : `加载更多 ${nextStep} 卷`}</button>
+          <button type="button" class="btn btn-sm" id="btn-books-show-all" ${booksLoading ? 'disabled' : ''}>显示全部</button>
         </div>` : (books.length > SERIES_BOOKS_BATCH_SIZE ? `
         <div class="series-books-more-bar" id="series-books-more-bar">
           <span>已显示全部 <strong>${books.length}</strong> 卷</span>
@@ -3162,38 +3256,67 @@
         };
       }
 
-      const loadMoreBtn = document.getElementById('btn-books-load-more');
-      if (loadMoreBtn) {
-        loadMoreBtn.onclick = () => {
-          seriesBooks.seriesBooksBatchLimit = Math.min(books.length, seriesBooks.seriesBooksBatchLimit + SERIES_BOOKS_BATCH_SIZE);
-          renderSeriesBooksBody();
-        };
-      }
-      const showAllBtn = document.getElementById('btn-books-show-all');
-      if (showAllBtn) {
-        showAllBtn.onclick = () => {
-          seriesBooks.seriesBooksBatchLimit = books.length;
-          renderSeriesBooksBody();
-        };
-      }
-
-      booksBody.querySelectorAll('button[data-book-read]').forEach((btn) => {
-        btn.onclick = async () => {
-          const bid = btn.getAttribute('data-book-read');
+      const showBooks = async (wanted) => {
+        const isCurrent = () => onCurrentSeries() && booksBody.isConnected;
+        if (!isCurrent() || booksLoading) return;
+        if (hasMoreBooks && books.length < wanted) {
+          booksLoading = true;
+          loadMoreBtn.disabled = showAllBtn.disabled = true;
+          loadMoreBtn.textContent = '加载中…';
           try {
-            await api(`/api/v1/books/${encodeURIComponent(bid)}/read-progress`, { method: 'PATCH', body: { completed: true } });
-            renderSeriesDetail(seriesID);
-          } catch (err) { toast(err.message, 'error'); }
-        };
+            while (hasMoreBooks && books.length < wanted && isCurrent()) {
+              const offset = books.length;
+              const limit = Math.min(500, wanted - offset);
+              const slice = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?booksOnly=1&booksLimit=${limit}&booksOffset=${offset}`, { isCurrent });
+              if (!isCurrent()) return;
+              if (!slice.books?.length) {
+                hasMoreBooks = false;
+                break;
+              }
+              books.push(...slice.books);
+              Object.assign(extras, slice.bookExtras);
+              for (const { id } of slice.books) {
+                if (bookMaint[id]) Object.assign(extras[id] ??= {}, bookMaint[id]);
+              }
+              hasMoreBooks = Boolean(slice.hasMoreBooks);
+            }
+          } catch (err) {
+            if (isCurrent()) toast(err.message, 'error');
+          } finally {
+            booksLoading = false;
+          }
+        }
+        if (isCurrent()) {
+          seriesBooks.seriesBooksBatchLimit = Math.min(books.length, wanted);
+          renderSeriesBooksBody();
+        }
+      };
+      const loadMoreBtn = document.getElementById('btn-books-load-more');
+      const showAllBtn = document.getElementById('btn-books-show-all');
+      if (loadMoreBtn) loadMoreBtn.onclick = () => showBooks(visibleCount + nextStep);
+      if (showAllBtn) showAllBtn.onclick = () => showBooks(available);
+
+      const setBookRead = async (bid, completed) => {
+        if (!onCurrentSeries()) return;
+        try {
+          await api(`/api/v1/books/${encodeURIComponent(bid)}/read-progress`, {
+            method: completed ? 'PATCH' : 'DELETE',
+            body: completed ? { completed: true } : undefined,
+            isCurrent: onCurrentSeries,
+          });
+          if (!onCurrentSeries()) return;
+          await renderSeriesDetail(seriesID, {
+            silent: true, booksLimit: Math.max(SERIES_BOOKS_BATCH_SIZE, books.length),
+          });
+        } catch (err) {
+          if (onCurrentSeries()) toast(err.message, 'error');
+        }
+      };
+      booksBody.querySelectorAll('button[data-book-read]').forEach((btn) => {
+        btn.onclick = () => setBookRead(btn.getAttribute('data-book-read'), true);
       });
       booksBody.querySelectorAll('button[data-book-unread]').forEach((btn) => {
-        btn.onclick = async () => {
-          const bid = btn.getAttribute('data-book-unread');
-          try {
-            await api(`/api/v1/books/${encodeURIComponent(bid)}/read-progress`, { method: 'DELETE' });
-            renderSeriesDetail(seriesID);
-          } catch (err) { toast(err.message, 'error'); }
-        };
+        btn.onclick = () => setBookRead(btn.getAttribute('data-book-unread'), false);
       });
     };
 
@@ -3203,6 +3326,7 @@
         useSeriesProgressCounts = false;
         for (const book of books) {
           if (!succeeded.has(book.id)) continue;
+          if (Boolean(book.readProgress?.completed) !== completed) readBooksCount += completed ? 1 : -1;
           const page = book.media?.pagesCount || book.readProgress?.page || 1;
           book.readProgress = completed ? { completed: true, page } : null;
         }
@@ -3210,11 +3334,39 @@
       if (booksBody?.isConnected && onCurrentSeries()) {
         renderSeriesBooksBody();
         if (succeeded.size > 0) {
-          closeActionMenu();
-          document.getElementById('series-actions').innerHTML = renderSeriesActions();
-          bindSeriesActions();
+          const refreshActions = () => {
+            closeActionMenu();
+            document.getElementById('series-actions').innerHTML = renderSeriesActions();
+            bindSeriesActions();
+          };
+          if (!hasMoreBooks) {
+            startTarget = null;
+            refreshActions();
+          } else if (!startTarget || succeeded.has(startTarget.bookId) || (!completed && !startTarget.inProgress)) {
+            startTarget = null;
+            const version = seriesBooks.progressVersion;
+            const isCurrent = () => onCurrentSeries() && booksBody.isConnected &&
+              version === seriesBooks.progressVersion;
+            void api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?booksLimit=1&includeMaint=0`, { isCurrent })
+              .then((update) => {
+                if (!isCurrent()) return;
+                startTarget = update.startTarget;
+                readBooksCount = update.readBooksCount ?? readBooksCount;
+                refreshActions();
+              }).catch(() => {});
+          } else {
+            refreshActions();
+          }
         }
       }
+    };
+    seriesBooks.refreshDisplayPrefs = () => {
+      if (!onCurrentSeries() || !booksBody?.isConnected) return;
+      const mode = resolveSeriesBooksViewMode(seriesID);
+      content.querySelectorAll('button[data-books-view]').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-books-view') === mode);
+      });
+      renderSeriesBooksBody();
     };
     renderSeriesBooksBody();
 
@@ -3354,7 +3506,7 @@
                 document.getElementById('series-cover-img'),
                 manageCoverBtn,
                 {
-                  coverSrcFor: (ver) => `/api/v1/series/${encodeURIComponent(seriesID)}/thumbnail?v=${ver}`,
+                  coverSrcFor: (ver) => coverThumbURL('series', seriesID, ver),
                   onCustomSaved: async () => {
                     if (!onCurrentSeries()) return;
                     if ((rawMeta.coverSource || 'auto') === 'bangumi') {
@@ -3510,9 +3662,52 @@
       };
     });
 
-    bindMaintCancelButtons(content, () => pollSeriesMaint(seriesID));
-    if (maintJobs.some((j) => j.status === 'queued' || j.status === 'running')) {
-      schedulePoll(() => pollSeriesMaint(seriesID), 2000);
+    const panel = document.getElementById('series-maint-panel');
+    if (admin && panel) {
+      const stats = document.getElementById('series-maint-stats');
+      const jobsBox = document.getElementById('series-maint-jobs');
+      const isCurrent = () => onCurrentSeries() && panel.isConnected;
+      let statsLoaded = detail.indexSummary !== undefined;
+      let statsLoading = false;
+      const loadStats = async () => {
+        if (!panel.open || !stats || statsLoaded || statsLoading || !isCurrent()) return;
+        statsLoading = true;
+        stats.textContent = '正在加载维护统计…';
+        try {
+          const result = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?maintOnly=1`, { isCurrent });
+          if (!isCurrent()) return;
+          stats.innerHTML = maintenanceStatsHTML(result);
+          statsLoaded = true;
+          bookMaint = result.bookMaint || {};
+          for (const { id } of books) {
+            if (bookMaint[id]) Object.assign(extras[id] ??= {}, bookMaint[id]);
+          }
+          if (booksBody?.isConnected && Object.keys(bookMaint).length > 0) {
+            const { scrollX, scrollY } = window;
+            renderSeriesBooksBody();
+            window.scrollTo(scrollX, scrollY);
+          }
+        } catch (_) {
+          if (isCurrent()) stats.textContent = '维护统计加载失败，请重新展开。';
+        } finally {
+          statsLoading = false;
+        }
+      };
+      panel.ontoggle = loadStats;
+      const showJobs = (jobs) => {
+        if (!isCurrent() || !jobsBox) return;
+        jobsBox.innerHTML = renderMaintJobRows(jobs);
+        bindMaintCancelButtons(jobsBox, () => pollSeriesMaint(seriesID));
+        if ((jobs || []).some((j) => j.status === 'queued' || j.status === 'running')) {
+          panel.open = true;
+          void loadStats();
+          schedulePoll(() => pollSeriesMaint(seriesID), 2000);
+        }
+      };
+      if (maintJobs.length > 0) showJobs(maintJobs);
+      else void api(`/admin/api/maintenance-jobs?targetType=series&targetId=${encodeURIComponent(seriesID)}&limit=6`, { isCurrent })
+        .then(showJobs).catch(() => {});
+      void loadStats();
     }
   }
 
@@ -3597,7 +3792,9 @@
         stopPolling();
         const panelOpen = document.getElementById('series-maint-panel')?.open;
         const progressVersion = state.seriesBooks?.progressVersion;
-        const detail = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail`, opts);
+        const visibleCount = state.seriesBooks?.seriesBooksBatchLimit || SERIES_BOOKS_BATCH_SIZE;
+        const limit = visibleCount > 500 ? 0 : visibleCount;
+        const detail = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?booksLimit=${limit}&includeMaint=0`, opts);
         if (!isCurrent()) return;
         if (progressVersion !== state.seriesBooks?.progressVersion) {
           await pollSeriesMaint(seriesID);
@@ -4625,7 +4822,7 @@
             if (coverImage && coverImage.isConnected) {
               coverImage.src = typeof opts.coverSrcFor === 'function'
                 ? opts.coverSrcFor(state.coverVer)
-                : `/api/v1/books/${encodeURIComponent(bookID)}/thumbnail?v=${state.coverVer}`;
+                : coverThumbURL('books', bookID);
             }
             if (!active()) return;
             if (Object.hasOwn(res, 'customCoverUrl')) urlInput.value = rawBookMeta.customCoverUrl || '';
@@ -5013,17 +5210,26 @@
     if (!silent) {
       renderShell('libraries', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在读取单册详情…</p></div>`);
     }
-    const opts = uid ? { headers: { 'X-FK115-User-Id': uid } } : {};
+    const isCurrent = () => reqSeq === state.bookDetailReqSeq && seq === routeSeq &&
+      uid === currentUserId() && location.pathname === pathname;
+    const opts = { isCurrent };
+    if (typeof Image === 'function') new Image().src = coverThumbURL('books', bookID);
     try {
-      const [detail, jobs] = await Promise.all([
-        api(`/admin/api/books/${encodeURIComponent(bookID)}/detail`, opts),
-        isAdminUser()
-          ? api(`/admin/api/maintenance-jobs?targetType=book&targetId=${encodeURIComponent(bookID)}&limit=6`, opts).catch(() => [])
-          : Promise.resolve([]),
-      ]);
-      if (reqSeq !== state.bookDetailReqSeq || seq !== routeSeq || (state.auth.userId || '') !== uid) return false;
-      if (silent && location.pathname !== pathname) return false;
-      paintBookDetail(bookID, detail, jobs || []);
+      const detail = await api(`/admin/api/books/${encodeURIComponent(bookID)}/detail`, opts);
+      if (!isCurrent()) return false;
+      paintBookDetail(bookID, detail, []);
+      if (isAdminUser()) {
+        void api(`/admin/api/maintenance-jobs?targetType=book&targetId=${encodeURIComponent(bookID)}&limit=6`, opts)
+          .then((jobs) => {
+            const box = document.getElementById('book-maint-jobs');
+            if (!isCurrent() || !box) return;
+            box.innerHTML = renderMaintJobRows(jobs);
+            bindMaintCancelButtons(box, () => pollBookMaint(bookID));
+            if ((jobs || []).some((j) => j.status === 'queued' || j.status === 'running')) {
+              schedulePoll(() => pollBookMaint(bookID), 1800);
+            }
+          }).catch(() => {});
+      }
       if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
         window.scrollTo(prevScrollX, prevScrollY);
       }
@@ -5071,7 +5277,7 @@
       <section class="detail-hero">
         <div class="detail-cover-col">
           <div class="detail-cover-frame">
-            <img id="book-cover-img" src="/api/v1/books/${encodeURIComponent(bookID)}/thumbnail?v=${state.coverVer}" alt="${esc(bookTitle)}">
+            <img id="book-cover-img" src="${coverThumbURL('books', bookID)}" alt="${esc(bookTitle)}">
           </div>
           ${admin ? '<button type="button" class="btn btn-sm" id="bk-manage-cover">管理封面</button>' : ''}
         </div>
@@ -10801,7 +11007,7 @@
                   <div class="poster-card org-member-card" data-series-id="${esc(s.id)}"${isOneShot ? ' data-oneshot="1"' : ''}>
                     <a href="/series/${encodeURIComponent(s.id)}" data-nav style="display:flex;flex-direction:column;flex:1">
                       <div class="poster-thumb">
-                        <img loading="lazy" src="/api/v1/series/${encodeURIComponent(s.id)}/thumbnail?v=${state.coverVer}" alt="${esc(title)}">
+                        <img loading="lazy" src="${coverThumbURL('series', s.id)}" alt="${esc(title)}">
                         ${col.ordered ? `<span class="poster-badge-top-left">#${idx + 1}</span>` : ''}
                         ${unread > 0 ? `<span class="poster-badge-top-right" title="${unread} 册未读">${unread}</span>` : ''}
                         ${isOneShot ? `<span class="poster-badge-bottom-left" title="单篇 (One-shot)">单篇</span>` : ''}
@@ -11184,7 +11390,7 @@
       <article class="history-entry">
         <div class="history-row">
           <a class="history-cover" href="${seriesURL}" data-nav title="查看作品详情：${esc(seriesTitle)}">
-            <img loading="lazy" src="/api/v1/series/${encodeURIComponent(b.seriesId)}/thumbnail?v=${state.coverVer}" alt="${esc(seriesTitle)}">
+            <img loading="lazy" src="${coverThumbURL('series', b.seriesId)}" alt="${esc(seriesTitle)}">
           </a>
           <a class="history-main" href="${readerURL}" title="打开阅读器：${esc(bookLabel)}">
             <div class="history-title">${esc(seriesTitle)}</div>
@@ -11727,6 +11933,9 @@
             if ((state.auth.userId || '') !== startUser) return;
             const persisted = (res && typeof res.showNsfw === 'boolean') ? res.showNsfw : want;
             nsfwToggle.checked = persisted;
+            if (Boolean(state.auth.showNsfw) !== persisted) {
+              state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+            }
             state.auth.showNsfw = persisted;
             state.taxonomies.loaded = false;
             toast(persisted ? '已开启显示 NSFW 作品' : '已隐藏 NSFW 作品');
@@ -12542,7 +12751,7 @@
   }
 
   let routeSeq = 0;
-  async function route() {
+  async function route({ reuseAuth = false } = {}) {
     const seq = ++routeSeq;
     closeActionMenu();
     if (state.pollFn) stopPolling();
@@ -12550,15 +12759,27 @@
     closeConfirmModal(false);
     const prevUserId = (state.auth && state.auth.userId) || '';
     const prevAuthenticated = Boolean(state.auth && state.auth.authenticated);
-    try {
-      const st = await api('/admin/api/auth/status', { allow401: true });
-      if (seq !== routeSeq) return;
-      state.auth = st || { claimed: false, authenticated: false, username: '' };
-    } catch (_) {}
+    const prevShowNsfw = Boolean(state.auth?.showNsfw);
+    const p = location.pathname;
+    const needsAuth = !reuseAuth || !prevAuthenticated || !state.authCheckedAt ||
+      Date.now() - state.authCheckedAt >= 60000 || /^\/(login|setup|account|admin)\/?$/.test(p);
+    if (needsAuth) {
+      try {
+        const st = await api('/admin/api/auth/status', { allow401: true });
+        if (seq !== routeSeq) return;
+        state.auth = st || { claimed: false, authenticated: false, username: '' };
+        state.authCheckedAt = Date.now();
+      } catch (_) {
+        if (seq === routeSeq) state.authCheckedAt = 0;
+      }
+    }
 
     if (seq !== routeSeq) return;
     closeConfirmModal(false);
     const nextUserId = (state.auth && state.auth.userId) || '';
+    if (nextUserId !== prevUserId || prevShowNsfw !== Boolean(state.auth.showNsfw)) {
+      state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+    }
     if (nextUserId !== prevUserId || prevAuthenticated !== Boolean(state.auth.authenticated)) {
       if (document.getElementById('modal-root')?.firstElementChild) closeModal();
       state.seriesBooks = null;
@@ -12571,7 +12792,6 @@
       }
     }
     updateFooterVersion(state.auth);
-    const p = location.pathname;
     if (state.seriesBooks && !isSeriesPath(state.seriesBooks.seriesId)) state.seriesBooks = null;
     if (!state.auth.claimed) {
       state.seriesBooksViewOverride = { seriesId: '', mode: '' };
@@ -12607,8 +12827,7 @@
       return;
     }
 
-    await ensureDisplayPrefs();
-    if (seq !== routeSeq) return;
+    void ensureDisplayPrefs();
 
     if (p.startsWith('/series/')) {
       const targetSid = decodeURIComponent(p.slice('/series/'.length));

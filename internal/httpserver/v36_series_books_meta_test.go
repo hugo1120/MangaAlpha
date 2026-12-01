@@ -360,7 +360,7 @@ func TestV36OneShotCustomBookCoverServedBySeriesThumbnail(t *testing.T) {
 
 	bookThumb := f.request(t, "reader", http.MethodGet, "/api/v1/books/single/thumbnail", "", http.StatusOK)
 	seriesThumb := f.request(t, "reader", http.MethodGet, "/api/v1/series/shot/thumbnail", "", http.StatusOK)
-	if seriesThumb.Header().Get("Cache-Control") != "private, no-store" ||
+	if seriesThumb.Header().Get("Cache-Control") != "private, no-cache" ||
 		seriesThumb.Header().Get("Content-Type") != "image/jpeg" ||
 		!bytes.Equal(seriesThumb.Body.Bytes(), bookThumb.Body.Bytes()) {
 		t.Fatalf("series thumbnail did not serve uploaded one-shot book custom cover: headers=%v len=%d vs %d",

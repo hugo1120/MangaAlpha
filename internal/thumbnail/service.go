@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,6 +89,8 @@ type Service struct {
 	bgmFetcher       CoverFetcher
 	publicBgmFetcher CoverFetcher
 	bgmFlight        singleflight.Group
+	importedFlight   singleflight.Group
+	importedSem      chan struct{}
 	bgmSem           chan struct{}
 	bgmMu            sync.RWMutex
 	bgmFailures      map[string]time.Time
@@ -133,6 +136,7 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 		bookCoverDir:      filepath.Join(dataDir, "book-covers"),
 		bookBgmDir:        filepath.Join(dataDir, "bangumi"),
 		bgmSem:            make(chan struct{}, 6),
+		importedSem:       make(chan struct{}, max(2, min(4, runtime.NumCPU()))),
 		bgmFailures:       make(map[string]time.Time),
 		bgmNSFWFailures:   make(map[string]bgmNSFWFailure),
 		bgmUserEpoch:      make(map[string]uint64),
@@ -598,9 +602,65 @@ func (s *Service) invalidateFallbackCoverCache() {
 	}
 }
 
-func (s *Service) importedCover(ref string) Data {
-	raw, mediaType, _ := importedcover.Read(s.importedCoversDir, ref)
-	return Data{Bytes: raw, MediaType: mediaType}
+func (s *Service) importedCover(ctx context.Context, ref string) Data {
+	// The reference includes the original content hash and format.
+	path, ok := importedcover.ThumbnailPath(s.importedCoversDir, ref)
+	if !ok {
+		return Data{}
+	}
+	if cached, err := os.ReadFile(path); err == nil && len(cached) > 0 {
+		return Data{Bytes: cached, MediaType: "image/jpeg"}
+	}
+	for ctx.Err() == nil {
+		result := s.importedFlight.DoChan(ref, func() (any, error) {
+			return s.generateImportedCover(ctx, ref, path)
+		})
+		select {
+		case <-ctx.Done():
+			return Data{}
+		case value := <-result:
+			if value.Err == nil {
+				return value.Val.(Data)
+			}
+			// The request that started this flight may have canceled while queued.
+		}
+	}
+	return Data{}
+}
+
+func (s *Service) generateImportedCover(ctx context.Context, ref, path string) (Data, error) {
+	if cached, err := os.ReadFile(path); err == nil && len(cached) > 0 {
+		return Data{Bytes: cached, MediaType: "image/jpeg"}, nil
+	}
+	select {
+	case <-ctx.Done():
+		return Data{}, ctx.Err()
+	case s.importedSem <- struct{}{}:
+		defer func() { <-s.importedSem }()
+	}
+	if err := ctx.Err(); err != nil {
+		return Data{}, err
+	}
+	raw, mediaType, err := importedcover.Read(s.importedCoversDir, ref)
+	original := Data{Bytes: raw, MediaType: mediaType}
+	if err != nil {
+		return original, nil
+	}
+	config, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return original, nil
+	}
+	jpg, width, height, err := compressWithMaxEdge(raw, 420)
+	if err != nil || (len(jpg) >= len(raw) && mediaType != "image/png" && config.Width <= 420 && config.Height <= 420) {
+		return original, nil
+	}
+	if writeAtomic(path, jpg) == nil {
+		originalPath, _ := importedcover.Path(s.importedCoversDir, ref)
+		if _, err := os.Stat(originalPath); os.IsNotExist(err) {
+			_ = os.Remove(path)
+		}
+	}
+	return Data{Bytes: jpg, MediaType: "image/jpeg", Width: width, Height: height}, nil
 }
 
 func (s *Service) coverRatingAllowed(ctx context.Context, nsfw, known bool) bool {
@@ -691,7 +751,7 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 		}
 		switch c.CoverKind {
 		case database.CoverKindImportedFile:
-			return s.importedCover(c.CoverRef)
+			return s.importedCover(ctx, c.CoverRef)
 		case database.CoverKindBangumi:
 			id, _ := strconv.ParseInt(c.EntryID, 10, 64)
 			return fetchBangumi(id, c.IsNSFW)

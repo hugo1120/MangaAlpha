@@ -200,14 +200,14 @@ VALUES ('auto',100,'auto','','',0,''),('legacy',100,'','Legacy title','Legacy su
 		t.Fatalf("book covers: %+v %v", bookCovers, err)
 	}
 	allowed := database.WithUserScope(ctx, database.UserScope{IsAdmin: true, AllowNSFW: true, ShowNSFW: true})
-	assertCover := func(want []byte) {
+	assertImportedCover := func() {
 		t.Helper()
 		series, ok, err := thumbs.Get(allowed, "auto")
-		if err != nil || !ok || !bytes.Equal(series.Bytes, want) {
+		if err != nil || !ok || series.MediaType != "image/jpeg" || bytes.Equal(series.Bytes, rawKomga) {
 			t.Fatalf("selected series cover: %v, %v", ok, err)
 		}
 	}
-	assertCover(rawKomga)
+	assertImportedCover()
 	if _, err := m.SetLibrarySources(ctx, "lib", []string{TargetSourceBangumi, source.ID}); err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ VALUES ('auto',100,'auto','','',0,''),('legacy',100,'','Legacy title','Legacy su
 	if _, err := store.PatchSeriesMetadata(ctx, series, database.SeriesMetadataPatch{CoverSource: new("external")}); err != nil {
 		t.Fatal(err)
 	}
-	assertCover(rawKomga)
+	assertImportedCover()
 }
 
 func importChainBangumi(t *testing.T, bgm *bangumi.Service, root string) {

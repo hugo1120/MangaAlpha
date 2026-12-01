@@ -20,6 +20,14 @@ func Path(root, ref string) (string, bool) {
 	return filepath.Join(root, ref[:2], ref), true
 }
 
+// ThumbnailPath returns the derivative cache path for an imported cover.
+func ThumbnailPath(root, ref string) (string, bool) {
+	if root == "" || !ValidRef(ref) {
+		return "", false
+	}
+	return filepath.Join(root, ".thumbs", ref+".jpg"), true
+}
+
 // Read reads an image validated and copied from the source at match time.
 func Read(root, ref string) ([]byte, string, error) {
 	path, ok := Path(root, ref)

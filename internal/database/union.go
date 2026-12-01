@@ -2366,77 +2366,80 @@ WHERE ubs.union_book_id=? ORDER BY ubs.priority ASC`, unionBookID)
 	return out, rows.Err()
 }
 
-// UnionSeriesSourceDetails returns ordered physical source series AND per-book replica sources
-// for a union series (used by seriesRichDetail to annotate each volume's active & fallback layers).
+// UnionSeriesSourceDetails returns source annotations for the requested volumes.
 func (s *Store) UnionSeriesSourceDetails(
 	ctx context.Context,
 	unionSeriesID string,
+	bookIDs []string,
+	includeSeries bool,
 ) ([]UnionSeriesSource, map[string][]UnionBookSource, error) {
-	sRows, err := s.db.QueryContext(ctx, `
+	scope, hasScope := UserScopeFromContext(ctx)
+	var seriesSources []UnionSeriesSource
+	if includeSeries {
+		var err error
+		seriesSources, err = listMetadataRows(ctx, s.db, `
 SELECT uss.union_series_id,uss.priority,uss.source_series_id,uss.source_library_id,
  l.name,l.provider_type,coalesce(w.name,'')
 FROM union_series_sources uss
 JOIN libraries l ON l.id=uss.source_library_id AND l.enabled=1
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
 WHERE uss.union_series_id=?
-ORDER BY uss.priority ASC`, unionSeriesID)
-	if err != nil {
-		return nil, nil, err
-	}
-	scope, hasScope := UserScopeFromContext(ctx)
-	var seriesSources []UnionSeriesSource
-	for sRows.Next() {
-		var item UnionSeriesSource
-		if err := sRows.Scan(
-			&item.UnionSeriesID, &item.Priority, &item.SourceSeriesID, &item.SourceLibraryID,
-			&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName,
-		); err != nil {
-			sRows.Close()
+ORDER BY uss.priority ASC`, unionSeriesID, func(rows *sql.Rows) (UnionSeriesSource, error) {
+			var item UnionSeriesSource
+			err := rows.Scan(&item.UnionSeriesID, &item.Priority, &item.SourceSeriesID, &item.SourceLibraryID,
+				&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName)
+			return item, err
+		})
+		if err != nil {
 			return nil, nil, err
 		}
-		if hasScope && !scope.IsAdmin && !scope.AllowsLibrary(item.SourceLibraryID) {
-			continue
+		if hasScope && !scope.IsAdmin {
+			seriesSources = slices.DeleteFunc(seriesSources, func(source UnionSeriesSource) bool {
+				return !scope.AllowsLibrary(source.SourceLibraryID)
+			})
 		}
-		seriesSources = append(seriesSources, item)
 	}
-	if err := sRows.Err(); err != nil {
-		sRows.Close()
-		return nil, nil, err
-	}
-	sRows.Close()
 
-	bRows, err := s.db.QueryContext(ctx, `
+	bookSources := make(map[string][]UnionBookSource)
+	for _, chunk := range chunkStrings(bookIDs, sqlInChunkSize) {
+		args := []any{unionSeriesID}
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := s.db.QueryContext(ctx, `
 SELECT ubs.union_book_id,ubs.priority,ubs.source_book_id,ubs.source_library_id,
  l.name,l.provider_type,coalesce(w.name,''),ubs.source_size
 FROM union_book_sources ubs
 JOIN books ub ON ub.id=ubs.union_book_id
 JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-WHERE ub.series_id=?
-ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, unionSeriesID)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer bRows.Close()
-	bookSources := make(map[string][]UnionBookSource)
-	seenBookSource := make(map[string]int)
-	for bRows.Next() {
-		var item UnionBookSource
-		if err := bRows.Scan(
-			&item.UnionBookID, &item.Priority, &item.SourceBookID, &item.SourceLibraryID,
-			&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.SourceSize,
-		); err != nil {
+WHERE ub.series_id=? AND ubs.union_book_id IN `+Placeholders(len(chunk))+`
+ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, args...)
+		if err != nil {
 			return nil, nil, err
 		}
-		isPrimary := seenBookSource[item.UnionBookID] == 0
-		seenBookSource[item.UnionBookID]++
-		if hasScope && !scope.IsAdmin && !scope.AllowsLibrary(item.SourceLibraryID) {
-			continue
+		var lastBookID string
+		for rows.Next() {
+			var item UnionBookSource
+			if err := rows.Scan(&item.UnionBookID, &item.Priority, &item.SourceBookID, &item.SourceLibraryID,
+				&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.SourceSize); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			item.Active = lastBookID != item.UnionBookID
+			lastBookID = item.UnionBookID
+			if hasScope && !scope.IsAdmin && !scope.AllowsLibrary(item.SourceLibraryID) {
+				continue
+			}
+			bookSources[item.UnionBookID] = append(bookSources[item.UnionBookID], item)
 		}
-		item.Active = isPrimary
-		bookSources[item.UnionBookID] = append(bookSources[item.UnionBookID], item)
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-	return seriesSources, bookSources, bRows.Err()
+	return seriesSources, bookSources, nil
 }
 
 // UnionSeriesCoverFallback returns ordered physical source series IDs backing a union series

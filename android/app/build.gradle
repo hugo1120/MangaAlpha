@@ -21,6 +21,9 @@ android {
         versionName(System.getenv("MANGAALPHA_VERSION_NAME") ?: "3.6.1")
     }
     sourceSets { main.assets.srcDir("../../docs/licenses") }
+    externalNativeBuild {
+        ndkBuild { path file('src/main/jni/Android.mk') }
+    }
     buildFeatures { compose true }
     packaging { jniLibs.useLegacyPackaging = false }
     buildTypes {

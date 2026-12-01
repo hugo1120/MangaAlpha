@@ -5,6 +5,7 @@ package io.github.xjogger.fakekomga115.reader.model
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -13,9 +14,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.IOException
+import java.util.Locale
 
 internal data class ReaderConfigSnapshot(
     val mode: ReadingMode = ReadingMode.DEFAULT,
+    val seriesMode: ReadingMode? = null,
+    val globalMode: ReadingMode = ReadingMode.DEFAULT,
+    val downsampleFilter: DownsampleFilter = DownsampleFilter.MITCHELL,
     val orientation: ReaderOrientation = ReaderOrientation.DEFAULT,
     val scaleType: ScaleType = ScaleType.FIT_SCREEN,
     val zoomStart: ZoomStart = ZoomStart.AUTOMATIC,
@@ -115,8 +120,13 @@ internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String
         val split = bool("dualPageSplit", defaults.dualPageSplit)
         val webtoonSplit = bool("webtoonDualPageSplit", defaults.webtoonDualPageSplit)
 
+        val globalMode = ReadingMode.fromStored(stored(global, "mode") as? String)
+        val seriesMode = (stored(series, "mode") as? String)?.let(ReadingMode::fromStored)
         return ReaderConfigSnapshot(
-            mode = ReadingMode.fromStored(string("mode")),
+            mode = if (perSeriesView) seriesMode ?: ReadingMode.DEFAULT else globalMode,
+            seriesMode = seriesMode,
+            globalMode = globalMode,
+            downsampleFilter = choice(string("downsampleFilter"), defaults.downsampleFilter),
             orientation = choice(string("orientation"), defaults.orientation),
             scaleType = choice(string("scaleType"), defaults.scaleType),
             zoomStart = choice(string("zoomStart"), defaults.zoomStart),
@@ -302,5 +312,41 @@ internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String
 
         private inline fun <reified T : Enum<T>> choice(raw: String?, fallback: T): T =
             enumValues<T>().find { it.name == raw } ?: fallback
+    }
+}
+
+internal data class SeriesReadingDirection(
+    val serverMode: ReadingMode? = null,
+    val webtoonTag: Boolean = false,
+) {
+    // Explicit directions, including locked paged directions, bypass all webtoon inference.
+    fun detectWebtoon(config: ReaderConfigSnapshot?): Boolean =
+        serverMode == null && !webtoonTag &&
+            config?.seriesMode.manualMode() == null && config?.globalMode.manualMode() == null
+
+    fun resolve(config: ReaderConfigSnapshot?, inferredWebtoon: Boolean, includeSeries: Boolean = true): ReadingMode =
+        (if (includeSeries) config?.seriesMode.manualMode() else null)
+            ?: serverMode
+            ?: config?.globalMode.manualMode()
+            ?: if (webtoonTag || inferredWebtoon) ReadingMode.WEBTOON else ReadingMode.RIGHT_TO_LEFT
+
+    private fun ReadingMode?.manualMode() = takeUnless { it == ReadingMode.DEFAULT }
+
+    companion object {
+        fun fromMetadata(metadata: JSONObject): SeriesReadingDirection {
+            val mode = when (metadata.optString("readingDirection").trim().uppercase(Locale.ROOT)) {
+                "WEBTOON", "VERTICAL" -> ReadingMode.WEBTOON
+                "LEFT_TO_RIGHT" -> ReadingMode.LEFT_TO_RIGHT
+                "RIGHT_TO_LEFT" -> ReadingMode.RIGHT_TO_LEFT
+                else -> null
+            }
+            val tags = sequenceOf(metadata.optJSONArray("tags"), metadata.optJSONArray("genres"))
+                .filterNotNull().flatMap { source -> (0 until source.length()).asSequence().map(source::optString) }
+            val hasWebtoonTag = tags.any { tag ->
+                val lower = tag.lowercase(Locale.ROOT)
+                listOf("webtoon", "条漫", "條漫", "条带", "長條", "长条", "scroll comic", "웹툰").any(lower::contains)
+            }
+            return SeriesReadingDirection(mode, hasWebtoonTag)
+        }
     }
 }

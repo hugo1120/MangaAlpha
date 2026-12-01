@@ -4,4 +4,6 @@
 - [Subsampling Scale Image View 66e0db195d](https://github.com/tachiyomiorg/subsampling-scale-image-view/tree/66e0db195d)（Dave Morrissey、Tachiyomi 与后续贡献者）。APK 使用该 Apache-2.0 分支的分块缩放视图。
 - [ImageDecoder e03b81e18a](https://github.com/mihonapp/image-decoder/tree/e03b81e18a)（ImageDecoder 贡献者）。APK 使用该 Apache-2.0 组件的 Android 解码接口及其 `libimagedecoder.so`。
 
+- [stb_image_resize2 v2.51](https://github.com/nothings/stb_image_resize)（Jeff Roberts、Jorge L Rodriguez 及贡献者）。Android 阅读器通过 `libmangaresample.so` 使用该组件进行图像重采样，发行版采用 [MIT 许可](LICENSE-MIT-stb.txt)。
+
 [Apache License, Version 2.0 全文](LICENSE-Apache-2.0.txt)

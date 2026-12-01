@@ -42,9 +42,15 @@ internal class ReaderPageStore(
     cacheDir: File,
     private val sessionCurrent: () -> Boolean,
     private val retryDelay: suspend (Long) -> Unit = { delay(it) },
+    private val fetchStatus: suspend (String, Int?) -> BookLoadStatus? = { _, _ -> null },
     private val fetchPage: suspend (String, Int, Boolean, (InputStream, Long) -> Unit) -> Unit,
 ) {
-    constructor(cacheDir: File, api: ReaderApi) : this(cacheDir, api.session::current, fetchPage = api::image)
+    constructor(cacheDir: File, api: ReaderApi) : this(
+        cacheDir, api.session::current, fetchStatus = api::loadStatus,
+        fetchPage = { id, page, background, transfer -> api.image(id, page, background, transfer = transfer) },
+    )
+
+    suspend fun loadStatus(book: ReaderBook, page: ReaderPage): BookLoadStatus? = fetchStatus(book.id, page.number)
 
     private val directory = Files.createTempDirectory(cacheDir.toPath(), "reader-pages-").toFile()
     private data class Cached(val file: File, val bytes: Long)
@@ -103,6 +109,7 @@ internal class ReaderPageStore(
                         bytes -= entry.bytes
                         entry.file.delete()
                     }
+                    page.transfer.value = null
                     page.size = null
                     page.croppedSize = null
                 }
@@ -343,11 +350,14 @@ internal class ReaderPageStore(
             try {
                 val transfer: (InputStream, Long) -> Unit = { input, length ->
                     if (length > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
+                    val stream = if (background) input else input.withByteProgress(length) { loaded, total ->
+                        page.transfer.value = PageTransfer(loaded, total)
+                    }
                     temporary.outputStream().buffered().use { output ->
                         val buffer = ByteArray(32 * 1024)
                         var total = 0L
                         while (true) {
-                            val count = input.read(buffer)
+                            val count = stream.read(buffer)
                             if (count == -1) break
                             total += count
                             if (total > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
@@ -379,6 +389,7 @@ internal class ReaderPageStore(
                     input
                 }
             } finally {
+                if (!background) page.transfer.value = null
                 synchronized(files) {
                     if (files[key]?.file != temporary) temporary.delete()
                 }

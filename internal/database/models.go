@@ -240,6 +240,9 @@ type SeriesMetadata struct {
 	IsNSFW              bool             `json:"isNsfw"`
 	NSFWLock            bool             `json:"nsfwLock"`
 	UpdatedAt           time.Time        `json:"updatedAt"`
+
+	// Explicit source values can replace a fallback inferred from Bangumi.
+	readingDirectionInferred bool
 }
 
 type BangumiScrapeRun struct {

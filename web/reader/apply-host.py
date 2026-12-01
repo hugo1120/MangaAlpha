@@ -652,12 +652,14 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
 };""",
     )
 
-    # 8a0b2. Avoid crushing tall Webtoon strips into 100dvh SCREEN height on desktop when user hasn't overridden pageScaleMode
+    # 8a0b2. Resolve server direction after user defaults and per-manga settings.
     set_settings_hook = root / "src" / "features" / "reader" / "hooks" / "useReaderSetSettingsState.ts"
     replace_exact(
         set_settings_hook,
         "import { ReadingMode } from '@/features/reader/Reader.types.ts';",
-        "import { ReaderPageScaleMode, ReadingMode } from '@/features/reader/Reader.types.ts';\nimport { extractOriginalKey } from '@/features/metadata/Metadata.utils.ts';",
+        "import { ReaderPageScaleMode, ReadingDirection, ReadingMode } from '@/features/reader/Reader.types.ts';\n"
+        "import { extractOriginalKey } from '@/features/metadata/Metadata.utils.ts';\n"
+        "import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';",
     )
     replace_exact(
         set_settings_hook,
@@ -683,6 +685,19 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
                 ? { pageScaleMode: ReaderPageScaleMode.WIDTH }
                 : {}),
         };""",
+    )
+    replace_exact(
+        set_settings_hook,
+        "        const finalSettings = getReaderSettingsFor(mangaFromResponse, profileSettings);",
+        """        const finalSettings = getReaderSettingsFor(mangaFromResponse, profileSettings);
+        if (finalSettings.readingDirection.isDefault) {
+            const { readingDirection } = KomgaHostBridge.getSeriesAutoWebtoonPolicy(mangaFromResponse.id);
+            if (readingDirection === 'LEFT_TO_RIGHT') {
+                finalSettings.readingDirection.value = ReadingDirection.LTR;
+            } else if (readingDirection === 'RIGHT_TO_LEFT') {
+                finalSettings.readingDirection.value = ReadingDirection.RTL;
+            }
+        }""",
     )
 
     # 8a0c. Expose naturalWidth/naturalHeight callback on page image load for aspect-ratio webtoon detection

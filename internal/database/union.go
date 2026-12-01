@@ -1692,7 +1692,7 @@ INSERT INTO series_metadata(
  release_date,release_date_lock,genres_json,genres_lock,
  tags_json,tags_lock,authors_json,authors_lock,
  alternate_titles_json,alternate_titles_lock,links_json,links_lock,
- sharing_labels_json,sharing_labels_lock,is_nsfw,nsfw_lock,updated_at
+ sharing_labels_json,sharing_labels_lock,is_nsfw,nsfw_lock,updated_at,reading_direction_inferred
 )
 SELECT
  p.union_series_id,sm.bgm_subject_id,sm.ext_source_id,sm.ext_entry_id,sm.ext_cover_url,sm.ext_cover_path,sm.match_origin,
@@ -1711,7 +1711,7 @@ SELECT
    JOIN series_metadata ssm ON ssm.series_id=uss.source_series_id
    WHERE uss.union_series_id=p.union_series_id AND ssm.is_nsfw=1
  ) THEN 1 ELSE sm.is_nsfw END,
- sm.nsfw_lock,?
+ sm.nsfw_lock,?,sm.reading_direction_inferred
 FROM temp._fk115_union_meta_pick p
 JOIN series_metadata sm ON sm.series_id=p.source_series_id
 ORDER BY p.union_series_id`, now); err != nil {

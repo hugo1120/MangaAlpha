@@ -297,9 +297,12 @@ func mergeSeriesFields(dst *database.ScrapedMetadata, src database.ScrapedMetada
 	case "ONGOING", "ENDED", "ABANDONED", "HIATUS":
 		dst.Status = firstNonEmpty(dst.Status, src.Status)
 	}
-	switch strings.ToUpper(strings.TrimSpace(src.ReadingDirection)) {
+	switch direction := strings.ToUpper(strings.TrimSpace(src.ReadingDirection)); direction {
 	case "LEFT_TO_RIGHT", "RIGHT_TO_LEFT", "VERTICAL", "WEBTOON":
-		dst.ReadingDirection = firstNonEmpty(dst.ReadingDirection, src.ReadingDirection)
+		if dst.ReadingDirection == "" || (dst.ReadingDirectionInferred && !src.ReadingDirectionInferred) {
+			dst.ReadingDirection = direction
+			dst.ReadingDirectionInferred = src.ReadingDirectionInferred
+		}
 	}
 	if dst.TotalBookCount == nil && src.TotalBookCount != nil && *src.TotalBookCount > 0 {
 		dst.TotalBookCount = src.TotalBookCount

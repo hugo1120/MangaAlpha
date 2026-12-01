@@ -236,8 +236,8 @@ FROM scan_reassigned_books m WHERE run.book_id=m.book_id`); err != nil {
 	}
 	// Even ambiguous splits or merges must carry the old NSFW classification.
 	_, err := tx.ExecContext(ctx, `
-INSERT INTO series_metadata(series_id,is_nsfw,updated_at)
-SELECT DISTINCT m.new_series_id,1,?
+INSERT INTO series_metadata(series_id,reading_direction,is_nsfw,updated_at)
+SELECT DISTINCT m.new_series_id,'',1,?
 FROM scan_reassigned_books m JOIN series_metadata old ON old.series_id=m.old_series_id
 WHERE old.is_nsfw=1
 ON CONFLICT(series_id) DO UPDATE SET is_nsfw=1,updated_at=excluded.updated_at

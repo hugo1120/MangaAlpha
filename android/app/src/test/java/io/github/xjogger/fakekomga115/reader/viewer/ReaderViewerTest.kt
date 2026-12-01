@@ -11,7 +11,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
-import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -163,7 +162,7 @@ class ReaderViewerTest {
             PagerViewer::class.java.getDeclaredMethod("requestRepage").apply { isAccessible = true }.invoke(viewer)
             eventually { downloads.get() == 2 }
             val overlay = (holder.itemView as ViewGroup).getChildAt(1)
-            assertTrue(overlay is ProgressBar && overlay.visibility == View.VISIBLE)
+            assertTrue(overlay is PageLoadingView && overlay.visibility == View.VISIBLE)
         }
     }
 
@@ -171,8 +170,8 @@ class ReaderViewerTest {
     fun stretchLayoutLeavesFiniteTransformsWhenMeasurementsAreZero() {
         withViewer(ReadingMode.LEFT_TO_RIGHT, scale = ScaleType.STRETCH) { viewer, _, context ->
             val type = PagerViewer::class.java.declaredClasses.single { it.simpleName == "TiledPage" }
-            val page = type.getDeclaredConstructor(PagerViewer::class.java, Context::class.java)
-                .apply { isAccessible = true }.newInstance(viewer, context) as ViewGroup
+            val page = type.getDeclaredConstructor(PagerViewer::class.java, Context::class.java, ReaderPage::class.java)
+                .apply { isAccessible = true }.newInstance(viewer, context, ReaderPage(1, null)) as ViewGroup
             type.getDeclaredField("stretchSize").apply { isAccessible = true }.set(page, PageSize(100, 200))
             page.measure(exact(0), exact(0))
             page.layout(0, 0, 100, 100)
@@ -202,7 +201,7 @@ class ReaderViewerTest {
                 assertEquals(View.VISIBLE, overlay.visibility)
                 assertEquals(visible.exactCenterY(), overlay.y + overlay.height / 2f, 1f)
             }
-            assertFloating(strip.getChildAt(1) as ProgressBar)
+            assertFloating(strip.getChildAt(1))
             fail.complete(Unit)
             val error = strip.getChildAt(2) as TextView
             eventually { error.visibility == View.VISIBLE }

@@ -225,7 +225,6 @@ func resetSeriesMatchFields(m *SeriesMetadata) {
 	resetUnlocked(&m.Status, m.StatusLock)
 	resetUnlocked(&m.Publisher, m.PublisherLock)
 	resetUnlocked(&m.Language, m.LanguageLock)
-	resetUnlocked(&m.ReadingDirection, m.ReadingDirLock)
 	resetUnlocked(&m.ReleaseDate, m.ReleaseDateLock)
 	resetUnlocked(&m.TotalBookCount, m.TotalBookCountLock)
 	resetUnlocked(&m.AgeRating, m.AgeRatingLock)

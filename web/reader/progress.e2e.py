@@ -512,6 +512,80 @@ def unload_and_incognito(fixture):
     print("PASS unload events, incognito across chapter navigation and reload, and final-page completion")
 
 
+def automatic_reading_direction(fixture):
+    def set_direction(series, direction):
+        fixture.call("PATCH", f"/api/v1/series/{fixture.series[series]}/metadata", {
+            "readingDirection": direction,
+        })
+
+    def expect_direction_page(page, number, rtl):
+        indicator = f"{PAGE_COUNT}/{number}" if rtl else f"{number}/{PAGE_COUNT}"
+        expect(page.get_by_text(indicator, exact=True).last).to_be_visible()
+
+    set_direction("Paged", "LEFT_TO_RIGHT")
+    set_direction("Direct", "RIGHT_TO_LEFT")
+    set_direction("Volumes", "")
+    fixture.settings({"webUI_progressBarPosition": "1"})
+    for global_direction, series, rtl in [
+        ("1", "Paged", False),
+        ("0", "Direct", True),
+        ("0", "Volumes", False),
+        ("1", "Volumes", True),
+    ]:
+        fixture.settings({"webUI_readingMode": "0", "webUI_readingDirection": global_direction})
+        book = fixture.books(series)[0]
+        fixture.call("PATCH", fixture.progress(book), {"page": 3, "completed": False})
+        with reader_page(fixture) as page:
+            page.goto(fixture.entry(series, book))
+            expect_direction_page(page, 3, rtl)
+            page.keyboard.press("ArrowLeft" if rtl else "ArrowRight")
+            expect_direction_page(page, 4, rtl)
+            page.mouse.click(60 if rtl else 1040, 400)
+            expect_direction_page(page, 5, rtl)
+            page.mouse.move(550, 790)
+            current = page.get_by_text("5", exact=True)
+            total = page.get_by_text(str(PAGE_COUNT), exact=True)
+            expect(current).to_be_visible()
+            expect(total).to_be_visible()
+            assert (current.bounding_box()["x"] > total.bounding_box()["x"]) == rtl
+    print("PASS server LTR/RTL and unset global defaults, including keyboard, tap zones, and progress slider")
+
+    fixture.settings({"webUI_readingMode": "1"})
+    for series, rtl in [("Paged", False), ("Direct", True)]:
+        book, = fixture.books(series)
+        fixture.call("PATCH", fixture.progress(book), {"page": 3, "completed": False})
+        with reader_page(fixture) as page:
+            page.goto(fixture.entry(series, book))
+            first = page.get_by_role("img", name="Page #3", exact=True)
+            second = page.get_by_role("img", name="Page #4", exact=True)
+            expect(first).to_be_visible()
+            expect(second).to_be_visible()
+            assert (first.bounding_box()["x"] > second.bounding_box()["x"]) == rtl
+    print("PASS LTR/RTL double-page spread ordering")
+
+    series = "Direct"
+    book, = fixture.books(series)
+    fixture.settings({"webUI_readingMode": "0", "webUI_readingDirection": "1"})
+    fixture.call("PATCH", fixture.progress(book), {"page": 3, "completed": False})
+    with reader_page(fixture) as page:
+        page.goto(fixture.entry(series, book))
+        expect_direction_page(page, 3, True)
+        series_setting = f"webui.reader.series.{fixture.series[series]}"
+        with page.expect_response(lambda response: (
+            urlsplit(response.url).path == "/api/v1/client-settings/user"
+            and response.request.method == "PATCH"
+            and response.request.post_data_json.get(series_setting, {}).get("changes", {}).get("webUI_readingDirection") == "0"
+        )) as saved:
+            page.keyboard.press("t")  # Toggle reading direction using the reader's default shortcut.
+            expect_direction_page(page, 3, False)
+        assert saved.value.ok
+        page.reload()
+        expect_direction_page(page, 3, False)
+        page.keyboard.press("ArrowRight")
+        expect_direction_page(page, 4, False)
+    print("PASS in-reader per-series override takes effect immediately and persists across reload")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path, help="Go server binary embedding the freshly built reader")
@@ -532,6 +606,7 @@ def main():
             rapid_webtoon_scroll(fixture)
             unload_while_patch_in_flight(fixture)
             unload_and_incognito(fixture)
+            automatic_reading_direction(fixture)
             context.close()
             browser.close()
 

@@ -3,3 +3,4 @@ build/
 app/build/
 app/libs/
 local.properties
+app/.cxx/

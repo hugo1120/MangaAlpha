@@ -3,7 +3,11 @@
 package io.github.xjogger.fakekomga115.reader.viewer
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PorterDuff
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
@@ -15,7 +19,6 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -40,6 +43,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import tachiyomi.decoder.ImageDecoder
 import java.io.IOException
 import java.io.InputStream
 import kotlin.math.abs
@@ -79,6 +84,7 @@ internal class PagerViewer(
     start: Int,
 ) : ReaderViewer {
     private val mode = spec.effectiveMode
+    private var downsampleFilter = spec.downsampleFilter
     private val pager = ViewPager2(context)
     private val recycler = pager.getChildAt(0) as RecyclerView
     private var spreads = readerSpreads(pages, spec)
@@ -154,7 +160,11 @@ internal class PagerViewer(
                 skippedTransition = null
             }
             if (!closed && !repaging) events.selected(spreads.getOrNull(position - 1)?.end)
-            pager.post(::publishPosition)
+            refreshLoading()
+            pager.post {
+                refreshLoading()
+                publishPosition()
+            }
         }
 
         override fun onPageScrollStateChanged(state: Int) {
@@ -198,6 +208,19 @@ internal class PagerViewer(
                 events.pageBackgroundDetected(it)
             }
             events.viewed(spread.end, pageFinished = spec.finishesPage(spread.half))
+        }
+    }
+
+    private fun refreshLoading() {
+        for (index in 0 until recycler.childCount) {
+            (recycler.getChildViewHolder(recycler.getChildAt(index)) as? PageHolder)?.updateLoading()
+        }
+    }
+
+    override fun updateDownsampleFilter(filter: DownsampleFilter) {
+        downsampleFilter = filter
+        for (index in 0 until recycler.childCount) {
+            (recycler.getChildViewHolder(recycler.getChildAt(index)) as? PageHolder)?.refreshResampling()
         }
     }
 
@@ -334,7 +357,7 @@ internal class PagerViewer(
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             gravity = Gravity.CENTER
         }
-        private val loading = ProgressBar(context)
+        private val loading = PageLoadingView(context, scope, store, book)
         private val error = TextView(context).apply {
             gravity = Gravity.CENTER
             setPadding(context.dp(16), context.dp(16), context.dp(16), context.dp(16))
@@ -348,6 +371,7 @@ internal class PagerViewer(
             }
         }
         private val images = mutableListOf<TiledPage>()
+        private val pendingPages = linkedSetOf<ReaderPage>()
         private val aspectRatios = mutableListOf<Float>()
         private var loadJob: Job? = null
         private var readyCount = 0
@@ -384,6 +408,8 @@ internal class PagerViewer(
                 .let { if (mode == ReadingMode.RIGHT_TO_LEFT) it.asReversed() else it }
             error.visibility = View.GONE
             loading.visibility = View.VISIBLE
+            pendingPages.addAll(physicalPages)
+            updateLoading()
             loadJob = scope.launch(start = CoroutineStart.LAZY) {
                 try {
                     if (retry) {
@@ -406,7 +432,7 @@ internal class PagerViewer(
                     if (physicalPages.size == 2) aspectRatios.addAll(sizes.map { 1f / checkNotNull(it).ratio })
 
                     physicalPages.forEachIndexed { index, page ->
-                        val image = TiledPage(container.context)
+                        val image = TiledPage(container.context, page)
                         images.add(image)
                         row.addView(image, LinearLayout.LayoutParams(0, -1, 1f))
                         sizeSpread()
@@ -421,6 +447,8 @@ internal class PagerViewer(
                                 sizeSpread()
                             }
                         }, onLoaded = {
+                            pendingPages.remove(page)
+                            updateLoading()
                             readyCount++
                             if (readyCount == physicalPages.size && failure == null) {
                                 loading.visibility = View.GONE
@@ -458,11 +486,19 @@ internal class PagerViewer(
             loadJob?.start()
         }
 
+        fun updateLoading() {
+            val active = !closed && failure == null && bindingAdapterPosition == pager.currentItem
+            loading.observe(if (active) pendingPages.firstOrNull() else null)
+        }
+
+        fun refreshResampling() = images.forEach { it.scheduleBase() }
+
         private fun fail(problem: Throwable, page: ReaderPage? = null) {
             if (failure != null) return
             ready = false
             failure = problem
             failedPage = page
+            loading.observe(null)
             loading.visibility = View.GONE
             error.visibility = View.VISIBLE
             publishPosition()
@@ -488,6 +524,8 @@ internal class PagerViewer(
             row.removeAllViews()
             images.forEach { it.release() }
             images.clear()
+            pendingPages.clear()
+            loading.observe(null)
             aspectRatios.clear()
             readyCount = 0
             edgeColor = null
@@ -525,8 +563,46 @@ internal class PagerViewer(
         fun panSide(right: Boolean): Boolean = images.any { it.panSide(right) }
     }
 
-    private inner class TiledPage(context: Context) : FrameLayout(context) {
-        private val image = SubsamplingScaleImageView(context)
+    private data class BaseRequest(val width: Int, val height: Int, val filter: DownsampleFilter)
+
+    private inner class TiledPage(context: Context, private val page: ReaderPage) : FrameLayout(context) {
+        private var baseJob: Job? = null
+        private var baseRequest: BaseRequest? = null
+        private var base: Bitmap? = null
+        private var sourceSize: PageSize? = null
+        private var sourceRegion: Rect? = null
+        private var rotation = 0
+        private val baseRect = RectF()
+        private val origin = PointF()
+        private val basePaint = Paint()
+
+        private val image = object : SubsamplingScaleImageView(context) {
+            override fun onDraw(canvas: Canvas) {
+                val bitmap = base
+                if (bitmap == null || !isReady || scale > minScale * 1.03f) {
+                    super.onDraw(canvas)
+                    if (bitmap != null && isReady && scale <= minScale * 1.03f) invalidate()
+                    return
+                }
+                // SSIV advances its gestures/animations in onDraw. Replace its tiles in
+                // this layer so transparent pixels are composited against the reader once.
+                val layer = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+                try {
+                    super.onDraw(canvas)
+                    if (base !== bitmap || scale > minScale * 1.03f) return
+                    sourceToViewCoord(0f, 0f, origin) ?: return
+                    val x = left + translationX + (1f - scaleX) * pivotX
+                    val y = top + translationY + (1f - scaleY) * pivotY
+                    val left = ((x + origin.x * scaleX).roundToInt() - x) / scaleX
+                    val top = ((y + origin.y * scaleY).roundToInt() - y) / scaleY
+                    baseRect.set(left, top, left + bitmap.width / scaleX, top + bitmap.height / scaleY)
+                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                    canvas.drawBitmap(bitmap, null, baseRect, basePaint)
+                } finally {
+                    canvas.restoreToCount(layer)
+                }
+            }
+        }
         private val remaining = RectF()
         private var stream: InputStream? = null
         private var downX = 0f
@@ -543,6 +619,12 @@ internal class PagerViewer(
             onLoaded: () -> Unit, onError: (Throwable) -> Unit,
         ) {
             stream = input
+            sourceRegion = region
+            rotation = when {
+                !rotate -> 0
+                spec.dualPageRotateToFitInvert -> 270
+                else -> 90
+            }
             // The tile task handles OOM itself, but decoder initialization in SSIV can escape AsyncTask.
             image.setExecutor { task ->
                 tileExecutor.execute {
@@ -569,16 +651,17 @@ internal class PagerViewer(
                 ScaleType.ORIGINAL_SIZE -> SubsamplingScaleImageView.SCALE_TYPE_ORIGINAL_SIZE
                 ScaleType.SMART_FIT -> SubsamplingScaleImageView.SCALE_TYPE_SMART_FIT
             })
-            image.imageRotation = when {
-                !rotate -> ImageRotation.ROTATION_0
-                spec.dualPageRotateToFitInvert -> ImageRotation.ROTATION_270
-                else -> ImageRotation.ROTATION_90
+            image.imageRotation = when (rotation) {
+                90 -> ImageRotation.ROTATION_90
+                270 -> ImageRotation.ROTATION_270
+                else -> ImageRotation.ROTATION_0
             }
             image.setDoubleTapZoomStyle(SubsamplingScaleImageView.ZOOM_FOCUS_CENTER)
             image.setOnImageEventListener(object : SubsamplingScaleImageView.DefaultOnImageEventListener() {
                 override fun onReady() {
                     val size = if (rotate) PageSize(image.sHeight, image.sWidth) else PageSize(image.sWidth, image.sHeight)
                     if (size.width <= 0 || size.height <= 0 || image.width <= 0 || image.height <= 0) return
+                    sourceSize = size
                     onSize(size)
                     if (spec.scaleType == ScaleType.STRETCH) {
                         stretchSize = size
@@ -592,6 +675,7 @@ internal class PagerViewer(
                     image.maxScale = scale * 5f
                     image.setDoubleTapZoomScale(scale * 2f)
                     image.setScaleAndCenter(scale, zoomCenter(size))
+                    post(::scheduleBase)
                 }
 
                 override fun onImageLoaded() = onLoaded()
@@ -631,6 +715,7 @@ internal class PagerViewer(
             val fittedHeight = image.measuredHeight
             if (stretchSize == null || width <= 0 || height <= 0 || fittedWidth <= 0 || fittedHeight <= 0) {
                 super.onLayout(changed, left, top, right, bottom)
+                scheduleBase()
                 return
             }
             val x = (width - fittedWidth) / 2
@@ -642,6 +727,63 @@ internal class PagerViewer(
             image.translationX = (width - fittedWidth) / 2f - x
             image.translationY = (height - fittedHeight) / 2f - y
             image.layout(x, y, x + fittedWidth, y + fittedHeight)
+            scheduleBase()
+        }
+
+        fun scheduleBase() {
+            val dimensions = sourceSize ?: return
+            if (!image.isReady || image.width == 0 || image.height == 0 || stream == null) return
+            val scale = image.minScale
+            val target = if (spec.scaleType == ScaleType.STRETCH) {
+                BaseRequest(width, height, downsampleFilter)
+            } else {
+                BaseRequest((dimensions.width * scale).roundToInt(), (dimensions.height * scale).roundToInt(), downsampleFilter)
+            }
+            if (baseRequest == target) return
+            baseJob?.cancel()
+            baseRequest = target
+            if (base?.let { it.width != target.width || it.height != target.height } == true) {
+                base?.recycle()
+                base = null
+                image.invalidate()
+            }
+            if (!PageResampler.supportsTarget(target.width, target.height)) return
+            val region = sourceRegion
+            val angle = rotation
+            baseJob = scope.launch {
+                var result: Bitmap? = null
+                try {
+                    store.open(book, page).use { input ->
+                        withContext(tileDecodes) {
+                            val decoder = ImageDecoder.newInstance(input, spec.cropBorders) ?: return@withContext
+                            try {
+                                val bounds = region ?: Rect(0, 0, decoder.width, decoder.height)
+                                val sample = PageResampler.decodeSample(bounds.width(), bounds.height())
+                                val decoded = decoder.decode(bounds, sample) ?: return@withContext
+                                result = PageResampler.resizeDecoded(decoded, target.width, target.height, target.filter, angle)
+                            } finally {
+                                decoder.recycle()
+                            }
+                        }
+                    }
+                    if (baseRequest == target && result != null) {
+                        base?.recycle()
+                        base = result
+                        result = null
+                        image.invalidate()
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    // SSIV remains available if a display bitmap cannot be produced.
+                } catch (_: LinkageError) {
+                    // Also allow host-side viewer tests without the native decoder.
+                } catch (_: OutOfMemoryError) {
+                    // Keep the existing tiled rendering on memory pressure.
+                } finally {
+                    result?.recycle()
+                }
+            }
         }
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -686,6 +828,13 @@ internal class PagerViewer(
         }
 
         fun release() {
+            baseJob?.cancel()
+            baseJob = null
+            baseRequest = null
+            sourceSize = null
+            sourceRegion = null
+            base?.recycle()
+            base = null
             image.setOnImageEventListener(null)
             image.recycle()
             runCatching { stream?.close() }
@@ -694,6 +843,7 @@ internal class PagerViewer(
     }
 
     private companion object {
-        val tileExecutor = Dispatchers.IO.limitedParallelism(2).asExecutor()
+        val tileDecodes = Dispatchers.IO.limitedParallelism(2)
+        val tileExecutor = tileDecodes.asExecutor()
     }
 }

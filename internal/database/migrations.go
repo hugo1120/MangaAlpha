@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -151,6 +152,7 @@ func applyMigrations(db *sql.DB) error {
 		{"series_metadata", "bgm_rank", "INTEGER"},
 		{"series_metadata", "nsfw_lock", "INTEGER NOT NULL DEFAULT 0"},
 		{"series_metadata", "total_episode_count", "INTEGER"},
+		{"series_metadata", "reading_direction_inferred", "INTEGER NOT NULL DEFAULT 0"},
 		{"bangumi_tracker_records", "remote_ep_status", "INTEGER NOT NULL DEFAULT 0"},
 		{"bangumi_tracker_records", "last_local_ep", "INTEGER NOT NULL DEFAULT 0"},
 	}
@@ -183,10 +185,98 @@ func applyMigrations(db *sql.DB) error {
 	if err := createShelfRevisions(db); err != nil {
 		return err
 	}
+	if err := migrateReadingDirectionDefaults(db); err != nil {
+		return err
+	}
 	if err := clearLegacyBangumiBookTitles(db); err != nil {
 		return err
 	}
 	return ensureSeriesBooksMetadata(db)
+}
+
+const readingDirectionMigrationKey = "migration_v362_reading_direction_default_done"
+
+func migrateReadingDirectionDefaults(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var done bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM settings WHERE key=?)`, readingDirectionMigrationKey).Scan(&done); err != nil || done {
+		return err
+	}
+	if _, err := tx.Exec(`
+UPDATE shelf_revision SET bulk_mode=1 WHERE id=1;
+UPDATE series_metadata SET reading_direction='',reading_direction_inferred=0
+WHERE reading_direction='LEFT_TO_RIGHT' AND reading_direction_lock=0;`); err != nil {
+		return err
+	}
+
+	// Union series have their own metadata rows, including inherited Bangumi
+	// fields. Process those rows directly so their values and locks stay independent.
+	update, err := tx.Prepare(`UPDATE series_metadata SET reading_direction=?,reading_direction_inferred=1 WHERE series_id=?`)
+	if err != nil {
+		return err
+	}
+	defer update.Close()
+	const batchSize = 500
+	type backfill struct{ seriesID, direction string }
+	var lastID string
+	for {
+		rows, err := tx.Query(`
+SELECT series_id,tags_json,genres_json,alternate_titles_json,title,language
+FROM series_metadata
+WHERE series_id>? AND bgm_subject_id>0 AND reading_direction_lock=0 AND reading_direction=''
+ORDER BY series_id LIMIT ?`, lastID, batchSize)
+		if err != nil {
+			return err
+		}
+		var updates []backfill
+		count := 0
+		for rows.Next() {
+			var tagsJSON, genresJSON, alternateTitlesJSON, title, language string
+			if err := rows.Scan(&lastID, &tagsJSON, &genresJSON, &alternateTitlesJSON, &title, &language); err != nil {
+				rows.Close()
+				return err
+			}
+			count++
+			var tags, genres []string
+			var alternateTitles []AlternateTitle
+			_ = json.Unmarshal([]byte(tagsJSON), &tags)
+			_ = json.Unmarshal([]byte(genresJSON), &genres)
+			_ = json.Unmarshal([]byte(alternateTitlesJSON), &alternateTitles)
+			var originalTitle string
+			for _, alt := range alternateTitles {
+				if strings.TrimSpace(alt.Label) == "原名" && strings.TrimSpace(alt.Title) != "" {
+					originalTitle = alt.Title
+					break
+				}
+			}
+			if direction := InferReadingDirection(tags, genres, originalTitle, title, language); direction != "" {
+				updates = append(updates, backfill{lastID, direction})
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, item := range updates {
+			if _, err := update.Exec(item.direction, item.seriesID); err != nil {
+				return err
+			}
+		}
+		if count < batchSize {
+			break
+		}
+	}
+	if _, err := tx.Exec(`UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1 WHERE id=1`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO settings(key,value,updated_at) VALUES(?,'1',?)`, readingDirectionMigrationKey, nowText()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 const clearBangumiBookTitlesMigrationKey = "migration_v35_clear_bgm_book_titles_done"
@@ -880,8 +970,9 @@ CREATE TABLE IF NOT EXISTS series_metadata (
   title_sort_lock INTEGER NOT NULL DEFAULT 0,
   summary TEXT NOT NULL DEFAULT '',
   summary_lock INTEGER NOT NULL DEFAULT 0,
-  reading_direction TEXT NOT NULL DEFAULT 'LEFT_TO_RIGHT',
+  reading_direction TEXT NOT NULL DEFAULT '',
   reading_direction_lock INTEGER NOT NULL DEFAULT 0,
+  reading_direction_inferred INTEGER NOT NULL DEFAULT 0,
   publisher TEXT NOT NULL DEFAULT '',
   publisher_lock INTEGER NOT NULL DEFAULT 0,
   age_rating INTEGER,

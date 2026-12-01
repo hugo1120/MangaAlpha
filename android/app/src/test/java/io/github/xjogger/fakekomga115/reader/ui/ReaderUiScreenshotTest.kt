@@ -39,6 +39,8 @@ import androidx.core.graphics.ColorUtils
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
+import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
+import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
 import io.github.xjogger.fakekomga115.reader.model.ReaderOrientation
@@ -144,11 +146,16 @@ class ReaderUiScreenshotTest {
         }
 
         compose.onNodeWithText("常规").performClick()
-        compose.onNodeWithText("背景颜色").assertIsDisplayed()
+        for (label in listOf("背景颜色", "缩放采样", "Mitchell（默认）", "区域平均", "Catmull-Rom", "Lanczos3")) {
+            compose.onNodeWithText(label).assertIsDisplayed()
+        }
         assertDarkSheetBars()
         val generalFile = screenshot("settings-general")
         captureScreenRoboImage(generalFile)
-        assertSheetReadable(requireNotNull(BitmapFactory.decodeFile(generalFile.absolutePath)), "背景颜色")
+        val general = requireNotNull(BitmapFactory.decodeFile(generalFile.absolutePath))
+        for (label in listOf("背景颜色", "缩放采样", "区域平均", "Catmull-Rom", "Lanczos3")) {
+            assertSheetReadable(general, label)
+        }
 
         compose.onNodeWithText("色彩滤镜").performClick()
         compose.onNodeWithText("反色模式").assertIsDisplayed()
@@ -190,6 +197,36 @@ class ReaderUiScreenshotTest {
         }
         compose.onNodeWithText("重试").assertIsDisplayed()
         compose.onRoot().captureRoboImage(screenshot("reader-status"))
+    }
+
+    @Test
+    fun bookLoadingProgressIsReadableAcrossReaderBackgrounds() {
+        val background = mutableStateOf(Color.Black)
+        val progress = loadProgressDisplay(
+            "正在打开漫画…",
+            BookLoadStatus(active = true, stage = "downloading", provider = "115", bytesLoaded = 1_048_576, bytesTotal = 2_097_152),
+            elapsedMs = 2400,
+        )
+        compose.setContent {
+            ReaderTheme(warmColors) {
+                Box(Modifier.fillMaxSize().background(background.value)) {
+                    ReaderStatusOverlay(ReaderStatus("正在打开漫画…", loading = true, progress = progress), {}, Modifier.align(Alignment.Center))
+                }
+            }
+        }
+        for ((name, color) in mapOf("white" to Color.White, "gray" to Color.Gray, "black" to Color.Black, "auto" to pageColor)) {
+            compose.runOnIdle { background.value = color }
+            val file = screenshot("book-load-$name")
+            compose.onRoot().captureRoboImage(file)
+            val bitmap = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
+            val provider = compose.onNodeWithText("115 网盘串流").assertIsDisplayed()
+            val stage = compose.onNodeWithText("正在从网络源拉取数据分块…").assertIsDisplayed()
+            val bytes = compose.onNodeWithText("50% · 1.0 MiB / 2.0 MiB").assertIsDisplayed()
+            assertReadable(bitmap, provider, warmColors.secondaryContainer.toArgb(), "来源")
+            assertReadable(bitmap, stage, warmColors.surfaceContainerHighest.toArgb(), "阶段")
+            assertReadable(bitmap, bytes, warmColors.surfaceContainerHighest.toArgb(), "已加载字节")
+            bitmap.recycle()
+        }
     }
 
     @Test

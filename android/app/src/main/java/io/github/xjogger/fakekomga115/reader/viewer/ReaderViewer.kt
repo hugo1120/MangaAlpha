@@ -54,6 +54,7 @@ internal data class ViewerSpec(
     val pageTransitions: Boolean,
     val alwaysShowChapterTransition: Boolean,
     val autoBackground: Boolean,
+    val downsampleFilter: DownsampleFilter = DownsampleFilter.MITCHELL,
 ) {
     fun pageHalves(): List<PageHalf> =
         if ((effectiveMode == ReadingMode.RIGHT_TO_LEFT) != dualPageInvert) {
@@ -71,6 +72,7 @@ internal interface ReaderViewer {
     fun moveSide(right: Boolean)
     fun seek(page: Int)
     fun refreshTransitions()
+    fun updateDownsampleFilter(filter: DownsampleFilter)
     fun updateTransitionAppearance()
     fun recycle()
 }

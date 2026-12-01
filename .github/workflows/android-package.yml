@@ -91,10 +91,12 @@ jobs:
           objdump="${ANDROID_HOME}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
           saw_go=false
           saw_decoder=false
+          saw_resampler=false
           while IFS= read -r library; do
             case "${library}" in
               lib/arm64-v8a/libgojni.so) saw_go=true ;;
               lib/arm64-v8a/libimagedecoder.so) saw_decoder=true ;;
+              lib/arm64-v8a/libmangaresample.so) saw_resampler=true ;;
               lib/arm64-v8a/libandroidx.graphics.path.so) ;;
               *) echo "::error::Unexpected native library ${library}"; exit 1 ;;
             esac
@@ -105,8 +107,8 @@ jobs:
               exit 1
             fi
           done <<< "${libraries}"
-          if ! "${saw_go}" || ! "${saw_decoder}"; then
-            echo '::error::APK must contain both arm64-v8a/libgojni.so and arm64-v8a/libimagedecoder.so'
+          if ! "${saw_go}" || ! "${saw_decoder}" || ! "${saw_resampler}"; then
+            echo '::error::APK must contain arm64-v8a/libgojni.so, libimagedecoder.so, and libmangaresample.so'
             exit 1
           fi
           tools="${ANDROID_HOME}/build-tools/35.0.0"

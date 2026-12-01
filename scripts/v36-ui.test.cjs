@@ -1392,6 +1392,10 @@ test('v3.6.0 #7B one-shot integrated /series/{id} view hides volume list, honors
   doc.getElementById('btn-edit-meta').onclick();
   assert.ok(doc.getElementById('os-meta-group-series'));
   assert.ok(doc.getElementById('os-meta-group-book'));
+  const oneShotDirection = doc.getElementById('em-dir');
+  assert.deepEqual(oneShotDirection.children.map((option) => option.value), ['', 'RIGHT_TO_LEFT', 'LEFT_TO_RIGHT', 'WEBTOON', 'VERTICAL']);
+  assert.equal(oneShotDirection.value, 'RIGHT_TO_LEFT');
+  oneShotDirection.value = '';
   // Book authors field must stay empty (from rawBookMeta.authors=[]), NOT copy inherited series author "藤本树"
   assert.equal(doc.getElementById('bm-edit-authors').value, '');
   // Modify fields in both groups while keeping untouched locked series title out of patch
@@ -1409,6 +1413,7 @@ test('v3.6.0 #7B one-shot integrated /series/{id} view hides volume list, honors
   assert.equal(atomicReq.body.title, undefined, 'untouched locked series title must not be overwritten');
   assert.equal(atomicReq.body.summary, '新作品简介');
   assert.equal(atomicReq.body.summaryLock, true);
+  assert.equal(atomicReq.body.readingDirection, '');
   assert.deepEqual(atomicReq.body.bookPatch, {
     bookId: 'b-os',
     number: 'OS-2',
@@ -1441,6 +1446,18 @@ test('v3.6.0 #7B one-shot integrated /series/{id} view hides volume list, honors
   delete toggledOff.oneShotBookDetail;
   ctx.paintSeriesDetail('s-os', toggledOff, []);
   assert.ok(doc.getElementById('series-books-section'), 'disabling one-shot must restore volume list card');
+  doc.getElementById('btn-edit-meta').onclick();
+  const seriesDirection = doc.getElementById('em-dir');
+  assert.deepEqual(seriesDirection.children.map((option) => option.value), ['', 'RIGHT_TO_LEFT', 'LEFT_TO_RIGHT', 'WEBTOON', 'VERTICAL']);
+  seriesDirection.value = '';
+  await doc.getElementById('em-save').onclick();
+  const directionReset = requests.find((r) => r.url === '/api/v1/series/s-os/metadata' && r.method === 'PATCH');
+  assert.equal(directionReset.body.readingDirection, '');
+  toggledOff.rawMeta.readingDirection = '';
+  ctx.openMetadataEditModal('s-os', toggledOff);
+  const reopenedDirection = doc.getElementById('em-dir');
+  assert.equal(reopenedDirection.value, '');
+  assert.equal(reopenedDirection.children[0].textContent, '未指定（沿用阅读器默认）');
 
   // 9. /book/{id} deep-link remains intact and links back to "返回作品" for one-shots
   ctx.paintBookDetail('b-os', {

@@ -39,6 +39,8 @@ type ScrapedMetadata struct {
 	AlternateTitles   []AlternateTitle
 	Links             []Link
 	IsNSFW            bool
+
+	ReadingDirectionInferred bool
 }
 
 type SeriesMetadataPatch struct {
@@ -93,7 +95,7 @@ func defaultSeriesMetadata(series Series) SeriesMetadata {
 		Status:           "ONGOING",
 		Title:            series.Name,
 		TitleSort:        series.Name,
-		ReadingDirection: "LEFT_TO_RIGHT",
+		ReadingDirection: "",
 		Genres:           []string{},
 		Tags:             []string{},
 		Authors:          []Author{},
@@ -115,17 +117,12 @@ language,language_lock,total_book_count,total_book_count_lock,total_episode_coun
 release_date,release_date_lock,
 genres_json,genres_lock,tags_json,tags_lock,
 authors_json,authors_lock,alternate_titles_json,alternate_titles_lock,
-links_json,links_lock,sharing_labels_json,sharing_labels_lock,is_nsfw,nsfw_lock,updated_at`
+links_json,links_lock,sharing_labels_json,sharing_labels_lock,is_nsfw,nsfw_lock,updated_at,reading_direction_inferred`
 
 func scanSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMetadata, error) {
 	m, err := scanRawSeriesMetadataRow(scanner)
-	if err == nil {
-		if m.Status == "" {
-			m.Status = "ONGOING"
-		}
-		if m.ReadingDirection == "" {
-			m.ReadingDirection = "LEFT_TO_RIGHT"
-		}
+	if err == nil && m.Status == "" {
+		m.Status = "ONGOING"
 	}
 	return m, err
 }
@@ -177,7 +174,7 @@ func scanRawSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMe
 		&m.ReleaseDate, &releaseDateLock,
 		&genresJSON, &genresLock, &tagsJSON, &tagsLock,
 		&authorsJSON, &authorsLock, &altTitlesJSON, &altTitlesLock,
-		&linksJSON, &linksLock, &sharingJSON, &sharingLock, &isNSFW, &nsfwLock, &updatedAt,
+		&linksJSON, &linksLock, &sharingJSON, &sharingLock, &isNSFW, &nsfwLock, &updatedAt, &m.readingDirectionInferred,
 	)
 	if err != nil {
 		return SeriesMetadata{}, err
@@ -569,19 +566,22 @@ func applySeriesFields(m *SeriesMetadata, incoming ScrapedMetadata, onlyEmpty bo
 		{&m.Publisher, incoming.Publisher, m.PublisherLock},
 		{&m.Language, incoming.Language, m.LanguageLock},
 		{&m.ReleaseDate, incoming.ReleaseDate, m.ReleaseDateLock},
-		{&m.ReadingDirection, incoming.ReadingDirection, m.ReadingDirLock},
 	} {
 		value := strings.TrimSpace(field.value)
 		if value == "" || field.locked || (onlyEmpty && strings.TrimSpace(*field.dst) != "") {
 			continue
 		}
-		switch field.dst {
-		case &m.Status:
+		if field.dst == &m.Status {
 			value = normalizeSeriesStatus(value)
-		case &m.ReadingDirection:
-			value = normalizeReadingDirection(value)
 		}
 		*field.dst, changed = value, true
+	}
+	direction := normalizeReadingDirection(incoming.ReadingDirection)
+	if direction != "" && !m.ReadingDirLock &&
+		(strings.TrimSpace(m.ReadingDirection) == "" ||
+			!incoming.ReadingDirectionInferred && (!onlyEmpty || m.readingDirectionInferred)) &&
+		(m.ReadingDirection != direction || m.readingDirectionInferred != incoming.ReadingDirectionInferred) {
+		m.ReadingDirection, m.readingDirectionInferred, changed = direction, incoming.ReadingDirectionInferred, true
 	}
 	if incoming.TotalBookCount != nil && !m.TotalBookCountLock && (!onlyEmpty || m.TotalBookCount == nil) {
 		m.TotalBookCount, changed = incoming.TotalBookCount, true
@@ -800,6 +800,7 @@ func (s *Store) patchSeriesMetadata(
 	}
 	if patch.ReadingDirection != nil {
 		current.ReadingDirection = normalizeReadingDirection(*patch.ReadingDirection)
+		current.readingDirectionInferred = false
 	}
 	if patch.ReadingDirLock != nil {
 		current.ReadingDirLock = *patch.ReadingDirLock
@@ -978,8 +979,9 @@ func (s *Store) SaveSeriesMetadata(ctx context.Context, m SeriesMetadata) error 
 	if m.Status == "" {
 		m.Status = "ONGOING"
 	}
+	m.ReadingDirection = normalizeReadingDirection(m.ReadingDirection)
 	if m.ReadingDirection == "" {
-		m.ReadingDirection = "LEFT_TO_RIGHT"
+		m.readingDirectionInferred = false
 	}
 	if m.ScrapeStatus == "" {
 		m.ScrapeStatus = ScrapeStatusNone
@@ -1186,7 +1188,7 @@ INSERT INTO series_metadata(
  ?,?,
  ?,?,?,?,
  ?,?,?,?,
- ?,?,?,?,?,?,?
+ ?,?,?,?,?,?,?,?
 )
 ON CONFLICT(series_id) DO UPDATE SET
  bgm_subject_id=excluded.bgm_subject_id,
@@ -1221,7 +1223,7 @@ ON CONFLICT(series_id) DO UPDATE SET
  links_json=excluded.links_json,links_lock=excluded.links_lock,
  sharing_labels_json=excluded.sharing_labels_json,sharing_labels_lock=excluded.sharing_labels_lock,
  is_nsfw=excluded.is_nsfw,nsfw_lock=excluded.nsfw_lock,
- updated_at=excluded.updated_at
+ updated_at=excluded.updated_at,reading_direction_inferred=excluded.reading_direction_inferred
 WHERE `+seriesMetadataChangedSQL,
 		m.SeriesID, nullableInt64Ptr(m.BgmSubjectID),
 		strings.TrimSpace(m.ExtSourceID), strings.TrimSpace(m.ExtEntryID),
@@ -1236,7 +1238,7 @@ WHERE `+seriesMetadataChangedSQL,
 		string(genresJSON), boolInt(m.GenresLock), string(tagsJSON), boolInt(m.TagsLock),
 		string(authorsJSON), boolInt(m.AuthorsLock), string(altTitlesJSON), boolInt(m.AlternateTitlesLock),
 		string(linksJSON), boolInt(m.LinksLock), string(sharingJSON), boolInt(m.SharingLabelsLock),
-		boolInt(m.IsNSFW), boolInt(m.NSFWLock), now,
+		boolInt(m.IsNSFW), boolInt(m.NSFWLock), now, boolInt(m.readingDirectionInferred),
 	)
 	if err != nil {
 		return err
@@ -1723,15 +1725,12 @@ func normalizeSeriesStatus(value string) string {
 }
 
 func normalizeReadingDirection(value string) string {
-	switch strings.ToUpper(strings.TrimSpace(value)) {
-	case "RIGHT_TO_LEFT":
-		return "RIGHT_TO_LEFT"
-	case "VERTICAL":
-		return "VERTICAL"
-	case "WEBTOON":
-		return "WEBTOON"
+	direction := strings.ToUpper(strings.TrimSpace(value))
+	switch direction {
+	case "LEFT_TO_RIGHT", "RIGHT_TO_LEFT", "VERTICAL", "WEBTOON":
+		return direction
 	default:
-		return "LEFT_TO_RIGHT"
+		return ""
 	}
 }
 

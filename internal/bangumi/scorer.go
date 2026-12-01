@@ -444,6 +444,13 @@ func ToScrapedMetadataWithQuery(seriesName string, parsed ParsedQuery, cand Subj
 		coverURL = CoverEndpointURL(cand.ID)
 	}
 	status := cand.Status
+	originalTitle := cand.Name
+	for _, alt := range cand.AlternateTitles {
+		if strings.TrimSpace(alt.Label) == "原名" && strings.TrimSpace(alt.Title) != "" {
+			originalTitle = alt.Title
+			break
+		}
+	}
 	return database.ScrapedMetadata{
 		SubjectID:         cand.ID,
 		Confidence:        cand.Confidence,
@@ -455,6 +462,7 @@ func ToScrapedMetadataWithQuery(seriesName string, parsed ParsedQuery, cand Subj
 		TitleSort:         displayTitle,
 		Summary:           strings.TrimSpace(cand.Summary),
 		Publisher:         strings.TrimSpace(cand.Publisher),
+		ReadingDirection:  database.InferReadingDirection(cand.Tags, cand.Genres, originalTitle, cand.NameCN, ""),
 		TotalBookCount:    cand.TotalVolumes,
 		TotalEpisodeCount: cand.TotalEpisodes,
 		ReleaseDate:       cand.ReleaseDate,
@@ -466,5 +474,7 @@ func ToScrapedMetadataWithQuery(seriesName string, parsed ParsedQuery, cand Subj
 			{Label: "Bangumi", URL: SubjectWebURL(cand.ID)},
 		},
 		IsNSFW: cand.NSFW,
+
+		ReadingDirectionInferred: true,
 	}
 }

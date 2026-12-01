@@ -10,6 +10,8 @@
 import { ApolloLink } from '@apollo/client';
 import { from } from 'rxjs';
 
+type KomgaReadingDirection = 'LEFT_TO_RIGHT' | 'RIGHT_TO_LEFT' | 'VERTICAL' | 'WEBTOON' | '';
+
 interface KomgaSeriesDTO {
     id: string;
     name: string;
@@ -19,7 +21,7 @@ interface KomgaSeriesDTO {
         title?: string;
         summary?: string;
         status?: string;
-        readingDirection?: string;
+        readingDirection?: KomgaReadingDirection;
         readingDirectionLock?: boolean;
         genres?: string[];
         tags?: string[];
@@ -31,6 +33,8 @@ interface KomgaSeriesDTO {
 }
 
 export interface SeriesAutoWebtoonPolicy {
+    readingDirection: KomgaReadingDirection;
+    readingDirectionLock: boolean;
     forceWebtoon: boolean;
     suppressAutoWebtoon: boolean;
 }
@@ -505,9 +509,13 @@ class KomgaBridgeImpl {
 
     public getSeriesAutoWebtoonPolicy(mangaId: number): SeriesAutoWebtoonPolicy {
         const series = this.bundles.get(mangaId)?.series;
-        const dir = String(series?.metadata?.readingDirection ?? '').trim().toUpperCase();
+        const raw = String(series?.metadata?.readingDirection ?? '').trim().toUpperCase();
+        const dir = raw === 'RIGHT_TO_LEFT' || raw === 'LEFT_TO_RIGHT' || raw === 'VERTICAL' || raw === 'WEBTOON'
+            ? raw : '';
         const locked = Boolean(series?.metadata?.readingDirectionLock);
         return {
+            readingDirection: dir,
+            readingDirectionLock: locked,
             forceWebtoon: dir === 'VERTICAL' || dir === 'WEBTOON',
             suppressAutoWebtoon: locked && (dir === 'RIGHT_TO_LEFT' || dir === 'LEFT_TO_RIGHT'),
         };

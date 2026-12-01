@@ -5,10 +5,87 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
+
+func TestOpenMigratesReadingDirectionOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-direction.db")
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	oldSchema := strings.Replace(schema, "reading_direction TEXT NOT NULL DEFAULT '',", "reading_direction TEXT NOT NULL DEFAULT 'LEFT_TO_RIGHT',", 1)
+	oldSchema = strings.Replace(oldSchema, "  reading_direction_inferred INTEGER NOT NULL DEFAULT 0,\n", "", 1)
+	if _, err := legacy.Exec(oldSchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`
+INSERT INTO libraries(id,name,root_cid,provider_type,created_at,updated_at)
+VALUES ('member','Member','member','local','',''),('union','Union','union','union','','');
+WITH fixtures(id,library_id) AS (VALUES
+ ('plain','member'),('japanese','member'),('union-copy','union'),('strip','member'),
+ ('western','member'),('locked','member'),('locked-empty','member'),('existing','member'),('ambiguous','member'))
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+SELECT id,library_id,id,id,id,'','','' FROM fixtures;
+INSERT INTO union_series_sources(union_series_id,priority,source_series_id,source_library_id)
+VALUES ('union-copy',0,'japanese','member');
+INSERT INTO series_metadata(series_id,updated_at) VALUES ('plain','');
+INSERT INTO series_metadata(series_id,bgm_subject_id,tags_json,genres_json,alternate_titles_json,title,language,updated_at)
+VALUES
+ ('japanese',42,'[]','[]','[{"label":"原名","title":"なつ"}]','夏日','',''),
+ ('union-copy',42,'[]','[]','[{"label":"原名","title":"なつ"}]','夏日','',''),
+ ('strip',43,'["国漫"]','["長條"]','[]','','',''),
+ ('western',44,'[]','[]','[]','','fr',''),
+ ('ambiguous',45,'["日本漫画","美漫"]','[]','[]','','','');
+INSERT INTO series_metadata(series_id,bgm_subject_id,reading_direction,reading_direction_lock,tags_json,updated_at)
+VALUES ('locked',42,'LEFT_TO_RIGHT',1,'["日漫"]',''),('locked-empty',42,'',1,'["WEBTOON"]',''),
+ ('existing',42,'VERTICAL',0,'["日漫"]','');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Store {
+		t.Helper()
+		store, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		return store
+	}
+	store := open()
+	want := map[string]string{
+		"plain": "", "japanese": "RIGHT_TO_LEFT", "union-copy": "RIGHT_TO_LEFT", "strip": "WEBTOON",
+		"western": "LEFT_TO_RIGHT", "locked": "LEFT_TO_RIGHT", "locked-empty": "", "existing": "VERTICAL",
+		"ambiguous": "",
+	}
+	check := func() {
+		t.Helper()
+		for id, direction := range want {
+			meta, err := store.SeriesMetadataByID(t.Context(), Series{ID: id})
+			if err != nil || meta.ReadingDirection != direction {
+				t.Errorf("%s direction = %q, want %q, err = %v", id, meta.ReadingDirection, direction, err)
+			}
+		}
+	}
+	check()
+	japanese, err := store.SeriesMetadataByID(t.Context(), Series{ID: "japanese"})
+	if err != nil || !japanese.readingDirectionInferred {
+		t.Fatalf("migrated Bangumi direction lacks inference marker: %v", err)
+	}
+	execV33(t, store, `UPDATE series_metadata SET reading_direction='LEFT_TO_RIGHT' WHERE series_id='plain'`)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = open()
+	want["plain"] = "LEFT_TO_RIGHT"
+	check()
+}
 
 func TestOpenMigratesBookProgressWriteOrder(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "progress.db")

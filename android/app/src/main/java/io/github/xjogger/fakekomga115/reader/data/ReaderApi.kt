@@ -4,6 +4,7 @@ import android.net.Uri
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import okhttp3.Call
@@ -17,7 +18,9 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
@@ -63,6 +66,7 @@ internal class ReaderPage(val number: Int, initialSize: PageSize?) {
     val downloadLock = Mutex()
     var cacheRevision = 0 // Guarded by the page store cache lock.
     val inspectLock = Mutex()
+    val transfer = MutableStateFlow<PageTransfer?>(null)
 }
 
 internal class ReaderApi(val session: ReaderPreferences.Session) {
@@ -137,12 +141,29 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
         request("/admin/api/books/${Uri.encode(bookId)}/cover", "POST", body) { }
     }
 
-    suspend fun <T> image(id: String, page: Int, background: Boolean, transfer: (InputStream, Long) -> T): T {
+    suspend fun loadStatus(bookId: String, page: Int? = null): BookLoadStatus? = try {
+        val path = bookPath(bookId) + "/load-status" + (page?.let { "?page=$it" } ?: "")
+        request(path, loadStatus = true) { response ->
+            BookLoadStatus(JSONObject(readText(response, 16 * 1024))).takeIf { it.bookId == bookId }
+        }
+    } catch (_: IOException) {
+        null
+    } catch (_: JSONException) {
+        null
+    }
+
+    suspend fun <T> image(
+        id: String, page: Int, background: Boolean,
+        onProgress: ((bytesLoaded: Long, bytesTotal: Long) -> Unit)? = null,
+        transfer: (InputStream, Long) -> T,
+    ): T {
         // The reader reports progress separately as pages become visible.
         val path = "/opds/v1.2/books/${Uri.encode(id)}/pages/$page?zero_based=false&updateProgress=false"
         return request(path, accept = PAGE_ACCEPT, background = background) { response ->
             val body = response.body ?: throw IOException("Missing page body")
-            transfer(body.byteStream(), body.contentLength())
+            val length = body.contentLength()
+            val stream = body.byteStream()
+            transfer(if (!background && onProgress != null) stream.withByteProgress(length, onProgress) else stream, length)
         }
     }
 
@@ -159,6 +180,7 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
         body: RequestBody? = null,
         accept: String = "application/json",
         background: Boolean = false,
+        loadStatus: Boolean = false,
         consume: (Response) -> T,
     ): T {
         val address = origin.url + path
@@ -175,7 +197,12 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
         } else {
             userId?.let { request.header("X-FK115-User-Id", it) }
         }
-        val call = (if (background) backgroundClient else client).newCall(request.method(method, body).build())
+        val transport = when {
+            loadStatus -> loadStatusClient
+            background -> backgroundClient
+            else -> client
+        }
+        val call = transport.newCall(request.method(method, body).build())
         if (method == "PATCH") call.timeout().timeout(6, TimeUnit.SECONDS)
         return suspendCancellableCoroutine { waiting ->
             waiting.invokeOnCancellation { call.cancel() }
@@ -238,5 +265,31 @@ internal class ReaderApi(val session: ReaderPreferences.Session) {
             .callTimeout(120, TimeUnit.SECONDS)
             .build()
         private val backgroundClient = client.newBuilder().dispatcher(Dispatcher()).build()
+        private val loadStatusClient = client.newBuilder().dispatcher(Dispatcher())
+            .callTimeout(5, TimeUnit.SECONDS).build()
     }
 }
+
+internal fun InputStream.withByteProgress(length: Long, onProgress: (Long, Long) -> Unit): InputStream =
+    object : FilterInputStream(this) {
+        private var bytes = 0L
+        private val interval = TimeUnit.MILLISECONDS.toNanos(120)
+        private var lastReport = System.nanoTime() - interval
+        private var reportedEof = false
+
+        override fun read(): Int = `in`.read().also { report(if (it < 0) -1 else 1) }
+
+        override fun read(buffer: ByteArray, offset: Int, count: Int): Int =
+            `in`.read(buffer, offset, count).also(::report)
+
+        private fun report(count: Int) {
+            if (count < 0 && reportedEof) return
+            bytes += count.coerceAtLeast(0)
+            val now = System.nanoTime()
+            if (count < 0 || bytes == length || now - lastReport >= interval) {
+                reportedEof = count < 0 || bytes == length
+                lastReport = now
+                onProgress(bytes, length)
+            }
+        }
+    }

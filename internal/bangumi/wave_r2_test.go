@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -108,15 +109,18 @@ func TestOfflineBackfillPreservesMergedFields(t *testing.T) {
 	}
 	defer svc.Close()
 	dump := filepath.Join(dir, "fixture.zip")
-	writeSyntheticBangumiZip(t, dump)
+	fixture, _ := buildMockArchiveZip(t, `{"id":100,"type":1,"platform":1001,"name":"Japanese Comic","meta_tags":["日漫"],"score":9.4,"rank":3,"series":true}`+"\n")
+	if err := os.WriteFile(dump, fixture, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.ImportArchiveZip(ctx, dump, "fixture.zip", "2025-01-01T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.DB().ExecContext(ctx, `
 INSERT INTO libraries(id,name,root_cid,enabled,created_at,updated_at) VALUES ('lib','Catalog','root',1,'','');
 INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id) VALUES ('work','lib','work','Folder','Folder','','','');
-INSERT INTO series_metadata(series_id,bgm_subject_id,title,summary,tags_json,is_nsfw,match_origin,updated_at)
-VALUES('work',100,'Preferred title','Merged summary','["merged"]',1,'auto','');
+INSERT INTO series_metadata(series_id,bgm_subject_id,ext_source_id,ext_entry_id,title,summary,tags_json,is_nsfw,match_origin,updated_at)
+VALUES('work',100,'komga','entry','Preferred title','Merged summary','["merged"]',1,'auto','');
 INSERT INTO series_source_bindings(series_id,source_id,entry_id,match_origin,updated_at) VALUES('work','komga','entry','auto','');
  `); err != nil {
 		t.Fatal(err)
@@ -126,7 +130,8 @@ INSERT INTO series_source_bindings(series_id,source_id,entry_id,match_origin,upd
 	}
 	meta, err := store.SeriesMetadataByID(ctx, database.Series{ID: "work", Name: "Folder"})
 	if err != nil || meta.Title != "Preferred title" || meta.Summary != "Merged summary" || len(meta.Tags) != 1 || meta.Tags[0] != "merged" ||
-		!meta.IsNSFW || meta.BgmScore == nil || *meta.BgmScore != 9.4 || meta.BgmRank == nil || *meta.BgmRank != 3 {
+		!meta.IsNSFW || meta.ReadingDirection != "RIGHT_TO_LEFT" || meta.BgmScore == nil || *meta.BgmScore != 9.4 ||
+		meta.BgmRank == nil || *meta.BgmRank != 3 {
 		t.Fatalf("offline refresh: %+v %v", meta, err)
 	}
 }

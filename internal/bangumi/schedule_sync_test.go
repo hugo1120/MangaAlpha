@@ -71,6 +71,38 @@ func TestOfflineSyncRaisesNSFWOnMixedChain(t *testing.T) {
 	}
 }
 
+func TestBangumiReadingDirectionProjection(t *testing.T) {
+	candidate := SubjectCandidate{ID: 100, Name: "Original", NameCN: "译名", Tags: []string{"日本漫画"}}
+	scraped := ToScrapedMetadata("Folder", candidate)
+	if scraped.ReadingDirection != "RIGHT_TO_LEFT" || !scraped.ReadingDirectionInferred {
+		t.Fatalf("Bangumi direction = %q, inferred = %v", scraped.ReadingDirection, scraped.ReadingDirectionInferred)
+	}
+	withOriginalTitle := SubjectCandidate{ID: 101, Name: "Romanized",
+		AlternateTitles: []database.AlternateTitle{{Label: "原名", Title: "なつ"}}}
+	if got := ToScrapedMetadata("Folder", withOriginalTitle).ReadingDirection; got != "RIGHT_TO_LEFT" {
+		t.Fatalf("original title direction = %q", got)
+	}
+	if got := ToScrapedMetadata("まんがのフォルダ", SubjectCandidate{ID: 102}).ReadingDirection; got != "" {
+		t.Fatalf("directory title direction = %q", got)
+	}
+	for _, tc := range []struct {
+		name, current, want string
+		locked              bool
+	}{
+		{name: "unset", want: "RIGHT_TO_LEFT"},
+		{name: "locked unset", locked: true},
+		{name: "explicit", current: "LEFT_TO_RIGHT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cur := storedSeriesMetaRow{KeepChainFields: true, ReadingDirection: tc.current, ReadingDirLock: tc.locked}
+			update, changed := diffOfflineMetadataRow(cur, candidate)
+			if update.readingDirection != tc.want || changed != (tc.want != "") {
+				t.Fatalf("offline direction = %q, changed = %v, want %q", update.readingDirection, changed, tc.want)
+			}
+		})
+	}
+}
+
 func TestArchiveScheduleValidationAndDueSlot(t *testing.T) {
 	if _, err := ValidateArchiveSchedule(ArchiveScheduleUpdate{Enabled: true, Frequency: "daily", TimeOfDay: "06:00"}); err == nil {
 		t.Fatal("expected error for unsupported frequency")

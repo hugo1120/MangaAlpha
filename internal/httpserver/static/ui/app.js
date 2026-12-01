@@ -4042,9 +4042,11 @@
           <div class="field">
             <div class="field-label-row"><label for="em-dir">阅读方向</label><label class="check-row"><input type="checkbox" id="em-dir-lock" ${m.readingDirectionLock ? 'checked' : ''}>锁定</label></div>
             <select id="em-dir">
+              <option value="">未指定（沿用阅读器默认）</option>
               <option value="RIGHT_TO_LEFT" ${m.readingDirection === 'RIGHT_TO_LEFT' ? 'selected' : ''}>右翻日漫 (RIGHT_TO_LEFT)</option>
               <option value="LEFT_TO_RIGHT" ${m.readingDirection === 'LEFT_TO_RIGHT' ? 'selected' : ''}>左翻国漫/美漫 (LEFT_TO_RIGHT)</option>
-              <option value="VERTICAL" ${m.readingDirection === 'VERTICAL' ? 'selected' : ''}>上下条漫 (VERTICAL)</option>
+              <option value="WEBTOON" ${m.readingDirection === 'WEBTOON' ? 'selected' : ''}>条漫 (WEBTOON)</option>
+              <option value="VERTICAL" ${m.readingDirection === 'VERTICAL' ? 'selected' : ''}>纵向分页 (VERTICAL)</option>
             </select>
           </div>
           <div class="field">
@@ -4094,7 +4096,6 @@
             titleSortLock: document.getElementById('em-sort-lock').checked,
             status: document.getElementById('em-status').value,
             statusLock: document.getElementById('em-status-lock').checked,
-            readingDirection: document.getElementById('em-dir').value,
             readingDirectionLock: document.getElementById('em-dir-lock').checked,
             publisher: document.getElementById('em-pub').value.trim(),
             publisherLock: document.getElementById('em-pub-lock').checked,
@@ -4109,6 +4110,8 @@
             summary: document.getElementById('em-sum').value.trim(),
             summaryLock: document.getElementById('em-sum-lock').checked,
           };
+          const readingDirection = document.getElementById('em-dir').value;
+          if (readingDirection !== (m.readingDirection || '')) patch.readingDirection = readingDirection;
           try {
             await api(`/api/v1/series/${encodeURIComponent(seriesID)}/metadata`, {
               method: 'PATCH',
@@ -4193,9 +4196,11 @@
             <div class="field">
               <div class="field-label-row"><label for="em-dir">阅读方向</label><label class="check-row"><input type="checkbox" id="em-dir-lock" ${m.readingDirectionLock ? 'checked' : ''}>锁定</label></div>
               <select id="em-dir">
+                <option value="">未指定（沿用阅读器默认）</option>
                 <option value="RIGHT_TO_LEFT" ${m.readingDirection === 'RIGHT_TO_LEFT' ? 'selected' : ''}>右翻日漫 (RIGHT_TO_LEFT)</option>
                 <option value="LEFT_TO_RIGHT" ${m.readingDirection === 'LEFT_TO_RIGHT' ? 'selected' : ''}>左翻国漫/美漫 (LEFT_TO_RIGHT)</option>
-                <option value="VERTICAL" ${m.readingDirection === 'VERTICAL' ? 'selected' : ''}>上下条漫 (VERTICAL)</option>
+                <option value="WEBTOON" ${m.readingDirection === 'WEBTOON' ? 'selected' : ''}>条漫 (WEBTOON)</option>
+                <option value="VERTICAL" ${m.readingDirection === 'VERTICAL' ? 'selected' : ''}>纵向分页 (VERTICAL)</option>
               </select>
             </div>
             <div class="field">

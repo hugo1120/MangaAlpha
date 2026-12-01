@@ -941,7 +941,7 @@ func seriesDTOWithProgress(
 		Status:           "ONGOING",
 		Title:            item.Name,
 		TitleSort:        item.Name,
-		ReadingDirection: "LEFT_TO_RIGHT",
+		ReadingDirection: "",
 		Genres:           []string{},
 		Tags:             []string{},
 		Authors:          []database.Author{},
@@ -973,10 +973,6 @@ func seriesDTOFull(
 	status := meta.Status
 	if status == "" {
 		status = "ONGOING"
-	}
-	readDir := meta.ReadingDirection
-	if readDir == "" {
-		readDir = "LEFT_TO_RIGHT"
 	}
 	genres := meta.Genres
 	if genres == nil {
@@ -1038,7 +1034,7 @@ func seriesDTOFull(
 			"title": displayTitle, "titleLock": meta.TitleLock,
 			"titleSort": titleSort, "titleSortLock": meta.TitleSortLock,
 			"summary": meta.Summary, "summaryLock": meta.SummaryLock,
-			"readingDirection": readDir, "readingDirectionLock": meta.ReadingDirLock,
+			"readingDirection": meta.ReadingDirection, "readingDirectionLock": meta.ReadingDirLock,
 			"publisher": meta.Publisher, "publisherLock": meta.PublisherLock,
 			"ageRating": ageRating, "ageRatingLock": meta.AgeRatingLock,
 			"language": meta.Language, "languageLock": meta.LanguageLock,

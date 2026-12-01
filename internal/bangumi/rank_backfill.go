@@ -36,6 +36,8 @@ type storedSeriesMetaRow struct {
 	TitleSortLock       bool
 	Summary             string
 	SummaryLock         bool
+	ReadingDirection    string
+	ReadingDirLock      bool
 	Publisher           string
 	PublisherLock       bool
 	TotalBookCount      sql.NullInt64
@@ -91,6 +93,7 @@ SELECT sm.series_id, s.name, s.relative_path, sm.bgm_subject_id,
  sm.title, sm.title_lock,
  sm.title_sort, sm.title_sort_lock,
  sm.summary, sm.summary_lock,
+ sm.reading_direction, sm.reading_direction_lock,
  sm.publisher, sm.publisher_lock,
  sm.total_book_count, sm.total_book_count_lock, sm.total_episode_count,
  sm.release_date, sm.release_date_lock,
@@ -124,7 +127,7 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 	var subjectIDs []int64
 	for rows.Next() {
 		var r storedSeriesMetaRow
-		var statusLock, titleLock, titleSortLock, summaryLock, pubLock, volsLock, relLock int
+		var statusLock, titleLock, titleSortLock, summaryLock, readingDirLock, pubLock, volsLock, relLock int
 		var genresLock, tagsLock, authorsLock, altLock, linksLock, isNSFW, nsfwLock int
 		if err := rows.Scan(
 			&r.SeriesID, &r.SeriesName, &r.SeriesRelativePath, &r.BgmSubjectID,
@@ -133,6 +136,7 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 			&r.Title, &titleLock,
 			&r.TitleSort, &titleSortLock,
 			&r.Summary, &summaryLock,
+			&r.ReadingDirection, &readingDirLock,
 			&r.Publisher, &pubLock,
 			&r.TotalBookCount, &volsLock, &r.TotalEpisodeCount,
 			&r.ReleaseDate, &relLock,
@@ -150,6 +154,7 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 		r.TitleLock = titleLock != 0
 		r.TitleSortLock = titleSortLock != 0
 		r.SummaryLock = summaryLock != 0
+		r.ReadingDirLock = readingDirLock != 0
 		r.PublisherLock = pubLock != 0
 		r.TotalBookCountLock = volsLock != 0
 		r.ReleaseDateLock = relLock != 0
@@ -265,6 +270,7 @@ type pendingMetaUpdate struct {
 	title               string
 	titleSort           string
 	summary             string
+	readingDirection    string
 	publisher           string
 	totalBookCount      any
 	totalEpisodeCount   any
@@ -316,6 +322,10 @@ func (s *Service) applyOfflineMetadataBatch(
 UPDATE series_metadata SET
  bgm_score=?,bgm_rank=?,
  status=?,title=?,title_sort=?,summary=?,publisher=?,
+ reading_direction=CASE WHEN reading_direction_lock=0 AND trim(reading_direction)=''
+  THEN coalesce(nullif(?,''),reading_direction) ELSE reading_direction END,
+ reading_direction_inferred=CASE WHEN reading_direction_lock=0 AND trim(reading_direction)='' AND ?<>''
+  THEN 1 ELSE reading_direction_inferred END,
  total_book_count=?,total_episode_count=?,release_date=?,
  genres_json=?,tags_json=?,authors_json=?,alternate_titles_json=?,links_json=?,
  is_nsfw=CASE WHEN ?=1 OR (is_nsfw=1 AND EXISTS(
@@ -369,6 +379,7 @@ WHERE series_id=? AND updated_at=? AND bgm_subject_id=? AND match_origin NOT IN 
 		result, err := stmt.ExecContext(ctx,
 			u.bgmScore, u.bgmRank,
 			u.status, u.title, u.titleSort, u.summary, u.publisher,
+			u.readingDirection, u.readingDirection,
 			u.totalBookCount, u.totalEpisodeCount, u.releaseDate,
 			u.genresJSON, u.tagsJSON, u.authorsJSON, u.alternateTitlesJSON, u.linksJSON,
 			u.isNSFW, now, u.seriesID, u.expectedUpdatedAt, u.subjectID,
@@ -449,6 +460,10 @@ func diffOfflineMetadataRow(cur storedSeriesMetaRow, cand SubjectCandidate) (pen
 		isNSFW:              boolToInt(cur.IsNSFW),
 	}
 	changed := false
+	if !cur.ReadingDirLock && strings.TrimSpace(cur.ReadingDirection) == "" && inc.ReadingDirection != "" {
+		upd.readingDirection = inc.ReadingDirection
+		changed = true
+	}
 
 	// Score & rank always track the latest Bangumi snapshot when present.
 	if inc.Score != nil {

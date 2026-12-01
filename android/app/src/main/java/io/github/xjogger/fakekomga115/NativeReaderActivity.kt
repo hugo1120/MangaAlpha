@@ -9,6 +9,7 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -65,6 +66,8 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
+import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
+import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.NativeReaderSettings
 import io.github.xjogger.fakekomga115.reader.model.NavBarMode
@@ -73,6 +76,7 @@ import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
 import io.github.xjogger.fakekomga115.reader.model.ReaderWrites
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.SeriesReadingDirection
 import io.github.xjogger.fakekomga115.reader.model.SpreadCombineMode
 import io.github.xjogger.fakekomga115.reader.model.TapAction
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
@@ -119,7 +123,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import java.util.Locale
 
 internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -144,9 +147,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var closing = false
     private var showChrome by mutableStateOf(false)
     private var launchWeb = false
-    private var automaticMode by mutableStateOf(ReadingMode.RIGHT_TO_LEFT)
+    private var readingDirection by mutableStateOf(SeriesReadingDirection())
     private var inferredWebtoon by mutableStateOf(false)
-    private var detectWebtoon = false
     private var opening: Job? = null
     private var inspecting: Job? = null
     private var prefetch: Job? = null
@@ -192,10 +194,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private data class PendingUnlock(val bookId: String, val retry: () -> Unit)
 
     private val fallbackMode: ReadingMode
-        get() = if (inferredWebtoon) ReadingMode.WEBTOON else automaticMode
+        get() = readingDirection.resolve(config, inferredWebtoon, includeSeries = false)
 
     private val effectiveMode: ReadingMode
-        get() = config?.mode?.takeUnless { it == ReadingMode.DEFAULT } ?: fallbackMode
+        get() = readingDirection.resolve(config, inferredWebtoon)
 
     private val colorTabVisible: Boolean
         get() = sheet == Sheet.SETTINGS && selectedTab == ReaderColorTab
@@ -380,7 +382,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     Modifier.windowInsetsPadding(pageInsets),
                 )
             }
-            status?.let { ReaderStatusOverlay(it, ::finish, Modifier.align(Alignment.Center)) }
+            status?.takeIf { !it.loading || it.progress != null }?.let {
+                ReaderStatusOverlay(it, ::finish, Modifier.align(Alignment.Center))
+            }
             ReaderFlashOverlay(flashColor)
         }
 
@@ -436,16 +440,31 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val retry = { openBook(id, requestedPage) }
         opening = readerScope.launch {
             try {
-                api.identify()
                 val (loadedBook, loadedPages) = coroutineScope {
-                    val configuration = async {
-                        if (settings == null) loadConfiguration(api.series(seriesId))
+                    val started = SystemClock.elapsedRealtime()
+                    var identified = false
+                    val polling = launch {
+                        pollLoadStatus({ if (identified) api.loadStatus(id) else null }) { result ->
+                            val loading = status?.takeIf { it.loading } ?: return@pollLoadStatus
+                            status = loading.copy(progress = loadProgressDisplay(
+                                loading.message, result, SystemClock.elapsedRealtime() - started,
+                            ))
+                        }
                     }
-                    val current = api.book(id)
-                    if (current.seriesId != seriesId) throw IOException("Volume does not belong to series")
-                    val availablePages = api.pages(id)
-                    configuration.await()
-                    current to availablePages
+                    try {
+                        api.identify()
+                        identified = true
+                        val configuration = async {
+                            if (settings == null) loadConfiguration(api.series(seriesId))
+                        }
+                        val current = api.book(id)
+                        if (current.seriesId != seriesId) throw IOException("Volume does not belong to series")
+                        val availablePages = api.pages(id)
+                        configuration.await()
+                        current to availablePages
+                    } finally {
+                        polling.cancel()
+                    }
                 }
                 if (loadedPages.isEmpty()) {
                     showError("此卷没有可阅读的页面。", retry)
@@ -492,20 +511,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private suspend fun loadConfiguration(series: JSONObject) {
         val metadata = series.optJSONObject("metadata") ?: JSONObject()
         seriesTitle = metadata.optString("title").ifBlank { series.optString("name") }
-        val directionLocked = metadata.optBoolean("readingDirectionLock")
-        automaticMode = when (metadata.optString("readingDirection").uppercase(Locale.ROOT)) {
-            "VERTICAL", "WEBTOON" -> ReadingMode.WEBTOON
-            "LEFT_TO_RIGHT" -> if (directionLocked) ReadingMode.LEFT_TO_RIGHT else ReadingMode.RIGHT_TO_LEFT
-            else -> ReadingMode.RIGHT_TO_LEFT
-        }
-        val tags = sequenceOf(metadata.optJSONArray("tags"), metadata.optJSONArray("genres"))
-            .filterNotNull().flatMap { source -> (0 until source.length()).asSequence().map(source::optString) }
-        if (!directionLocked && tags.any { tag ->
-                val lower = tag.lowercase(Locale.ROOT)
-                listOf("webtoon", "条漫", "條漫", "条带", "長條", "长条", "scroll comic", "웹툰").any(lower::contains)
-            }
-        ) automaticMode = ReadingMode.WEBTOON
-        detectWebtoon = !directionLocked && automaticMode != ReadingMode.WEBTOON
+        readingDirection = SeriesReadingDirection.fromMetadata(metadata)
 
         val preferences = NativeReaderSettings(api, seriesId)
         try {
@@ -523,12 +529,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private fun inspectWebtoon() {
         val current = book ?: return
-        if (!resumed || !ready || selectedPage != page || inspectedWebtoon || !detectWebtoon ||
-            config?.mode != ReadingMode.DEFAULT || inspecting?.isActive == true
+        if (!resumed || !ready || selectedPage != page || inspectedWebtoon ||
+            !readingDirection.detectWebtoon(config) || inspecting?.isActive == true
         ) return
         inspecting = readerScope.launch {
             val webtoon = store.detectWebtoon(current, pages)
-            if (book == current && config?.mode == ReadingMode.DEFAULT) {
+            if (book == current && readingDirection.detectWebtoon(config)) {
                 inspectedWebtoon = true
                 if (webtoon) {
                     inferredWebtoon = true
@@ -616,6 +622,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             (snapshot.spreadCombine == SpreadCombineMode.ALWAYS || snapshot.spreadCombine == SpreadCombineMode.AUTO && wideScreen)
         val spec = ViewerSpec(
             effectiveMode = mode,
+            downsampleFilter = snapshot.downsampleFilter,
             scaleType = snapshot.scaleType,
             zoomStart = snapshot.zoomStart,
             landscapeZoom = snapshot.landscapeZoom,
@@ -634,7 +641,13 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             alwaysShowChapterTransition = snapshot.alwaysShowChapterTransition,
             autoBackground = snapshot.background == ReaderBackground.AUTO,
         )
-        if (force || viewerSpec != spec) {
+        val previousSpec = viewerSpec
+        if (!force && previousSpec != null && previousSpec.copy(downsampleFilter = spec.downsampleFilter) == spec) {
+            if (previousSpec.downsampleFilter != spec.downsampleFilter) viewer?.updateDownsampleFilter(spec.downsampleFilter)
+            viewerSpec = spec
+            return
+        }
+        if (force || previousSpec != spec) {
             removeViewer()
             viewerSpec = spec
             val scope = CoroutineScope(SupervisorJob(readerScope.coroutineContext[Job]) + Dispatchers.Main.immediate)
@@ -925,7 +938,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             old.flashEveryPages != updated.flashEveryPages || old.flashColor != updated.flashColor ||
             old.flashDurationMillis != updated.flashDurationMillis
         ) stopFlash()
-        if (updated.mode != ReadingMode.DEFAULT) {
+        if (!readingDirection.detectWebtoon(updated)) {
             inspecting?.cancel()
             inspecting = null
         }

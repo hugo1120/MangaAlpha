@@ -30,13 +30,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -65,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import io.github.xjogger.fakekomga115.reader.data.LoadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
 import io.github.xjogger.fakekomga115.reader.model.TapAction
@@ -197,7 +201,12 @@ internal fun ReaderTapZonesOverlay(
     }
 }
 
-internal data class ReaderStatus(val message: String, val loading: Boolean = false, val retry: (() -> Unit)? = null)
+internal data class ReaderStatus(
+    val message: String,
+    val loading: Boolean = false,
+    val retry: (() -> Unit)? = null,
+    val progress: LoadProgressDisplay? = null,
+)
 
 @Composable
 internal fun ReaderStatusOverlay(status: ReaderStatus, onBack: () -> Unit, modifier: Modifier = Modifier) {
@@ -209,8 +218,27 @@ internal fun ReaderStatusOverlay(status: ReaderStatus, onBack: () -> Unit, modif
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (status.loading) CircularProgressIndicator()
-            Text(status.message, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+            val progress = status.progress
+            if (progress == null) {
+                if (status.loading) CircularProgressIndicator()
+                Text(status.message, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+            } else {
+                progress.provider?.let { provider ->
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    ) {
+                        Text(provider, Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+                    }
+                }
+                Text(progress.message, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+                val track = Modifier.widthIn(max = 260.dp).fillMaxWidth()
+                if (progress.fraction != null) LinearProgressIndicator(progress = { progress.fraction }, modifier = track)
+                else LinearProgressIndicator(modifier = track)
+                progress.bytes?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
+                Text(progress.context, style = MaterialTheme.typography.labelMedium)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onBack) { Text("返回书架") }
                 if (status.retry != null) Button(onClick = status.retry) { Text("重试") }

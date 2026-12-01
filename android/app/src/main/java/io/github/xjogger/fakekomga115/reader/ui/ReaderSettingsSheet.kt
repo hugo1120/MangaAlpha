@@ -50,6 +50,7 @@ import io.github.xjogger.fakekomga115.reader.model.SpreadCombineMode
 import io.github.xjogger.fakekomga115.reader.model.TapInvert
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
+import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
 import kotlin.math.roundToInt
 
 internal enum class ReaderQuickSetting { MODE, ORIENTATION }
@@ -236,6 +237,7 @@ private fun ReadingModePage(
 @Composable
 private fun GeneralSettingsPage(config: ReaderConfigSnapshot, controls: ReaderSettingControls) {
     Choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
+    Choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
     Toggle("显示底部页码", "showPageNumber", config.showPageNumber, controls)
     Toggle("全屏沉浸模式", "fullscreen", config.fullscreen, controls)
     if (config.fullscreen) Toggle("延伸至刘海/挖孔区域", "drawUnderCutout", config.drawUnderCutout, controls)

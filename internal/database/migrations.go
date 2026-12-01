@@ -42,6 +42,29 @@ func ensureUserHiddenLibraries(db *sql.DB) error {
 	return tx.Commit()
 }
 
+func ensureBookProgressWriteOrder(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+CREATE TABLE IF NOT EXISTS book_progress_write_order (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  writer_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(user_id, book_id, writer_id)
+);
+CREATE INDEX IF NOT EXISTS idx_book_progress_order_book ON book_progress_write_order(book_id);
+CREATE INDEX IF NOT EXISTS idx_book_progress_order_updated ON book_progress_write_order(updated_at);
+`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func ensureBookMetadataSchema(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -104,6 +127,9 @@ func applyMigrations(db *sql.DB) error {
 		return err
 	}
 	if err := ensureUserHiddenLibraries(db); err != nil {
+		return err
+	}
+	if err := ensureBookProgressWriteOrder(db); err != nil {
 		return err
 	}
 	migrations := []struct {

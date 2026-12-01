@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -411,6 +412,9 @@ func (s *Store) UpdateBookReadProgress(
 		return err
 	}
 	defer tx.Rollback()
+	if err := acceptBookProgressWrite(ctx, tx, userID, book.ID, now); err != nil {
+		return err
+	}
 	// Use only persisted index metadata and read it in the progress write transaction.
 	var pageCount int
 	var seriesID string
@@ -490,6 +494,9 @@ func (s *Store) DeleteBookReadProgress(ctx context.Context, bookID string) error
 	}
 	defer tx.Rollback()
 	now := nowText()
+	if err := acceptBookProgressWrite(ctx, tx, userID, bookID, now); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at)
 SELECT user_id,book_id,series_id,? FROM book_read_progress
@@ -509,6 +516,42 @@ WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_b
 		return err
 	}
 	return tx.Commit()
+}
+
+type bookProgressOrderKey struct{}
+
+type bookProgressOrder struct {
+	writer   string
+	sequence int64
+}
+
+var ErrStaleBookProgressWrite = errors.New("book progress write was already applied or superseded")
+
+// WithBookProgressOrder orders writes from a single reader tab, including across reloads.
+func WithBookProgressOrder(ctx context.Context, writer string, sequence int64) context.Context {
+	return context.WithValue(ctx, bookProgressOrderKey{}, bookProgressOrder{writer, sequence})
+}
+
+func acceptBookProgressWrite(ctx context.Context, tx *sql.Tx, userID, bookID, now string) error {
+	order, ok := ctx.Value(bookProgressOrderKey{}).(bookProgressOrder)
+	if !ok {
+		return nil
+	}
+	result, err := tx.ExecContext(ctx, `
+INSERT INTO book_progress_write_order(user_id,book_id,writer_id,sequence,updated_at)
+VALUES(?,?,?,?,?)
+ON CONFLICT(user_id,book_id,writer_id) DO UPDATE SET sequence=excluded.sequence,updated_at=excluded.updated_at
+WHERE book_progress_write_order.sequence<excluded.sequence`, userID, bookID, order.writer, order.sequence, now)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count == 0 {
+		return ErrStaleBookProgressWrite
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM book_progress_write_order WHERE updated_at<?`, tombstoneCutoffText())
+	return err
 }
 
 func (s *Store) RecordBookPageProgress(

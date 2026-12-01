@@ -526,25 +526,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (!resumed || !ready || selectedPage != page || inspectedWebtoon || !detectWebtoon ||
             config?.mode != ReadingMode.DEFAULT || inspecting?.isActive == true
         ) return
-        val sample = pages[page - 1]
-        val nearby = pages.getOrNull(page) ?: pages.getOrNull(page - 2)
         inspecting = readerScope.launch {
-            val ratios = listOfNotNull(sample, nearby).mapNotNull { entry ->
-                try {
-                    store.probeSize(current, entry)?.ratio
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Exception) {
-                    null
-                } catch (_: LinkageError) {
-                    null
-                } catch (_: OutOfMemoryError) {
-                    null
-                }
-            }
+            val webtoon = store.detectWebtoon(current, pages)
             if (book == current && config?.mode == ReadingMode.DEFAULT) {
-                inspectedWebtoon = ratios.isNotEmpty()
-                if (ratios.any { it >= 3.5f } || ratios.count { it >= 2.5f } >= 2) {
+                inspectedWebtoon = true
+                if (webtoon) {
                     inferredWebtoon = true
                     renderViewer()
                 }

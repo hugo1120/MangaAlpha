@@ -27,6 +27,7 @@ import io.github.xjogger.fakekomga115.reader.model.TapAction
 import io.github.xjogger.fakekomga115.reader.model.TapInvert
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
@@ -36,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -54,6 +56,36 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], qualifiers = "w393dp-h820dp-mdpi")
 class ReaderViewerTest {
     @get:Rule val temporary = TemporaryFolder()
+
+    @Test
+    fun detectsWebtoonAfterTwoRegularCoversUsingOnlyBackgroundFetches() = runBlocking {
+        val book = ReaderBook("book", "series", "Volume", "1", 1)
+        val regular = png(100, 150)
+        val tall = png(100, 300)
+        val fetched = mutableListOf<Pair<Int, Boolean>>()
+        val store = ReaderPageStore(temporary.root, { true }) { _, page, background, transfer ->
+            fetched += page to background
+            val bytes = if (page < 3) regular else tall
+            transfer(bytes.inputStream(), bytes.size.toLong())
+        }
+        try {
+            assertTrue(store.detectWebtoon(book, (1..7).map { ReaderPage(it, null) }))
+            assertEquals((1..4).map { it to true }, fetched)
+        } finally {
+            store.close()
+        }
+    }
+
+    private fun png(width: Int, height: Int): ByteArray {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        return try {
+            val output = ByteArrayOutputStream()
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+            output.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
+    }
 
     @Test
     fun pagerAndWebtoonTransitionTapsNavigateAndButtonDoesNotToggleControls() {

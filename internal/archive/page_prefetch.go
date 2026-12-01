@@ -10,7 +10,7 @@ import (
 
 const (
 	maxPagePrefetchWorkers = 2
-	pagePrefetchTimeout    = 8 * time.Second
+	pagePrefetchTimeout    = 15 * time.Second
 )
 
 type pagePrefetcher struct {

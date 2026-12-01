@@ -1252,8 +1252,19 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     replace_exact(
         pages_state,
         "import { UrlUtil } from '@/lib/UrlUtil.ts';",
-        """import { UrlUtil } from '@/lib/UrlUtil.ts';
-import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+        "import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';",
+    )
+    replace_exact(
+        pages_state,
+        """        const newPages = tmpPages.map((page) =>
+            UrlUtil.addParams(page, { sourceId: getReaderStore().manga?.sourceId }),
+        );""",
+        """        const sourceId = getReaderStore().manga?.sourceId;
+        const newPages = tmpPages.map((page) => {
+            const url = new URL(page, window.location.origin);
+            if (sourceId) url.searchParams.set('sourceId', sourceId);
+            return url.pathname + url.search;
+        });""",
     )
     replace_exact(
         pages_state,

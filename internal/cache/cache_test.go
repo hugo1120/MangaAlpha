@@ -2,12 +2,76 @@ package cache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
+
+func TestGetOrLoadRetriesAfterBackgroundDeadline(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	manager, err := New(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	joined := make(chan struct{}, 1)
+	backgroundDone := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	prefetchCtx, cancelPrefetch := context.WithTimeout(ctx, time.Millisecond)
+	defer cancelPrefetch()
+	go func() {
+		_, _, err := manager.GetOrLoad(prefetchCtx, TypePage, "page", 0, func(loadCtx context.Context) ([]byte, error) {
+			close(started)
+			select {
+			case <-joined:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			<-loadCtx.Done()
+			return nil, fmt.Errorf("read prefetched page: %w", loadCtx.Err())
+		})
+		backgroundDone <- err
+	}()
+	<-started
+
+	foreground := flightWaitContext{Context: ctx, waiting: joined}
+	data, hit, err := manager.GetOrLoad(foreground, TypePage, "page", 0, func(ctx context.Context) ([]byte, error) {
+		return []byte("foreground page"), ctx.Err()
+	})
+	if string(data) != "foreground page" || hit || err != nil {
+		t.Fatalf("foreground load: data=%q hit=%v err=%v", data, hit, err)
+	}
+	if err := <-backgroundDone; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("background load: %v", err)
+	}
+	if data, hit, err := manager.Get(ctx, TypePage, "page"); string(data) != "foreground page" || !hit || err != nil {
+		t.Fatalf("cached page: data=%q hit=%v err=%v", data, hit, err)
+	}
+}
+
+type flightWaitContext struct {
+	context.Context
+	waiting chan<- struct{}
+}
+
+func (c flightWaitContext) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
 
 func TestEnforceLimit(t *testing.T) {
 	store, err := database.Open(t.TempDir() + "/test.db")

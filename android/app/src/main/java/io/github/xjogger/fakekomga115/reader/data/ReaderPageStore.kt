@@ -67,7 +67,29 @@ internal class ReaderPageStore(
         openFile(book, page, background = true).close()
     }
 
-    suspend fun probeSize(book: ReaderBook, page: ReaderPage): PageSize? =
+    suspend fun detectWebtoon(book: ReaderBook, pages: List<ReaderPage>): Boolean {
+        var tallPages = 0
+        for (page in pages.take(5)) {
+            val ratio = try {
+                probeSize(book, page)?.ratio
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            } catch (_: LinkageError) {
+                null
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+            if (ratio != null) {
+                if (ratio >= 3.5f) return true
+                if (ratio >= 2.5f && ++tallPages >= 2) return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun probeSize(book: ReaderBook, page: ReaderPage): PageSize? =
         page.size ?: withPageStream(book, page, background = true, consume = ::imageBounds)
 
     suspend fun evict(book: ReaderBook, page: ReaderPage) {

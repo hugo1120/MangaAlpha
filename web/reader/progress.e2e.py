@@ -1,21 +1,21 @@
 """Run against a freshly embedded Go server: python progress.e2e.py /path/to/server."""
 
 import argparse
-from contextlib import contextmanager
-import json
+from contextlib import closing, contextmanager
 from pathlib import Path
 import re
 import secrets
 import socket
+import sqlite3
 import struct
 import subprocess
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import zlib
 from zipfile import ZipFile
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 
 
 PAGE_COUNT = 30
@@ -72,10 +72,11 @@ def temporary_server(binary, root):
 
 
 class ReaderFixture:
-    def __init__(self, context, origin, comic_dir):
+    def __init__(self, context, origin, comic_dir, database):
         self.context = context
         self.origin = origin
         self.api = context.request
+        self.database = database
         self.headers = {"Origin": origin, "X-FK115-UI": "1"}
         self.call("POST", "/admin/api/auth/setup", {
             "username": "reader-test", "password": secrets.token_urlsafe(24),
@@ -124,6 +125,20 @@ class ReaderFixture:
     def assert_saved(self, book, number):
         actual = self.call("GET", self.progress(book))
         assert actual and actual["page"] == number and not actual["completed"], actual
+
+    def progress_rows(self, book, inferred=False):
+        table = "book_page_progress" if inferred else "book_read_progress"
+        with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)) as db:
+            # Older Python SQLite builds cannot parse the metadata trigger's
+            # aggregate ORDER BY. The connection remains read-only.
+            db.execute("PRAGMA writable_schema=ON")
+            return db.execute(f"SELECT * FROM {table} WHERE book_id = ? ORDER BY user_id", (book["id"],)).fetchall()
+
+    def snapshot_progress(self, *books):
+        return [
+            (self.call("GET", self.progress(book)), self.progress_rows(book, inferred=True))
+            for book in books
+        ]
 
 
 @contextmanager
@@ -184,11 +199,14 @@ class ViewerWatch:
         self.page = page
         self.requests = []
         page.on("request", lambda request: self.requests.append(urlsplit(request.url).path))
-        page.evaluate("""() => {
+        page.wait_for_function("""() => {
             const image = [...document.images].find(img => img.src.includes('/pages/') && img.offsetWidth);
             let viewer = image;
-            while (getComputedStyle(viewer).overflowY !== 'scroll' &&
-                   getComputedStyle(viewer).overflowY !== 'auto') viewer = viewer.parentElement;
+            while (viewer?.isConnected && !['auto', 'scroll'].includes(getComputedStyle(viewer).overflowY)) {
+                viewer = viewer.parentElement;
+            }
+            const root = document.querySelector('#root');
+            if (!viewer?.isConnected || !root) return false;
             window.readerWatch = { viewer, indexOverlay: false };
             const observer = new MutationObserver(records => {
                 for (const record of records) {
@@ -197,7 +215,8 @@ class ViewerWatch:
                     }
                 }
             });
-            observer.observe(document.querySelector('#root'), { subtree: true, childList: true });
+            observer.observe(root, { subtree: true, childList: true });
+            return true;
         }""")
 
     def assert_stable(self):
@@ -355,6 +374,78 @@ def rapid_webtoon_scroll(fixture):
     print(f"PASS webtoon scroll ({elapsed:.1f} ms before hide, PATCH pages {writes[0]['page']} then {scrolled})")
 
 
+def unload_while_patch_in_flight(fixture):
+    book, = fixture.books("Direct")
+    path = fixture.progress(book)
+    fixture.settings({"webUI_readingMode": "0"})
+    for drop_keepalive in (False, True):
+        fixture.call("PATCH", path, {"page": 1, "completed": False})
+        with reader_page(fixture) as page:
+            held = []
+
+            def intercept(route):
+                request = route.request
+                if request.method == "PATCH" and request.post_data_json["page"] == 2:
+                    held.append(route)
+                else:
+                    route.continue_()
+
+            page.route(f"**{path}", intercept)
+            page.goto(fixture.entry("Direct", book))
+            expect_page(page, 1)
+            with page.expect_request(lambda request: (
+                urlsplit(request.url).path == path and request.method == "PATCH"
+                and request.post_data_json["page"] == 2
+            )):
+                turn_to(page, 1, 2)
+            deadline = time.monotonic() + 5
+            while not held:
+                assert time.monotonic() < deadline, "first PATCH did not reach interception"
+                page.wait_for_timeout(20)
+            assert len(held) == 1
+            fixture.assert_saved(book, 1)
+
+            # Observe the actual unload request. In the second run, simulate losing
+            # it during teardown to exercise the sessionStorage replay on reload.
+            page.evaluate("""({ path, drop }) => {
+                const fetch = window.fetch;
+                window.fetch = (url, options) => {
+                    if (url === path && options?.method === 'PATCH' && JSON.parse(options.body).page === 4) {
+                        sessionStorage.setItem('test-unload-keepalive', String(options.keepalive));
+                        if (drop) return Promise.reject(new TypeError('Simulated teardown'));
+                    }
+                    return fetch(url, options);
+                };
+            }""", {"path": path, "drop": drop_keepalive})
+            turn_to(page, 2, 4)
+
+            if drop_keepalive:
+                page.reload()
+                expect_page(page, 4)
+            else:
+                page.goto("/health")
+                deadline = time.monotonic() + 5
+                while fixture.call("GET", path)["page"] != 4:
+                    assert time.monotonic() < deadline, "latest keepalive did not save progress"
+                    page.wait_for_timeout(20)
+
+            assert page.evaluate("sessionStorage.getItem('test-unload-keepalive')") == "true"
+            # Release the old intercepted request after the new write was saved.
+            # Chromium may already have removed the canceled interception.
+            try:
+                held.pop().continue_()
+            except PlaywrightError as error:
+                assert "Invalid InterceptionId" in str(error) or "Target closed" in str(error), error
+            page.goto(fixture.entry("Direct", book))
+            expect_page(page, 4)
+            fixture.assert_saved(book, 4)
+            rows = fixture.progress_rows(book)
+            assert len(rows) == 1 and rows[0][3:5] == (0, 4), rows
+            page.wait_for_function("""() => !Object.keys(sessionStorage)
+                .some(key => key.startsWith('fk115_reader_pending_progress_v1:'))""")
+    print("PASS real navigation with an older PATCH held (latest keepalive and reload replay both saved page 4)")
+
+
 def unload_and_incognito(fixture):
     first, second = fixture.books("Volumes")
     fixture.settings({"webUI_readingMode": "0"})
@@ -370,19 +461,42 @@ def unload_and_incognito(fixture):
             assert saved.value.ok
             fixture.assert_saved(first, number)
 
+    baseline = fixture.snapshot_progress(first, second)
     with reader_page(fixture) as page:
+        image_queries = {book["id"]: [] for book in (first, second)}
+
+        def observe_image(request):
+            url = urlsplit(request.url)
+            match = re.fullmatch(r"/api/v1/books/([^/]+)/pages/\d+", url.path)
+            if match and match[1] in image_queries:
+                image_queries[match[1]].append(parse_qs(url.query))
+
+        def assert_incognito_progress():
+            actual = fixture.snapshot_progress(first, second)
+            assert actual == baseline, (baseline, actual, image_queries)
+
+        page.on("request", observe_image)
         page.goto(fixture.entry("Volumes", first) + "?incognito=1")
         expect_page(page, 3)
+        turn_to(page, 3, 5)
+        assert_incognito_progress()
         page.keyboard.press(".")
         expect(page).to_have_url(re.compile(r"/chapter/2\?incognito=1$"))
         expect_page(page, 1)
+        turn_to(page, 1, 3)
+        assert_incognito_progress()
         page.reload()
         expect_page(page, 12)
         turn_to(page, 12, PAGE_COUNT)
         visibility(page, True)
         page.evaluate("window.dispatchEvent(new Event('pagehide'))")
         refresh(page)
-        fixture.assert_saved(second, 12)
+        assert_incognito_progress()
+        for queries in image_queries.values():
+            assert queries and all(
+                query.get("updateProgress") == ["false"] and query.get("sourceId") == ["komga-local"]
+                for query in queries
+            ), image_queries
 
     with reader_page(fixture) as page:
         page.goto(fixture.entry("Volumes", second))
@@ -405,9 +519,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="reader-e2e-") as directory, sync_playwright() as playwright:
         root = Path(directory)
         with temporary_server(args.server.resolve(), root) as origin:
-            browser = playwright.chromium.launch()
+            browser = playwright.chromium.launch(args=["--no-proxy-server"])
             context = browser.new_context(base_url=origin, viewport={"width": 1100, "height": 800})
-            fixture = ReaderFixture(context, origin, root / "comic")
+            fixture = ReaderFixture(context, origin, root / "comic", root / "data" / "fake-komga-115.db")
             fixture.settings({
                 "webUI_readingMode": "0", "webUI_readingDirection": "0",
                 "webUI_shouldUseAutoWebtoonMode": "false", "webUI_shouldShowPageNumber": "true",
@@ -416,6 +530,7 @@ def main():
             next_volume(fixture)
             direct_url(fixture)
             rapid_webtoon_scroll(fixture)
+            unload_while_patch_in_flight(fixture)
             unload_and_incognito(fixture)
             context.close()
             browser.close()

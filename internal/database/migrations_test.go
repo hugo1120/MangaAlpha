@@ -2,12 +2,79 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
 
 	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
+
+func TestOpenMigratesBookProgressWriteOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "progress.db")
+	ctx := t.Context()
+	openStore := func() *Store {
+		t.Helper()
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+
+	s := openStore()
+	if _, err := s.ClaimAdmin(ctx, "owner", "test-password"); err != nil {
+		t.Fatal(err)
+	}
+	r1aLibrary(t, s, "catalog", true)
+	seedV33Book(t, s, "catalog", "series", "book")
+	book := Book{ID: "book", SeriesID: "series"}
+	legacyPage, laterPage := 7, 11
+	if err := s.UpdateBookReadProgress(ctx, book, nil, &legacyPage); err != nil {
+		t.Fatal(err)
+	}
+	execV33(t, s, "DROP TABLE book_progress_write_order")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = openStore()
+	check := func(want int) {
+		t.Helper()
+		got, found, err := s.BookReadProgress(ctx, book.ID)
+		if err != nil || !found || got.Page == nil || *got.Page != want {
+			t.Fatalf("expected page %d, got %+v, found=%t, err=%v", want, got, found, err)
+		}
+	}
+	check(legacyPage)
+	const writer = "fixture-writer"
+	if err := s.UpdateBookReadProgress(WithBookProgressOrder(ctx, writer, 2), book, nil, &laterPage); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore()
+	for _, sequence := range []int64{1, 2} {
+		if err := s.UpdateBookReadProgress(WithBookProgressOrder(ctx, writer, sequence), book, nil, &legacyPage); !errors.Is(err, ErrStaleBookProgressWrite) {
+			t.Fatalf("stale PATCH sequence %d: %v", sequence, err)
+		}
+	}
+	check(laterPage)
+	if err := s.DeleteBookReadProgress(WithBookProgressOrder(ctx, writer, 1), book.ID); !errors.Is(err, ErrStaleBookProgressWrite) {
+		t.Fatalf("stale DELETE: %v", err)
+	}
+	if err := s.DeleteBookReadProgress(WithBookProgressOrder(ctx, writer, 3), book.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateBookReadProgress(WithBookProgressOrder(ctx, writer, 2), book, nil, &laterPage); !errors.Is(err, ErrStaleBookProgressWrite) {
+		t.Fatalf("stale PATCH after reset: %v", err)
+	}
+	if _, found, err := s.BookReadProgress(ctx, book.ID); err != nil || found {
+		t.Fatalf("progress after reset: found=%t, err=%v", found, err)
+	}
+}
 
 func TestOpenClearsLegacyBangumiBookTitlesOnce(t *testing.T) {
 	ctx := t.Context()

@@ -51,8 +51,22 @@ func (m *Manager) GetOrLoad(
 	maxBytes int64,
 	loader func(context.Context) ([]byte, error),
 ) ([]byte, bool, error) {
+	data, hit, joined, err := m.getOrLoad(ctx, cacheType, key, maxBytes, loader)
+	if joined && ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		// A background load can have a shorter lifetime than this caller.
+		data, hit, _, err = m.getOrLoad(ctx, cacheType, key, maxBytes, loader)
+	}
+	return data, hit, err
+}
+
+func (m *Manager) getOrLoad(
+	ctx context.Context,
+	cacheType, key string,
+	maxBytes int64,
+	loader func(context.Context) ([]byte, error),
+) (data []byte, hit, joined bool, err error) {
 	if data, ok, err := m.Get(ctx, cacheType, key); err != nil || ok {
-		return data, ok, err
+		return data, ok, false, err
 	}
 	flightKey := cacheType + ":" + key
 	m.mu.Lock()
@@ -60,9 +74,9 @@ func (m *Manager) GetOrLoad(
 		m.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
+			return nil, false, true, ctx.Err()
 		case <-existing.done:
-			return existing.data, false, existing.err
+			return existing.data, false, true, existing.err
 		}
 	}
 	current := &flight{done: make(chan struct{})}
@@ -71,7 +85,7 @@ func (m *Manager) GetOrLoad(
 
 	// A previous loader may have finished between the initial lookup and
 	// registration of this flight.
-	data, hit, err := m.Get(ctx, cacheType, key)
+	data, hit, err = m.Get(ctx, cacheType, key)
 	if err == nil && !hit {
 		data, err = loader(ctx)
 		if err == nil {
@@ -79,11 +93,11 @@ func (m *Manager) GetOrLoad(
 		}
 	}
 	current.data, current.err = data, err
-	close(current.done)
 	m.mu.Lock()
 	delete(m.inflight, flightKey)
 	m.mu.Unlock()
-	return data, hit, err
+	close(current.done)
+	return data, hit, false, err
 }
 
 func (m *Manager) Get(ctx context.Context, cacheType, key string) ([]byte, bool, error) {

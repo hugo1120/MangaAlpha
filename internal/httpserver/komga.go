@@ -3,6 +3,7 @@ package httpserver
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -597,16 +598,23 @@ func (s *Server) komgaBookReadProgress(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteKomgaBookReadProgress(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
+	ctx, ok := bookProgressWriteContext(w, r)
+	if !ok {
+		return
+	}
+	book, err := s.store.BookByID(ctx, chi.URLParam(r, "bookID"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 		return
 	}
-	if err := s.store.DeleteBookReadProgress(r.Context(), book.ID); err != nil {
+	if err := s.store.DeleteBookReadProgress(ctx, book.ID); errors.Is(err, database.ErrStaleBookProgressWrite) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	} else if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	userID := database.UserIDFromContext(r.Context())
+	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "ReadProgressDeleted", map[string]any{
 		"bookId": book.ID,
 		"userId": userID,
@@ -615,7 +623,10 @@ func (s *Server) deleteKomgaBookReadProgress(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) patchKomgaBookReadProgress(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, ok := bookProgressWriteContext(w, r)
+	if !ok {
+		return
+	}
 	book, err := s.store.BookByID(ctx, chi.URLParam(r, "bookID"))
 	if err != nil {
 		writeError(w, 404, "NOT_FOUND", "Book not found.")
@@ -640,7 +651,10 @@ func (s *Server) patchKomgaBookReadProgress(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	// Keep omitted fields distinct so the store can infer progress from the saved page count.
-	if err := s.store.UpdateBookReadProgress(ctx, book, request.Completed, request.Page); err != nil {
+	if err := s.store.UpdateBookReadProgress(ctx, book, request.Completed, request.Page); errors.Is(err, database.ErrStaleBookProgressWrite) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	} else if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
@@ -665,6 +679,25 @@ func (s *Server) patchKomgaBookReadProgress(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func bookProgressWriteContext(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
+	ctx := r.Context()
+	header := r.Header.Get("X-FK115-Progress-Order")
+	if header == "" {
+		return ctx, true
+	}
+	writer, sequenceText, _ := strings.Cut(header, ":")
+	sequence, err := strconv.ParseInt(sequenceText, 10, 64)
+	if len(writer) != 32 || err != nil || sequence < 1 {
+		writeError(w, http.StatusBadRequest, "INVALID_PROGRESS", "Invalid reader write order.")
+		return ctx, false
+	}
+	if _, err := hex.DecodeString(writer); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROGRESS", "Invalid reader write order.")
+		return ctx, false
+	}
+	return database.WithBookProgressOrder(ctx, strings.ToLower(writer), sequence), true
 }
 
 func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {

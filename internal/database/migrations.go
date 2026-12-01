@@ -1837,6 +1837,13 @@ CREATE TABLE IF NOT EXISTS kobo_uploads (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_kobo_uploads_user ON kobo_uploads(user_id,deleted_at,created_at,id);
+CREATE TABLE IF NOT EXISTS kobo_comic_page_maps (
+  cache_key TEXT PRIMARY KEY,
+  book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  page_map_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kobo_comic_page_maps_book ON kobo_comic_page_maps(book_id);
 `); err != nil {
 		return err
 	}

@@ -99,14 +99,41 @@ func comicKey(book database.Book, device database.KoboDevice) CacheKey {
 }
 
 // CachedComicPageMap maps generated pages (slice index + 1) to source pages.
-func (s *Service) CachedComicPageMap(book database.Book, device database.KoboDevice) []int {
-	if !ComicSplitsSpreads(device) && book.PageCount > 0 {
+func (s *Service) CachedComicPageMap(ctx context.Context, book database.Book, device database.KoboDevice) []int {
+	return s.CachedComicPageMaps(ctx, []database.Book{book}, device, true)[book.ID]
+}
+
+// CachedComicPageMaps loads mappings for a sync page in one database query.
+func (s *Service) CachedComicPageMaps(ctx context.Context, books []database.Book, device database.KoboDevice, backfill bool) map[string][]int {
+	keys := make(map[string]CacheKey, len(books))
+	names := make([]string, 0, len(books))
+	for _, book := range books {
+		if !ComicSplitsSpreads(device) && book.PageCount > 0 {
+			continue
+		}
+		key := comicKey(book, device)
+		name := key.filename()
+		keys[name] = key
+		names = append(names, name)
+	}
+	if len(names) == 0 {
 		return nil
 	}
-	if file, ok := s.Cache.Get(comicKey(book, device)); ok {
-		return readComicPageMap(file)
+	stored, _ := s.store.KoboComicPageMaps(ctx, names)
+	maps := make(map[string][]int, len(keys))
+	for name, key := range keys {
+		pages := stored[name]
+		if len(pages) == 0 {
+			if file, ok := s.Cache.Get(key); ok {
+				pages = readComicPageMap(file)
+				if backfill && len(pages) > 0 {
+					_ = s.store.SaveKoboComicPageMap(ctx, name, key.BookID, pages)
+				}
+			}
+		}
+		maps[key.BookID] = pages
 	}
-	return nil
+	return maps
 }
 
 func hashRevision(parts ...string) string {
@@ -223,7 +250,10 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 		if currentBook.FileModifiedAt != nil {
 			modified = *currentBook.FileModifiedAt
 		}
-		return ConvertComicToKepub(ctx, out, ComicMeta{ID: currentBook.ID, Title: comicTitle(currentBook), Modified: modified}, currentDevice, source, wait)
+		return convertComicToKepub(ctx, out, ComicMeta{ID: currentBook.ID, Title: comicTitle(currentBook), Modified: modified}, currentDevice, source, wait,
+			func(pages []int) error {
+				return s.store.SaveKoboComicPageMap(ctx, key.filename(), currentBook.ID, pages)
+			})
 	}}
 }
 
@@ -261,7 +291,7 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 	for _, b := range books {
 		bookIDs = append(bookIDs, b.ID)
 	}
-	progress, err := s.store.BookReadProgresses(ctx, bookIDs)
+	progress, err := s.store.KoboBookReadProgresses(ctx, bookIDs)
 	if err != nil {
 		return SyncPlan{}, err
 	}

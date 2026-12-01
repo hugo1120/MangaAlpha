@@ -246,6 +246,43 @@ type KoboEntitlement struct {
 	UpdatedAt                            int64
 }
 
+func (s *Store) KoboComicPageMaps(ctx context.Context, cacheKeys []string) (map[string][]int, error) {
+	keys, err := json.Marshal(cacheKeys)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT cache_key,page_map_json FROM kobo_comic_page_maps
+WHERE cache_key IN (SELECT value FROM json_each(?))`, string(keys))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	maps := make(map[string][]int)
+	for rows.Next() {
+		var key string
+		var data []byte
+		if err := rows.Scan(&key, &data); err != nil {
+			return maps, err
+		}
+		var pages []int
+		if json.Unmarshal(data, &pages) == nil {
+			maps[key] = pages
+		}
+	}
+	return maps, rows.Err()
+}
+
+func (s *Store) SaveKoboComicPageMap(ctx context.Context, cacheKey, bookID string, pages []int) error {
+	data, err := json.Marshal(pages)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO kobo_comic_page_maps(cache_key,book_id,page_map_json,updated_at)
+VALUES(?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET page_map_json=excluded.page_map_json,updated_at=excluded.updated_at`,
+		cacheKey, bookID, string(data), time.Now().Unix())
+	return err
+}
+
 func (s *Store) ListKoboEntitlements(ctx context.Context, deviceID string) ([]KoboEntitlement, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT e.device_id,e.item_type,e.item_id,e.revision,e.is_removed,e.updated_at
 FROM kobo_device_entitlements e JOIN kobo_devices d ON d.id=e.device_id
@@ -267,7 +304,7 @@ WHERE d.user_id=? AND d.id=? ORDER BY e.item_type,e.item_id`, UserIDFromContext(
 
 // CommitKoboSync atomically records the delivered delta and advances its sync
 // point. Concurrent syncs based on an older point must rebuild their delta.
-func (s *Store) CommitKoboSync(ctx context.Context, deviceID, previousPoint, nextPoint string, at int64, changes []KoboEntitlement) error {
+func (s *Store) CommitKoboSync(ctx context.Context, deviceID, previousPoint, nextPoint string, at int64, changes []KoboEntitlement, resetExisting bool, pendingRemovals ...string) error {
 	if previousPoint == nextPoint || !json.Valid([]byte(nextPoint)) {
 		return errors.New("invalid next Kobo sync point")
 	}
@@ -281,6 +318,18 @@ WHERE user_id=? AND id=? AND sync_point_json=? AND last_sync_at<=?`,
 		nextPoint, at, UserIDFromContext(ctx), deviceID, previousPoint, at))
 	if err != nil {
 		return err
+	}
+	if resetExisting {
+		// Keep any removals beyond the first page visible to the next diff.
+		keep, err := json.Marshal(pendingRemovals)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM kobo_device_entitlements WHERE device_id=?
+AND (item_type || ':' || item_id) NOT IN (SELECT value FROM json_each(?) WHERE type='text')`,
+			deviceID, string(keep)); err != nil {
+			return err
+		}
 	}
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO kobo_device_entitlements(device_id,item_type,item_id,revision,is_removed,updated_at)
 VALUES(?,?,?,?,?,?) ON CONFLICT(device_id,item_type,item_id) DO UPDATE SET

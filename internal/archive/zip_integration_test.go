@@ -408,3 +408,47 @@ func TestZIPColdPasswordValidationRejectsInvalidEntrySizes(t *testing.T) {
 		})
 	}
 }
+
+func TestZIPColdIndexTriesLaterDirectPassword(t *testing.T) {
+	const correct = "fixture-archive-password"
+	for _, tc := range []struct {
+		name, sourcePassword string
+		want                 error
+	}{
+		{"later binding unlocks", correct, nil},
+		{"all bindings invalid", "fixture-source-mismatch", ErrArchivePasswordBindingInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := buildEncryptedTestZIP(t, map[string][]byte{"1.png": []byte("fixture image")}, correct, "zipcrypto-store")
+			service, book := zipIndexTestService(t, len(raw))
+			ctx := t.Context()
+			if _, err := service.store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('logical','series','lib','logical-file','folder','logical.cbz',?,'',2,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'scan')`, len(raw)); err != nil {
+				t.Fatal(err)
+			}
+			logical, err := service.store.BookByID(ctx, "logical")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := service.store.SaveArchivePasswordBinding(ctx, book, tc.sourcePassword); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.store.SaveArchivePasswordBinding(ctx, logical, "fixture-logical-mismatch"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.store.DB().ExecContext(ctx, `
+UPDATE archive_password_bindings SET updated_at=? WHERE book_id=?`, time.Unix(1, 0).UTC().Format(time.RFC3339Nano), book.ID); err != nil {
+				t.Fatal(err)
+			}
+			var reads atomic.Int64
+			service.zip.open = func(context.Context, database.Book) (ReaderAtCloser, int64, error) {
+				return countingZIPReader{bytes.NewReader(raw), &reads}, int64(len(raw)), nil
+			}
+			pages, err := service.zip.ListPages(withLogicalBookContext(ctx, logical), book)
+			if !errors.Is(err, tc.want) || (len(pages) == 1) != (tc.want == nil) {
+				t.Fatalf("cold ListPages returned %d pages and %v, want error %v", len(pages), err, tc.want)
+			}
+		})
+	}
+}

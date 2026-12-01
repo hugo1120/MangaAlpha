@@ -21,6 +21,7 @@ type koboSyncPoint struct {
 	Page      []database.KoboEntitlement `json:"page,omitempty"`
 	StateOnly map[string]bool            `json:"stateOnly,omitempty"`
 	More      bool                       `json:"more,omitempty"`
+	SentAt    *time.Time                 `json:"sentAt,omitempty"`
 }
 
 func koboCursor(cursor string) string {
@@ -47,10 +48,8 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 	}
 	var current koboSyncPoint
 	_ = json.Unmarshal([]byte(plan.PreviousPoint), &current)
-	full := raw == ""
-	replay := current.Cursor != "" && received.Cursor != "" && received.Cursor == current.Previous
-	firstRetry := current.Cursor != "" && current.Previous == "" && raw != ""
-	replay = !full && (replay || firstRetry && received.Cursor == "")
+	replay := current.Cursor != "" && received.Cursor == current.Previous
+	full := raw == "" && !replay
 	if raw != "" && !replay && received.Cursor != current.Cursor {
 		writeError(w, http.StatusConflict, "KOBO_SYNC_CONFLICT", "The Kobo sync cursor is no longer current.")
 		return
@@ -66,35 +65,64 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 		items[i.id()] = i
 	}
 
-	cs := plan.Changes
-	if full {
-		cs = plan.Active
-	}
-	more := !full && len(cs) > koboSyncPageSize
-	if more {
-		cs = cs[:koboSyncPageSize]
-	}
-	next := koboSyncPoint{Cursor: rand.Text(), Previous: current.Cursor, Page: cs, More: more, StateOnly: make(map[string]bool)}
-	for _, c := range cs {
-		id := c.ItemType + ":" + c.ItemID
-		if !full && plan.StateOnly[id] {
-			next.StateOnly[id] = true
+	now := time.Now().UTC()
+	next := current
+	more := current.More || len(plan.Changes) > 0
+	var pendingRemovals []string
+	if !replay {
+		cs := plan.Changes
+		previous := current.Cursor
+		if full {
+			previous = ""
+			// Active and removed items are disjoint and each list contains unique IDs.
+			var removals []database.KoboEntitlement
+			for _, change := range plan.Changes {
+				if change.IsRemoved {
+					removals = append(removals, change)
+				}
+			}
+			if len(removals) > koboSyncPageSize {
+				for _, change := range removals[koboSyncPageSize:] {
+					pendingRemovals = append(pendingRemovals, change.ItemType+":"+change.ItemID)
+				}
+			}
+			cs = append(removals, plan.Active...)
+		}
+		more = len(cs) > koboSyncPageSize
+		if more {
+			cs = cs[:koboSyncPageSize]
+		}
+		next = koboSyncPoint{Cursor: rand.Text(), Previous: previous, Page: cs, More: more, StateOnly: make(map[string]bool), SentAt: &now}
+		if !full {
+			for _, c := range cs {
+				id := c.ItemType + ":" + c.ItemID
+				if plan.StateOnly[id] {
+					next.StateOnly[id] = true
+				}
+			}
 		}
 	}
-	if replay {
-		next = current
-		more = current.More || len(plan.Changes) > 0
-		cs = current.Page
+	base := s.koboEndpoint(r)
+	sentAt := now
+	if next.SentAt != nil {
+		sentAt = *next.SentAt
 	}
-	base, now := s.koboEndpoint(r), time.Now().UTC()
-	results := make([]any, 0, len(cs))
-	newBooks := make([]database.Book, 0, len(cs))
-	for _, c := range cs {
+	var positionedBooks []database.Book
+	for _, c := range next.Page {
+		i := items[c.ItemType+":"+c.ItemID]
+		if !c.IsRemoved && i.book.ID != "" && koboProgressHasPosition(plan.Progress[i.book.ID]) {
+			positionedBooks = append(positionedBooks, i.book)
+		}
+	}
+	pageMaps := s.kobo.CachedComicPageMaps(ctx, positionedBooks, device, !replay)
+	results := make([]any, 0, len(next.Page))
+	newBooks := make([]database.Book, 0, len(next.Page))
+	for _, c := range next.Page {
 		id := c.ItemType + ":" + c.ItemID
 		i, active := items[id]
 		if c.IsRemoved || !active {
 			results = append(results, map[string]any{"ChangedEntitlement": map[string]any{
-				"BookEntitlement": koboEntitlement(id, now, now, true),
+				"BookEntitlement": koboEntitlement(id, sentAt, sentAt, true),
 				"BookMetadata": map[string]any{"Title": id, "RevisionId": id, "EntitlementId": id,
 					"CrossRevisionId": id, "WorkId": id},
 			}})
@@ -102,21 +130,16 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 		}
 		progress := plan.Progress[i.book.ID]
 		if next.StateOnly[id] {
-			if i.book.ID != "" && progress.UpdatedAt.IsZero() {
-				// A deleted web progress row represents a reset. Give the state
-				// change a current timestamp so the device applies it.
-				progress.UpdatedAt = now
-			}
 			results = append(results, map[string]any{"ChangedReadingState": map[string]any{
-				"ReadingState": s.koboReadingState(i, device, progress),
+				"ReadingState": s.koboReadingState(i, progress, pageMaps[i.book.ID]),
 			}})
 			continue
 		}
 		results = append(results, map[string]any{"NewEntitlement": map[string]any{
 			"BookEntitlement": koboEntitlement(id, i.created(), i.modified(), false),
-			"BookMetadata":    i.metadata(base), "ReadingState": s.koboReadingState(i, device, progress),
+			"BookMetadata":    i.metadata(base), "ReadingState": s.koboReadingState(i, progress, pageMaps[i.book.ID]),
 		}})
-		if i.book.ID != "" {
+		if !replay && i.book.ID != "" {
 			newBooks = append(newBooks, i.book)
 		}
 	}
@@ -126,7 +149,7 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 			s.writeDBError(w, r, err)
 			return
 		}
-		err = s.store.CommitKoboSync(ctx, device.ID, plan.PreviousPoint, string(encoded), now.Unix(), cs)
+		err = s.store.CommitKoboSync(ctx, device.ID, plan.PreviousPoint, string(encoded), now.Unix(), next.Page, full, pendingRemovals...)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusConflict, "KOBO_SYNC_CONFLICT", "Another request updated this device's sync.")
 			return

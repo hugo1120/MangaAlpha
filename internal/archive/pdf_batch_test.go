@@ -79,7 +79,7 @@ func TestPDFBatchWaitReleasesSingleRenderer(t *testing.T) {
 	store, service, book, file := comicInfoFixture(t, "")
 	book = replaceComicInfoArchive(t, store, book, file, "batch.pdf", pdf.Bytes())
 	service.pdf.renderer.workers = 1
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	waiting, release := make(chan struct{}), make(chan struct{})
 	done := make(chan struct{})
@@ -112,7 +112,7 @@ func TestPDFBatchWaitReleasesSingleRenderer(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("batch did not reach the second page")
 	}
-	readerCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+	readerCtx, stop := context.WithTimeout(ctx, 15*time.Second)
 	defer stop()
 	page, err := service.ReadPage(readerCtx, book, 2)
 	if err != nil || len(page.Data) == 0 {

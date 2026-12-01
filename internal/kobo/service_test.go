@@ -98,7 +98,7 @@ VALUES('book','series','library','book.cbz','','book.cbz',?,'',1,'','','scan');`
 	if err != nil || len(plan.Changes) != 2 || len(plan.Books) != 1 || len(plan.Uploads) != 1 {
 		t.Fatalf("initial sync: %+v, %v", plan, err)
 	}
-	if err := store.CommitKoboSync(ctx, device.ID, plan.PreviousPoint, `{"point":1}`, 1, plan.Changes); err != nil {
+	if err := store.CommitKoboSync(ctx, device.ID, plan.PreviousPoint, `{"point":1}`, 1, plan.Changes, false); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := service.PlanSync(ctx, device.ID); err != nil || len(changed.Changes) != 0 {

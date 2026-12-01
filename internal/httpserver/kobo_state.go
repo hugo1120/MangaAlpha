@@ -41,7 +41,11 @@ type koboReadingState struct {
 	Statistics        json.RawMessage `json:"Statistics,omitempty"`
 }
 
-func (s *Server) koboReadingState(i koboItem, device database.KoboDevice, progress database.BookReadProgress) json.RawMessage {
+func koboProgressHasPosition(progress database.BookReadProgress) bool {
+	return progress.Completed || progress.Page != nil && *progress.Page > 0
+}
+
+func (s *Server) koboReadingState(i koboItem, progress database.BookReadProgress, pages []int) json.RawMessage {
 	created, updated := i.created(), i.created()
 	status := "ReadyToRead"
 	percent, page := 0.0, 0
@@ -65,13 +69,11 @@ func (s *Server) koboReadingState(i koboItem, device database.KoboDevice, progre
 			status = "Reading"
 		}
 		total := i.book.PageCount
-		if page > 0 || progress.Completed {
-			if pages := s.kobo.CachedComicPageMap(i.book, device); len(pages) > 0 {
-				total = len(pages)
-				// A source page with two halves resumes at the first half.
-				index, _ := slices.BinarySearch(pages, page)
-				page = min(index+1, total)
-			}
+		if len(pages) > 0 {
+			total = len(pages)
+			// A source page with two halves resumes at the first half.
+			index, _ := slices.BinarySearch(pages, page)
+			page = min(index+1, total)
 		}
 		if total > 0 {
 			percent = min(100, 100*float64(page)/float64(total))
@@ -106,25 +108,19 @@ func (s *Server) koboGetState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var progress database.BookReadProgress
+	var pages []int
 	if i.book.ID != "" {
-		var found bool
-		ctx := r.Context()
-		progress, found, err = s.store.BookReadProgress(ctx, i.book.ID)
-		if err == nil && !found {
-			var stamp string
-			err = s.store.DB().QueryRowContext(ctx, `SELECT deleted_at FROM book_read_progress_tombstones WHERE user_id=? AND book_id=?`,
-				database.UserIDFromContext(ctx), i.book.ID).Scan(&stamp)
-			if errors.Is(err, sql.ErrNoRows) {
-				err = nil
-			}
-			progress.UpdatedAt, _ = time.Parse(time.RFC3339Nano, stamp)
-		}
+		progresses, err := s.store.KoboBookReadProgresses(r.Context(), []string{i.book.ID})
 		if err != nil {
 			s.writeDBError(w, r, err)
 			return
 		}
+		progress = progresses[i.book.ID]
+		if koboProgressHasPosition(progress) {
+			pages = s.kobo.CachedComicPageMap(r.Context(), i.book, koboDevice(r))
+		}
 	}
-	writeJSON(w, 200, []json.RawMessage{s.koboReadingState(i, koboDevice(r), progress)})
+	writeJSON(w, 200, []json.RawMessage{s.koboReadingState(i, progress, pages)})
 }
 
 func (s *Server) koboPutState(w http.ResponseWriter, r *http.Request) {
@@ -227,7 +223,7 @@ func (s *Server) updateKoboComicState(ctx context.Context, book database.Book, d
 	completed := status == "Finished" || percent >= 100
 	total := book.PageCount
 	if status != "ReadyToRead" {
-		pages := s.kobo.CachedComicPageMap(book, device)
+		pages := s.kobo.CachedComicPageMap(ctx, book, device)
 		switch {
 		case len(pages) > 0:
 			total = pages[len(pages)-1]

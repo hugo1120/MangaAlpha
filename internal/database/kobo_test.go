@@ -33,7 +33,8 @@ ALTER TABLE collections DROP COLUMN kobo_sync;
 ALTER TABLE readlists DROP COLUMN kobo_sync;
 DROP TABLE kobo_device_entitlements;
 DROP TABLE kobo_devices;
-DROP TABLE kobo_uploads;`, col.ID); err != nil {
+DROP TABLE kobo_uploads;
+DROP TABLE kobo_comic_page_maps;`, col.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -59,6 +60,9 @@ DROP TABLE kobo_uploads;`, col.ID); err != nil {
 		admin, err := store.UserByID(ctx, PrimaryAdminUserID)
 		if err != nil || admin.Username != "fixture-admin" {
 			t.Fatalf("migrated admin: %+v, %v", admin, err)
+		}
+		if maps, err := store.KoboComicPageMaps(ctx, []string{"fixture-cache-key"}); err != nil || len(maps) != 0 {
+			t.Fatalf("migrated Kobo page map table: %v", err)
 		}
 		if err := store.Close(); err != nil {
 			t.Fatal(err)
@@ -227,10 +231,10 @@ func TestKoboUploadProgressEntitlementsAndUserCleanup(t *testing.T) {
 		t.Fatalf("unread-only uploads: %+v, %v", items, err)
 	}
 	entitlement := KoboEntitlement{ItemType: "upload", ItemID: u.ID, Revision: "first"}
-	if err := store.CommitKoboSync(scoped, d.ID, "{}", `{"step":1}`, 1, []KoboEntitlement{entitlement}); err != nil {
+	if err := store.CommitKoboSync(scoped, d.ID, "{}", `{"step":1}`, 1, []KoboEntitlement{entitlement}, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CommitKoboSync(scoped, d.ID, "{}", `{"step":2}`, 2, nil); !errors.Is(err, sql.ErrNoRows) {
+	if err := store.CommitKoboSync(scoped, d.ID, "{}", `{"step":2}`, 2, nil, false); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("stale sync commit: %v", err)
 	}
 	if err := store.SoftDeleteKoboUpload(scoped, u.ID); err != nil {
@@ -243,7 +247,7 @@ func TestKoboUploadProgressEntitlementsAndUserCleanup(t *testing.T) {
 		t.Fatalf("hard-deleted before sync removal: %v", err)
 	}
 	entitlement.IsRemoved = true
-	if err := store.CommitKoboSync(scoped, d.ID, `{"step":1}`, `{"step":2}`, 2, []KoboEntitlement{entitlement}); err != nil {
+	if err := store.CommitKoboSync(scoped, d.ID, `{"step":1}`, `{"step":2}`, 2, []KoboEntitlement{entitlement}, false); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := store.ListKoboEntitlements(scoped, d.ID)

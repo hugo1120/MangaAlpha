@@ -266,7 +266,9 @@ func (z *ZIPService) ensureEncryptedPagesUnlocked(ctx context.Context, book data
 		return nil
 	}
 	maxPageSize := z.maxPageSize(ctx)
+	hadDirect := false
 	for _, cand := range cands {
+		hadDirect = hadDirect || cand.Source == "direct"
 		var err error
 		if source != nil {
 			_, err = z.readZIPEntry(ctx, book, sample, maxPageSize, cand.Password, source, size)
@@ -280,12 +282,12 @@ func (z *ZIPService) ensureEncryptedPagesUnlocked(ctx context.Context, book data
 		if !isArchivePasswordError(err) {
 			return err
 		}
-		if cand.Source == "direct" {
-			return ErrArchivePasswordBindingInvalid
-		}
 	}
 	if hasExplicit {
 		return ErrArchivePasswordInvalid
+	}
+	if hadDirect {
+		return ErrArchivePasswordBindingInvalid
 	}
 	return ErrArchivePasswordRequired
 }

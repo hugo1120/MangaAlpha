@@ -398,6 +398,15 @@ func (s *Store) BookReadProgresses(
 	ctx context.Context,
 	bookIDs []string,
 ) (map[string]BookReadProgress, error) {
+	return s.bookReadProgresses(ctx, bookIDs, false)
+}
+
+// KoboBookReadProgresses includes reset timestamps for books without progress.
+func (s *Store) KoboBookReadProgresses(ctx context.Context, bookIDs []string) (map[string]BookReadProgress, error) {
+	return s.bookReadProgresses(ctx, bookIDs, true)
+}
+
+func (s *Store) bookReadProgresses(ctx context.Context, bookIDs []string, includeResets bool) (map[string]BookReadProgress, error) {
 	out := map[string]BookReadProgress{}
 	if len(bookIDs) == 0 {
 		return out, nil
@@ -412,6 +421,14 @@ FROM book_read_progress WHERE user_id=? AND book_id IN ` + Placeholders(len(chun
 		args = append(args, userID)
 		for _, id := range chunk {
 			args = append(args, id)
+		}
+		if includeResets {
+			query += `
+UNION ALL
+SELECT d.book_id,d.series_id,0,NULL,NULL,NULL,d.deleted_at
+FROM book_read_progress_tombstones d WHERE d.user_id=? AND d.book_id IN ` + Placeholders(len(chunk)) + `
+AND NOT EXISTS (SELECT 1 FROM book_read_progress p WHERE p.user_id=d.user_id AND p.book_id=d.book_id)`
+			args = append(args, args...)
 		}
 		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {

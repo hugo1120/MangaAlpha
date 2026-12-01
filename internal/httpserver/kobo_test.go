@@ -593,33 +593,81 @@ SELECT printf('fixture-%03d',n),?,'fixture.epub','Fixture','fixture',1,1,1 FROM 
 	f.request("GET", path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": "not_base64"}, 400)
 }
 
-func TestKoboHTTPFullSyncWithoutCursorReplaysAllActiveEntitlements(t *testing.T) {
-	f := newKoboHTTPFixture(t)
-	path, deviceID := f.createDevice("fixture-owner", map[string]any{"name": "Fixture device"})
-	f.sql(`WITH RECURSIVE fixture(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixture WHERE n < ?)
+func TestKoboHTTPFullSyncWithoutCursorPaginatesAndReplays(t *testing.T) {
+	for _, removed := range []int{1, koboSyncPageSize + 1} {
+		t.Run(fmt.Sprintf("remove %d", removed), func(t *testing.T) {
+			f := newKoboHTTPFixture(t)
+			path, deviceID := f.createDevice("fixture-owner", map[string]any{"name": "Fixture device"})
+			const total = koboSyncPageSize + 2
+			f.sql(`WITH RECURSIVE fixture(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixture WHERE n < ?)
 INSERT INTO kobo_uploads(id,user_id,filename,title,file_path,size_bytes,created_at,updated_at)
 SELECT printf('fixture-%03d',n),?,'fixture.epub','Fixture','fixture',1,1,1 FROM fixture`,
-		koboSyncPageSize+2, database.PrimaryAdminUserID)
-	url := path + "/v1/library/sync"
-	first := f.request("GET", url, "", nil, nil, 200)
-	retry := f.request("GET", url, "", nil, nil, 200)
-	if !bytes.Equal(first.Body.Bytes(), retry.Body.Bytes()) || retry.Header().Get("x-kobo-sync") != "" {
-		t.Fatal("cursorless retry did not replay the full entitlement list")
+				total, database.PrimaryAdminUserID)
+
+			url := path + "/v1/library/sync"
+			get := func(cursor string) *httptest.ResponseRecorder {
+				return f.request("GET", url, "", nil, map[string]string{"x-kobo-synctoken": cursor}, 200)
+			}
+			type syncItem struct {
+				BookEntitlement struct {
+					ID        string
+					IsRemoved bool
+				}
+			}
+			checkPages := func(removed int) string {
+				t.Helper()
+				first := get("")
+				cursor := first.Header().Get("x-kobo-synctoken")
+				firstItems := koboTestDecode[[]map[string]syncItem](t, first)
+				if cursor == "" || first.Header().Get("x-kobo-sync") != "continue" || len(firstItems) != koboSyncPageSize {
+					t.Fatal("invalid cursorless first page")
+				}
+				if removed <= koboSyncPageSize {
+					rows, err := f.store.ListKoboEntitlements(t.Context(), deviceID)
+					if err != nil || len(rows) != koboSyncPageSize {
+						t.Fatalf("first page committed %d entitlements: %v", len(rows), err)
+					}
+				}
+				retry := get("")
+				if retry.Header().Get("x-kobo-synctoken") != cursor || retry.Header().Get("x-kobo-sync") != "continue" ||
+					!bytes.Equal(first.Body.Bytes(), retry.Body.Bytes()) {
+					t.Fatal("cursorless retry changed the first page")
+				}
+				second := get(cursor)
+				secondItems := koboTestDecode[[]map[string]syncItem](t, second)
+				if second.Header().Get("x-kobo-sync") != "" || len(secondItems) != total-koboSyncPageSize {
+					t.Fatal("second sync page did not contain the remaining entitlements")
+				}
+				want := make(map[string]string, total)
+				for n := 1; n <= total; n++ {
+					kind := "NewEntitlement"
+					if n <= removed {
+						kind = "ChangedEntitlement"
+					}
+					want[fmt.Sprintf("upload:fixture-%03d", n)] = kind
+				}
+				for _, item := range append(firstItems, secondItems...) {
+					for kind, change := range item {
+						e := change.BookEntitlement
+						if want[e.ID] != kind || e.IsRemoved != (kind == "ChangedEntitlement") {
+							t.Fatalf("unexpected or duplicate entitlement: %s %+v", kind, e)
+						}
+						delete(want, e.ID)
+					}
+				}
+				if len(want) != 0 {
+					t.Fatalf("missing %d entitlements", len(want))
+				}
+				return second.Header().Get("x-kobo-synctoken")
+			}
+
+			checkPages(0)
+			f.sql(`UPDATE kobo_uploads SET deleted_at=2 WHERE user_id=? AND id<=?`,
+				database.PrimaryAdminUserID, fmt.Sprintf("fixture-%03d", removed))
+			cursor := checkPages(removed)
+			f.sync(path, cursor, "", "")
+		})
 	}
-	changes := koboTestDecode[[]map[string]json.RawMessage](t, retry)
-	if len(changes) != koboSyncPageSize+2 {
-		t.Fatalf("full sync returned %d items", len(changes))
-	}
-	for _, item := range changes {
-		if item["NewEntitlement"] == nil {
-			t.Fatalf("full sync returned a non-new entitlement: %v", item)
-		}
-	}
-	rows, err := f.store.ListKoboEntitlements(t.Context(), deviceID)
-	if err != nil || len(rows) != len(changes) {
-		t.Fatalf("retry changed committed rows: %d, %v", len(rows), err)
-	}
-	f.sync(path, retry.Header().Get("x-kobo-synctoken"), "", "")
 }
 
 func TestKoboUploadDiskQuotaIncludesAllFilesAndSerializesUploads(t *testing.T) {
@@ -746,6 +794,12 @@ func TestKoboSplitComicProgressRoundTrip(t *testing.T) {
 	path, _ := f.createDevice(owner, map[string]any{"name": "Fixture", "spreadMode": "split"})
 	downloaded := f.request("GET", path+"/v1/books/comic:"+book.ID+"/download", "", nil, nil, 200)
 	assertKoboZipEntry(t, downloaded.Body.Bytes(), "META-INF/mangaalpha-pages.json", "[1,1,2,3,3]")
+	if err := f.server.kobo.Cache.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if f.server.kobo.Cache.Stats().FileCount != 0 {
+		t.Fatal("converted KePub survived cache clear")
+	}
 	statePath := path + "/v1/library/comic:" + book.ID + "/state"
 	at := time.Now().UTC()
 	for _, step := range []struct {
@@ -770,6 +824,18 @@ func TestKoboSplitComicProgressRoundTrip(t *testing.T) {
 			(read.StatusInfo.Status == "Finished") != step.finished {
 			t.Fatalf("generated %d returned wrong bookmark: %+v", step.generated, read)
 		}
+	}
+
+	// Simulate a cached KePub created before page maps were stored in SQLite.
+	f.request("GET", path+"/v1/books/comic:"+book.ID+"/download", "", nil, nil, 200)
+	f.sql(`DELETE FROM kobo_comic_page_maps WHERE book_id=?`, book.ID)
+	withCache := f.request("GET", statePath, "", nil, nil, 200)
+	if err := f.server.kobo.Cache.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	afterClear := f.request("GET", statePath, "", nil, nil, 200)
+	if !bytes.Equal(withCache.Body.Bytes(), afterClear.Body.Bytes()) {
+		t.Fatal("legacy KePub map was not backfilled")
 	}
 }
 
@@ -803,6 +869,54 @@ func TestKoboReadyToReadClearsContinueReadingAndRejectsOlderProgress(t *testing.
 	read := koboTestDecode[[]koboReadingState](t, f.request("GET", statePath, "", nil, nil, 200))[0]
 	if list() || read.StatusInfo.Status != "ReadyToRead" || !read.LastModified.Equal(stamp) {
 		t.Fatalf("reset was lost or still appeared in continue reading: %+v", read)
+	}
+}
+
+func TestKoboSyncUsesReadyToReadTombstoneTimestamp(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	book := f.seedComic(false)
+	path, _ := f.createDevice(owner, map[string]any{"name": "Fixture device"})
+	collection := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/api/v1/collections", owner,
+		map[string]any{"name": "Fixture collection", "seriesIds": []string{book.SeriesID}}, 200))
+	f.jsonRequest("PATCH", "/api/v1/collections/"+collection["id"].(string), owner, map[string]bool{"koboSync": true}, 204)
+	statePath := path + "/v1/library/comic:" + book.ID + "/state"
+	at := time.Now().UTC().Truncate(time.Second)
+	write := func(status string, offset time.Duration) {
+		f.jsonRequest("PUT", statePath, "", map[string]any{
+			"LastModified": at.Add(offset), "StatusInfo": map[string]string{"Status": status},
+			"CurrentBookmark": map[string]int{"ProgressPercent": 30},
+		}, 200)
+	}
+	write("Reading", time.Nanosecond)
+	cursor := f.sync(path, "", "NewEntitlement", "comic:"+book.ID)
+	for _, offset := range []time.Duration{2 * time.Nanosecond, 4 * time.Nanosecond} {
+		write("Reading", offset-time.Nanosecond)
+		write("ReadyToRead", offset)
+		w := f.request("GET", path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": cursor}, 200)
+		changes := koboTestDecode[[]struct {
+			ChangedReadingState struct{ ReadingState koboReadingState }
+		}](t, w)
+		if len(changes) != 1 {
+			t.Fatalf("reset %v produced %d sync changes", offset, len(changes))
+		}
+		got := changes[0].ChangedReadingState.ReadingState
+		single := koboTestDecode[[]koboReadingState](t, f.request("GET", statePath, "", nil, nil, 200))[0]
+		if got.StatusInfo.Status != "ReadyToRead" || !got.LastModified.Equal(at.Add(offset)) ||
+			!got.LastModified.Equal(single.LastModified) || len(got.CurrentBookmark.Location) != 0 {
+			t.Fatalf("sync state for reset %v differs from the tombstone: %+v", offset, got)
+		}
+		cursor = w.Header().Get("x-kobo-synctoken")
+	}
+	f.sync(path, cursor, "", "")
+
+	newDevice, _ := f.createDevice(owner, map[string]any{"name": "Second fixture device"})
+	w := f.request("GET", newDevice+"/v1/library/sync", "", nil, nil, 200)
+	items := koboTestDecode[[]struct {
+		NewEntitlement struct{ ReadingState koboReadingState }
+	}](t, w)
+	if len(items) != 1 || !items[0].NewEntitlement.ReadingState.LastModified.Equal(at.Add(4*time.Nanosecond)) {
+		t.Fatal("new entitlement lost the reset timestamp")
 	}
 }
 

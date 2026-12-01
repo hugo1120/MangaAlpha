@@ -69,6 +69,12 @@ func xmlText(value string) string {
 func ConvertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, device database.KoboDevice,
 	source PageSource, wait func(context.Context) error,
 ) error {
+	return convertComicToKepub(ctx, dst, meta, device, source, wait, nil)
+}
+
+func convertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, device database.KoboDevice,
+	source PageSource, wait func(context.Context) error, savePageMap func([]int) error,
+) error {
 	model, err := ResolveModel(device)
 	if err != nil {
 		return err
@@ -140,7 +146,13 @@ func ConvertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 	if err := writeComicPackage(zw, meta, len(pageMap), direction); err != nil {
 		return err
 	}
-	return zw.Close()
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	if len(pageMap) != sourcePage && savePageMap != nil {
+		return savePageMap(pageMap)
+	}
+	return nil
 }
 
 func decodeComicPage(page archive.ConversionPage) (image.Image, error) {

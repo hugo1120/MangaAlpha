@@ -1022,6 +1022,112 @@ for (const [cause, method] of [['account change', 'PATCH'], ['logout', 'DELETE']
   });
 }
 
+for (const completed of [true, false]) {
+  for (const navigateAway of [true, false]) {
+    test(`single-volume ${completed ? 'read' : 'unread'} resync ${navigateAway ? 'stops after navigation' : 'preserves loaded volumes'}`, async () => {
+      const large = !completed && !navigateAway;
+      const total = large ? 650 : 130;
+      const loaded = large ? 540 : 120;
+      const fixture = makeSeriesFixture('work', total);
+      const book = fixture.books[large ? 525 : 75];
+      if (!completed) book.readProgress = { completed: true, page: 10 };
+      const write = Promise.withResolvers();
+      const h = createV34Harness({
+        includeSeriesDetail: true,
+        pathname: '/series/work',
+        apiHandler: async (url, opts) => {
+          if (url.endsWith('/read-progress')) {
+            assert.equal(opts.method, completed ? 'PATCH' : 'DELETE');
+            assert.equal(opts.isCurrent(), true);
+            await write.promise;
+            book.readProgress = completed ? { completed: true, page: 10 } : null;
+            return null;
+          }
+          if (url.includes('/detail?')) {
+            const query = new URLSearchParams(url.split('?')[1]);
+            const offset = Number(query.get('booksOffset'));
+            const limit = Number(query.get('booksLimit'));
+            const books = fixture.books.slice(offset, offset + limit);
+            return { ...fixture, books, bookExtras: {}, booksTotal: total, hasMoreBooks: offset + limit < total };
+          }
+          return [];
+        },
+      });
+      await h.ctx.renderSeriesDetail('work');
+      for (let count = 60; count < loaded; count += 60) {
+        await h.doc.getElementById('btn-books-load-more').onclick();
+      }
+      h.doc.getElementById('btn-books-batch-toggle').onclick();
+      const body = h.doc.getElementById('series-books-body');
+      const selector = `input[data-book-select="${book.id}"]`;
+      const checkbox = body.querySelector(selector);
+      checkbox.checked = true;
+      checkbox.onchange();
+      h.state.seriesBooks.selectedBookIds.add('removed-volume');
+      const button = (read) => `button[data-book-${read ? 'read' : 'unread'}="${book.id}"]`;
+      const pending = body.querySelector(button(completed)).onclick();
+      if (navigateAway) {
+        h.setLocation('/series/another');
+        h.ctx.routeSeq += 1;
+        h.ctx.paintSeriesDetail('another', makeSeriesFixture('another', 1), []);
+      }
+      write.resolve();
+      await pending;
+      const detailCalls = h.apiCalls.filter(({ url }) => url.includes('/work/detail?') && url.includes('includeMaint=0'));
+      const currentBody = h.doc.getElementById('series-books-body');
+      if (navigateAway) {
+        assert.equal(detailCalls.length, 1);
+        assert.ok(currentBody.querySelector('[data-book-row="another-b1"]'));
+      } else {
+        assert.equal(detailCalls.length, 2);
+        assert.match(detailCalls[1].url, new RegExp(`booksLimit=${Math.min(loaded, 500)}&`));
+        if (large) {
+          const lastPage = h.apiCalls.filter(({ url }) => url.includes('booksOnly=1')).at(-1);
+          assert.match(lastPage.url, /booksOnly=1&booksLimit=40&booksOffset=500/);
+        }
+        assert.equal(currentBody.querySelectorAll('[data-book-row]').length, loaded);
+        assert.ok(currentBody.querySelector(button(!completed)));
+        assert.equal(currentBody.querySelector(selector).checked, true);
+        assert.deepEqual(Array.from(h.state.seriesBooks.selectedBookIds), [book.id]);
+      }
+    });
+  }
+}
+
+test('batch marking an earlier volume read keeps Continue Reading on the newest active volume', async () => {
+  const h = createV34Harness({ includeSeriesDetail: true, pathname: '/series/work' });
+  const detail = makeSeriesFixture('work', 5);
+  detail.books[1].readProgress = { page: 3, completed: false, lastModified: '2026-01-01T00:00:00.001Z' };
+  detail.books[3].readProgress = { page: 4, completed: false, lastModified: '2026-01-01T00:00:00.002Z' };
+  detail.books[4].readProgress = { page: 9, completed: false, lastModified: '2026-01-01T00:00:00.003Z' };
+  detail.startTarget = { bookId: 'work-b5', bookName: 'Volume 5', page: 9, inProgress: true };
+  h.ctx.paintSeriesDetail('work', detail, []);
+  h.doc.getElementById('btn-books-batch-toggle').onclick();
+  const first = h.doc.getElementById('series-books-body').querySelector('input[data-book-select="work-b1"]');
+  first.checked = true;
+  first.onchange();
+  await h.doc.getElementById('btn-books-batch-read').onclick();
+  assert.match(h.doc.getElementById('series-actions').innerHTML, /work-b5\?page=9/);
+  detail.books[1].readProgress.lastModified = detail.books[4].readProgress.lastModified;
+  assert.equal(h.ctx.pickStartBook(detail.books).book.id, 'work-b2');
+});
+
+test('a batch update preserves an unaffected Continue Reading target on an unloaded page', async () => {
+  const h = createV34Harness({ includeSeriesDetail: true, pathname: '/series/work' });
+  const detail = makeSeriesFixture('work', 60);
+  detail.booksTotal = 130;
+  detail.hasMoreBooks = true;
+  detail.startTarget = { bookId: 'work-b82', bookName: 'Volume 82', page: 9, inProgress: true };
+  h.ctx.paintSeriesDetail('work', detail, []);
+  h.doc.getElementById('btn-books-batch-toggle').onclick();
+  const first = h.doc.getElementById('series-books-body').querySelector('input[data-book-select="work-b1"]');
+  first.checked = true;
+  first.onchange();
+  await h.doc.getElementById('btn-books-batch-read').onclick();
+  assert.match(h.doc.getElementById('series-actions').innerHTML, /work-b82\?page=9/);
+  assert.equal(h.apiCalls.some(({ url }) => url.includes('/work/detail?')), false);
+});
+
 test('series maintenance repaint preserves loaded batches, selections and an in-flight batch', async () => {
   const seriesID = 'work';
   const queued = { id: 'maintenance', status: 'queued', totalItems: 130 };
@@ -2883,18 +2989,37 @@ test('paginated series uses the whole-series CTA, fetches additional pages and d
   assert.match(h.doc.getElementById('series-books-more-bar').innerHTML, /<strong>60<\/strong> \/ 130/);
   await h.doc.getElementById('btn-books-load-more').onclick();
   assert.match(h.doc.getElementById('series-books-more-bar').innerHTML, /<strong>120<\/strong> \/ 130/);
-  await h.doc.getElementById('btn-books-show-all').onclick();
-  assert.match(h.doc.getElementById('series-books-more-bar').innerHTML, /已显示全部 <strong>130<\/strong>/);
-  assert.deepEqual(h.apiCalls.filter(({ url }) => url.includes('booksOnly=1')).map(({ url }) => url.split('?')[1]), [
-    'booksOnly=1&booksLimit=60&booksOffset=60', 'booksOnly=1&booksLimit=10&booksOffset=120',
-  ]);
+  h.doc.getElementById('btn-books-batch-toggle').onclick();
+  const body = h.doc.getElementById('series-books-body');
+  const checkbox = body.querySelector('input[data-book-select="work-b82"]');
+  checkbox.checked = true;
+  checkbox.onchange();
+  assert.doesNotMatch(body.querySelector('[data-book-row="work-b82"]').innerHTML, /索引：25 页/);
+  const scrollRestores = [];
+  Object.assign(h.ctx.window, { scrollX: 0, scrollY: 900, scrollTo: (...args) => scrollRestores.push(args) });
   assert.equal(h.apiCalls.some(({ url }) => url.includes('maintOnly=1')), false);
   const panel = h.doc.getElementById('series-maint-panel');
   panel.open = true;
   const pending = panel.ontoggle();
   await panel.ontoggle();
   assert.equal(h.apiCalls.filter(({ url }) => url.includes('maintOnly=1')).length, 1);
-  stats.resolve({ indexSummary: '已有 2 卷索引', coverSummary: '已缓存', downloadStat: '尚无统计' });
+  stats.resolve({
+    indexSummary: '已有 2 卷索引', coverSummary: '已缓存', downloadStat: '尚无统计',
+    bookMaint: {
+      'work-b82': { indexStatus: '索引：25 页', downloadStat: '真实下载：2 KB/s', inferredProgress: '推断进度：第 9 页' },
+      'work-b125': { indexStatus: '索引：30 页' },
+    },
+  });
   await pending;
   assert.match(h.doc.getElementById('series-maint-stats').innerHTML, /已有 2 卷索引/);
+  const row = body.querySelector('[data-book-row="work-b82"]');
+  assert.match(row.innerHTML, /索引：25 页.*真实下载：2 KB\/s.*推断进度：第 9 页/s);
+  assert.equal(body.querySelector('input[data-book-select="work-b82"]').checked, true);
+  assert.deepEqual(scrollRestores, [[0, 900]]);
+  await h.doc.getElementById('btn-books-show-all').onclick();
+  assert.match(h.doc.getElementById('series-books-more-bar').innerHTML, /已显示全部 <strong>130<\/strong>/);
+  assert.match(body.querySelector('[data-book-row="work-b125"]').innerHTML, /索引：30 页/);
+  assert.deepEqual(h.apiCalls.filter(({ url }) => url.includes('booksOnly=1')).map(({ url }) => url.split('?')[1]), [
+    'booksOnly=1&booksLimit=60&booksOffset=60', 'booksOnly=1&booksLimit=10&booksOffset=120',
+  ]);
 });

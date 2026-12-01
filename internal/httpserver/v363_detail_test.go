@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/importedcover"
 )
@@ -172,9 +174,10 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
         2048,'',n,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan' FROM volumes`)
 	reader := f.user(t, "reader", false, "catalog")
 	f.progress(t, reader.ID, "vol001", "2026-01-01T00:00:00Z", true)
-	f.progress(t, reader.ID, "vol002", "2026-01-02T00:00:00Z", false)
-	f.progress(t, reader.ID, "vol082", "2026-01-03T00:00:00Z", false)
-	f.exec(t, "UPDATE book_read_progress SET page=9 WHERE book_id='vol082'")
+	f.progress(t, reader.ID, "vol002", "2026-01-02T00:00:00.9999Z", false)
+	f.progress(t, reader.ID, "vol082", "2026-01-02T00:00:01.0001Z", false)
+	f.progress(t, reader.ID, "vol003", "2026-01-03T00:00:00Z", false)
+	f.exec(t, "UPDATE book_read_progress SET page=9 WHERE book_id='vol082'; UPDATE book_read_progress SET page=NULL WHERE book_id='vol003'")
 	f.progress(t, database.PrimaryAdminUserID, "vol090", "2026-01-04T00:00:00Z", false)
 	const path = "/admin/api/series/series/detail"
 	get := func(user, query string) map[string]any {
@@ -194,6 +197,12 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 		"bookId": "vol082", "bookName": "第 82 卷.cbz", "number": "82", "page": float64(9),
 		"inProgress": true, "completed": false, "allRead": false,
 	})
+	assertAdminV34Fields(t, first["books"].([]any)[1].(map[string]any)["readProgress"].(map[string]any), map[string]any{
+		"lastModified": "2026-01-02T00:00:00.999Z",
+	})
+	assertAdminV34Fields(t, first["books"].([]any)[2].(map[string]any)["readProgress"].(map[string]any), map[string]any{
+		"page": float64(0),
+	})
 	second := get("reader", "?booksOnly=1&booksLimit=60&booksOffset=60")
 	if books := second["books"].([]any); len(second) != 6 || len(books) != 60 ||
 		books[0].(map[string]any)["id"] != "vol061" || second["hasMoreBooks"] != true {
@@ -205,7 +214,7 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 		t.Fatal("arbitrary offset did not return the expected final slice")
 	}
 	stats := get("owner", "?maintOnly=1")
-	if len(stats) != 4 || stats["indexSummary"] == nil || stats["downloadStat"] == nil {
+	if len(stats) != 5 || stats["indexSummary"] == nil || stats["downloadStat"] == nil {
 		t.Fatalf("maintenance-only payload = %v", stats)
 	}
 	f.request(t, "reader", http.MethodGet, path+"?maintOnly=1", "", http.StatusForbidden)
@@ -218,4 +227,51 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 	if err := f.store.DB().QueryRow("SELECT count(*) FROM zip_indexes").Scan(&indexes); err != nil || indexes != 0 {
 		t.Fatalf("browsing built %d archive indexes, err=%v", indexes, err)
 	}
+}
+
+func TestV363SeriesMaintenanceReturnsBookDiagnosticsOnDemand(t *testing.T) {
+	f := newAdminV34Fixture(t)
+	f.library(t, "catalog", "Catalog", true)
+	f.book(t, "catalog", "series", "volume", false)
+	reader := f.user(t, "reader", false, "catalog")
+	ctx := t.Context()
+	book, err := f.store.BookByID(ctx, "volume")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.RecordArchiveIndexBuild(ctx, book.ID, archive.BookVersion(book), "{}", 25, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.RecordBookDownload(ctx, book, 2048, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.RecordBookPageProgress(ctx, book, 7, 25); err != nil {
+		t.Fatal(err)
+	}
+	readerCtx := database.WithUserScope(ctx, database.UserScope{UserID: reader.ID})
+	if err := f.store.RecordBookPageProgress(readerCtx, book, 18, 25); err != nil {
+		t.Fatal(err)
+	}
+	const path = "/admin/api/series/series/detail"
+	get := func(query string) map[string]any {
+		t.Helper()
+		return decodeV33[map[string]any](t, f.request(t, "owner", http.MethodGet, path+query, "", http.StatusOK))
+	}
+	initial := get("?booksLimit=60&includeMaint=0")
+	extra := initial["bookExtras"].(map[string]any)[book.ID].(map[string]any)
+	for _, field := range []string{"indexStatus", "downloadStat", "inferredProgress"} {
+		if _, exists := extra[field]; exists {
+			t.Fatalf("initial detail contains volume maintenance field %q", field)
+		}
+	}
+	stats := get("?maintOnly=1")
+	bookStats := stats["bookMaint"].(map[string]any)[book.ID].(map[string]any)
+	for field, fragment := range map[string]string{
+		"indexStatus": "索引：25 页", "downloadStat": "真实下载：", "inferredProgress": "7 / 25",
+	} {
+		if value, _ := bookStats[field].(string); !strings.Contains(value, fragment) {
+			t.Errorf("%s = %q, want %q", field, value, fragment)
+		}
+	}
+	f.request(t, "reader", http.MethodGet, path+"?maintOnly=1", "", http.StatusForbidden)
 }

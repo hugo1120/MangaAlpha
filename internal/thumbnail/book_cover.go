@@ -341,7 +341,7 @@ func (s bookCoverResolver) fetchHigherMemberBookCover(ctx context.Context, membe
 func (s bookCoverResolver) fetchRankedBookCover(ctx context.Context, c database.BookCoverCandidate) bookCoverHit {
 	switch c.CoverKind {
 	case database.CoverKindImportedFile:
-		return bookCoverHit{Data: s.importedCover(c.CoverRef), source: "ext", sourceID: c.SourceID}
+		return bookCoverHit{Data: s.importedCover(ctx, c.CoverRef), source: "ext", sourceID: c.SourceID}
 	case database.CoverKindBangumi:
 		id, _ := strconv.ParseInt(c.EntryID, 10, 64)
 		if id > 0 {

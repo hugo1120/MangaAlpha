@@ -1437,14 +1437,10 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 	showNSFW := s.store.ShowNSFW(ctx)
 	var coverCandidates map[string][]database.BookCoverCandidate
 	var externalCovers map[string]bool
-	var pageProgresses map[string]database.BookPageProgress
-	var indexStats map[string]database.ArchiveIndexStats
-	var downloadStats map[string]database.DownloadStats
+	var bookMaint map[string]seriesBookMaintenance
 	if includeMaint {
 		coverCandidates, err = s.store.ListBookCoverCandidatesBySeries(ctx, series.ID)
-		pageProgresses, _ = s.store.BookPageProgressesBySeries(ctx, series.ID)
-		indexStats, _ = s.store.ArchiveIndexStatsBySeries(ctx, series.ID)
-		downloadStats, _ = s.store.BookDownloadStatsBySeries(ctx, series.ID)
+		bookMaint = s.seriesBookMaintenanceStats(ctx, series.ID, books)
 	} else {
 		externalCovers, err = s.store.BooksWithExternalCover(ctx, bookIDs, showNSFW)
 	}
@@ -1469,12 +1465,25 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 	for _, b := range books {
 		bm := bookMetas[b.ID]
 		bookProgress, hasProgress := bookProgresses[b.ID]
-		bookDTOList = append(bookDTOList, bookDTOWithProgressAndMeta(b, series, meta, bookProgress, hasProgress, bm))
+		dto := bookDTOWithProgressAndMeta(b, series, meta, bookProgress, hasProgress, bm)
+		if hasProgress {
+			progressDTO := dto["readProgress"].(map[string]any)
+			// Match julianday's millisecond rounding, which caps the fraction at .999.
+			updated := bookProgress.UpdatedAt.UTC()
+			second := updated.Truncate(time.Second)
+			fraction := min(updated.Sub(second).Round(time.Millisecond), 999*time.Millisecond)
+			progressDTO["lastModified"] = second.Add(fraction).Format(time.RFC3339Nano)
+			if !bookProgress.Completed && (bookProgress.Page == nil || *bookProgress.Page <= 0) {
+				progressDTO["page"] = 0
+			}
+		}
+		bookDTOList = append(bookDTOList, dto)
 		extra := bookMetadataSummary(bm, coverCandidates[b.ID], showNSFW)
 		if includeMaint {
-			extra["inferredProgress"] = pageProgressInline(pageProgresses[b.ID])
-			extra["indexStatus"] = indexStatusInline(indexStats[b.ID], archive.BookVersion(b))
-			extra["downloadStat"] = downloadStatInline(downloadStats[b.ID])
+			stats := bookMaint[b.ID]
+			extra["inferredProgress"] = stats.InferredProgress
+			extra["indexStatus"] = stats.IndexStatus
+			extra["downloadStat"] = stats.DownloadStat
 		} else if externalCovers[b.ID] {
 			extra["hasExtCover"] = true
 		}
@@ -1621,7 +1630,30 @@ func (s *Server) seriesMaintDetail(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.seriesMaintenanceStats(ctx, series.ID, books))
+	payload := s.seriesMaintenanceStats(ctx, series.ID, books)
+	payload["bookMaint"] = s.seriesBookMaintenanceStats(ctx, series.ID, books)
+	writeJSON(w, http.StatusOK, payload)
+}
+
+type seriesBookMaintenance struct {
+	IndexStatus      string `json:"indexStatus"`
+	DownloadStat     string `json:"downloadStat"`
+	InferredProgress string `json:"inferredProgress"`
+}
+
+func (s *Server) seriesBookMaintenanceStats(ctx context.Context, seriesID string, books []database.Book) map[string]seriesBookMaintenance {
+	pageProgresses, _ := s.store.BookPageProgressesBySeries(ctx, seriesID)
+	indexStats, _ := s.store.ArchiveIndexStatsBySeries(ctx, seriesID)
+	downloadStats, _ := s.store.BookDownloadStatsBySeries(ctx, seriesID)
+	result := make(map[string]seriesBookMaintenance, len(books))
+	for _, book := range books {
+		result[book.ID] = seriesBookMaintenance{
+			IndexStatus:      indexStatusInline(indexStats[book.ID], archive.BookVersion(book)),
+			DownloadStat:     downloadStatInline(downloadStats[book.ID]),
+			InferredProgress: pageProgressInline(pageProgresses[book.ID]),
+		}
+	}
+	return result
 }
 
 func (s *Server) seriesMaintenanceStats(ctx context.Context, seriesID string, books []database.Book) map[string]any {

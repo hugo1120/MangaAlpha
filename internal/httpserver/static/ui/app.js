@@ -2449,9 +2449,20 @@
     } : null;
     if (!serverBook && !books?.length) return null;
     const bookLabel = (b) => b.metadata?.title || b.name;
-    const inProg = serverBook
-      ? (target.inProgress ? serverBook : null)
-      : books.find((b) => b.readProgress && !b.readProgress.completed && b.readProgress.page > 0);
+    let inProg = serverBook && target.inProgress ? serverBook : null;
+    if (!serverBook) {
+      let latest = -Infinity;
+      for (const book of books) {
+        const progress = book.readProgress;
+        if (!progress || progress.completed || !(progress.page > 0)) continue;
+        const updated = Date.parse(progress.lastModified);
+        const time = Number.isNaN(updated) ? -Infinity : updated;
+        if (!inProg || time > latest) {
+          inProg = book;
+          latest = time;
+        }
+      }
+    }
     if (inProg) {
       const mid = bookLabel(inProg);
       const page = inProg.readProgress.page;
@@ -2499,7 +2510,7 @@
     };
   }
 
-  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false } = {}) {
+  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, booksLimit } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
     const uid = currentUserId();
@@ -2513,11 +2524,25 @@
     const opts = { isCurrent };
     if (typeof Image === 'function') new Image().src = coverThumbURL('series', seriesID);
     try {
-      const visibleCount = silent && state.seriesBooks?.seriesId === seriesID
-        ? state.seriesBooks.seriesBooksBatchLimit ?? SERIES_BOOKS_BATCH_SIZE : SERIES_BOOKS_BATCH_SIZE;
-      const limit = visibleCount > 500 ? 0 : Math.max(SERIES_BOOKS_BATCH_SIZE, visibleCount);
+      const visibleCount = booksLimit ?? (silent && state.seriesBooks?.seriesId === seriesID
+        ? state.seriesBooks.seriesBooksBatchLimit : SERIES_BOOKS_BATCH_SIZE);
+      const limit = Math.min(500, Math.max(SERIES_BOOKS_BATCH_SIZE, visibleCount));
       const detail = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?booksLimit=${limit}&booksOffset=0&includeMaint=0`, opts);
+      while (isCurrent() && detail.hasMoreBooks && detail.books.length < visibleCount) {
+        const offset = detail.books.length;
+        const size = Math.min(500, visibleCount - offset);
+        const slice = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?booksOnly=1&booksLimit=${size}&booksOffset=${offset}`, opts);
+        if (!isCurrent()) return false;
+        detail.books.push(...slice.books);
+        Object.assign(detail.bookExtras, slice.bookExtras);
+        detail.hasMoreBooks = Boolean(slice.books.length && slice.hasMoreBooks);
+      }
       if (!isCurrent() || (silent && !isSeriesPath(seriesID))) return false;
+      if (booksLimit !== undefined && state.seriesBooks?.seriesId === seriesID && state.seriesBooks.userId === uid) {
+        state.seriesBooks.seriesBooksBatchLimit = Math.min(
+          detail.books.length, Math.max(state.seriesBooks.seriesBooksBatchLimit, booksLimit),
+        );
+      }
       paintSeriesDetail(seriesID, detail, []);
       if (silent) {
         const panel = document.getElementById('series-maint-panel');
@@ -2548,6 +2573,7 @@
     const rawMeta = detail.rawMeta || {};
     const books = detail.books || [];
     const extras = detail.bookExtras || {};
+    let bookMaint = {};
     const booksTotal = detail.booksTotal ?? books.length;
     let hasMoreBooks = Boolean(detail.hasMoreBooks);
     let booksLoading = false;
@@ -3004,13 +3030,19 @@
     const renderSeriesBooksBody = () => {
       if (!booksBody) return;
       disconnectBookCoverObserver();
+      const { seriesBooksBatchLimit, batchSelectMode, batchBusy } = seriesBooks;
+      const visibleBooks = books.slice(0, seriesBooksBatchLimit);
+      if (selectedBookIds.size > 0) {
+        const visibleIds = new Set(visibleBooks.map((book) => book.id));
+        for (const id of selectedBookIds) {
+          if (!visibleIds.has(id)) selectedBookIds.delete(id);
+        }
+      }
       if (books.length === 0) {
         booksBody.innerHTML = `<div class="empty-box">该系列暂无漫画文件。</div>`;
         return;
       }
       const mode = resolveSeriesBooksViewMode(seriesID);
-      const { seriesBooksBatchLimit, batchSelectMode, batchBusy } = seriesBooks;
-      const visibleBooks = books.slice(0, seriesBooksBatchLimit);
       const visibleCount = visibleBooks.length;
       const available = hasMoreBooks ? booksTotal : books.length;
       const remaining = Math.max(0, available - visibleCount);
@@ -3227,6 +3259,9 @@
               }
               books.push(...slice.books);
               Object.assign(extras, slice.bookExtras);
+              for (const { id } of slice.books) {
+                if (bookMaint[id]) Object.assign(extras[id] ??= {}, bookMaint[id]);
+              }
               hasMoreBooks = Boolean(slice.hasMoreBooks);
             }
           } catch (err) {
@@ -3245,23 +3280,27 @@
       if (loadMoreBtn) loadMoreBtn.onclick = () => showBooks(visibleCount + nextStep);
       if (showAllBtn) showAllBtn.onclick = () => showBooks(available);
 
+      const setBookRead = async (bid, completed) => {
+        if (!onCurrentSeries()) return;
+        try {
+          await api(`/api/v1/books/${encodeURIComponent(bid)}/read-progress`, {
+            method: completed ? 'PATCH' : 'DELETE',
+            body: completed ? { completed: true } : undefined,
+            isCurrent: onCurrentSeries,
+          });
+          if (!onCurrentSeries()) return;
+          await renderSeriesDetail(seriesID, {
+            silent: true, booksLimit: Math.max(SERIES_BOOKS_BATCH_SIZE, books.length),
+          });
+        } catch (err) {
+          if (onCurrentSeries()) toast(err.message, 'error');
+        }
+      };
       booksBody.querySelectorAll('button[data-book-read]').forEach((btn) => {
-        btn.onclick = async () => {
-          const bid = btn.getAttribute('data-book-read');
-          try {
-            await api(`/api/v1/books/${encodeURIComponent(bid)}/read-progress`, { method: 'PATCH', body: { completed: true } });
-            renderSeriesDetail(seriesID);
-          } catch (err) { toast(err.message, 'error'); }
-        };
+        btn.onclick = () => setBookRead(btn.getAttribute('data-book-read'), true);
       });
       booksBody.querySelectorAll('button[data-book-unread]').forEach((btn) => {
-        btn.onclick = async () => {
-          const bid = btn.getAttribute('data-book-unread');
-          try {
-            await api(`/api/v1/books/${encodeURIComponent(bid)}/read-progress`, { method: 'DELETE' });
-            renderSeriesDetail(seriesID);
-          } catch (err) { toast(err.message, 'error'); }
-        };
+        btn.onclick = () => setBookRead(btn.getAttribute('data-book-unread'), false);
       });
     };
 
@@ -3284,7 +3323,11 @@
             document.getElementById('series-actions').innerHTML = renderSeriesActions();
             bindSeriesActions();
           };
-          if (startTarget && hasMoreBooks) {
+          if (!hasMoreBooks) {
+            startTarget = null;
+            refreshActions();
+          } else if (!startTarget || succeeded.has(startTarget.bookId) || (!completed && !startTarget.inProgress)) {
+            startTarget = null;
             const version = seriesBooks.progressVersion;
             const isCurrent = () => onCurrentSeries() && booksBody.isConnected &&
               version === seriesBooks.progressVersion;
@@ -3296,7 +3339,6 @@
                 refreshActions();
               }).catch(() => {});
           } else {
-            startTarget = null;
             refreshActions();
           }
         }
@@ -3620,6 +3662,15 @@
           if (!isCurrent()) return;
           stats.innerHTML = maintenanceStatsHTML(result);
           statsLoaded = true;
+          bookMaint = result.bookMaint || {};
+          for (const { id } of books) {
+            if (bookMaint[id]) Object.assign(extras[id] ??= {}, bookMaint[id]);
+          }
+          if (booksBody?.isConnected && Object.keys(bookMaint).length > 0) {
+            const { scrollX, scrollY } = window;
+            renderSeriesBooksBody();
+            window.scrollTo(scrollX, scrollY);
+          }
         } catch (_) {
           if (isCurrent()) stats.textContent = '维护统计加载失败，请重新展开。';
         } finally {

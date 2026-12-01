@@ -99,7 +99,8 @@
     taxonomies: { loaded: false, genres: [], tags: [], publishers: [] },
     pollTimer: null,
     pollFn: null,
-    coverVer: Date.now(),
+    coverVer: 0,
+    coverVerUserId: '',
     authCheckedAt: 0,
     adminTab: 'overview',
     bgmProxyProbeHTML: '',
@@ -1182,7 +1183,7 @@
     document.getElementById('logout-btn').onclick = async () => {
       try { await api('/admin/api/auth/logout', { method: 'POST', allow401: true }); } catch (_) {}
       state.authCheckedAt = 0;
-      state.coverVer = Math.max(Date.now(), state.coverVer + 1);
+      bumpCoverVersion();
       state.auth = { claimed: true, authenticated: false, userId: '', username: '', role: '', isAdmin: false, allowNsfw: false, showNsfw: false, allLibraries: false, authorizedLibrariesCount: 0, hasHiddenLibraries: false, version: '', codename: '', codenameQuote: '' };
       state.libraries = [];
       state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
@@ -1346,7 +1347,6 @@
           allow401: true,
         });
         state.authCheckedAt = 0;
-        state.coverVer = Math.max(Date.now(), state.coverVer + 1);
         state.auth = {
           claimed: true,
           authenticated: true,
@@ -1358,6 +1358,7 @@
           showNsfw: false,
           allLibraries: true,
         };
+        bumpCoverVersion();
         state.libraries = [];
         state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
         resetDisplayPrefs();
@@ -1413,7 +1414,6 @@
           allow401: true,
         });
         state.authCheckedAt = 0;
-        state.coverVer = Math.max(Date.now(), state.coverVer + 1);
         state.auth = {
           claimed: true,
           authenticated: true,
@@ -1425,6 +1425,7 @@
           showNsfw: Boolean(res.showNsfw),
           allLibraries: Boolean(res.allLibraries),
         };
+        bumpCoverVersion();
         state.libraries = [];
         state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
         resetDisplayPrefs();
@@ -1725,20 +1726,10 @@
       const seriesPath = mergedWorks() ? '/admin/api/bookshelf/series' : '/api/v1/series';
       if (mergedWorks()) apiParams.set('merge_bangumi', '1');
       const filterSpecs = [
-        ['f-genre', '/api/v1/genres', '类型', genre],
-        ['f-tag', '/api/v1/tags', '标签', tag],
-        ['f-pub', '/api/v1/publishers', '出版社', publisher],
+        ['f-genre', '/api/v1/genres', genre],
+        ['f-tag', '/api/v1/tags', tag],
+        ['f-pub', '/api/v1/publishers', publisher],
       ];
-      const filters = filterSpecs
-        .filter(([id]) => !(prevSelectSnapshots && prevSelectSnapshots.has(id)))
-        .map(async ([id, path, label, selected]) => {
-          try {
-            const values = await api(path, apiOpts);
-            return [id, label, selected, values || [], false];
-          } catch (_) {
-            return [id, label, selected, [], true];
-          }
-        });
       const libsPromise = silent && Array.isArray(state.libraries) && state.libraries.length > 0
         ? Promise.resolve(state.libraries)
         : api('/api/v1/libraries', apiOpts);
@@ -1992,17 +1983,25 @@
           navigate(buildURL({}), true);
         };
       }
-      filters.forEach(async (loaded) => {
-        const [id, label, selected, values, failed] = await loaded;
-        if (!isStillCurrent()) return;
-        const select = document.getElementById(id);
-        if (!select) return;
-        const choices = values.slice(0, id === 'f-genre' ? undefined : 150);
-        if (selected && !choices.includes(selected)) choices.unshift(selected);
-        select.innerHTML = `<option value="">${failed ? '加载失败' : '全部'}</option>` +
-          choices.map((v) => `<option value="${esc(v)}" ${v === selected ? 'selected' : ''}>${esc(v)}</option>`).join('');
-        select.disabled = failed && !selected;
-      });
+      for (const [id, path, selected] of filterSpecs) {
+        if (prevSelectSnapshots?.has(id)) continue;
+        void (async () => {
+          let values, failed;
+          try {
+            values = await api(path, apiOpts);
+          } catch (_) {
+            failed = true;
+          }
+          if (!isStillCurrent()) return;
+          const select = document.getElementById(id);
+          if (!select) return;
+          const choices = (values || []).slice(0, id === 'f-genre' ? undefined : 150);
+          if (selected && !choices.includes(selected)) choices.unshift(selected);
+          select.innerHTML = `<option value="">${failed ? '加载失败' : '全部'}</option>` +
+            choices.map((v) => `<option value="${esc(v)}" ${v === selected ? 'selected' : ''}>${esc(v)}</option>`).join('');
+          select.disabled = Boolean(failed && !selected);
+        })();
+      }
       content.querySelectorAll('[data-filter-clear]').forEach((button) => {
         button.onclick = () => navigate(buildURL({ [button.getAttribute('data-filter-clear')]: '' }));
       });
@@ -2302,6 +2301,23 @@
 
   function currentUserId() {
     return state.auth?.authenticated ? state.auth.userId || '' : '';
+  }
+
+  function loadCoverVersion(bump = false) {
+    const uid = currentUserId();
+    if (!uid) return;
+    const key = `fk115_cover_ver_${uid}`;
+    const saved = Number(localStorage.getItem(key));
+    const previous = Math.max(saved || 0, state.coverVerUserId === uid ? state.coverVer : 0);
+    state.coverVer = bump || !previous ? Math.max(Date.now(), previous + 1) : previous;
+    state.coverVerUserId = uid;
+    localStorage.setItem(key, String(state.coverVer));
+    localStorage.setItem('fk115_cover_user_id', uid);
+    localStorage.setItem(`fk115_cover_nsfw_${uid}`, String(Boolean(state.auth.showNsfw)));
+  }
+
+  function bumpCoverVersion() {
+    loadCoverVersion(true);
   }
 
   function coverThumbURL(type, id, version = state.coverVer) {
@@ -3404,7 +3420,7 @@
             body: { coverSource: src },
           });
           if (!onCurrentSeries()) return;
-          state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+          bumpCoverVersion();
           toast('封面来源已切换');
           renderSeriesDetail(seriesID);
         } catch (err) {
@@ -3803,7 +3819,7 @@
           await pollSeriesMaint(seriesID);
           return;
         }
-        state.coverVer = Date.now();
+        bumpCoverVersion();
         paintSeriesDetail(seriesID, detail, jobs || []);
         const panel = document.getElementById('series-maint-panel');
         if (panelOpen && panel) panel.open = true;
@@ -3986,7 +4002,7 @@
                   method: 'POST',
                   body: { subjectId },
                 });
-                state.coverVer = Date.now();
+                bumpCoverVersion();
                 state.taxonomies.loaded = false;
                 toast(`已绑定 Bangumi #${subjectId}`);
                 if (box.isConnected && openRouteSeq === routeSeq) {
@@ -4059,7 +4075,7 @@
                   method: 'POST',
                   body: { sourceId: srcID, entryId: entryID },
                 });
-                state.coverVer = Date.now();
+                bumpCoverVersion();
                 state.taxonomies.loaded = false;
                 toast(`已绑定扩展条目 #${entryID}`);
                 if (box.isConnected && openRouteSeq === routeSeq) {
@@ -4129,7 +4145,7 @@
             try {
               const res = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/auto`, { method: 'POST', body: {} });
               if (res.matched) {
-                state.coverVer = Date.now();
+                bumpCoverVersion();
                 state.taxonomies.loaded = false;
                 toast('自动匹配成功！');
                 if (box.isConnected && openRouteSeq === routeSeq) {
@@ -4168,7 +4184,7 @@
             setMutating(true);
             try {
               await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/bind`, { method: 'DELETE' });
-              state.coverVer = Date.now();
+              bumpCoverVersion();
               toast('已解除 Bangumi 绑定');
               if (box.isConnected && openRouteSeq === routeSeq) {
                 closeModal();
@@ -4191,7 +4207,7 @@
             setMutating(true);
             try {
               await api(`/admin/api/series/${encodeURIComponent(seriesID)}/metadata/bind`, { method: 'DELETE' });
-              state.coverVer = Date.now();
+              bumpCoverVersion();
               state.taxonomies.loaded = false;
               toast('已解除扩展源绑定');
               if (box.isConnected && openRouteSeq === routeSeq) {
@@ -4676,7 +4692,7 @@
               body: { password },
             });
             if (!submitBtn.isConnected) return;
-            state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+            bumpCoverVersion();
             toast(res && Number(res.pageCount) > 0 ? `加密归档已解锁（共 ${res.pageCount} 页）` : '加密归档已解锁');
             closeModal();
             if (typeof onUnlocked === 'function') onUnlocked(res);
@@ -4821,7 +4837,7 @@
               await opts.onCustomSaved(res);
               if (currentUserId() !== userId) return;
             }
-            state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+            bumpCoverVersion();
             if (coverImage && coverImage.isConnected) {
               coverImage.src = typeof opts.coverSrcFor === 'function'
                 ? opts.coverSrcFor(state.coverVer)
@@ -5107,7 +5123,7 @@
             });
             if (!isCurrent()) return;
             if (active()) closeModal();
-            state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+            bumpCoverVersion();
             const boundNSFW = Boolean(subjectID && (result?.isNsfw ?? candidate?.isNsfw));
             const visible = typeof opts.onSaved === 'function'
               ? await opts.onSaved(boundNSFW)
@@ -5521,6 +5537,7 @@
         stopPolling();
         const detail = await api(`/admin/api/books/${encodeURIComponent(bookID)}/detail`, opts);
         if (!isCurrent()) return;
+        bumpCoverVersion();
         paintBookDetail(bookID, detail, jobs || []);
       }
     } catch (_) { if (isCurrent()) stopPolling(); }
@@ -9229,6 +9246,14 @@
     const coverList = Array.isArray(covers) ? covers : [];
     const maintList = Array.isArray(maints) ? maints : [];
     const isActive = (r) => r && (r.status === 'queued' || r.status === 'running');
+    const coverJobs = [...coverList, ...maintList.filter((job) =>
+      job.operation === 'series_thumbnail' || job.operation === 'batch_book_covers')];
+    const newestCoverCompletion = Math.max(0, ...coverJobs.map((job) => Date.parse(job.completedAt) || 0));
+    const coverJobKey = `fk115_cover_job_completion_${currentUserId()}`;
+    if (newestCoverCompletion > Number(localStorage.getItem(coverJobKey))) {
+      localStorage.setItem(coverJobKey, String(newestCoverCompletion));
+      bumpCoverVersion();
+    }
     const scrapeRunsList = Array.isArray(extScrapeRuns)
       ? extScrapeRuns
       : ((extScrapeRuns && Array.isArray(extScrapeRuns.runs)) ? extScrapeRuns.runs : []);
@@ -10133,7 +10158,7 @@
         if (!btn.isConnected) return;
         try {
           await api(`/admin/api/cache/${encodeURIComponent(ct)}`, { method: 'DELETE' });
-          state.coverVer = Date.now();
+          bumpCoverVersion();
           toast('缓存清理完成');
           renderAdminSettings(body);
         } catch (err) { toast(err.message, 'error'); }
@@ -12433,10 +12458,9 @@
             if ((state.auth.userId || '') !== startUser) return;
             const persisted = (res && typeof res.showNsfw === 'boolean') ? res.showNsfw : want;
             nsfwToggle.checked = persisted;
-            if (Boolean(state.auth.showNsfw) !== persisted) {
-              state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
-            }
+            const changed = Boolean(state.auth.showNsfw) !== persisted;
             state.auth.showNsfw = persisted;
+            if (changed) bumpCoverVersion();
             state.taxonomies.loaded = false;
             toast(persisted ? '已开启显示 NSFW 作品' : '已隐藏 NSFW 作品');
           } catch (err) {
@@ -13277,8 +13301,17 @@
     if (seq !== routeSeq) return;
     closeConfirmModal(false);
     const nextUserId = (state.auth && state.auth.userId) || '';
-    if (nextUserId !== prevUserId || prevShowNsfw !== Boolean(state.auth.showNsfw)) {
-      state.coverVer = Math.max(Date.now(), Number(state.coverVer || 0) + 1);
+    if (nextUserId) {
+      const savedRating = localStorage.getItem(`fk115_cover_nsfw_${nextUserId}`);
+      const showNsfw = Boolean(state.auth.showNsfw);
+      const previousCoverUserId = prevUserId || localStorage.getItem('fk115_cover_user_id');
+      if ((previousCoverUserId && nextUserId !== previousCoverUserId) ||
+          (prevUserId === nextUserId && prevShowNsfw !== showNsfw) ||
+          (savedRating !== null && savedRating !== String(showNsfw))) {
+        bumpCoverVersion();
+      } else {
+        loadCoverVersion();
+      }
     }
     if (nextUserId !== prevUserId || prevAuthenticated !== Boolean(state.auth.authenticated)) {
       if (document.getElementById('modal-root')?.firstElementChild) closeModal();

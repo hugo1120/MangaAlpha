@@ -278,6 +278,43 @@ UPDATE series_thumbnails SET generation_duration_ns=? WHERE series_id=?`,
 	return err
 }
 
+// GetForThumbnail limits the HTTP wait while a cold cover warms its disk cache.
+func (s *Service) GetForThumbnail(ctx context.Context, seriesID string) (Data, bool, error) {
+	return waitForThumbnail(ctx, func(ctx context.Context) (Data, bool, error) {
+		return s.Get(ctx, seriesID)
+	})
+}
+
+func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, bool, error)) (Data, bool, error) {
+	const foregroundBudget = 1500 * time.Millisecond
+	const backgroundBudget = 20 * time.Second
+	if err := ctx.Err(); err != nil {
+		return Data{}, false, err
+	}
+	type result struct {
+		data  Data
+		found bool
+		err   error
+	}
+	ready := make(chan result, 1)
+	timer := time.NewTimer(foregroundBudget)
+	defer timer.Stop()
+	go func() {
+		downloadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), backgroundBudget)
+		defer cancel()
+		data, found, err := resolve(downloadCtx)
+		ready <- result{data, found, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return Data{}, false, ctx.Err()
+	case <-timer.C:
+		return Data{}, false, nil
+	case result := <-ready:
+		return result.data, result.found, result.err
+	}
+}
+
 func (s *Service) Get(ctx context.Context, seriesID string) (Data, bool, error) {
 	series, err := s.store.SeriesByID(ctx, seriesID)
 	if err != nil {
@@ -399,6 +436,8 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 	}
 	flightKey := fmt.Sprintf("%s:%t:%s", scope.UserID, publicOnly, diskFull)
 	result := s.bgmFlight.DoChan(flightKey, func() (any, error) {
+		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer cancel()
 		s.bgmMu.RLock()
 		failureUntil, epoch, userEpoch := s.bgmFailures[flightKey], s.bgmEpoch, s.bgmUserEpoch[scope.UserID]
 		s.bgmMu.RUnlock()
@@ -411,8 +450,8 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 		select {
 		case s.bgmSem <- struct{}{}:
 			defer func() { <-s.bgmSem }()
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-dlCtx.Done():
+			return nil, dlCtx.Err()
 		}
 		if raw := s.readBangumiCover(diskFull, publicOnly); len(raw) > 0 {
 			return raw, nil
@@ -420,8 +459,6 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 		if nsfwSeries && s.bangumiNSFWCoolingDown(scope.UserID) {
 			return nil, errBangumiCoverUnavailable
 		}
-		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer cancel()
 		var fetched []byte
 		var err error
 		if knownPublic && s.publicBgmFetcher != nil {

@@ -82,7 +82,7 @@ class ReaderFixture:
         })
 
         pages = [png_page(number) for number in range(1, PAGE_COUNT + 1)]
-        for series, volumes in {"Paged": 1, "Volumes": 2, "Direct": 1, "Webtoon": 1}.items():
+        for series, volumes in {"Paged": 1, "Volumes": 2, "Direct": 1, "Webtoon": 1, "Startup": 4}.items():
             folder = comic_dir / series
             folder.mkdir(parents=True)
             for volume in range(1, volumes + 1):
@@ -103,7 +103,7 @@ class ReaderFixture:
         deadline = time.monotonic() + 10
         while True:
             series = self.call("GET", "/api/agent/v1/series")["items"]
-            if len(series) == 5:
+            if len(series) == 6:
                 break
             assert time.monotonic() < deadline, "scan did not index fixture series"
             time.sleep(0.05)
@@ -229,6 +229,70 @@ class ViewerWatch:
         assert self.page.evaluate("window.readerWatch.viewer.isConnected"), "viewer unmounted"
         assert not self.page.evaluate("window.readerWatch.indexOverlay"), "chapter loading overlay appeared"
         assert not [path for path in self.requests if path.endswith("/pages")], self.requests
+
+
+def parallel_startup(fixture):
+    _, book, third, _ = fixture.books("Startup")
+    series = f"/api/v1/series/{book['seriesId']}"
+    base = f"/api/v1/books/{book['id']}"
+    first_page = base + "/pages/3"
+    api_paths = {
+        "/api/v2/users/me", "/api/v1/client-settings/user/list", series, base,
+        base + "/pages", base + "/previous", base + "/next", first_page,
+    }
+    with reader_page(fixture) as page:
+        held, full_list, requests = {}, [], []
+        chunks = set()
+
+        def hold(route):
+            url = urlsplit(route.request.url)
+            if url.path in api_paths and url.path not in held:
+                held[url.path] = route
+            elif url.path == series + "/books" and parse_qs(url.query).get("unpaged") == ["true"]:
+                full_list.append(route)
+            else:
+                route.continue_()
+
+        def observe(request):
+            url = urlsplit(request.url)
+            requests.append(url)
+            if url.path.startswith("/reader/assets/"):
+                chunks.add(Path(url.path).name.split("-")[0])
+                if Path(url.path).name.startswith("zh-Hans-"):
+                    chunks.add("zh-Hans")
+
+        page.route("**/api/**", hold)
+        page.on("request", observe)
+        page.goto(fixture.entry("Startup", book) + "?page=3", wait_until="commit")
+        deadline = time.monotonic() + 10
+        expected_chunks = {"Reader", "useAppTitle", "zh-Hans"}
+        while set(held) != api_paths or not expected_chunks <= chunks:
+            assert time.monotonic() < deadline, (api_paths - set(held), expected_chunks - chunks)
+            page.wait_for_timeout(20)
+        assert parse_qs(urlsplit(held[first_page].request.url).query)["updateProgress"] == ["false"]
+        for route in held.values():
+            route.continue_()
+        expect(page.get_by_role("img", name="Page #3", exact=True)).to_be_visible()
+        expect_page(page, 3)
+        assert len(full_list) == 1, "full chapter list must be pending when the page renders"
+        first_page_requests = [url.query for url in requests if url.path == first_page]
+        assert len(first_page_requests) == 1, first_page_requests
+        assert sum(url.path == base + "/pages" for url in requests) == 1, "eager page list was fetched twice"
+
+        page.keyboard.press(".")
+        expect(page).to_have_url(re.compile(r"/chapter/3$"))
+        expect_page(page, 1)
+        with page.expect_response(lambda response: urlsplit(response.url).path == series + "/books"):
+            full_list.pop().continue_()
+        # The fourth volume was outside the seed and is now available to the mounted viewer.
+        chapter_select = page.locator('[aria-labelledby="reader-nav-bar-desktop-chapter-select"]')
+        if not chapter_select.is_visible():
+            page.mouse.click(550, 400)
+        expect(chapter_select).to_contain_text(third["name"])
+        chapter_select.click()
+        expect(page.get_by_text("Volume 04.cbz", exact=True)).to_be_visible()
+        expect_page(page, 1)
+    print("PASS parallel reader chunks and REST boot, one speculative image GET, and reading/navigation before the full chapter list")
 
 
 def paged_switch(fixture):
@@ -725,6 +789,7 @@ def main():
                 "webUI_readingMode": "0", "webUI_readingDirection": "0",
                 "webUI_shouldUseAutoWebtoonMode": "false", "webUI_shouldShowPageNumber": "true",
             })
+            parallel_startup(fixture)
             paged_switch(fixture)
             next_volume(fixture)
             direct_url(fixture)

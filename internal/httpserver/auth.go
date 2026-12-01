@@ -236,6 +236,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		if r.Header.Get("X-FK115-Reader-Boot") == "1" && r.Method == http.MethodGet {
+			w.Header().Set("X-FK115-User-Id", principal.UserID)
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
+
 		if principal.Method == "session" && principal.Refreshed && principal.RawSession != "" {
 			s.setSessionCookies(w, r, principal.RawSession, true)
 		}

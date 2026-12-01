@@ -5,11 +5,12 @@ from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 import runpy
+import re
 import secrets
 import sqlite3
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -130,18 +131,58 @@ def verify(context, origin, sid, bid):
     expect(page.locator("#series-maint-stats")).to_contain_text("归档索引统计")
     print("130-volume detail transferred 60 + 60 + 10 volumes, resumed volume 82 page 9, and deferred stats")
 
+    assets = page.evaluate("""() => [
+        document.querySelector('script[src^="/ui/app.js"]').src,
+        document.querySelector('link[href^="/ui/app.css"]').href,
+    ]""")
+    for url in assets:
+        query = parse_qs(urlsplit(url).query)
+        assert re.fullmatch(r"[a-f0-9]{12}", query["v"][0]), url
+        asset = context.request.get(url)
+        assert asset.ok and asset.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert sha256(asset.body()).hexdigest()[:12] == query["v"][0]
     paths.clear()
     network_status.clear()
+    page.goto(origin)
+    expect(card).to_be_visible()
+    transfers = {path: network_status[rid] for rid, path in paths.items()
+                 if path in ("/ui/app.js", "/ui/app.css") and rid in network_status}
+    assert not transfers, transfers
+
+    page.goto(f"/series/{sid}")
     page.reload()
     expect(page.locator("#series-actions .btn-cta-read")).to_contain_text("第 082 卷")
-    statuses = {path: network_status.get(rid) for rid, path in paths.items()
-                if path in ("/ui/app.js", "/ui/app.css")}
-    assert statuses == {"/ui/app.js": 304, "/ui/app.css": 304}, statuses
-    assert not errors, errors
-    print("Chromium reload observed HTTP 304 for /ui/app.js and /ui/app.css")
-
     page.wait_for_function("document.getElementById('series-cover-img').naturalWidth > 0")
     previous_cover = page.locator("#series-cover-img").evaluate("(img) => img.src")
+    assert previous_cover == cover_url, (previous_cover, cover_url)
+    cover_query = parse_qs(urlsplit(previous_cover).query)
+    assert page.evaluate("(key) => localStorage.getItem(key)", f"fk115_cover_ver_{cover_query['u'][0]}") == cover_query["v"][0]
+    reader_url = f"/reader/series/{sid}/book/{bid}"
+    entry = context.request.get(reader_url)
+    assert entry.ok and entry.headers["cache-control"] == "no-cache"
+    cached_entry = context.request.get(reader_url, headers={"If-None-Match": entry.headers["etag"]})
+    assert cached_entry.status == 304 and not cached_entry.body()
+    assert not errors, errors
+    print("Verified hashed immutable shelf assets, zero repeat-navigation transfers, persisted cover URL, and reader HTML HTTP 304")
+
+    taxonomies = {"/api/v1/genres", "/api/v1/tags", "/api/v1/publishers"}
+    held = []
+    series_route = re.compile(r"/api/v1/series\?")
+    page.route(series_route, lambda route: held.append(route))
+    requests.clear()
+    page.goto("/libraries")
+    deadline = time.monotonic() + 5
+    while not held:
+        assert time.monotonic() < deadline, "series list request did not start"
+        page.wait_for_timeout(20)
+    assert taxonomies.isdisjoint(urlsplit(url).path for url in requests)
+    with page.expect_response(lambda response: urlsplit(response.url).path == "/api/v1/publishers"):
+        held.pop().continue_()
+        expect(page.locator(f'#library-cards a[href="/series/{sid}"]')).to_be_visible()
+    assert taxonomies <= {urlsplit(url).path for url in requests}
+    page.unroute(series_route)
+    print("Library taxonomy queries started after the initial series response")
+
     headers = {"Origin": origin, "X-FK115-UI": "1"}
     credentials = {"username": "unassigned-fixture", "password": secrets.token_urlsafe(24)}
     created = context.request.post("/admin/api/users", headers=headers, data=credentials)

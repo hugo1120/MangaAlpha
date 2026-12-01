@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
@@ -26,11 +27,57 @@ import (
 )
 
 type ZIPService struct {
-	store  *database.Store
-	client *oneonefive.Client
-	webdav *webdav.Manager
-	cache  *cache.Manager
-	logger *slog.Logger
+	store         *database.Store
+	client        *oneonefive.Client
+	webdav        *webdav.Manager
+	cache         *cache.Manager
+	logger        *slog.Logger
+	open          func(context.Context, database.Book) (ReaderAtCloser, int64, error)
+	directoriesMu sync.Mutex
+	directories   []zipDirectory
+}
+
+type zipDirectory struct {
+	key    comicInfoKey
+	reader *zip.Reader
+	source *comicInfoZIPReader
+}
+
+func (z *ZIPService) rememberDirectory(directory zipDirectory) {
+	z.directoriesMu.Lock()
+	defer z.directoriesMu.Unlock()
+	for i, existing := range z.directories {
+		if existing.key == directory.key {
+			z.directories = slices.Delete(z.directories, i, i+1)
+			break
+		}
+	}
+	const maxDirectories = 8
+	if len(z.directories) == maxDirectories {
+		z.directories = slices.Delete(z.directories, 0, 1)
+	}
+	z.directories = append(z.directories, directory)
+}
+
+func (z *ZIPService) findDirectory(key comicInfoKey) (zipDirectory, bool) {
+	z.directoriesMu.Lock()
+	defer z.directoriesMu.Unlock()
+	for _, directory := range z.directories {
+		if directory.key == key {
+			return directory, true
+		}
+	}
+	return zipDirectory{}, false
+}
+
+func loadZIPDirectory(key comicInfoKey, source io.ReaderAt, size int64) (zipDirectory, error) {
+	wrapped := &comicInfoZIPReader{ReaderAt: source}
+	reader, err := zip.NewReader(wrapped, size)
+	wrapped.ReaderAt = nil
+	if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
+		return zipDirectory{}, fmt.Errorf("%w: %v", ErrInvalidZIP, err)
+	}
+	return zipDirectory{key, reader, wrapped}, nil
 }
 
 func NewZIPService(
@@ -51,6 +98,10 @@ func NewZIPServiceWithWebDAV(
 ) *ZIPService {
 	return &ZIPService{
 		store: store, client: client, webdav: webdavManager, cache: cacheManager, logger: logger,
+		open: func(ctx context.Context, book database.Book) (ReaderAtCloser, int64, error) {
+			blockSize := store.Int64Setting(ctx, "range_block_size", 1<<20)
+			return openBookReaderAtWithSize(ctx, book, store, client, webdavManager, cacheManager, logger, blockSize)
+		},
 	}
 }
 
@@ -61,16 +112,12 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 	} else if ok {
 		var pages []PageEntry
 		if json.Unmarshal([]byte(raw), &pages) == nil {
-			if err := z.ensureEncryptedPagesUnlocked(ctx, book, pages); err != nil {
-				return nil, err
-			}
 			return pages, nil
 		}
 	}
 
 	started := time.Now()
-	blockSize := z.store.Int64Setting(ctx, "range_block_size", 1<<20)
-	readerAt, actualSize, err := openBookReaderAtWithSize(ctx, book, z.store, z.client, z.webdav, z.cache, z.logger, blockSize)
+	readerAt, actualSize, err := z.open(ctx, book)
 	if err != nil {
 		diagnostics.Default().Record(diagnostics.Event{
 			Level:         diagnostics.LevelError,
@@ -86,9 +133,8 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 		return nil, err
 	}
 	defer readerAt.Close()
-	source := &comicInfoZIPReader{ReaderAt: readerAt}
-	reader, err := zip.NewReader(source, actualSize)
-	if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
+	directory, err := loadZIPDirectory(comicInfoKey{book.ID, version}, readerAt, actualSize)
+	if err != nil {
 		diagnostics.Default().Record(diagnostics.Event{
 			Level:         diagnostics.LevelError,
 			Component:     "archive",
@@ -100,11 +146,11 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 			Detail:        err.Error(),
 			Meta:          map[string]any{"format": formatZIP, "sizeBytes": actualSize},
 		})
-		return nil, fmt.Errorf("%w: %v", ErrInvalidZIP, err)
+		return nil, err
 	}
 	var pages []PageEntry
 	var comicInfo *zip.File
-	for _, file := range reader.File {
+	for i, file := range directory.reader.File {
 		if file.FileInfo().IsDir() || ignoredEntry(file.Name) {
 			continue
 		}
@@ -119,10 +165,7 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 		if cErr != nil {
 			return nil, cErr
 		}
-		offset, err := file.DataOffset()
-		if err != nil {
-			return nil, fmt.Errorf("%w: data offset for %s: %v", ErrInvalidZIP, file.Name, err)
-		}
+
 		pages = append(pages, PageEntry{
 			Name:             file.Name,
 			Format:           formatZIP,
@@ -130,7 +173,7 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 			UncompressedSize: file.UncompressedSize64,
 			Method:           realMethod,
 			MimeType:         mimeType,
-			DataOffset:       offset,
+			ArchiveIndex:     i + 1, // Zero is reserved for older indexes with a stored DataOffset.
 			CRC32:            file.CRC32,
 			Encrypted:        encrypted,
 			EncScheme:        scheme,
@@ -144,13 +187,7 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 	if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok {
 		hint.format = formatZIP
 		if comicInfo != nil {
-			hint.name, hint.zipEntry, hint.zipReader = comicInfo.Name, comicInfo, source
-			defer func() {
-				// Keep the single entry's local-header offset without retaining
-				// the directory or the foreground reader.
-				reader.File = nil
-				source.ReaderAt = nil
-			}()
+			hint.name, hint.zipEntry, hint.zipReader = comicInfo.Name, comicInfo, directory.source
 		}
 	}
 	reportLoadPagesFound(ctx, len(pages))
@@ -167,9 +204,7 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 		pages[index].Number = index + 1
 	}
 
-	if err := z.verifyEncryptedPagesWithReader(ctx, book, pages, readerAt); err != nil {
-		return nil, err
-	}
+	z.rememberDirectory(directory)
 
 	encoded, err := json.Marshal(pages)
 	if err != nil {
@@ -178,8 +213,9 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 	err = z.store.RecordArchiveIndexBuild(
 		ctx, book.ID, version, string(encoded), len(pages), time.Since(started),
 	)
-	if err := database.OptionalCacheWriteError(ctx, "upsert ZIP zip_indexes", err); err != nil {
-		return nil, err
+	writeErr := finishIndexWrite(ctx, err)
+	if writeErr != nil {
+		return pages, writeErr
 	}
 	diagnostics.Default().RecordVerbose(diagnostics.Event{
 		Level:         diagnostics.LevelDebug,
@@ -229,47 +265,6 @@ func (z *ZIPService) ensureEncryptedPagesUnlocked(ctx context.Context, book data
 			hasDirect = true
 		}
 		if _, err := z.readEntryWithPassword(ctx, book, sample, maxPageSize, cand.Password); err == nil {
-			maybeAutoBindArchivePassword(ctx, z.store, book, cand)
-			return nil
-		} else if !isArchivePasswordError(err) {
-			return err
-		}
-	}
-	if hasExplicit || hasDirect {
-		return ErrArchivePasswordInvalid
-	}
-	return ErrArchivePasswordRequired
-}
-
-func (z *ZIPService) verifyEncryptedPagesWithReader(ctx context.Context, book database.Book, pages []PageEntry, readerAt ReaderAtCloser) error {
-	sample, hasEnc := firstEncryptedPageEntry(pages)
-	if !hasEnc {
-		return nil
-	}
-	cands, hasExplicit, err := resolveArchivePasswordCandidates(ctx, z.store, book)
-	if err != nil {
-		return err
-	}
-	if len(cands) == 0 {
-		if hasExplicit {
-			return ErrArchivePasswordInvalid
-		}
-		return ErrArchivePasswordRequired
-	}
-	maxPageSize := z.maxPageSize(ctx)
-	if sample.UncompressedSize > uint64(maxPageSize) || sample.CompressedSize > uint64(maxPageSize) {
-		return ErrPageTooLarge
-	}
-	compressed := make([]byte, int(sample.CompressedSize))
-	if _, err := readerAt.ReadAt(compressed, sample.DataOffset); err != nil {
-		return err
-	}
-	hasDirect := false
-	for _, cand := range cands {
-		if cand.Source == "direct" {
-			hasDirect = true
-		}
-		if _, err := decodeZIPEntryBytes(compressed, sample, maxPageSize, cand.Password); err == nil {
 			maybeAutoBindArchivePassword(ctx, z.store, book, cand)
 			return nil
 		} else if !isArchivePasswordError(err) {
@@ -371,13 +366,38 @@ func (z *ZIPService) readEntryWithPassword(
 ) ([]byte, error) {
 	compressed := make([]byte, int(entry.CompressedSize))
 	reportLoadBytes(ctx, 0, int64(entry.CompressedSize))
-	blockSize := z.store.Int64Setting(ctx, "range_block_size", 1<<20)
-	readerAt, err := openBookReaderAt(ctx, book, z.store, z.client, z.webdav, z.cache, z.logger, blockSize)
+	readerAt, size, err := z.open(ctx, book)
 	if err != nil {
 		return nil, err
 	}
 	defer readerAt.Close()
-	if _, err := readerAt.ReadAt(compressed, entry.DataOffset); err != nil {
+	offset := entry.DataOffset
+	if offset == 0 {
+		key := comicInfoKey{book.ID, bookVersion(book)}
+		directory, ok := z.findDirectory(key)
+		if !ok {
+			directory, err = loadZIPDirectory(key, readerAt, size)
+			if err != nil {
+				return nil, err
+			}
+			z.rememberDirectory(directory)
+		}
+		if entry.ArchiveIndex < 1 || entry.ArchiveIndex > len(directory.reader.File) {
+			return nil, ErrInvalidZIP
+		}
+		file := directory.reader.File[entry.ArchiveIndex-1]
+		if file.Name != entry.Name {
+			return nil, ErrInvalidZIP
+		}
+		offset, err = directory.source.dataOffset(file, readerAt)
+		if err != nil {
+			return nil, fmt.Errorf("%w: data offset for %s: %w", ErrInvalidZIP, entry.Name, err)
+		}
+	}
+	if offset < 0 || offset > size || int64(len(compressed)) > size-offset {
+		return nil, ErrInvalidZIP
+	}
+	if _, err := readerAt.ReadAt(compressed, offset); err != nil {
 		return nil, err
 	}
 	reportLoadStage(ctx, "decompressing", "正在解压页面图像…")

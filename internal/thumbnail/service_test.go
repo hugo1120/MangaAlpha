@@ -855,3 +855,74 @@ VALUES('pb','ps','phys','pf','ps','PhysShot.cbz',123,'','sha',?,?,1,?,?,'scan')`
 		t.Fatalf("union-only reader did not receive union book custom cover: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestColdThumbnailReturnsBeforeBangumiDownloadAndWarmsDisk(t *testing.T) {
+	store, first, _ := thumbnailTestStore(t)
+	service, err := New(store, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(t.Context(), `
+INSERT INTO series_metadata(series_id,bgm_subject_id,cover_source,updated_at)
+VALUES(?,42,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
+		t.Fatal(err)
+	}
+	ctx := database.WithUserScope(t.Context(), database.UserScope{
+		UserID: "fixture-reader", AllowedLibraryIDs: []string{first.LibraryID},
+	})
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	raw := testPNG(t, 42, 24)
+	service.SetBangumiCoverFetcher(func(ctx context.Context, _ string, _ int64) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		scope, _ := database.UserScopeFromContext(ctx)
+		if scope.UserID != "fixture-reader" || !scope.AllowsLibrary(first.LibraryID) || scope.EffectiveShowNSFW() {
+			t.Error("background cover download lost the reader's scope")
+		}
+		select {
+		case <-release:
+			return raw, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	foreground := make(chan error, 1)
+	go func() {
+		data, found, err := service.GetForThumbnail(ctx, first.SeriesID)
+		if err == nil && (found || len(data.Bytes) != 0) {
+			err = fmt.Errorf("cold request returned a cover")
+		}
+		foreground <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cover download did not start")
+	}
+	select {
+	case err := <-foreground:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cold cover blocked the foreground request")
+	}
+	close(release)
+
+	data, found, err := service.GetForThumbnail(ctx, first.SeriesID)
+	if err != nil || !found || data.MediaType != "image/jpeg" || calls.Load() != 1 {
+		t.Fatalf("warmed cover found=%v media=%q calls=%d err=%v", found, data.MediaType, calls.Load(), err)
+	}
+	if _, err := os.Stat(filepath.Join(service.bgmDir, "bgm_42.jpg")); err != nil {
+		t.Fatal(err)
+	}
+}

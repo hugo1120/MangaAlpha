@@ -315,14 +315,9 @@ func (s *Server) routes() chi.Router {
 }
 
 func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
-	asset, err := loadUIAsset("app.html")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	serveValidatedUI(w, r, asset)
+	serveValidatedAsset(w, r, shelfHTML, "no-cache")
 }
 
 func (s *Server) serveLibraryPageOrSPA(w http.ResponseWriter, r *http.Request) {
@@ -437,7 +432,11 @@ func (s *Server) serveUIAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setStaticContentType(w, rel)
-	serveValidatedUI(w, r, asset)
+	cacheControl := "no-cache"
+	if hash := shelfAssetHashes[rel]; hash != "" && r.URL.Query().Get("v") == hash {
+		cacheControl = immutableStaticCache
+	}
+	serveValidatedAsset(w, r, asset, cacheControl)
 }
 
 type uiAsset struct {
@@ -445,7 +444,47 @@ type uiAsset struct {
 	etag string
 }
 
-var embeddedUIAssets sync.Map
+const immutableStaticCache = "public, max-age=31536000, immutable"
+
+var (
+	embeddedUIAssets sync.Map
+	shelfAssetHashes = loadShelfAssetHashes()
+	shelfHTML        = loadShelfHTML()
+	readerHTML       = loadReaderHTML()
+)
+
+func loadShelfAssetHashes() map[string]string {
+	hashes := make(map[string]string, 2)
+	for _, name := range []string{"app.css", "app.js"} {
+		data, _ := staticFiles.ReadFile("static/ui/" + name)
+		sum := sha256.Sum256(data)
+		hashes[name] = fmt.Sprintf("%x", sum[:6])
+	}
+	return hashes
+}
+
+func loadShelfHTML() uiAsset {
+	data, _ := staticFiles.ReadFile("static/ui/app.html")
+	html := string(data)
+	for name, hash := range shelfAssetHashes {
+		url := "/ui/" + name
+		html = strings.ReplaceAll(html, url+`"`, url+"?v="+hash+`"`)
+	}
+	return newUIAsset([]byte(html))
+}
+
+func loadReaderHTML() uiAsset {
+	data, err := staticFiles.ReadFile("static/reader_dist/index.html")
+	if err != nil {
+		return uiAsset{}
+	}
+	return newUIAsset(data)
+}
+
+func newUIAsset(data []byte) uiAsset {
+	sum := sha256.Sum256(data)
+	return uiAsset{data: data, etag: fmt.Sprintf(`"sha256-%x"`, sum[:8])}
+}
 
 func loadUIAsset(name string) (uiAsset, error) {
 	if cached, ok := embeddedUIAssets.Load(name); ok {
@@ -455,18 +494,17 @@ func loadUIAsset(name string) (uiAsset, error) {
 	if err != nil {
 		return uiAsset{}, err
 	}
-	sum := sha256.Sum256(data)
-	asset := uiAsset{data: data, etag: fmt.Sprintf(`"sha256-%x"`, sum[:8])}
+	asset := newUIAsset(data)
 	cached, _ := embeddedUIAssets.LoadOrStore(name, asset)
 	return cached.(uiAsset), nil
 }
 
-func serveValidatedUI(w http.ResponseWriter, r *http.Request, asset uiAsset) {
+func serveValidatedAsset(w http.ResponseWriter, r *http.Request, asset uiAsset, cacheControl string) {
 	etag := asset.etag
 	if acceptsGzip(r) && isCompressibleContentType(w.Header().Get("Content-Type")) {
 		etag = "W/" + etag
 	}
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("ETag", etag)
 	if matchesETag(r, etag, true) {
 		w.WriteHeader(http.StatusNotModified)
@@ -572,11 +610,11 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if rel != "" && rel != "." && !strings.Contains(rel, "..") && rel != "placeholder.txt" {
+	if rel != "" && rel != "." && !strings.Contains(rel, "..") && rel != "placeholder.txt" && rel != "index.html" {
 		if data, err := fs.ReadFile(sub, rel); err == nil {
 			setStaticContentType(w, rel)
 			if strings.HasPrefix(rel, "assets/") {
-				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				w.Header().Set("Cache-Control", immutableStaticCache)
 			} else {
 				w.Header().Set("Cache-Control", "no-cache")
 			}
@@ -590,14 +628,12 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	indexBytes, err := fs.ReadFile(sub, "index.html")
-	if err != nil {
+	if readerHTML.data == nil {
 		http.Error(w, "Built-in reader bundle is not compiled yet. Run scripts/build-reader.sh.", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(indexBytes)
+	serveValidatedAsset(w, r, readerHTML, "no-cache")
 }
 
 func setStaticContentType(w http.ResponseWriter, rel string) {

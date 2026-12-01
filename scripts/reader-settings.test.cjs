@@ -200,14 +200,23 @@ function readerBrowser() {
     requests: [],
     async fetch(url, init) {
       this.requests.push({ url, method: init.method });
-      if (url === '/api/v2/users/me') return Response.json({ id: 'reader' });
-      if (url === '/api/v1/series/example') return Response.json({ id: 'example', metadata: this.seriesMetadata });
-      if (url.startsWith('/api/v1/series/example/books?')) return Response.json({ content: [{ id: 'book' }] });
-      assert.equal(init.headers.get('X-FK115-User-Id'), 'reader');
+      const expectedUser = init.headers.get('X-FK115-User-Id');
+      const boot = init.headers.get('X-FK115-Reader-Boot') === '1';
+      const headers = boot ? { 'X-FK115-User-Id': 'reader' } : {};
+      const json = (body) => Response.json(body, { headers });
+      const book = { id: 'book', seriesId: 'example' };
+      if (url === '/api/v2/users/me') return json({ id: 'reader' });
+      if (url === '/api/v1/series/example') return json({ id: 'example', booksCount: 1, metadata: this.seriesMetadata });
+      if (url.startsWith('/api/v1/series/example/books?')) return json({ content: [book] });
+      if (url === '/api/v1/books/book') return json(book);
+      if (url === '/api/v1/books/book/pages') return json([{ number: 1 }]);
+      if (/^\/api\/v1\/books\/book\/(previous|next)$/.test(url)) return new Response(null, { status: 404, headers });
       if (url.endsWith('/list')) {
-        return Response.json(Object.fromEntries(Object.entries(this.remote)
+        assert.ok(boot || expectedUser === 'reader');
+        return json(Object.fromEntries(Object.entries(this.remote)
           .map(([key, meta]) => [key, { value: JSON.stringify(meta) }])));
       }
+      assert.equal(expectedUser, 'reader');
       assert.equal(url, '/api/v1/client-settings/user');
       assert.equal(init.method, 'PATCH');
       if (this.rejectPatches) return new Response(null, { status: 503 });
@@ -225,7 +234,8 @@ function readerBrowser() {
     const window = new EventTarget();
     const document = new EventTarget();
     const context = vm.createContext({
-      window, document, localStorage, Headers, URLSearchParams, fetch: server.fetch.bind(server),
+      window, document, localStorage, sessionStorage: {}, crypto: globalThis.crypto,
+      Headers, URLSearchParams, fetch: server.fetch.bind(server),
     });
     bridgeScript.runInContext(context);
     const { bridge } = context;

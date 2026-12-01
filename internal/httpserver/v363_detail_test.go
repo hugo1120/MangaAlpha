@@ -54,6 +54,49 @@ func TestV363StaticUIConditionalRequests(t *testing.T) {
 	}
 }
 
+func TestVersionedShelfAssetsAndReaderEntry(t *testing.T) {
+	f := newV33HTTPFixture(t, false, false)
+	get := func(path, etag string, status int) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.SetBasicAuth("owner", v33TestPassword)
+		req.Header.Set("If-None-Match", etag)
+		return f.serve(t, req, status)
+	}
+	home := get("/", "", http.StatusOK).Body.String()
+	for _, name := range []string{"app.js", "app.css"} {
+		path := "/ui/" + name
+		unversioned := get(path, "", http.StatusOK)
+		sum := sha256.Sum256(unversioned.Body.Bytes())
+		versioned := fmt.Sprintf("%s?v=%x", path, sum[:6])
+		if !strings.Contains(home, versioned+`"`) {
+			t.Errorf("served HTML missing %s", versioned)
+		}
+		valid := get(versioned, "", http.StatusOK)
+		if !bytes.Equal(valid.Body.Bytes(), unversioned.Body.Bytes()) || valid.Header().Get("Cache-Control") != immutableStaticCache {
+			t.Errorf("%s did not serve the current immutable asset", versioned)
+		}
+		stale := get(path+"?v=stale", unversioned.Header().Get("ETag"), http.StatusNotModified)
+		if stale.Header().Get("Cache-Control") != "no-cache" {
+			t.Errorf("stale asset cache policy: %v", stale.Header())
+		}
+	}
+	if readerHTML.data == nil {
+		t.Log("reader HTML check requires the compiled bundle")
+		return
+	}
+	for _, path := range []string{"/reader/settings/reader", "/reader/index.html"} {
+		first := get(path, "", http.StatusOK)
+		etag := first.Header().Get("ETag")
+		if etag == "" || first.Header().Get("Cache-Control") != "no-cache" {
+			t.Fatalf("reader entry %s headers = %v", path, first.Header())
+		}
+		cached := get(path, etag, http.StatusNotModified)
+		if cached.Body.Len() != 0 || cached.Header().Get("ETag") != etag {
+			t.Errorf("reader entry %s conditional response = %d bytes, %v", path, cached.Body.Len(), cached.Header())
+		}
+	}
+}
+
 func TestV363ThumbnailCachingAndImportedCover(t *testing.T) {
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)

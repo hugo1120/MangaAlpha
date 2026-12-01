@@ -512,7 +512,7 @@ func (s *Server) komgaBookReadLists(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveSeriesThumbOrPlaceholder(w http.ResponseWriter, r *http.Request, seriesID string) {
-	data, ok, err := s.thumbs.Get(r.Context(), seriesID)
+	data, ok, err := s.thumbs.GetForThumbnail(r.Context(), seriesID)
 	if err != nil || !ok {
 		s.writeUncachedPlaceholder(w)
 		return

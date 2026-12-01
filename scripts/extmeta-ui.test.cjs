@@ -304,6 +304,8 @@ function loadAdminScraperContext({ apiImpl, confirmResult = true, stateInit = {}
   }
 
   const ctx = vm.createContext({
+    currentUserId: () => ctx.state.auth.userId,
+    localStorage: { getItem: () => null, setItem: () => {} },
     document: doc,
     location: { origin: 'http://127.0.0.1:25600', pathname: '/admin', search: '?tab=bangumi' },
     state: Object.assign({

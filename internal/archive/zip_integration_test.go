@@ -6,7 +6,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
@@ -158,4 +163,209 @@ func parseRangeHeader(value string, size int64) (int64, int64, bool) {
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+type countingZIPReader struct {
+	*bytes.Reader
+	reads *atomic.Int64
+}
+
+func (r countingZIPReader) ReadAt(p []byte, off int64) (int, error) {
+	r.reads.Add(1)
+	return r.Reader.ReadAt(p, off)
+}
+
+func (countingZIPReader) Close() error { return nil }
+
+func zipIndexTestService(t *testing.T, size int) (*Service, database.Book) {
+	t.Helper()
+	store, err := database.Open(t.TempDir() + "/catalog.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := t.Context()
+	if err := store.UpsertLibrary(ctx, database.Library{ID: "lib", Name: "Test", RootCID: "root", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('series','lib','folder','Series','Series',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
+ number_sort,created_at,updated_at,seen_scan_id)
+VALUES('book','series','lib','file','folder','book.cbz',?,'fixture','',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'scan');`, size); err != nil {
+		t.Fatal(err)
+	}
+	book, err := store.BookByID(ctx, "book")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caches, err := cache.New(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(store, nil, caches, testLogger())
+	t.Cleanup(service.Close)
+	return service, book
+}
+
+func TestZIPListPagesReadsOnlyCentralDirectory(t *testing.T) {
+	entries := make(map[string][]byte, 50)
+	for i := 1; i <= 50; i++ {
+		var buf bytes.Buffer
+		pixel := image.NewRGBA(image.Rect(0, 0, 1, 1))
+		pixel.SetRGBA(0, 0, color.RGBA{R: uint8(i), G: 40, B: 80, A: 255})
+		if err := png.Encode(&buf, pixel); err != nil {
+			t.Fatal(err)
+		}
+		entries[fmt.Sprintf("%02d.png", i)] = buf.Bytes()
+	}
+	for _, mode := range []string{"plain", "zipcrypto-deflate", "aes256-ae2"} {
+		t.Run(mode, func(t *testing.T) {
+			const fixturePassword = "fixture-only"
+			var raw []byte
+			if mode == "plain" {
+				var buf bytes.Buffer
+				writer := zip.NewWriter(&buf)
+				for name, data := range entries {
+					page, err := writer.Create(name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := page.Write(data); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+				raw = buf.Bytes()
+			} else {
+				raw = buildEncryptedTestZIP(t, entries, fixturePassword, mode)
+			}
+			service, book := zipIndexTestService(t, len(raw))
+
+			var reads atomic.Int64
+			service.zip.open = func(context.Context, database.Book) (ReaderAtCloser, int64, error) {
+				return countingZIPReader{bytes.NewReader(raw), &reads}, int64(len(raw)), nil
+			}
+
+			pages, err := service.zip.ListPages(t.Context(), book)
+			if err != nil || len(pages) != len(entries) {
+				t.Fatalf("ListPages returned %d pages, error %v", len(pages), err)
+			}
+			if count := reads.Load(); count > 3 || count == 0 {
+				t.Fatalf("50-page ListPages made %d ReadAt calls, want at most 3", count)
+			}
+			t.Logf("50-page ListPages used %d ReadAt calls", reads.Load())
+			if mode != "plain" {
+				if err := service.store.SaveArchivePasswordBinding(t.Context(), book, fixturePassword); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, number := range []int{1, 50} {
+				page, err := service.zip.ReadPage(t.Context(), book, number)
+				name := fmt.Sprintf("%02d.png", number)
+				if err != nil || page.Entry.Name != name || !bytes.Equal(page.Data, entries[name]) {
+					t.Fatalf("page %d differs from original PNG: %v", number, err)
+				}
+			}
+			if count := reads.Load(); count > 7 {
+				t.Fatalf("index and two page reads made %d ReadAt calls", count)
+			}
+			// A new service can resolve a page from an index persisted with no data offsets.
+			reopened := NewZIPService(service.store, nil, service.zip.cache, testLogger())
+			reopened.open = service.zip.open
+			ctx := context.WithValue(t.Context(), skipPageCacheKey{}, true)
+			page, err := reopened.ReadPage(ctx, book, 50)
+			if err != nil || !bytes.Equal(page.Data, entries["50.png"]) {
+				t.Fatalf("read from persisted index: %v", err)
+			}
+			// Existing indexes carry the resolved offset and can skip the directory entirely.
+			original, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy := pages[49]
+			legacy.DataOffset, err = original.File[legacy.ArchiveIndex-1].DataOffset()
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy.ArchiveIndex = 0
+			legacy.Number = 1
+			index, err := json.Marshal([]PageEntry{legacy})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := service.store.RecordArchiveIndexBuild(ctx, book.ID, bookVersion(book), string(index), 1, 0); err != nil {
+				t.Fatal(err)
+			}
+			before := reads.Load()
+			page, err = reopened.ReadPage(ctx, book, 1)
+			if err != nil || !bytes.Equal(page.Data, entries["50.png"]) || reads.Load()-before != 1 {
+				t.Fatalf("read from legacy index used %d reads, error %v", reads.Load()-before, err)
+			}
+		})
+	}
+}
+
+type indexWaitingContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (ctx indexWaitingContext) Done() <-chan struct{} {
+	close(ctx.waiting)
+	return ctx.Context.Done()
+}
+
+func TestZIPListPagesSharesBuildAfterFirstCallerCancels(t *testing.T) {
+	raw := makeTestZIP(t)
+	service, book := zipIndexTestService(t, len(raw))
+	entered, release := make(chan struct{}), make(chan struct{})
+	var opens, reads atomic.Int64
+	service.zip.open = func(ctx context.Context, _ database.Book) (ReaderAtCloser, int64, error) {
+		if opens.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, 0, ctx.Err()
+			}
+		}
+		return countingZIPReader{bytes.NewReader(raw), &reads}, int64(len(raw)), nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	listed := make(chan error, 1)
+	go func() {
+		_, err := service.ListPages(ctx, book)
+		listed <- err
+	}()
+	<-entered
+
+	second := make(chan error, 1)
+	waitCtx := indexWaitingContext{
+		Context: database.WithOptionalCacheWrites(withLogicalBookContext(t.Context(), book), testLogger()),
+		waiting: make(chan struct{}),
+	}
+	go func() {
+		_, err := service.listPagesDirect(waitCtx, book)
+		second <- err
+	}()
+	<-waitCtx.waiting
+	cancel()
+	if err := <-listed; !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled index waiter: %v", err)
+	}
+	close(release)
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ReadPage(t.Context(), book, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := opens.Load(); got != 2 {
+		t.Fatalf("expected one index open and one image open, got %d", got)
+	}
 }

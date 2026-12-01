@@ -3,13 +3,16 @@ package archive
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
@@ -17,6 +20,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -59,6 +63,7 @@ type Service struct {
 	volumePrefetch *VolumeIndexPrefetcher
 	loadTracker    *LoadTracker
 	comicInfo      *comicInfoCache
+	indexFlights   singleflight.Group
 }
 
 func NewService(
@@ -185,7 +190,71 @@ func (s *Service) effectiveFormat(ctx context.Context, book database.Book) strin
 	return archiveFormat(book.Name)
 }
 
+type sharedIndexKey struct{}
+
+type indexWriteError struct{ error }
+
+func finishIndexWrite(ctx context.Context, err error) error {
+	if err != nil && ctx.Value(sharedIndexKey{}) == true {
+		return indexWriteError{err}
+	}
+	return database.OptionalCacheWriteError(ctx, "upsert archive index", err)
+}
+
+func sharedIndexError(ctx context.Context, err error) error {
+	if writeErr, ok := err.(indexWriteError); ok {
+		return database.OptionalCacheWriteError(ctx, "upsert archive index", writeErr.error)
+	}
+	return err
+}
+
 func (s *Service) listPagesDirect(ctx context.Context, book database.Book) ([]PageEntry, error) {
+	if IsPDF(book.Name) {
+		return s.pdf.listPages(ctx, book)
+	}
+	logical, _ := logicalBookFromContext(ctx)
+	// A union binding or explicit unlock can supply a different password for the
+	// same physical file. Share only results with the same password context.
+	password, explicit := explicitArchivePasswordFromContext(ctx)
+	digest := sha256.Sum256([]byte(password))
+	key := fmt.Sprintf("%q:%q:%q:%t:%x", book.ID, bookVersion(book), logical.ID, explicit, digest)
+	type indexResult struct {
+		pages    []PageEntry
+		hint     comicInfoHint
+		takeHint sync.Once
+	}
+	flight := s.indexFlights.DoChan(key, func() (any, error) {
+		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		var hint comicInfoHint
+		buildCtx = context.WithValue(buildCtx, comicInfoHintKey{}, &hint)
+		buildCtx = context.WithValue(buildCtx, sharedIndexKey{}, true)
+		pages, err := s.buildPageIndex(buildCtx, book)
+		return &indexResult{pages: pages, hint: hint}, err
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-flight:
+		index := result.Val.(*indexResult)
+		if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok {
+			index.takeHint.Do(func() { *hint = index.hint })
+		}
+		return index.pages, sharedIndexError(ctx, result.Err)
+	}
+}
+
+func (s *Service) listZIPPages(ctx context.Context, book database.Book) ([]PageEntry, error) {
+	pages, err := s.zip.ListPages(ctx, book)
+	if err == nil || pages != nil {
+		if unlockErr := s.zip.ensureEncryptedPagesUnlocked(ctx, book, pages); unlockErr != nil {
+			return nil, unlockErr
+		}
+	}
+	return pages, err
+}
+
+func (s *Service) buildPageIndex(ctx context.Context, book database.Book) ([]PageEntry, error) {
 	primary := s.effectiveFormat(ctx, book)
 	var (
 		pages []PageEntry
@@ -193,11 +262,9 @@ func (s *Service) listPagesDirect(ctx context.Context, book database.Book) ([]Pa
 	)
 	switch primary {
 	case formatZIP:
-		pages, err = s.zip.ListPages(ctx, book)
+		pages, err = s.listZIPPages(ctx, book)
 	case formatRAR:
 		pages, err = s.rar.ListPages(ctx, book)
-	case formatPDF:
-		return s.pdf.listPages(ctx, book)
 	default:
 		return nil, ErrUnsupportedArchive
 	}
@@ -217,48 +284,41 @@ func (s *Service) listPagesDirect(ctx context.Context, book database.Book) ([]Pa
 			})
 			switch detected {
 			case formatZIP:
-				return s.zip.ListPages(ctx, book)
+				return s.listZIPPages(ctx, book)
 			case formatRAR:
 				return s.rar.ListPages(ctx, book)
 			}
 		}
 	}
-	return nil, err
+	return pages, err
 }
 
 func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNumber int) (PageData, error) {
 	started := time.Now()
-	primary := s.effectiveFormat(ctx, book)
-	var (
-		page PageData
-		err  error
-	)
-	switch primary {
-	case formatZIP:
-		page, err = s.zip.ReadPage(ctx, book, pageNumber)
-	case formatRAR:
-		page, err = s.rar.ReadPage(ctx, book, pageNumber)
-	case formatPDF:
+	var page PageData
+	var err error
+	if IsPDF(book.Name) {
 		page, err = s.pdf.readPage(ctx, book, pageNumber)
-	default:
-		return PageData{}, ErrUnsupportedArchive
-	}
-	if err != nil && ((primary == formatZIP && errors.Is(err, ErrInvalidZIP)) || (primary == formatRAR && errors.Is(err, ErrInvalidRAR))) {
-		if detected := s.detectMagicFormat(ctx, book); detected != "" && detected != primary {
-			diagnostics.Default().Record(diagnostics.Event{
-				Level:         diagnostics.LevelWarn,
-				Component:     "archive",
-				Stage:         "archive_fallback",
-				Action:        "magic_detect",
-				CorrelationID: book.ID,
-				Detail:        "archive file header differs from extension during page read; falling back by magic bytes",
-				Meta:          map[string]any{"format": primary, "fallbackFormat": detected, "pageNumber": pageNumber},
-			})
-			switch detected {
-			case formatZIP:
-				page, err = s.zip.ReadPage(ctx, book, pageNumber)
-			case formatRAR:
-				page, err = s.rar.ReadPage(ctx, book, pageNumber)
+	} else {
+		var pages []PageEntry
+		pages, err = s.listPagesDirect(ctx, book)
+		if err == nil {
+			if pageNumber < 1 || pageNumber > len(pages) {
+				err = sql.ErrNoRows
+			} else {
+				entry := pages[pageNumber-1]
+				format := entry.Format
+				if format == "" {
+					format = archiveFormat(book.Name)
+				}
+				switch format {
+				case formatZIP:
+					page, err = s.zip.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
+				case formatRAR:
+					page, err = s.rar.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
+				default:
+					err = ErrUnsupportedArchive
+				}
 			}
 		}
 	}
@@ -272,7 +332,7 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 			DurationMs:    time.Since(started).Milliseconds(),
 			CorrelationID: book.ID,
 			Detail:        err.Error(),
-			Meta:          map[string]any{"format": primary, "pageNumber": pageNumber},
+			Meta:          map[string]any{"format": archiveFormat(book.Name), "pageNumber": pageNumber},
 		})
 		return PageData{}, err
 	}

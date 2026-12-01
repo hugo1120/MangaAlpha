@@ -74,6 +74,7 @@ interface KomgaBookDTO {
     seriesTitle?: string;
     name: string;
     number: number;
+    readerSourceOrder?: number;
     fileLastModified?: string;
     sizeBytes?: number;
     media?: {
@@ -105,6 +106,9 @@ interface ChapterRecord {
     lastPageRead: number;
     isBookmarked: boolean;
 }
+
+type KomgaPage = { number: number; sizeBytes?: number };
+type ClientSettings = Record<string, { value?: string }>;
 
 interface SeriesBundle {
     mangaId: number;
@@ -239,9 +243,10 @@ interface KomgaAPIError extends Error {
     status?: number;
 }
 
-async function komgaFetch<T>(path: string, init?: RequestInit): Promise<T> {
+async function komgaResponse(path: string, init?: RequestInit, expectedUser?: Promise<string>): Promise<Response> {
     const headers = new Headers(init?.headers ?? {});
     headers.set('X-FK115-UI', '1');
+    if (expectedUser) headers.set('X-FK115-Reader-Boot', '1');
     if (init?.body !== undefined && !headers.has('Content-Type')) {
         headers.set('Content-Type', 'application/json');
     }
@@ -255,8 +260,11 @@ async function komgaFetch<T>(path: string, init?: RequestInit): Promise<T> {
         window.location.assign(`/login?redirect=${redirect}`);
         throw new Error('Authentication required');
     }
-    if (resp.status === 204) {
-        return undefined as T;
+    if (expectedUser) {
+        const userId = await expectedUser;
+        if (!userId || resp.headers.get('X-FK115-User-Id') !== userId) {
+            throw new Error('Active session user changed; please reload.');
+        }
     }
     if (!resp.ok) {
         let msg = `HTTP ${resp.status}`;
@@ -274,7 +282,12 @@ async function komgaFetch<T>(path: string, init?: RequestInit): Promise<T> {
         err.status = resp.status;
         throw err;
     }
-    return (await resp.json()) as T;
+    return resp;
+}
+
+async function komgaFetch<T>(path: string, init?: RequestInit, expectedUser?: Promise<string>): Promise<T> {
+    const response = await komgaResponse(path, init, expectedUser);
+    return response.status === 204 ? undefined as T : await response.json() as T;
 }
 
 class KomgaBridgeImpl {
@@ -301,6 +314,21 @@ class KomgaBridgeImpl {
     private progressSequence = 0;
 
     private progressReplay?: Promise<void>;
+
+    private replayedBooks = new Set<string>();
+
+    private entryPages = new Map<string, Promise<KomgaPage[]>>();
+
+    private encryptedBooks = new Set<string>();
+
+    private warmPage?: {
+        pathname: string;
+        lowBandwidth: string | null;
+        revision: number;
+        response: Promise<Blob | null>;
+    };
+
+    public onChapterListRefreshed?: (mangaId: number, result: ReturnType<KomgaBridgeImpl['buildChaptersGql']>) => void;
 
     private livePages = new Map<number, number>();
 
@@ -364,6 +392,7 @@ class KomgaBridgeImpl {
             `/admin/api/books/${encodeURIComponent(bookId)}/unlock`,
             {
                 method: 'POST',
+                headers: this.userBoundHeaders(),
                 body: JSON.stringify({ password }),
             },
         );
@@ -650,8 +679,7 @@ class KomgaBridgeImpl {
     }
 
     private async ensureClientSettingsSynced(refresh = false): Promise<void> {
-        const uid = await this.ensureUserContext();
-        if (!uid || this.identityMismatch) return;
+        if (this.identityMismatch) return;
         if (this.clientSettingsSyncPromise) return this.clientSettingsSyncPromise;
         if (this.clientSettingsLoaded && !refresh) return;
         this.clientSettingsSyncPromise = this.loadAndFlushClientSettings();
@@ -663,13 +691,14 @@ class KomgaBridgeImpl {
     }
 
     private async loadAndFlushClientSettings(): Promise<void> {
-        const headers = this.userBoundHeaders();
         try {
-            const remote = await komgaFetch<Record<string, { value?: string }>>(
+            const remote = await komgaFetch<ClientSettings>(
                 '/api/v1/client-settings/user/list',
-                { cache: 'no-store', headers },
+                { cache: 'no-store' },
+                this.ensureUserContext(),
             );
             if (this.identityMismatch) return;
+            const headers = this.userBoundHeaders();
 
             const pending = this.readPendingMeta();
             const globalMeta = parseClientMeta(remote?.[GLOBAL_META_SETTING_KEY]?.value) ?? {};
@@ -831,37 +860,124 @@ class KomgaBridgeImpl {
             this.flushAllProgress();
             this.incognito = true;
         }
-        await this.ensureClientSettingsSynced();
-        const bundle = await this.loadSeriesBundle(seriesId, true);
-        const found = bundle.chaptersDesc.find((c) => c.bookId === bookId) ?? bundle.chaptersDesc[bundle.chaptersDesc.length - 1];
-        if (!found) {
-            throw new Error('该系列下没有可阅读的漫画卷');
+        const user = this.ensureUserContext();
+        const settings = this.ensureClientSettingsSynced();
+        const seriesPath = `/api/v1/series/${encodeURIComponent(seriesId)}`;
+        const bookPath = `/api/v1/books/${encodeURIComponent(bookId)}`;
+        const seriesRequest = komgaFetch<KomgaSeriesDTO>(seriesPath, undefined, user);
+        const bookRequest = komgaFetch<KomgaBookDTO>(bookPath, undefined, user);
+        const neighbor = (direction: 'previous' | 'next') =>
+            komgaFetch<KomgaBookDTO>(`${bookPath}/${direction}`, undefined, user).catch((err: KomgaAPIError) => {
+                if (err.status === 404) return undefined;
+                throw err;
+            });
+        const previousRequest = neighbor('previous');
+        const nextRequest = neighbor('next');
+        const pages = komgaFetch<KomgaPage[]>(`${bookPath}/pages`, undefined, user);
+        this.entryPages.set(bookId, pages);
+        // The viewer handles an encrypted archive once its password dialog is mounted.
+        void pages.catch(() => {});
+        if (pageOneBased !== undefined && Number.isSafeInteger(pageOneBased) && pageOneBased >= 1 &&
+            !this.encryptedBooks.has(bookId)) {
+            this.warmInitialPage(bookId, bookPath, pageOneBased, user);
         }
-        if (pageOneBased !== undefined && pageOneBased >= 1) {
-            found.lastPageRead = Math.max(0, pageOneBased - 1);
+
+        const [series, initialBook, previous, next] = await Promise.all([
+            seriesRequest, bookRequest, previousRequest, nextRequest, settings,
+        ]);
+        if (this.identityMismatch || initialBook.seriesId !== seriesId) {
+            throw new Error('未找到该系列下的漫画卷');
+        }
+        await this.progressReplay;
+        // Only a book whose queued write was replayed can have a stale boot DTO.
+        const books = await Promise.all(
+            [previous, initialBook, next].filter((book): book is KomgaBookDTO => book?.seriesId === seriesId)
+                .map((book) => this.replayedBooks.has(book.id)
+                    ? komgaFetch<KomgaBookDTO>(`/api/v1/books/${encodeURIComponent(book.id)}`, { headers: this.userBoundHeaders() })
+                    : book),
+        );
+        const mangaId = this.getOrCreateMangaId(seriesId);
+        const startIndex = books.findIndex((book) => book.id === bookId);
+        const order = initialBook.readerSourceOrder ?? startIndex + 1;
+        const bundle = this.buildSeriesBundle(series, books, order - startIndex);
+        const found = bundle.chaptersDesc.find((chapter) => chapter.bookId === bookId)!;
+        if (pageOneBased !== undefined && Number.isSafeInteger(pageOneBased) && pageOneBased >= 1) {
+            found.lastPageRead = pageOneBased - 1;
             this.livePages.delete(found.chapterId);
         }
-        return { mangaId: bundle.mangaId, sourceOrder: found.sourceOrder };
+
+        if (series.booksCount > books.length) {
+            void this.loadFullChapterList(bundle);
+        }
+        return { mangaId, sourceOrder: found.sourceOrder };
     }
 
-    private async loadSeriesBundle(seriesId: string, forceRefresh = false): Promise<SeriesBundle> {
-        const mangaId = this.getOrCreateMangaId(seriesId);
-        if (!forceRefresh) {
-            const cached = this.bundles.get(mangaId);
-            if (cached) return cached;
+    private warmInitialPage(bookId: string, bookPath: string, page: number, user: Promise<string>): void {
+        const pathname = `${bookPath}/pages/${page}`;
+        const url = new URL(this.readerPageURL(pathname, bookId), window.location.origin);
+        const lowBandwidth = url.searchParams.get('low_bw');
+        url.searchParams.set('updateProgress', 'false');
+        const controller = new AbortController();
+        const response = komgaResponse(url.pathname + url.search, { signal: controller.signal }, user)
+            .then((res) => res.blob())
+            .catch(() => null);
+        const warm = { pathname, lowBandwidth, revision: this.lowBandwidthRevision, response };
+        this.warmPage = warm;
+        setTimeout(() => {
+            controller.abort();
+            if (this.warmPage === warm) this.warmPage = undefined;
+        }, 30_000);
+    }
+
+    public getWarmedPage(src: string): Promise<Blob | null> | undefined {
+        const warm = this.warmPage;
+        if (!warm || this.identityMismatch || warm.revision !== this.lowBandwidthRevision) return undefined;
+        const url = new URL(src, window.location.origin);
+        if (url.origin === window.location.origin && url.pathname === warm.pathname &&
+            url.searchParams.get('low_bw') === warm.lowBandwidth) {
+            return warm.response;
         }
+        return undefined;
+    }
 
+    private async loadFullChapterList(bundle: SeriesBundle): Promise<void> {
+        try {
+            const { content = [] } = await komgaFetch<{ content?: KomgaBookDTO[] }>(
+                `/api/v1/series/${encodeURIComponent(bundle.seriesId)}/books?unpaged=true&sort=metadata.numberSort,asc`,
+                { headers: this.userBoundHeaders() },
+            );
+            if (this.identityMismatch || this.bundles.get(bundle.mangaId) !== bundle || !content.length) return;
+            const full = this.buildSeriesBundle(bundle.series, content, 1, bundle);
+            this.onChapterListRefreshed?.(full.mangaId, this.buildChaptersGql(full));
+        } catch {
+            // The seeded reader and adjacent volumes remain available.
+        }
+    }
+
+    private async loadSeriesBundle(seriesId: string): Promise<SeriesBundle> {
         await this.progressReplay;
-        const [series, booksResp] = await Promise.all([
-            komgaFetch<KomgaSeriesDTO>(`/api/v1/series/${encodeURIComponent(seriesId)}`),
-            komgaFetch<{ content?: KomgaBookDTO[] }>(
-                `/api/v1/series/${encodeURIComponent(seriesId)}/books?unpaged=true&sort=metadata.numberSort,asc`,
-            ),
+        const path = `/api/v1/series/${encodeURIComponent(seriesId)}`;
+        const headers = this.userBoundHeaders();
+        const [series, { content = [] }] = await Promise.all([
+            komgaFetch<KomgaSeriesDTO>(path, { headers }),
+            komgaFetch<{ content?: KomgaBookDTO[] }>(`${path}/books?unpaged=true&sort=metadata.numberSort,asc`, { headers }),
         ]);
+        return this.buildSeriesBundle(series, content);
+    }
 
-        const booksAsc = booksResp.content ?? [];
+    private buildSeriesBundle(
+        series: KomgaSeriesDTO, booksAsc: KomgaBookDTO[], firstOrder = 1, seed?: SeriesBundle,
+    ): SeriesBundle {
+        const seriesId = series.id;
+        const mangaId = this.getOrCreateMangaId(seriesId);
+        const seedChapters = new Map(seed?.chaptersDesc.map((chapter) => [chapter.bookId, chapter]));
         const chaptersAsc: ChapterRecord[] = booksAsc.map((b, idx) => {
-            const sourceOrder = idx + 1;
+            const existing = seedChapters.get(b.id);
+            if (existing) {
+                existing.chapterNumber = idx + 1;
+                return existing;
+            }
+            const sourceOrder = firstOrder + idx;
             const bookKey = `${seriesId}::${b.id}`;
             let chapterId = this.bookKeyToChapterId.get(bookKey);
             if (chapterId === undefined) {
@@ -910,7 +1026,7 @@ class KomgaBridgeImpl {
         if (!seriesId) {
             throw new Error('未找到对应的漫画系列上下文，请从书架重新打开');
         }
-        return this.loadSeriesBundle(seriesId, false);
+        return this.loadSeriesBundle(seriesId);
     }
 
     public getLivePage(chapterId: number): number | undefined {
@@ -981,6 +1097,7 @@ class KomgaBridgeImpl {
                 if (!entry) continue;
                 const bookId = decodeURIComponent(key.slice(prefix.length));
                 this.progressSequence = Math.max(this.progressSequence, entry.sequence);
+                this.replayedBooks.add(bookId);
                 this.progressWrites.set(bookId, { pending: entry, ready: true });
                 replay.push(this.sendProgressWrite(bookId));
             }
@@ -1105,7 +1222,7 @@ class KomgaBridgeImpl {
         const s = bundle.series;
         const metaNodes = this.getMangaMeta(bundle.mangaId);
         const authors = (s.booksMetadata?.authors ?? []).map((a) => a.name).join(', ');
-        const unreadCount = bundle.chaptersDesc.filter((c) => !c.isRead).length;
+        const unreadCount = s.booksUnreadCount ?? bundle.chaptersDesc.filter((c) => !c.isRead).length;
         const genreSet = new Set<string>();
         [...(s.metadata?.genres ?? []), ...(s.metadata?.tags ?? [])].forEach((tag) => {
             const trimmed = typeof tag === 'string' ? tag.trim() : '';
@@ -1127,7 +1244,7 @@ class KomgaBridgeImpl {
             artist: authors,
             description: s.metadata?.summary ?? '',
             unreadCount,
-            downloadCount: bundle.chaptersDesc.length,
+            downloadCount: s.booksCount,
             bookmarkCount: 0,
             hasDuplicateChapters: false,
             lastFetchedAt: '0',
@@ -1149,7 +1266,7 @@ class KomgaBridgeImpl {
             meta: metaNodes,
             chapters: {
                 __typename: 'ChapterNodeList',
-                totalCount: bundle.chaptersDesc.length,
+                totalCount: s.booksCount,
             },
             trackRecords: {
                 __typename: 'TrackRecordNodeList',
@@ -1177,6 +1294,24 @@ class KomgaBridgeImpl {
             lastReadAt: '0',
             lastPageRead: c.lastPageRead,
             pageCount: c.pageCount,
+        };
+    }
+
+    private buildChaptersGql(bundle: SeriesBundle) {
+        const nodes = bundle.chaptersDesc.map((c) => this.buildChapterGql(c));
+        return {
+            chapters: {
+                __typename: 'ChapterNodeList',
+                nodes,
+                pageInfo: {
+                    __typename: 'PageInfo',
+                    endCursor: null,
+                    hasNextPage: false,
+                    hasPreviousPage: false,
+                    startCursor: null,
+                },
+                totalCount: nodes.length,
+            },
         };
     }
 
@@ -1420,21 +1555,7 @@ class KomgaBridgeImpl {
             case 'GET_CHAPTERS_MANGA': {
                 const mangaId = Number(variables?.condition?.mangaId ?? variables?.mangaId);
                 const bundle = await this.ensureBundleByMangaId(mangaId);
-                const nodes = bundle.chaptersDesc.map((c) => this.buildChapterGql(c));
-                return {
-                    chapters: {
-                        __typename: 'ChapterNodeList',
-                        nodes,
-                        pageInfo: {
-                            __typename: 'PageInfo',
-                            endCursor: null,
-                            hasNextPage: false,
-                            hasPreviousPage: false,
-                            startCursor: null,
-                        },
-                        totalCount: nodes.length,
-                    },
-                };
+                return this.buildChaptersGql(bundle);
             }
 
             case 'GET_CHAPTER_PAGES_FETCH': {
@@ -1444,12 +1565,17 @@ class KomgaBridgeImpl {
                     throw new Error(`未找到章节缓存 (#${chapterId})`);
                 }
                 const bundle = this.bundles.get(chap.mangaId);
-                let komgaPages: { number: number; sizeBytes?: number }[] | null = null;
+                let pending = this.entryPages.get(chap.bookId);
+                this.entryPages.delete(chap.bookId);
+                let komgaPages: KomgaPage[] | null = null;
                 while (komgaPages === null) {
                     try {
-                        komgaPages = await komgaFetch<{ number: number; sizeBytes?: number }[]>(
+                        const request = pending ?? komgaFetch<KomgaPage[]>(
                             `/api/v1/books/${encodeURIComponent(chap.bookId)}/pages`,
+                            { headers: this.userBoundHeaders() },
                         );
+                        pending = undefined;
+                        komgaPages = await request;
                     } catch (err) {
                         const apiErr = err as KomgaAPIError;
                         const isPwErr =
@@ -1458,6 +1584,7 @@ class KomgaBridgeImpl {
                         if (!isPwErr || !this.passwordPromptHandler) {
                             throw err;
                         }
+                        this.encryptedBooks.add(chap.bookId);
                         const seriesTitle =
                             bundle?.series.metadata?.title?.trim() || bundle?.series.name || '';
                         // If another chapter's password dialog is currently open, wait for it first

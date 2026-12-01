@@ -460,7 +460,24 @@ func (s *Server) komgaBookByID(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, ok, bookMeta))
+	dto := bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, ok, bookMeta)
+	if r.Header.Get("X-FK115-Reader-Boot") == "1" {
+		// The scoped book and series above authorize this lookup. Match the
+		// series book order so the seeded reader can keep its existing URLs.
+		var order int
+		err := s.store.DB().QueryRowContext(r.Context(), `
+SELECT count(*)+1 FROM books
+WHERE series_id=? AND library_id=?
+AND (effective_number_sort, name COLLATE NOCASE, id) < (?, ?, ?)`,
+			book.SeriesID, book.LibraryID, book.NumberSort, book.Name, book.ID,
+		).Scan(&order)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		dto["readerSourceOrder"] = order
+	}
+	writeJSON(w, 200, dto)
 }
 
 func (s *Server) seriesDTOs(r *http.Request, items []database.Series) ([]any, error) {
@@ -832,7 +849,7 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 		s.komgaBookPlaceholderThumbnail(w, r)
 		return
 	}
-	data, ok, err := s.thumbs.GetBookCover(r.Context(), id)
+	data, ok, err := s.thumbs.GetBookCoverForThumbnail(r.Context(), id)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 		return
@@ -872,7 +889,7 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 	if s.thumbs == nil {
 		_, err = s.store.SeriesByID(r.Context(), id)
 	} else {
-		data, ok, err = s.thumbs.Get(r.Context(), id)
+		data, ok, err = s.thumbs.GetForThumbnail(r.Context(), id)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")

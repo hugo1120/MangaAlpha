@@ -832,11 +832,16 @@ test('v3.6.0 renderAdminBangumi skips scrape-runs fetches and renderAdminJobs pl
     ],
   };
 
+  const coverStorage = new Map();
   const ctx = vm.createContext({
+    localStorage: {
+      getItem: (key) => coverStorage.get(key) ?? null,
+      setItem: (key, value) => coverStorage.set(key, value),
+    },
     document: doc,
     location: { origin: 'http://127.0.0.1:25600', pathname: '/admin', search: '?tab=jobs' },
     state: {
-      auth: { userId: 'u-admin', isAdmin: true },
+      auth: { authenticated: true, userId: 'u-admin', isAdmin: true },
       adminTab: 'jobs',
       bgmProxyProbeHTML: '',
       bgmAgentIncludeNsfw: false,
@@ -871,10 +876,13 @@ test('v3.6.0 renderAdminBangumi skips scrape-runs fetches and renderAdminJobs pl
       if (url === '/admin/api/metadata/overview') return { repos: [], sources: [], libraryChains: {}, syncs: [] };
       if (url.startsWith('/admin/api/bangumi/runs')) return bgmRunsFixture;
       if (url === '/admin/api/metadata/scrape-runs') return extRunsFixture;
+      if (url.startsWith('/admin/api/cover-jobs')) {
+        return [{ id: 'cover-job', status: 'success', completedAt: '2026-11-29T12:00:00Z' }];
+      }
       return [];
     },
   });
-  vm.runInContext(slice, ctx);
+  vm.runInContext(coverURLSource + '\n' + slice, ctx);
 
   // 1. renderAdminBangumi must NOT fetch /bangumi/runs or /metadata/scrape-runs
   await ctx.renderAdminBangumi(body);
@@ -887,6 +895,9 @@ test('v3.6.0 renderAdminBangumi skips scrape-runs fetches and renderAdminJobs pl
   await ctx.renderAdminJobs(body);
   assert.ok(requestedURLs.some((u) => u.startsWith('/admin/api/bangumi/runs')));
   assert.ok(requestedURLs.includes('/admin/api/metadata/scrape-runs'));
+
+  const coverVersion = coverStorage.get('fk115_cover_ver_u-admin');
+  assert.ok(Number(coverVersion) > 0, 'a completed cover job must persist a new cover version');
 
   const html = body.innerHTML;
   const order = [
@@ -911,6 +922,9 @@ test('v3.6.0 renderAdminBangumi skips scrape-runs fetches and renderAdminJobs pl
   // Active scrape run schedules 2400ms live poll
   assert.equal(pollCalls.length, 1);
   assert.equal(pollCalls[0].ms, 2400);
+
+  await ctx.renderAdminJobs(body);
+  assert.equal(coverStorage.get('fk115_cover_ver_u-admin'), coverVersion);
 
   // Idle jobs call stopPolling
   const stopsBefore = stopPolls;
@@ -1720,6 +1734,7 @@ test('v3.6.0 Review-1 P1-4/P2-1/P1-3: one-shot async callbacks guard route/user 
   let detail404 = false;
   let holdRequests = false;
   const ctx = vm.createContext({
+    localStorage: { getItem: () => null, setItem: () => {} },
     document: doc,
     URLSearchParams,
     location: { pathname: '/series/s-os', search: '', origin: 'http://127.0.0.1:25600' },

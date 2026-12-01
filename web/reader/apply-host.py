@@ -179,6 +179,7 @@ export default defineConfig(() => ({
     )
 
     entry_tsx = root / "src" / "index.tsx"
+    replace_exact(entry_tsx, "import { App } from '@/App';", "import { App, preloadReaderEntry } from '@/App';")
     replace_exact(
         entry_tsx,
         """initializeLocalization().catch(defaultPromiseErrorHandler('i18n', true));
@@ -192,6 +193,7 @@ root.render(
 );""",
         """const container = document.getElementById('root');
 const root = createRoot(container!);
+preloadReaderEntry();
 initializeLocalization()
     .catch(defaultPromiseErrorHandler('i18n', true))
     .finally(() => {
@@ -378,6 +380,8 @@ export class SubpathUtil {
         """import { BaseClient } from '@/lib/requests/client/BaseClient.ts';
 import { GET_GLOBAL_METADATA, GET_GLOBAL_METADATAS } from '@/lib/graphql/metadata/GlobalMetadataQuery.ts';
 import { GET_MANGA_META } from '@/lib/graphql/manga/MangaQuery.ts';
+import { GET_CHAPTERS_READER } from '@/lib/graphql/chapter/ChapterQuery.ts';
+import { ChapterOrderBy, SortOrder } from '@/lib/graphql/generated/graphql-base.types.ts';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     )
     replace_exact(
@@ -417,6 +421,13 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
             link: KomgaHostBridge.createApolloLink(),
         });
         const { cache } = this.client;
+        KomgaHostBridge.onChapterListRefreshed = (mangaId, data) => {
+            cache.writeQuery({
+                query: GET_CHAPTERS_READER,
+                variables: { condition: { mangaId }, order: [{ by: ChapterOrderBy.SourceOrder, byType: SortOrder.Desc }] },
+                data,
+            });
+        };
         KomgaHostBridge.onReaderMetadataRefreshed = (globalKeys, mangaIds) => {
             cache.batch({
                 update: () => {
@@ -749,6 +760,35 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         const img = new Image();
         img.onload = () => {
             onPageImageLoad?.(index, img.naturalWidth, img.naturalHeight);""",
+    )
+
+    replace_exact(
+        reader_utils,
+        "import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';",
+        """import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+    )
+    replace_exact(
+        reader_utils,
+        """        img.crossOrigin = 'anonymous';
+        img.src = url;""",
+        """        img.crossOrigin = 'anonymous';
+        const warmPage = KomgaHostBridge.getWarmedPage(url);
+        if (warmPage) {
+            void warmPage.then((blob) => {
+                if (!blob) {
+                    img.src = url;
+                    return;
+                }
+                const objectUrl = URL.createObjectURL(blob);
+                const cleanup = () => URL.revokeObjectURL(objectUrl);
+                img.addEventListener('load', cleanup, { once: true });
+                img.addEventListener('error', cleanup, { once: true });
+                img.src = objectUrl;
+            });
+        } else {
+            img.src = url;
+        }""",
     )
 
     # 8a. Fill missing Simplified Chinese translation for upstream auto-crop setting
@@ -1280,6 +1320,19 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     )
     replace_exact(chapters_state, "            navigate('', {", "            navigate({ search, hash }, {")
 
+    replace_exact(
+        chapters_state,
+        "(newMangaChapters[newMangaChapters.length - chapterSourceOrder] ?? null)",
+        "newMangaChapters.find((chapter) => chapter.sourceOrder === chapterSourceOrder)",
+    )
+    replace_exact(chapters_state, "filterChapters(mangaChapters ?? newMangaChapters,", "filterChapters(newMangaChapters,")
+    replace_exact(chapters_state, "                mangaChapters: prevState.mangaChapters ?? newMangaChapters,", "                mangaChapters: newMangaChapters,")
+    replace_exact(chapters_state, "    mangaChapters: ReaderStateChapters['mangaChapters'],\n", "")
+    reader_screen = root / "src/features/reader/screens/Reader.tsx"
+    replace_exact(reader_screen, "const { mangaChapters, initialChapter,", "const { initialChapter,")
+    replace_exact(reader_screen, "        'mangaChapters',\n", "")
+    replace_exact(reader_screen, "        chapterSourceOrder,\n        mangaChapters,\n", "        chapterSourceOrder,\n")
+
     pages_state = root / "src/features/reader/viewer/hooks/useReaderSetPagesState.ts"
     replace_exact(
         pages_state,
@@ -1547,6 +1600,84 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         "                <BookIndexProgress bookId={KomgaHostBridge.getBookIdForChapter(chapterId)} />",
     )
 
+    request_manager = root / "src/lib/requests/RequestManager.ts"
+    replace_exact(
+        request_manager,
+        "import { AuthManager } from '@/features/authentication/AuthManager.ts';",
+        """import { AuthManager } from '@/features/authentication/AuthManager.ts';
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+    )
+    replace_exact(
+        request_manager,
+        """    private async fetchImageViaFetchApi(
+        url: string,
+        { priority, shouldDecode, disableCors, ignoreQueue }: ImageRequestOptions = {},
+    )""",
+        """    private async fetchImageViaFetchApi(
+        url: string,
+        { priority, shouldDecode, disableCors, ignoreQueue }: ImageRequestOptions = {},
+        warmPage?: Promise<Blob | null>,
+    )""",
+    )
+    replace_exact(
+        request_manager,
+        """            () =>
+                this.restClient
+                    .fetcher(url, {
+                        checkResponseIsJson: false,
+                        config: {
+                            signal,
+                            priority: 'low',
+                        },
+                    })
+                    .then((data) => data.blob())
+                    .then((data) => URL.createObjectURL(data))
+                    .then(async (imageUrl) => {
+                        objectUrl = imageUrl;
+
+                        await this.optionallyDecodeImage(imageUrl, shouldDecode, disableCors);
+
+                        return imageUrl;
+                    }),""",
+        """            async () => {
+                const warmed = warmPage && await warmPage;
+                signal.throwIfAborted();
+                const blob = warmed ?? await this.restClient.fetcher(url, {
+                    checkResponseIsJson: false,
+                    config: { signal, priority: 'low' },
+                }).then((data) => data.blob());
+                signal.throwIfAborted();
+                if (!blob) throw new Error('Missing image response');
+                if (disposed) throw new DOMException('Image request disposed', 'AbortError');
+                objectUrl = URL.createObjectURL(blob);
+                return this.optionallyDecodeImage(objectUrl, shouldDecode, disableCors);
+            },""",
+    )
+    replace_exact(
+        request_manager,
+        """        if (finalOptions.useFetchApi) {
+            return this.fetchImageViaFetchApi(url, { ...finalOptions, shouldDecode });
+        }""",
+        """        const warmPage = KomgaHostBridge.getWarmedPage(url);
+        if (warmPage || finalOptions.useFetchApi) {
+            return this.fetchImageViaFetchApi(url, { ...finalOptions, shouldDecode }, warmPage);
+        }""",
+    )
+
+    replace_exact(
+        request_manager,
+        "        let objectUrl: string = '';",
+        "        let objectUrl: string = '';\n        let disposed = false;",
+    )
+    replace_exact(
+        request_manager,
+        "            cleanup: () => URL.revokeObjectURL(objectUrl),",
+        """            cleanup: () => {
+                disposed = true;
+                URL.revokeObjectURL(objectUrl);
+            },""",
+    )
+
     spinner_img = root / "src" / "base" / "components" / "SpinnerImage.tsx"
     replace_exact(
         spinner_img,
@@ -1564,6 +1695,14 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         spinner_img,
         "    const { t } = useLingui();",
         "    const { t } = useLingui();\n    const src = useReaderPageURL(originalSrc);",
+    )
+    replace_exact(
+        spinner_img,
+        """            imageRequest.cleanup();
+            imageRequest.abortRequest(new Error('Component was unmounted'));""",
+        """            void imageRequest.response.catch(() => {});
+            imageRequest.cleanup();
+            imageRequest.abortRequest(new DOMException('Component was unmounted', 'AbortError'));""",
     )
     replace_exact(
         spinner_img,

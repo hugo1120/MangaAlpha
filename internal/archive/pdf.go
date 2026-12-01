@@ -60,26 +60,28 @@ func (s *pdfService) index(ctx context.Context, book database.Book) (pdfIndex, e
 	if err != nil || ok {
 		return pdfIndex{pages: pages, size: book.Size}, err
 	}
-	flightKey := fmt.Sprintf("%t:%s:%s", database.OptionalCacheWrites(ctx), book.ID, bookVersion(book))
+	flightKey := fmt.Sprintf("%q:%q", book.ID, bookVersion(book))
 	flight := s.indexFlights.DoChan(flightKey, func() (any, error) {
+		buildCtx, timeout := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer timeout()
+		ctx, cancel := s.readContext(buildCtx)
+		defer cancel()
 		if pages, ok, err := s.cachedIndex(ctx, book); err != nil || ok {
 			return pdfIndex{pages: pages, size: book.Size}, err
 		}
-		ctx, cancel := s.readContext(ctx)
-		defer cancel()
 		source, size, err := s.open(ctx, book)
 		if err != nil {
 			return nil, err
 		}
 		defer source.Close()
-		return s.buildAndStore(ctx, book, source, size)
+		return s.buildAndStore(context.WithValue(ctx, sharedIndexKey{}, true), book, source, size)
 	})
 	select {
 	case <-ctx.Done():
 		return pdfIndex{}, ctx.Err()
 	case result := <-flight:
-		if result.Err != nil {
-			return pdfIndex{}, result.Err
+		if err := sharedIndexError(ctx, result.Err); err != nil {
+			return pdfIndex{}, err
 		}
 		return result.Val.(pdfIndex), nil
 	}
@@ -107,8 +109,8 @@ func (s *pdfService) buildAndStore(ctx context.Context, book database.Book, sour
 		return pdfIndex{}, err
 	}
 	err = s.store.RecordArchiveIndexBuild(ctx, book.ID, bookVersion(book), string(encoded), len(pages), time.Since(started))
-	if err := database.OptionalCacheWriteError(ctx, "upsert PDF zip_indexes", err); err != nil {
-		return pdfIndex{}, err
+	if err := finishIndexWrite(ctx, err); err != nil {
+		return pdfIndex{pages: pages, size: size}, err
 	}
 	reportLoadPagesFound(ctx, len(pages))
 	return pdfIndex{pages: pages, size: size}, nil

@@ -64,7 +64,31 @@ type comicInfoCache struct {
 	parser     ComicInfoParser
 }
 
-type comicInfoZIPReader struct{ io.ReaderAt }
+// zip.File retains its ReaderAt. Attach the request's reader only for the
+// local-header lookup, so cached entries never retain a closed reader.
+type comicInfoZIPReader struct {
+	io.ReaderAt
+	mu      sync.Mutex
+	offsets map[*zip.File]int64
+}
+
+func (r *comicInfoZIPReader) dataOffset(file *zip.File, source io.ReaderAt) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if offset, ok := r.offsets[file]; ok {
+		return offset, nil
+	}
+	r.ReaderAt = source
+	offset, err := file.DataOffset()
+	r.ReaderAt = nil
+	if err == nil {
+		if r.offsets == nil {
+			r.offsets = make(map[*zip.File]int64)
+		}
+		r.offsets[file] = offset
+	}
+	return offset, err
+}
 
 type comicInfoHintKey struct{}
 type suppressComicInfoKey struct{}
@@ -320,8 +344,6 @@ func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint
 	entry := hint.zipEntry
 	var encrypted bool
 	if entry != nil {
-		hint.zipReader.ReaderAt = readerAt
-		defer func() { hint.zipReader.ReaderAt = nil }()
 		encrypted = entry.Flags&1 != 0
 	} else {
 		reader, err := zip.NewReader(readerAt, size)
@@ -355,7 +377,12 @@ func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint
 	if err != nil {
 		return nil, err
 	}
-	offset, err := entry.DataOffset()
+	var offset int64
+	if hint.zipReader != nil {
+		offset, err = hint.zipReader.dataOffset(entry, readerAt)
+	} else {
+		offset, err = entry.DataOffset()
+	}
 	if err != nil {
 		return nil, err
 	}

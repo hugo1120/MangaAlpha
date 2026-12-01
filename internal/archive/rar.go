@@ -170,8 +170,8 @@ func (r *RARService) ListPages(ctx context.Context, book database.Book) ([]PageE
 
 	reportLoadPagesFound(ctx, len(pages))
 	err = r.saveIndex(ctx, book, pages, time.Since(started))
-	if err := database.OptionalCacheWriteError(ctx, "upsert RAR zip_indexes", err); err != nil {
-		return nil, err
+	if err := finishIndexWrite(ctx, err); err != nil {
+		return pages, err
 	}
 	diagnostics.Default().RecordVerbose(diagnostics.Event{
 		Level:         diagnostics.LevelDebug,

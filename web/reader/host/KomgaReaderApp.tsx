@@ -46,7 +46,33 @@ const blackLoadingFallback = {
     ),
 };
 
-const { Reader } = loadable(() => import('@/features/reader/screens/Reader.tsx'), blackLoadingFallback);
+const loadReader = () => import('@/features/reader/screens/Reader.tsx');
+const { Reader } = loadable(loadReader, blackLoadingFallback);
+
+let readerEntry: { key: string; ready: ReturnType<typeof KomgaHostBridge.prepareEntry> } | undefined;
+
+function prepareReaderEntry(seriesId: string, bookId: string, params: URLSearchParams) {
+    const page = params.get('page');
+    const parsedPage = page && /^\d+$/.test(page) ? Number(page) : undefined;
+    const pageNumber = parsedPage !== undefined && Number.isSafeInteger(parsedPage) && parsedPage >= 1
+        ? parsedPage : undefined;
+    const incognito = params.has('incognito');
+    const key = JSON.stringify([seriesId, bookId, pageNumber, incognito]);
+    if (readerEntry?.key !== key) {
+        void loadReader().catch(() => {});
+        const ready = KomgaHostBridge.prepareEntry(seriesId, bookId, pageNumber, incognito);
+        void ready.catch(() => {});
+        readerEntry = { key, ready };
+    }
+    return readerEntry.ready;
+}
+
+export function preloadReaderEntry() {
+    const match = window.location.pathname.match(/^\/reader\/series\/([^/]+)\/book\/([^/]+)(?:\/|$)/);
+    if (match) {
+        prepareReaderEntry(decodeURIComponent(match[1]), decodeURIComponent(match[2]), new URLSearchParams(window.location.search));
+    }
+}
 const { GlobalReaderSettings } = loadable(
     () => import('@/features/reader/settings/screens/GlobalReaderSettings.tsx'),
     { fallback: <LoadingPlaceholder /> },
@@ -138,14 +164,7 @@ const KomgaEntryRedirect: React.FC = () => {
 
     useEffect(() => {
         let cancelled = false;
-        const pageRaw = searchParams.get('page');
-        const pageNum = pageRaw ? parseInt(pageRaw, 10) : undefined;
-        KomgaHostBridge.prepareEntry(
-            seriesId,
-            bookId,
-            pageNum && !Number.isNaN(pageNum) && pageNum >= 1 ? pageNum : undefined,
-            searchParams.has('incognito'),
-        )
+        prepareReaderEntry(seriesId, bookId, searchParams)
             .then(({ mangaId, sourceOrder }) => {
                 if (cancelled) return;
                 navigate({

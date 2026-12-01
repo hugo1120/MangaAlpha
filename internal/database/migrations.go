@@ -155,6 +155,9 @@ func applyMigrations(db *sql.DB) error {
 	if err := ensureMultiUserMigration(db); err != nil {
 		return err
 	}
+	if err := ensureKoboSchema(db); err != nil {
+		return err
+	}
 	if err := ensureUserDevices(db); err != nil {
 		return err
 	}
@@ -1759,6 +1762,83 @@ ON CONFLICT(kind, row_id) DO UPDATE SET gen = gen + 1`); err != nil {
 		if err := upsertSetting(ctx, tx, seriesBookTagsFTSMigrationKey, now, now); err != nil {
 			return err
 		}
+	}
+	return tx.Commit()
+}
+
+func ensureKoboSchema(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, table := range []string{"collections", "readlists"} {
+		if err := addColumnIfMissingTx(tx, table, "kobo_sync", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`
+CREATE INDEX IF NOT EXISTS idx_collections_kobo ON collections(user_id) WHERE kobo_sync=1;
+CREATE INDEX IF NOT EXISTS idx_readlists_kobo ON readlists(user_id) WHERE kobo_sync=1;
+CREATE TABLE IF NOT EXISTS kobo_devices (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_preview TEXT NOT NULL DEFAULT '',
+  model_id TEXT NOT NULL DEFAULT '',
+  custom_width INTEGER NOT NULL DEFAULT 0,
+  custom_height INTEGER NOT NULL DEFAULT 0,
+  is_color INTEGER NOT NULL DEFAULT 0,
+  reading_direction TEXT NOT NULL DEFAULT 'RTL' CHECK(reading_direction IN ('RTL','LTR')),
+  spread_mode TEXT NOT NULL DEFAULT 'split' CHECK(spread_mode IN ('split','rotate','keep')),
+  crop_margins INTEGER NOT NULL DEFAULT 1,
+  gamma REAL NOT NULL DEFAULT 1.0,
+  anti_rainbow INTEGER NOT NULL DEFAULT 0,
+  unread_only INTEGER NOT NULL DEFAULT 0,
+  detected_model TEXT NOT NULL DEFAULT '',
+  detected_at INTEGER NOT NULL DEFAULT 0,
+  sync_point_json TEXT NOT NULL DEFAULT '{}',
+  last_sync_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kobo_devices_user ON kobo_devices(user_id,id);
+CREATE TABLE IF NOT EXISTS kobo_device_entitlements (
+  device_id TEXT NOT NULL REFERENCES kobo_devices(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK(item_type IN ('comic','upload')),
+  item_id TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  is_removed INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(device_id,item_type,item_id)
+);
+CREATE TABLE IF NOT EXISTS kobo_uploads (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  target_device_id TEXT NOT NULL DEFAULT '',
+  filename TEXT NOT NULL,
+  title TEXT NOT NULL,
+  authors TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  language TEXT NOT NULL DEFAULT '',
+  file_path TEXT NOT NULL,
+  kepub_path TEXT NOT NULL DEFAULT '',
+  cover_path TEXT NOT NULL DEFAULT '',
+  size_bytes INTEGER NOT NULL DEFAULT 0 CHECK(size_bytes>=0),
+  is_kepub INTEGER NOT NULL DEFAULT 0,
+  convert_to_kepub INTEGER NOT NULL DEFAULT 1,
+  progress_percent REAL NOT NULL DEFAULT 0,
+  completed INTEGER NOT NULL DEFAULT 0,
+  reading_state_json TEXT NOT NULL DEFAULT '{}',
+  last_read_at INTEGER NOT NULL DEFAULT 0,
+  deleted_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kobo_uploads_user ON kobo_uploads(user_id,deleted_at,created_at,id);
+`); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

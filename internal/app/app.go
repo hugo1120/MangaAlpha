@@ -25,6 +25,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
+	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
@@ -58,6 +59,7 @@ type App struct {
 	covers     *thumbnail.BatchManager
 	tasks      *maintenance.Manager
 	archive    *archive.Service
+	Kobo       *kobo.Service
 	bangumi    *bangumi.Service
 	metadata   *extmeta.Manager
 	updater    *updater.Service
@@ -78,7 +80,7 @@ type App struct {
 	lanErr    string
 }
 
-func New(_ context.Context, options Options) (*App, error) {
+func New(ctx context.Context, options Options) (*App, error) {
 	if options.LoopbackToken != "" && options.Host != "127.0.0.1" {
 		return nil, errors.New("loopback guard requires IPv4 loopback")
 	}
@@ -207,6 +209,15 @@ func New(_ context.Context, options Options) (*App, error) {
 		store.Close()
 		return nil, err
 	}
+	koboService, err := kobo.NewService(ctx, dataDir, store, archiveService)
+	if err != nil {
+		metadataManager.Close()
+		_ = bangumiService.Close()
+		archiveService.Close()
+		scanManager.Close()
+		store.Close()
+		return nil, fmt.Errorf("init Kobo service: %w", err)
+	}
 	store.SetImportedCoverCleanup(metadataManager.RemoveUnusedImportedCovers)
 	thumbnailService.SetExternalCoverFetcher(metadataManager.FetchCover)
 	publicCovers := rate.NewLimiter(12, 8)
@@ -265,7 +276,7 @@ func New(_ context.Context, options Options) (*App, error) {
 		server: server, httpSrv: handler, rawHandler: rawHandler, store: store, scanner: scanManager, pipelines: pipelineManager,
 		covers: coverManager, tasks: maintenanceManager, archive: archiveService, bangumi: bangumiService,
 		updater: updaterService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
-		publicCov: publicCoverFetcher,
+		publicCov: publicCoverFetcher, Kobo: koboService,
 	}, nil
 }
 
@@ -513,10 +524,17 @@ func (a *App) Shutdown(ctx context.Context) error {
 	if err != nil {
 		_ = a.server.Close()
 	}
-	return errors.Join(lanErr, err)
+	var koboErr error
+	if a.Kobo != nil {
+		koboErr = a.Kobo.Wait(ctx)
+	}
+	return errors.Join(lanErr, err, koboErr)
 }
 
 func (a *App) cancelWork() {
+	if a.Kobo != nil {
+		a.Kobo.Stop()
+	}
 	if a.httpSrv != nil {
 		a.httpSrv.CloseSSE()
 	}
@@ -571,6 +589,9 @@ func (a *App) closeResources() error {
 	a.tasks.Close()
 	a.covers.Close()
 	a.scanner.Close()
+	if a.Kobo != nil {
+		a.Kobo.Close()
+	}
 	a.archive.Close()
 	if a.updater != nil {
 		a.updater.Close()

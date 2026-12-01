@@ -305,6 +305,7 @@ type BookReadProgress struct {
 }
 
 type Collection struct {
+	KoboSync  bool      `json:"koboSync"`
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	Ordered   bool      `json:"ordered"`
@@ -315,6 +316,7 @@ type Collection struct {
 }
 
 type ReadList struct {
+	KoboSync  bool      `json:"koboSync"`
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	Summary   string    `json:"summary"`

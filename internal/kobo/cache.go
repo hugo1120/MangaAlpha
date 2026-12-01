@@ -1,0 +1,238 @@
+package kobo
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const DefaultCacheMaxBytes int64 = 10 << 30
+
+var (
+	ErrCacheTooLarge = errors.New("KePub exceeds Kobo cache capacity")
+	ErrCacheCleared  = errors.New("Kobo cache was cleared during conversion")
+)
+
+type CacheKey struct {
+	BookID, ProfileHash, Revision string
+}
+
+func (key CacheKey) filename() string {
+	encoded, _ := json.Marshal(key)
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]) + ".kepub.epub"
+}
+
+type CacheStats struct {
+	FileCount            int
+	TotalBytes, MaxBytes int64
+}
+
+type cacheFile struct {
+	size     int64
+	lastUsed time.Time
+}
+
+type Cache struct {
+	dir             string
+	mu              sync.Mutex
+	files           map[string]cacheFile
+	total, maxBytes int64
+	generation      uint64
+}
+
+func NewCache(dir string, maxBytes int64) (*Cache, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultCacheMaxBytes
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	c := &Cache{dir: dir, files: make(map[string]cacheFile), maxBytes: maxBytes}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		base, ok := strings.CutSuffix(entry.Name(), ".kepub.epub")
+		if !ok || len(base) != 64 || !entry.Type().IsRegular() {
+			continue
+		}
+		if _, err := hex.DecodeString(base); err != nil {
+			continue
+		}
+		stat, err := entry.Info()
+		if err != nil {
+			return nil, err
+		}
+		c.files[entry.Name()] = cacheFile{stat.Size(), stat.ModTime()}
+		c.total += stat.Size()
+	}
+	if err := c.evict(maxBytes, ""); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Cache) Get(key CacheKey) (string, bool) {
+	name := key.filename()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.files[name]
+	if !ok {
+		return "", false
+	}
+	location := filepath.Join(c.dir, name)
+	now := time.Now()
+	if err := os.Chtimes(location, now, now); errors.Is(err, os.ErrNotExist) {
+		delete(c.files, name)
+		c.total -= entry.size
+		return "", false
+	}
+	entry.lastUsed = now
+	c.files[name] = entry
+	return location, true
+}
+
+func (c *Cache) Write(ctx context.Context, key CacheKey, write func(io.Writer) error) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	generation := c.generation
+	c.mu.Unlock()
+
+	name := key.filename()
+	location := filepath.Join(c.dir, name)
+	tmp, discard, err := tempOutput(location)
+	if err != nil {
+		return "", err
+	}
+	defer discard()
+	if err := write(tmp); err != nil {
+		return "", err
+	}
+	stat, err := tmp.Stat()
+	if err != nil {
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if c.generation != generation {
+		return "", ErrCacheCleared
+	}
+	if stat.Size() > c.maxBytes {
+		return "", ErrCacheTooLarge
+	}
+	existing := c.files[name]
+	if err := c.evict(c.maxBytes-stat.Size()+existing.size, name); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp.Name(), location); err != nil {
+		return "", err
+	}
+	now := time.Now()
+	_ = os.Chtimes(location, now, now)
+	c.files[name] = cacheFile{stat.Size(), now}
+	c.total += stat.Size() - existing.size
+	return location, nil
+}
+
+func (c *Cache) Stats() CacheStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return CacheStats{FileCount: len(c.files), TotalBytes: c.total, MaxBytes: c.maxBytes}
+}
+
+func (c *Cache) Clear() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation++
+	return c.evict(0, "")
+}
+
+func (c *Cache) SetMaxBytes(maxBytes int64) error {
+	if maxBytes <= 0 {
+		return errors.New("Kobo cache limit must be positive")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.evict(maxBytes, ""); err != nil {
+		return err
+	}
+	c.maxBytes = maxBytes
+	return nil
+}
+
+// A zero limit also removes zero-byte files during Clear.
+func (c *Cache) evict(limit int64, keep string) error {
+	if c.total <= limit && limit != 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.files))
+	for name := range c.files {
+		if name != keep {
+			names = append(names, name)
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		a, b := c.files[names[i]].lastUsed, c.files[names[j]].lastUsed
+		if a.Equal(b) {
+			return names[i] < names[j]
+		}
+		return a.Before(b)
+	})
+	for _, name := range names {
+		if c.total <= limit && limit != 0 {
+			break
+		}
+		err := os.Remove(filepath.Join(c.dir, name))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		c.total -= c.files[name].size
+		delete(c.files, name)
+	}
+	return nil
+}
+
+func tempOutput(destination string) (*os.File, func(), error) {
+	f, err := os.CreateTemp(filepath.Dir(destination), ".kobo-*.tmp")
+	if err != nil {
+		return nil, nil, err
+	}
+	return f, func() {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+	}, nil
+}
+
+func publishFile(destination string, write func(*os.File) error) error {
+	f, discard, err := tempOutput(destination)
+	if err != nil {
+		return err
+	}
+	defer discard()
+	if err := write(f); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), destination)
+}

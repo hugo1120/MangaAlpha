@@ -313,7 +313,10 @@ func (r *RARService) ReadPage(
 	if pageNumber < 1 || pageNumber > len(pages) {
 		return PageData{}, sql.ErrNoRows
 	}
-	entry := pages[pageNumber-1]
+	return r.readIndexedPage(ctx, book, pages[pageNumber-1], pageNumber, len(pages))
+}
+
+func (r *RARService) readIndexedPage(ctx context.Context, book database.Book, entry PageEntry, pageNumber, total int) (PageData, error) {
 	maxPageSize := r.maxPageSize(ctx)
 	if entry.UncompressedSize > uint64(maxPageSize) ||
 		entry.CompressedSize > uint64(maxPageSize) {
@@ -357,9 +360,9 @@ func (r *RARService) ReadPage(
 		}
 		return nil, ErrArchivePasswordRequired
 	}
-	if hasExplicit {
+	if hasExplicit || skipsPageCache(ctx) {
 		data, err := loader(ctx)
-		return PageData{Entry: entry, Data: data, TotalPages: len(pages)}, err
+		return PageData{Entry: entry, Data: data, TotalPages: total}, err
 	}
 	pageKey := fmt.Sprintf("%s:%s:%d", book.ID, bookVersion(book), pageNumber)
 	data, _, err := r.cache.GetOrLoad(
@@ -367,7 +370,7 @@ func (r *RARService) ReadPage(
 		r.store.Int64Setting(ctx, "page_cache_max_bytes", 5<<30),
 		loader,
 	)
-	return PageData{Entry: entry, Data: data, TotalPages: len(pages)}, err
+	return PageData{Entry: entry, Data: data, TotalPages: total}, err
 }
 
 func (r *RARService) listFiles(

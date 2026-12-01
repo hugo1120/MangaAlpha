@@ -1,0 +1,208 @@
+package kobo
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/archive"
+	"github.com/xJogger/fake-komga-115/internal/database"
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/tiff"
+	_ "golang.org/x/image/webp"
+)
+
+const (
+	epubMimetype  = "application/epub+zip"
+	epubContainer = `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`
+)
+
+// PageSource calls beforePage before reading each original page, then calls
+// visit once with the image. Both callbacks run synchronously in page order.
+type PageSource func(ctx context.Context, beforePage func(context.Context) error, visit func(archive.ConversionPage) error) error
+
+type ComicMeta struct {
+	ID, Title, Author, Language string
+	Modified                    time.Time
+}
+
+func writeMimetype(zw *zip.Writer) error {
+	w, err := zw.CreateRaw(&zip.FileHeader{Name: "mimetype", Method: zip.Store, CRC32: crc32.ChecksumIEEE([]byte(epubMimetype)), CompressedSize64: uint64(len(epubMimetype)), UncompressedSize64: uint64(len(epubMimetype))})
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(w, epubMimetype)
+	return err
+}
+
+func writeEPUBEntry(zw *zip.Writer, name, content string) error {
+	w, err := zw.Create(name)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(w, content)
+	return err
+}
+
+func xmlText(value string) string {
+	var out bytes.Buffer
+	_ = xml.EscapeText(&out, []byte(value))
+	return out.String()
+}
+
+// ConvertComicToKepub writes fixed-layout EPUB3 to dst. A caller publishing a
+// file should commit it only after this function succeeds.
+func ConvertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, device database.KoboDevice,
+	source PageSource, wait func(context.Context) error,
+) error {
+	model, err := ResolveModel(device)
+	if err != nil {
+		return err
+	}
+	if device.Gamma == 0 {
+		device.Gamma = 1
+	}
+	direction := "rtl"
+	if strings.EqualFold(device.ReadingDirection, "LTR") {
+		direction = "ltr"
+	}
+	zw := zip.NewWriter(dst)
+	if err := writeMimetype(zw); err != nil {
+		return err
+	}
+	if err := writeEPUBEntry(zw, "META-INF/container.xml", epubContainer); err != nil {
+		return err
+	}
+	count := 0
+	err = source(ctx, func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if wait != nil {
+			return wait(ctx)
+		}
+		return nil
+	}, func(page archive.ConversionPage) error {
+		src, err := decodeComicPage(page)
+		if err != nil {
+			return err
+		}
+		bounds := src.Bounds()
+		if device.CropMargins {
+			bounds = cropComicMargins(src)
+		}
+		for _, part := range comicParts(bounds, device.SpreadMode, direction) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			img := processComicImage(src, part, model, device)
+			count++
+			if err := writeComicPage(zw, count, img, direction); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if count == 0 {
+		return errors.New("comic has no pages")
+	}
+	if err := writeComicPackage(zw, meta, count, direction); err != nil {
+		return err
+	}
+	return zw.Close()
+}
+
+func decodeComicPage(page archive.ConversionPage) (image.Image, error) {
+	if page.Rendered != nil {
+		return page.Rendered, nil
+	}
+	config, _, err := image.DecodeConfig(bytes.NewReader(page.Data))
+	if err != nil {
+		return nil, fmt.Errorf("comic page image header: %w", err)
+	}
+	// Cap decoded source memory before allocating. Output has a tighter cap.
+	if config.Width < 1 || config.Height < 1 || max(config.Width, config.Height) > 32768 ||
+		config.Width > 64_000_000/config.Height {
+		return nil, archive.ErrPageTooLarge
+	}
+	img, _, err := image.Decode(bytes.NewReader(page.Data))
+	if err != nil {
+		return nil, fmt.Errorf("decode comic page: %w", err)
+	}
+	return img, nil
+}
+
+func writeComicPage(zw *zip.Writer, number int, img image.Image, direction string) error {
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("OEBPS/images/%d.jpg", number), Method: zip.Store})
+	if err != nil {
+		return err
+	}
+	if err := jpeg.Encode(w, img, &jpeg.Options{Quality: 82}); err != nil {
+		return err
+	}
+	width, height := img.Bounds().Dx(), img.Bounds().Dy()
+	xhtml := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" dir="%s"><head><title>%d</title><meta name="viewport" content="width=%d, height=%d"/><style>html,body{margin:0;padding:0}img{display:block}</style></head><body><div id="book-columns"><div id="book-inner"><span class="koboSpan" id="kobo.1.1"><img src="images/%d.jpg" width="%d" height="%d" alt="Page %d"/></span></div></div></body></html>`,
+		direction, number, width, height, number, width, height, number)
+	return writeEPUBEntry(zw, fmt.Sprintf("OEBPS/page-%d.xhtml", number), xhtml)
+}
+
+func writeComicPackage(zw *zip.Writer, meta ComicMeta, count int, direction string) error {
+	if meta.Language == "" {
+		meta.Language = "und"
+	}
+	if meta.Modified.IsZero() {
+		meta.Modified = time.Unix(0, 0)
+	}
+	title, id := xmlText(meta.Title), xmlText(meta.ID)
+	if title == "" {
+		title = "Comic"
+	}
+	if id == "" {
+		id = title
+	}
+	var manifest, spine strings.Builder
+	if meta.Author != "" {
+		fmt.Fprintf(&manifest, "<dc:creator>%s</dc:creator>", xmlText(meta.Author))
+	}
+	fmt.Fprintf(&manifest, `<meta property="dcterms:modified">%s</meta><meta property="rendition:layout">pre-paginated</meta><meta property="rendition:spread">none</meta></metadata>
+<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>`,
+		meta.Modified.UTC().Format("2006-01-02T15:04:05Z"))
+	for n := 1; n <= count; n++ {
+		cover := ""
+		if n == 1 {
+			cover = ` properties="cover-image"`
+		}
+		fmt.Fprintf(&manifest, `<item id="image%d" href="images/%d.jpg" media-type="image/jpeg"%s/><item id="page%d" href="page-%d.xhtml" media-type="application/xhtml+xml"/>`, n, n, cover, n, n)
+		fmt.Fprintf(&spine, `<itemref idref="page%d"/>`, n)
+	}
+	opf := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="book-id">%s</dc:identifier><dc:title>%s</dc:title><dc:language>%s</dc:language>%s</manifest><spine toc="ncx" page-progression-direction="%s">%s</spine></package>`, id, title, xmlText(meta.Language), manifest.String(), direction, spine.String())
+	if err := writeEPUBEntry(zw, "OEBPS/content.opf", opf); err != nil {
+		return err
+	}
+	if err := writeEPUBEntry(zw, "OEBPS/nav.xhtml", fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>%s</title></head><body><nav epub:type="toc" id="toc"><h1>Contents</h1><ol><li><a href="page-1.xhtml">%s</a></li></ol></nav></body></html>`, title, title)); err != nil {
+		return err
+	}
+	return writeEPUBEntry(zw, "OEBPS/toc.ncx", fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="%s"/><meta name="dtb:depth" content="1"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head><docTitle><text>%s</text></docTitle><navMap><navPoint id="start" playOrder="1"><navLabel><text>%s</text></navLabel><content src="page-1.xhtml"/></navPoint></navMap></ncx>`, id, title, title))
+}

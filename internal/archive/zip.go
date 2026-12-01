@@ -298,7 +298,10 @@ func (z *ZIPService) ReadPage(ctx context.Context, book database.Book, pageNumbe
 	if pageNumber < 1 || pageNumber > len(pages) {
 		return PageData{}, sql.ErrNoRows
 	}
-	entry := pages[pageNumber-1]
+	return z.readIndexedPage(ctx, book, pages[pageNumber-1], pageNumber, len(pages))
+}
+
+func (z *ZIPService) readIndexedPage(ctx context.Context, book database.Book, entry PageEntry, pageNumber, total int) (PageData, error) {
 	maxPageSize := z.maxPageSize(ctx)
 	if entry.UncompressedSize > uint64(maxPageSize) ||
 		entry.CompressedSize > uint64(maxPageSize) {
@@ -342,9 +345,9 @@ func (z *ZIPService) ReadPage(ctx context.Context, book database.Book, pageNumbe
 		}
 		return nil, ErrArchivePasswordRequired
 	}
-	if hasExplicit {
+	if hasExplicit || skipsPageCache(ctx) {
 		data, err := loader(ctx)
-		return PageData{Entry: entry, Data: data, TotalPages: len(pages)}, err
+		return PageData{Entry: entry, Data: data, TotalPages: total}, err
 	}
 	pageKey := fmt.Sprintf("%s:%s:%d", book.ID, bookVersion(book), pageNumber)
 	if entry.Method == zip.Deflate || entry.Encrypted {
@@ -353,10 +356,10 @@ func (z *ZIPService) ReadPage(ctx context.Context, book database.Book, pageNumbe
 			z.store.Int64Setting(ctx, "page_cache_max_bytes", 5<<30),
 			loader,
 		)
-		return PageData{Entry: entry, Data: data, TotalPages: len(pages)}, err
+		return PageData{Entry: entry, Data: data, TotalPages: total}, err
 	}
 	data, err := loader(ctx)
-	return PageData{Entry: entry, Data: data, TotalPages: len(pages)}, err
+	return PageData{Entry: entry, Data: data, TotalPages: total}, err
 }
 
 func (z *ZIPService) readEntryWithPassword(

@@ -1,0 +1,393 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+	"time"
+)
+
+func koboSyncOption(options []*bool) *bool {
+	if len(options) == 0 {
+		return nil
+	}
+	return options[0]
+}
+
+type KoboDevice struct {
+	ID, UserID, Name, TokenPreview   string
+	TokenHash                        string `json:"-"`
+	ModelID                          string
+	CustomWidth, CustomHeight        int
+	IsColor                          bool
+	ReadingDirection, SpreadMode     string
+	CropMargins                      bool
+	Gamma                            float64
+	AntiRainbow, UnreadOnly          bool
+	DetectedModel                    string
+	DetectedAt                       int64
+	SyncPointJSON                    string
+	LastSyncAt, CreatedAt, UpdatedAt int64
+}
+
+const koboDeviceColumns = `id,user_id,name,token_hash,token_preview,model_id,custom_width,custom_height,
+is_color,reading_direction,spread_mode,crop_margins,gamma,anti_rainbow,unread_only,
+detected_model,detected_at,sync_point_json,last_sync_at,created_at,updated_at`
+
+type koboScanner interface {
+	Scan(...any) error
+}
+
+func scanKoboDevice(row koboScanner) (d KoboDevice, err error) {
+	err = row.Scan(&d.ID, &d.UserID, &d.Name, &d.TokenHash, &d.TokenPreview, &d.ModelID,
+		&d.CustomWidth, &d.CustomHeight, &d.IsColor, &d.ReadingDirection, &d.SpreadMode,
+		&d.CropMargins, &d.Gamma, &d.AntiRainbow, &d.UnreadOnly, &d.DetectedModel,
+		&d.DetectedAt, &d.SyncPointJSON, &d.LastSyncAt, &d.CreatedAt, &d.UpdatedAt)
+	return
+}
+
+func (s *Store) CreateKoboDevice(ctx context.Context, name, tokenHash, tokenPreview string) (KoboDevice, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || tokenHash == "" {
+		return KoboDevice{}, errors.New("Kobo device name and token hash are required")
+	}
+	now := time.Now().Unix()
+	return scanKoboDevice(s.db.QueryRowContext(ctx, `INSERT INTO kobo_devices
+(id,user_id,name,token_hash,token_preview,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
+RETURNING `+koboDeviceColumns, newOrganizationID("kobo_"), UserIDFromContext(ctx), name, tokenHash, tokenPreview, now, now))
+}
+
+func (s *Store) ListKoboDevices(ctx context.Context) ([]KoboDevice, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+koboDeviceColumns+` FROM kobo_devices WHERE user_id=? ORDER BY id`, UserIDFromContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var devices []KoboDevice
+	for rows.Next() {
+		device, err := scanKoboDevice(rows)
+		if err != nil {
+			return nil, err
+		}
+		devices = append(devices, device)
+	}
+	return devices, rows.Err()
+}
+
+func (s *Store) KoboDeviceByID(ctx context.Context, id string) (KoboDevice, error) {
+	return scanKoboDevice(s.db.QueryRowContext(ctx, `SELECT `+koboDeviceColumns+` FROM kobo_devices WHERE user_id=? AND id=?`, UserIDFromContext(ctx), id))
+}
+
+// KoboDeviceByTokenHash is the authentication lookup. Disabled users cannot sync.
+func (s *Store) KoboDeviceByTokenHash(ctx context.Context, hash string) (KoboDevice, error) {
+	return scanKoboDevice(s.db.QueryRowContext(ctx, `SELECT `+koboDeviceColumns+` FROM kobo_devices
+WHERE token_hash=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=kobo_devices.user_id AND u.enabled=1)`, hash))
+}
+
+func (s *Store) UpdateKoboDevice(ctx context.Context, d KoboDevice) (KoboDevice, error) {
+	d.Name = strings.TrimSpace(d.Name)
+	if d.Name == "" || d.CustomWidth < 0 || d.CustomHeight < 0 || d.Gamma <= 0 || math.IsNaN(d.Gamma) || math.IsInf(d.Gamma, 0) {
+		return KoboDevice{}, errors.New("invalid Kobo device settings")
+	}
+	return scanKoboDevice(s.db.QueryRowContext(ctx, `UPDATE kobo_devices SET
+name=?,model_id=?,custom_width=?,custom_height=?,is_color=?,reading_direction=?,spread_mode=?,
+crop_margins=?,gamma=?,anti_rainbow=?,unread_only=?,updated_at=? WHERE user_id=? AND id=?
+RETURNING `+koboDeviceColumns, d.Name, d.ModelID, d.CustomWidth, d.CustomHeight, d.IsColor,
+		d.ReadingDirection, d.SpreadMode, d.CropMargins, d.Gamma, d.AntiRainbow, d.UnreadOnly,
+		time.Now().Unix(), UserIDFromContext(ctx), d.ID))
+}
+
+func (s *Store) DeleteKoboDevice(ctx context.Context, id string) error {
+	return koboAffected(s.db.ExecContext(ctx, `DELETE FROM kobo_devices WHERE user_id=? AND id=?`, UserIDFromContext(ctx), id))
+}
+
+// RecordKoboDetectedModel accepts an authenticated device ID.
+func (s *Store) RecordKoboDetectedModel(ctx context.Context, deviceID, rawModel string) error {
+	query := `UPDATE kobo_devices SET detected_model=?,detected_at=? WHERE id=?`
+	args := []any{rawModel, time.Now().Unix(), deviceID}
+	if scope, ok := UserScopeFromContext(ctx); ok {
+		query += ` AND user_id=?`
+		args = append(args, scope.UserID)
+	}
+	return koboAffected(s.db.ExecContext(ctx, query, args...))
+}
+
+func (s *Store) UpdateKoboDeviceSyncPoint(ctx context.Context, deviceID, syncPointJSON string, at int64) error {
+	if !json.Valid([]byte(syncPointJSON)) {
+		return errors.New("invalid Kobo sync point JSON")
+	}
+	return koboAffected(s.db.ExecContext(ctx, `UPDATE kobo_devices SET sync_point_json=?,last_sync_at=?
+WHERE user_id=? AND id=? AND last_sync_at<=?`, syncPointJSON, at, UserIDFromContext(ctx), deviceID, at))
+}
+
+func koboAffected(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
+type KoboUpload struct {
+	ID, UserID, TargetDeviceID                  string
+	Filename, Title, Authors, Summary, Language string
+	FilePath, KepubPath, CoverPath              string
+	SizeBytes                                   int64
+	IsKepub, ConvertToKepub                     bool
+	ProgressPercent                             float64
+	Completed                                   bool
+	ReadingStateJSON                            string
+	LastReadAt, DeletedAt, CreatedAt, UpdatedAt int64
+}
+
+const koboUploadColumns = `id,user_id,target_device_id,filename,title,authors,summary,language,
+file_path,kepub_path,cover_path,size_bytes,is_kepub,convert_to_kepub,progress_percent,completed,
+reading_state_json,last_read_at,deleted_at,created_at,updated_at`
+
+func scanKoboUpload(row koboScanner) (u KoboUpload, err error) {
+	err = row.Scan(&u.ID, &u.UserID, &u.TargetDeviceID, &u.Filename, &u.Title, &u.Authors,
+		&u.Summary, &u.Language, &u.FilePath, &u.KepubPath, &u.CoverPath, &u.SizeBytes, &u.IsKepub,
+		&u.ConvertToKepub, &u.ProgressPercent, &u.Completed, &u.ReadingStateJSON,
+		&u.LastReadAt, &u.DeletedAt, &u.CreatedAt, &u.UpdatedAt)
+	return
+}
+
+func (s *Store) CreateKoboUpload(ctx context.Context, u KoboUpload) (KoboUpload, error) {
+	if u.ID == "" {
+		u.ID = newOrganizationID("upload_")
+	}
+	userID := UserIDFromContext(ctx)
+	now := time.Now().Unix()
+	return scanKoboUpload(s.db.QueryRowContext(ctx, `INSERT INTO kobo_uploads
+(id,user_id,target_device_id,filename,title,authors,summary,language,file_path,kepub_path,cover_path,
+size_bytes,is_kepub,convert_to_kepub,created_at,updated_at)
+SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+WHERE ?='' OR EXISTS (SELECT 1 FROM kobo_devices WHERE user_id=? AND id=?)
+RETURNING `+koboUploadColumns, u.ID, userID, u.TargetDeviceID, u.Filename, u.Title,
+		u.Authors, u.Summary, u.Language, u.FilePath, u.KepubPath, u.CoverPath, u.SizeBytes,
+		u.IsKepub, u.ConvertToKepub, now, now, u.TargetDeviceID, userID, u.TargetDeviceID))
+}
+
+func (s *Store) KoboUploadByID(ctx context.Context, id string) (KoboUpload, error) {
+	return scanKoboUpload(s.db.QueryRowContext(ctx, `SELECT `+koboUploadColumns+` FROM kobo_uploads WHERE user_id=? AND id=?`, UserIDFromContext(ctx), id))
+}
+
+func (s *Store) ListKoboUploads(ctx context.Context) ([]KoboUpload, error) {
+	return s.queryKoboUploads(ctx, `user_id=? AND deleted_at=0`, UserIDFromContext(ctx))
+}
+
+func (s *Store) ListKoboUploadsForDevice(ctx context.Context, deviceID string) ([]KoboUpload, error) {
+	return s.queryKoboUploads(ctx, `user_id=? AND deleted_at=0 AND EXISTS (
+SELECT 1 FROM kobo_devices d JOIN users u ON u.id=d.user_id AND u.enabled=1
+WHERE d.user_id=kobo_uploads.user_id AND d.id=? AND (target_device_id='' OR target_device_id=d.id)
+AND (d.unread_only=0 OR completed=0))`, UserIDFromContext(ctx), deviceID)
+}
+
+func (s *Store) queryKoboUploads(ctx context.Context, predicate string, args ...any) ([]KoboUpload, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+koboUploadColumns+` FROM kobo_uploads WHERE `+predicate+` ORDER BY created_at,id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var uploads []KoboUpload
+	for rows.Next() {
+		upload, err := scanKoboUpload(rows)
+		if err != nil {
+			return nil, err
+		}
+		uploads = append(uploads, upload)
+	}
+	return uploads, rows.Err()
+}
+
+func (s *Store) UserKoboUploadBytes(ctx context.Context) (int64, error) {
+	var bytes int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(size_bytes),0) FROM kobo_uploads WHERE user_id=? AND deleted_at=0`, UserIDFromContext(ctx)).Scan(&bytes)
+	return bytes, err
+}
+
+func (s *Store) UpdateKoboUploadProgress(ctx context.Context, id string, percent float64, completed bool, state string, lastReadAt int64) (bool, error) {
+	if !(percent >= 0 && percent <= 100) || lastReadAt <= 0 || !json.Valid([]byte(state)) {
+		return false, errors.New("invalid Kobo reading progress")
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE kobo_uploads SET progress_percent=?,completed=?,reading_state_json=?,last_read_at=?,updated_at=?
+WHERE user_id=? AND id=? AND deleted_at=0 AND last_read_at<?`,
+		percent, completed, state, lastReadAt, time.Now().Unix(), UserIDFromContext(ctx), id, lastReadAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n != 0, err
+}
+
+func (s *Store) SoftDeleteKoboUpload(ctx context.Context, id string) error {
+	now := time.Now().Unix()
+	return koboAffected(s.db.ExecContext(ctx, `UPDATE kobo_uploads SET deleted_at=?,updated_at=?
+WHERE user_id=? AND id=? AND deleted_at=0`, now, now, UserIDFromContext(ctx), id))
+}
+
+// HardDeleteKoboUpload drops a soft-deleted record after all devices that saw it
+// have recorded its removal. The caller owns cleanup of the associated files.
+func (s *Store) HardDeleteKoboUpload(ctx context.Context, id string) error {
+	return koboAffected(s.db.ExecContext(ctx, `DELETE FROM kobo_uploads WHERE user_id=? AND id=? AND deleted_at>0
+AND NOT EXISTS (SELECT 1 FROM kobo_devices d JOIN kobo_device_entitlements e ON e.device_id=d.id
+WHERE d.user_id=kobo_uploads.user_id AND e.item_type='upload' AND e.item_id=kobo_uploads.id AND e.is_removed=0)`, UserIDFromContext(ctx), id))
+}
+
+type KoboEntitlement struct {
+	DeviceID, ItemType, ItemID, Revision string
+	IsRemoved                            bool
+	UpdatedAt                            int64
+}
+
+func (s *Store) ListKoboEntitlements(ctx context.Context, deviceID string) ([]KoboEntitlement, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT e.device_id,e.item_type,e.item_id,e.revision,e.is_removed,e.updated_at
+FROM kobo_device_entitlements e JOIN kobo_devices d ON d.id=e.device_id
+WHERE d.user_id=? AND d.id=? ORDER BY e.item_type,e.item_id`, UserIDFromContext(ctx), deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []KoboEntitlement
+	for rows.Next() {
+		var e KoboEntitlement
+		if err := rows.Scan(&e.DeviceID, &e.ItemType, &e.ItemID, &e.Revision, &e.IsRemoved, &e.UpdatedAt); err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
+}
+
+// CommitKoboSync atomically records the delivered delta and advances its sync
+// point. Concurrent syncs based on an older point must rebuild their delta.
+func (s *Store) CommitKoboSync(ctx context.Context, deviceID, previousPoint, nextPoint string, at int64, changes []KoboEntitlement) error {
+	if previousPoint == nextPoint || !json.Valid([]byte(nextPoint)) {
+		return errors.New("invalid next Kobo sync point")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	err = koboAffected(tx.ExecContext(ctx, `UPDATE kobo_devices SET sync_point_json=?,last_sync_at=?
+WHERE user_id=? AND id=? AND sync_point_json=? AND last_sync_at<=?`,
+		nextPoint, at, UserIDFromContext(ctx), deviceID, previousPoint, at))
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO kobo_device_entitlements(device_id,item_type,item_id,revision,is_removed,updated_at)
+VALUES(?,?,?,?,?,?) ON CONFLICT(device_id,item_type,item_id) DO UPDATE SET
+revision=excluded.revision,is_removed=excluded.is_removed,updated_at=excluded.updated_at`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, e := range changes {
+		if e.ItemID == "" || (e.DeviceID != "" && e.DeviceID != deviceID) {
+			return errors.New("invalid Kobo entitlement")
+		}
+		if _, err := stmt.ExecContext(ctx, deviceID, e.ItemType, e.ItemID, e.Revision, e.IsRemoved, at); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListKoboSyncedBooksByUser returns only current, opted-in catalog metadata.
+// A scoped caller can query only its own user. Background callers pass the
+// device owner's ID explicitly. No archive is opened.
+func (s *Store) ListKoboSyncedBooksByUser(ctx context.Context, userID string) ([]Book, error) {
+	return s.listKoboSyncedBooks(ctx, userID, "", "")
+}
+
+func (s *Store) ListKoboSyncedBooksForDevice(ctx context.Context, deviceID string) ([]Book, error) {
+	if deviceID == "" {
+		return nil, sql.ErrNoRows
+	}
+	return s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, "")
+}
+
+func (s *Store) listKoboSyncedBooks(ctx context.Context, userID, deviceID, bookID string) ([]Book, error) {
+	scope, scoped := UserScopeFromContext(ctx)
+	if scoped && scope.UserID != userID {
+		return nil, sql.ErrNoRows
+	}
+	query := `WITH opted_books AS (
+SELECT b.id FROM collections c JOIN collection_series cs ON cs.collection_id=c.id
+JOIN books b ON b.series_id=cs.series_id WHERE c.user_id=? AND c.kobo_sync=1`
+	args := []any{userID}
+	if bookID != "" {
+		query += ` AND b.id=?`
+		args = append(args, bookID)
+	}
+	query += `
+UNION
+SELECT rb.book_id FROM readlists r JOIN readlist_books rb ON rb.readlist_id=r.id
+WHERE r.user_id=? AND r.kobo_sync=1`
+	args = append(args, userID)
+	if bookID != "" {
+		query += ` AND rb.book_id=?`
+		args = append(args, bookID)
+	}
+	query += `
+)
+SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,COALESCE(z.page_count,0)
+FROM opted_books o JOIN books b ON b.id=o.id
+JOIN libraries l ON l.id=b.library_id AND l.enabled=1
+JOIN users u ON u.id=? AND u.enabled=1
+LEFT JOIN zip_indexes z ON z.book_id=b.id
+WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
+AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (
+  SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
+AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR NOT EXISTS (
+  SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1))`
+	args = append(args, userID)
+	if scoped && !scope.EffectiveShowNSFW() {
+		query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1)`
+	}
+	if deviceID != "" {
+		query += ` AND EXISTS (SELECT 1 FROM kobo_devices d WHERE d.id=? AND d.user_id=u.id
+AND (d.unread_only=0 OR NOT EXISTS (
+  SELECT 1 FROM book_read_progress p WHERE p.user_id=u.id AND p.book_id=b.id AND p.completed=1)))`
+		args = append(args, deviceID)
+	}
+	rows, err := s.db.QueryContext(ctx, query+` ORDER BY b.id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	books, err := scanBookRows(rows)
+	if scoped {
+		out := books[:0]
+		for _, b := range books {
+			if scope.DisplaysLibrary(b.LibraryID) {
+				out = append(out, b)
+			}
+		}
+		books = out
+	}
+	return books, err
+}
+
+func (s *Store) KoboSyncedBookForDevice(ctx context.Context, deviceID, bookID string) (Book, error) {
+	if deviceID == "" || bookID == "" {
+		return Book{}, sql.ErrNoRows
+	}
+	books, err := s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, bookID)
+	if err != nil {
+		return Book{}, err
+	}
+	if len(books) == 0 {
+		return Book{}, sql.ErrNoRows
+	}
+	return books[0], nil
+}

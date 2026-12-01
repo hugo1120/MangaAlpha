@@ -1,0 +1,245 @@
+package kobo
+
+import (
+	"container/list"
+	"context"
+	"errors"
+	"io"
+	"math"
+	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
+)
+
+const DefaultConversionQPS = 1.0
+
+var ErrQueueClosed = errors.New("Kobo conversion queue closed")
+
+type Job struct {
+	Key CacheKey
+	// Convert invokes waitPage before reading and processing each source page.
+	Convert func(ctx context.Context, out io.Writer, waitPage func(context.Context) error) error
+}
+
+type QueueStatus struct {
+	ActiveJob      *CacheKey  `json:"activeJob"`
+	QueuedJobs     []CacheKey `json:"queuedJobs"`
+	CompletedCount uint64     `json:"completedCount"`
+	FailedCount    uint64     `json:"failedCount"`
+	QPS            float64    `json:"qps"`
+}
+
+type conversionTask struct {
+	job     Job
+	element *list.Element
+	done    chan struct{}
+	path    string
+	err     error
+}
+
+type Queue struct {
+	cache  *Cache
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	wakeup chan struct{}
+
+	mu                sync.Mutex
+	tasks             map[CacheKey]*conversionTask
+	pending           list.List
+	active            *conversionTask
+	completed, failed uint64
+	limiter           *rate.Limiter
+	qpsChanged        chan struct{}
+}
+
+func NewQueue(cache *Cache, qps float64) *Queue {
+	if !validQPS(qps) {
+		qps = DefaultConversionQPS
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	q := &Queue{
+		cache: cache, ctx: ctx, cancel: cancel, done: make(chan struct{}), wakeup: make(chan struct{}, 1),
+		tasks: make(map[CacheKey]*conversionTask), limiter: rate.NewLimiter(rate.Limit(qps), 1), qpsChanged: make(chan struct{}),
+	}
+	go q.run()
+	return q
+}
+
+func validQPS(qps float64) bool {
+	return qps > 0 && !math.IsInf(qps, 0)
+}
+
+func (q *Queue) SetQPS(qps float64) error {
+	if !validQPS(qps) {
+		return errors.New("Kobo conversion QPS must be finite and positive")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.limiter.SetLimit(rate.Limit(qps))
+	close(q.qpsChanged)
+	q.qpsChanged = make(chan struct{})
+	return nil
+}
+
+func (q *Queue) Enqueue(job Job) error {
+	_, _, err := q.submit(job, false)
+	return err
+}
+
+func (q *Queue) EnsureNow(ctx context.Context, job Job) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	task, path, err := q.submit(job, true)
+	if task == nil {
+		return path, err
+	}
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-task.done:
+		return task.path, task.err
+	}
+}
+
+func (q *Queue) submit(job Job, urgent bool) (*conversionTask, string, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.ctx.Err() != nil {
+		return nil, "", ErrQueueClosed
+	}
+	if task := q.tasks[job.Key]; task != nil {
+		if urgent && task.element != nil {
+			if job.Convert != nil {
+				task.job = job
+			}
+			q.pending.MoveToFront(task.element)
+		}
+		return task, "", nil
+	}
+	if path, ok := q.cache.Get(job.Key); ok {
+		return nil, path, nil
+	}
+	if job.Key.BookID == "" || job.Key.ProfileHash == "" || job.Convert == nil {
+		return nil, "", errors.New("invalid Kobo conversion job")
+	}
+	task := &conversionTask{job: job, done: make(chan struct{})}
+	if urgent {
+		task.element = q.pending.PushFront(task)
+	} else {
+		task.element = q.pending.PushBack(task)
+	}
+	q.tasks[job.Key] = task
+	select {
+	case q.wakeup <- struct{}{}:
+	default:
+	}
+	return task, "", nil
+}
+
+func (q *Queue) Status() QueueStatus {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	status := QueueStatus{
+		QueuedJobs: make([]CacheKey, 0, q.pending.Len()), CompletedCount: q.completed,
+		FailedCount: q.failed, QPS: float64(q.limiter.Limit()),
+	}
+	if q.active != nil {
+		key := q.active.job.Key
+		status.ActiveJob = &key
+	}
+	for next := q.pending.Front(); next != nil; next = next.Next() {
+		status.QueuedJobs = append(status.QueuedJobs, next.Value.(*conversionTask).job.Key)
+	}
+	return status
+}
+
+func (q *Queue) Stop() { q.cancel() }
+
+func (q *Queue) Wait(ctx context.Context) error {
+	select {
+	case <-q.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (q *Queue) Close() {
+	q.Stop()
+	<-q.done
+}
+
+func (q *Queue) run() {
+	defer close(q.done)
+	for {
+		q.mu.Lock()
+		if q.ctx.Err() != nil {
+			for _, task := range q.tasks {
+				task.err = ErrQueueClosed
+				close(task.done)
+			}
+			clear(q.tasks)
+			q.pending.Init()
+			q.mu.Unlock()
+			return
+		}
+		next := q.pending.Front()
+		if next == nil {
+			q.mu.Unlock()
+			select {
+			case <-q.ctx.Done():
+			case <-q.wakeup:
+			}
+			continue
+		}
+		task := q.pending.Remove(next).(*conversionTask)
+		task.element, q.active = nil, task
+		q.mu.Unlock()
+		path, err := q.cache.Write(q.ctx, task.job.Key, func(out io.Writer) error {
+			return task.job.Convert(q.ctx, out, q.waitPage)
+		})
+		q.mu.Lock()
+		q.active, task.path, task.err = nil, path, err
+		if err != nil {
+			q.failed++
+		} else {
+			q.completed++
+		}
+		delete(q.tasks, task.job.Key)
+		close(task.done)
+		q.mu.Unlock()
+	}
+}
+
+func (q *Queue) waitPage(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		q.mu.Lock()
+		now := time.Now()
+		reservation := q.limiter.ReserveN(now, 1)
+		delay := reservation.DelayFrom(now)
+		if delay <= 0 {
+			q.mu.Unlock()
+			return ctx.Err()
+		}
+		// Only this worker consumes tokens. Reserve and release to calculate
+		// the delay without leaving a reservation behind at an old QPS.
+		reservation.CancelAt(now)
+		changed := q.qpsChanged
+		q.mu.Unlock()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-changed:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}

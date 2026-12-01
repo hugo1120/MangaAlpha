@@ -232,6 +232,11 @@ func fastPDFPage(reader *pdfReader, index *pdfPageIndex, number int) ([]byte, st
 	if err != nil {
 		return nil, "", err
 	}
+	return extractPDFPage(doc, index, number)
+}
+
+func extractPDFPage(doc *pdfDocument, index *pdfPageIndex, number int) ([]byte, string, error) {
+	reader := doc.reader
 	if doc.encrypted {
 		return nil, "", errPDFSyntax
 	}

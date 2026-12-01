@@ -84,7 +84,7 @@ func (s *Store) ListCollections(
 	case strings.HasPrefix(sortVal, "name"):
 		order = "c.name COLLATE NOCASE " + sortDirection(sortVal) + ", c.id ASC"
 	}
-	query := `SELECT c.id,c.name,c.ordered,c.created_at,c.updated_at FROM collections c` + where + ` ORDER BY ` + order
+	query := `SELECT c.id,c.name,c.ordered,c.kobo_sync,c.created_at,c.updated_at FROM collections c` + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), args...)
 	if !unpaged {
 		query += ` LIMIT ? OFFSET ?`
@@ -100,7 +100,7 @@ func (s *Store) ListCollections(
 		var c Collection
 		var ordered int
 		var created, updated string
-		if err := rows.Scan(&c.ID, &c.Name, &ordered, &created, &updated); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &ordered, &c.KoboSync, &created, &updated); err != nil {
 			return nil, 0, err
 		}
 		c.Ordered = ordered != 0
@@ -124,8 +124,8 @@ func (s *Store) CollectionByID(ctx context.Context, id string) (Collection, erro
 	var ordered int
 	var created, updated string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,name,ordered,created_at,updated_at FROM collections WHERE user_id=? AND id=?`, userID, id,
-	).Scan(&c.ID, &c.Name, &ordered, &created, &updated)
+		`SELECT id,name,ordered,kobo_sync,created_at,updated_at FROM collections WHERE user_id=? AND id=?`, userID, id,
+	).Scan(&c.ID, &c.Name, &ordered, &c.KoboSync, &created, &updated)
 	if err != nil {
 		return Collection{}, err
 	}
@@ -143,7 +143,7 @@ func (s *Store) CollectionByID(ctx context.Context, id string) (Collection, erro
 func (s *Store) CollectionsForSeries(ctx context.Context, seriesID string) ([]Collection, error) {
 	userID := UserIDFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx, `
-SELECT c.id,c.name,c.ordered,c.created_at,c.updated_at
+SELECT c.id,c.name,c.ordered,c.kobo_sync,c.created_at,c.updated_at
 FROM collections c
 JOIN collection_series cs ON cs.collection_id=c.id
 WHERE c.user_id=? AND cs.series_id=?
@@ -157,7 +157,7 @@ ORDER BY c.name COLLATE NOCASE ASC, c.id ASC`, userID, seriesID)
 		var c Collection
 		var ordered int
 		var created, updated string
-		if err := rows.Scan(&c.ID, &c.Name, &ordered, &created, &updated); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &ordered, &c.KoboSync, &created, &updated); err != nil {
 			return nil, err
 		}
 		c.Ordered = ordered != 0
@@ -267,6 +267,7 @@ func (s *Store) UpdateCollection(
 	name *string,
 	ordered *bool,
 	seriesIDs *[]string,
+	koboSync ...*bool,
 ) (Collection, error) {
 	current, err := s.CollectionByID(ctx, id)
 	if err != nil {
@@ -300,8 +301,8 @@ func (s *Store) UpdateCollection(
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE collections SET name=?,ordered=?,updated_at=? WHERE user_id=? AND id=?`,
-		nextName, boolInt(nextOrdered), nowText(), userID, id); err != nil {
+		`UPDATE collections SET name=?,ordered=?,kobo_sync=COALESCE(?,kobo_sync),updated_at=? WHERE user_id=? AND id=?`,
+		nextName, boolInt(nextOrdered), koboSyncOption(koboSync), nowText(), userID, id); err != nil {
 		return Collection{}, err
 	}
 	if seriesIDs != nil {
@@ -539,7 +540,7 @@ func (s *Store) ListReadLists(
 	case strings.HasPrefix(sortVal, "name"):
 		order = "r.name COLLATE NOCASE " + sortDirection(sortVal) + ", r.id ASC"
 	}
-	query := `SELECT r.id,r.name,r.summary,r.ordered,r.created_at,r.updated_at FROM readlists r` + where + ` ORDER BY ` + order
+	query := `SELECT r.id,r.name,r.summary,r.ordered,r.kobo_sync,r.created_at,r.updated_at FROM readlists r` + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), args...)
 	if !unpaged {
 		query += ` LIMIT ? OFFSET ?`
@@ -555,7 +556,7 @@ func (s *Store) ListReadLists(
 		var rl ReadList
 		var ordered int
 		var created, updated string
-		if err := rows.Scan(&rl.ID, &rl.Name, &rl.Summary, &ordered, &created, &updated); err != nil {
+		if err := rows.Scan(&rl.ID, &rl.Name, &rl.Summary, &ordered, &rl.KoboSync, &created, &updated); err != nil {
 			return nil, 0, err
 		}
 		rl.Ordered = ordered != 0
@@ -579,8 +580,8 @@ func (s *Store) ReadListByID(ctx context.Context, id string) (ReadList, error) {
 	var ordered int
 	var created, updated string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,name,summary,ordered,created_at,updated_at FROM readlists WHERE user_id=? AND id=?`, userID, id,
-	).Scan(&rl.ID, &rl.Name, &rl.Summary, &ordered, &created, &updated)
+		`SELECT id,name,summary,ordered,kobo_sync,created_at,updated_at FROM readlists WHERE user_id=? AND id=?`, userID, id,
+	).Scan(&rl.ID, &rl.Name, &rl.Summary, &ordered, &rl.KoboSync, &created, &updated)
 	if err != nil {
 		return ReadList{}, err
 	}
@@ -598,7 +599,7 @@ func (s *Store) ReadListByID(ctx context.Context, id string) (ReadList, error) {
 func (s *Store) ReadListsForBook(ctx context.Context, bookID string) ([]ReadList, error) {
 	userID := UserIDFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx, `
-SELECT r.id,r.name,r.summary,r.ordered,r.created_at,r.updated_at
+SELECT r.id,r.name,r.summary,r.ordered,r.kobo_sync,r.created_at,r.updated_at
 FROM readlists r
 JOIN readlist_books rb ON rb.readlist_id=r.id
 WHERE r.user_id=? AND rb.book_id=?
@@ -612,7 +613,7 @@ ORDER BY r.name COLLATE NOCASE ASC, r.id ASC`, userID, bookID)
 		var rl ReadList
 		var ordered int
 		var created, updated string
-		if err := rows.Scan(&rl.ID, &rl.Name, &rl.Summary, &ordered, &created, &updated); err != nil {
+		if err := rows.Scan(&rl.ID, &rl.Name, &rl.Summary, &ordered, &rl.KoboSync, &created, &updated); err != nil {
 			return nil, err
 		}
 		rl.Ordered = ordered != 0
@@ -723,6 +724,7 @@ func (s *Store) UpdateReadList(
 	summary *string,
 	ordered *bool,
 	bookIDs *[]string,
+	koboSync ...*bool,
 ) (ReadList, error) {
 	current, err := s.ReadListByID(ctx, id)
 	if err != nil {
@@ -760,8 +762,8 @@ func (s *Store) UpdateReadList(
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE readlists SET name=?,summary=?,ordered=?,updated_at=? WHERE user_id=? AND id=?`,
-		nextName, nextSummary, boolInt(nextOrdered), nowText(), userID, id); err != nil {
+		`UPDATE readlists SET name=?,summary=?,ordered=?,kobo_sync=COALESCE(?,kobo_sync),updated_at=? WHERE user_id=? AND id=?`,
+		nextName, nextSummary, boolInt(nextOrdered), koboSyncOption(koboSync), nowText(), userID, id); err != nil {
 		return ReadList{}, err
 	}
 	if bookIDs != nil {

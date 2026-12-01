@@ -136,50 +136,63 @@ func (r *pdfRenderer) document(reader *pdfReader, use func(pdfium.Pdfium, refere
 func (r *pdfRenderer) count(reader *pdfReader) (int, error) {
 	var total int
 	err := r.document(reader, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT) error {
-		result, err := instance.FPDF_GetPageCount(&requests.FPDF_GetPageCount{Document: doc})
-		if err != nil {
-			return fmt.Errorf("%w: PDFium page count: %w", ErrInvalidPDF, err)
-		}
-		total = result.PageCount
-		if total < 0 || total > pdfMaxPages {
-			return ErrPageTooLarge
-		}
-		return nil
+		var err error
+		total, err = pdfiumPageCount(instance, doc)
+		return err
 	})
 	return total, err
+}
+
+func pdfiumPageCount(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT) (int, error) {
+	result, err := instance.FPDF_GetPageCount(&requests.FPDF_GetPageCount{Document: doc})
+	if err != nil {
+		return 0, fmt.Errorf("%w: PDFium page count: %w", ErrInvalidPDF, err)
+	}
+	total := result.PageCount
+	if total < 0 || total > pdfMaxPages {
+		return 0, ErrPageTooLarge
+	}
+	return total, nil
 }
 
 func (r *pdfRenderer) render(reader *pdfReader, number int) ([]byte, error) {
 	var data []byte
 	err := r.document(reader, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT) error {
-		page := requests.Page{ByIndex: &requests.PageByIndex{Document: doc, Index: number - 1}}
-		size, err := instance.GetPageSize(&requests.GetPageSize{Page: page})
-		if err != nil {
-			return fmt.Errorf("%w: PDFium page size: %w", ErrInvalidPDF, err)
-		}
-		w, h, ok := pdfPixelSize(size.Width, size.Height, 170.0/72, 2200, 4_000_000)
-		if !ok {
-			return ErrInvalidPDF
-		}
-		rendered, err := instance.RenderPageInPixels(&requests.RenderPageInPixels{
-			Page: page, Width: w, Height: h, RenderFlags: enums.FPDF_RENDER_FLAG_ANNOT,
+		return renderPDFPage(instance, doc, number, 2200, 170.0/72, func(img image.Image) error {
+			var err error
+			data, err = pdfJPEG(img, 88)
+			return err
 		})
-		if err != nil {
-			return fmt.Errorf("%w: PDFium page render: %w", ErrInvalidPDF, err)
-		}
-		defer rendered.Cleanup()
-		img := rendered.Result.RenderedImage
-		if img == nil {
-			return ErrInvalidPDF
-		}
-		if rendered.Result.HasTransparency {
-			white := image.NewRGBA(img.Bounds())
-			draw.Draw(white, white.Bounds(), image.White, image.Point{}, draw.Src)
-			draw.Draw(white, white.Bounds(), img, img.Bounds().Min, draw.Over)
-			img = white
-		}
-		data, err = pdfJPEG(img, 88)
-		return err
 	})
 	return data, err
+}
+
+func renderPDFPage(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, number, maxEdge int, scale float64, use func(image.Image) error) error {
+	page := requests.Page{ByIndex: &requests.PageByIndex{Document: doc, Index: number - 1}}
+	size, err := instance.GetPageSize(&requests.GetPageSize{Page: page})
+	if err != nil {
+		return fmt.Errorf("%w: PDFium page size: %w", ErrInvalidPDF, err)
+	}
+	w, h, ok := pdfPixelSize(size.Width, size.Height, scale, maxEdge, 4_000_000)
+	if !ok {
+		return ErrInvalidPDF
+	}
+	rendered, err := instance.RenderPageInPixels(&requests.RenderPageInPixels{
+		Page: page, Width: w, Height: h, RenderFlags: enums.FPDF_RENDER_FLAG_ANNOT,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: PDFium page render: %w", ErrInvalidPDF, err)
+	}
+	defer rendered.Cleanup()
+	img := rendered.Result.RenderedImage
+	if img == nil {
+		return ErrInvalidPDF
+	}
+	if rendered.Result.HasTransparency {
+		white := image.NewRGBA(img.Bounds())
+		draw.Draw(white, white.Bounds(), image.White, image.Point{}, draw.Src)
+		draw.Draw(white, white.Bounds(), img, img.Bounds().Min, draw.Over)
+		img = white
+	}
+	return use(img)
 }

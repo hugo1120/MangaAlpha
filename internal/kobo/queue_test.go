@@ -1,0 +1,241 @@
+package kobo
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestKoboCacheDefaultTenGiBLRU(t *testing.T) {
+	dir := t.TempDir()
+	cache, err := NewCache(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 4 << 30
+	write := func(book string) CacheKey {
+		t.Helper()
+		key := CacheKey{BookID: book}
+		if _, err := cache.Write(t.Context(), key, func(w io.Writer) error {
+			return w.(*os.File).Truncate(size)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	a, b := write("book-a"), write("book-b")
+	if _, ok := cache.Get(a); !ok {
+		t.Fatal("cache miss")
+	}
+	c := write("book-c")
+	if _, ok := cache.Get(b); ok {
+		t.Fatal("least-recently used entry survived")
+	}
+	if got := cache.Stats(); got != (CacheStats{FileCount: 2, TotalBytes: 2 * size, MaxBytes: 10 << 30}) {
+		t.Fatalf("cache stats: %+v", got)
+	}
+	cache, err = NewCache(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.Get(c); !ok {
+		t.Fatal("restart lost cache file")
+	}
+	if err := cache.SetMaxBytes(size); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.Get(a); ok {
+		t.Fatal("adjusted limit did not evict the older file")
+	}
+	if err := cache.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if stats := cache.Stats(); stats.TotalBytes != 0 || stats.FileCount != 0 || stats.MaxBytes != size {
+		t.Fatalf("cleared stats: %+v", stats)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("cache left files: %v, %v", entries, err)
+	}
+}
+
+func TestKoboQueuePromotesAndSharesConversion(t *testing.T) {
+	cache, err := NewCache(t.TempDir(), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := NewQueue(cache, 100)
+	defer queue.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan string, 4)
+	release := make(chan struct{})
+	var priorityCalls atomic.Int32
+	makeJob := func(id string) Job {
+		return Job{Key: CacheKey{BookID: id, ProfileHash: "profile"}, Convert: func(worker context.Context, w io.Writer, wait func(context.Context) error) error {
+			if err := wait(worker); err != nil {
+				return err
+			}
+			started <- id
+			if id == "active" {
+				select {
+				case <-release:
+				case <-worker.Done():
+					return worker.Err()
+				}
+			}
+			if id == "priority" {
+				priorityCalls.Add(1)
+			}
+			_, err := io.WriteString(w, id)
+			return err
+		}}
+	}
+	active, backlog, priority := makeJob("active"), makeJob("backlog"), makeJob("priority")
+	for _, job := range []Job{active, backlog, priority, priority} {
+		if err := queue.Enqueue(job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case first := <-started:
+		if first != "active" {
+			t.Fatalf("first job=%q", first)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	type result struct {
+		path string
+		err  error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			path, err := queue.EnsureNow(ctx, priority)
+			results <- result{path, err}
+		}()
+	}
+	for {
+		status := queue.Status()
+		if slices.Equal(status.QueuedJobs, []CacheKey{priority.Key, backlog.Key}) {
+			if status.ActiveJob == nil || *status.ActiveJob != active.Key {
+				t.Fatalf("active job: %+v", status)
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("deadline waiting for promotion: %+v", status)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	close(release)
+	for _, want := range []string{"priority", "backlog"} {
+		select {
+		case got := <-started:
+			if got != want {
+				t.Fatalf("started %q, wanted %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	for range 2 {
+		got := <-results
+		if got.err != nil || got.path != filepath.Join(cache.dir, priority.Key.filename()) {
+			t.Fatalf("joined download: %+v", got)
+		}
+	}
+	if _, err := queue.EnsureNow(ctx, priority); err != nil || priorityCalls.Load() != 1 {
+		t.Fatalf("cache reuse: calls=%d, err=%v", priorityCalls.Load(), err)
+	}
+	if _, err := queue.EnsureNow(ctx, backlog); err != nil {
+		t.Fatal(err)
+	}
+	status := queue.Status()
+	if status.CompletedCount != 3 || status.FailedCount != 0 || len(status.QueuedJobs) != 0 {
+		t.Fatalf("finished jobs: %+v", status)
+	}
+}
+
+func TestKoboQueueTimeBetweenPagesAndHotQPS(t *testing.T) {
+	cache, err := NewCache(t.TempDir(), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := NewQueue(cache, 10)
+	defer queue.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	times := make(chan time.Time, 3)
+	slow := make(chan struct{})
+	job := Job{Key: CacheKey{BookID: "pages", ProfileHash: "profile"}, Convert: func(ctx context.Context, w io.Writer, before func(context.Context) error) error {
+		for n := range 3 {
+			if n == 2 {
+				select {
+				case <-slow:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			if err := before(ctx); err != nil {
+				return err
+			}
+			times <- time.Now()
+		}
+		_, err := io.WriteString(w, "result")
+		return err
+	}}
+	if err := queue.Enqueue(job); err != nil {
+		t.Fatal(err)
+	}
+	next := func() time.Time {
+		t.Helper()
+		select {
+		case at := <-times:
+			return at
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return time.Time{}
+		}
+	}
+	first, second := next(), next()
+	if delay := second.Sub(first); delay < 95*time.Millisecond {
+		t.Fatalf("QPS violated with %v between pages", delay)
+	}
+	if err := queue.SetQPS(0.1); err != nil {
+		t.Fatal(err)
+	}
+	close(slow)
+	select {
+	case <-times:
+		t.Fatal("third page ran before the slow QPS interval")
+	case <-time.After(25 * time.Millisecond):
+	}
+	if err := queue.SetQPS(100); err != nil {
+		t.Fatal(err)
+	}
+	if third := next(); third.Sub(second) > 3*time.Second {
+		t.Fatalf("QPS did not wake blocked worker: %v", third.Sub(second))
+	}
+	if _, err := queue.EnsureNow(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.SetQPS(0); err == nil || queue.Status().QPS != 100 {
+		t.Fatalf("invalid QPS accepted: %v", err)
+	}
+	queue.Stop()
+	if err := queue.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.EnsureNow(ctx, job); !errors.Is(err, ErrQueueClosed) {
+		t.Fatalf("closed queue: %v", err)
+	}
+}

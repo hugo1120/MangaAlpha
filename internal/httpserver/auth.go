@@ -154,6 +154,12 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
+		// Kobo credentials are authenticated only by the device subrouter.
+		if strings.HasPrefix(p, "/kobo/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		// 3. Claimed state: try authenticating incoming credentials.
 		principal, authed, basicRateLimited, basicRetryAfter := s.authenticateRequest(r)
 
@@ -303,7 +309,7 @@ func candidateAPIKeys(r *http.Request) []string {
 func isAPIRequestPath(p string) bool {
 	return p == "/api" || strings.HasPrefix(p, "/api/") ||
 		p == "/admin/api" || strings.HasPrefix(p, "/admin/api/") ||
-		p == "/opds" || strings.HasPrefix(p, "/opds/")
+		p == "/opds" || strings.HasPrefix(p, "/opds/") || strings.HasPrefix(p, "/kobo/")
 }
 
 func isStaticReaderAssetPath(p string) bool {

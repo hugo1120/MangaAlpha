@@ -4375,3 +4375,103 @@ table.data-table .btn {
 #bkb-refresh[hidden] {
   display: none;
 }
+
+.kobo-form,
+.kobo-device {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.kobo-form .field,
+.kobo-form input,
+.kobo-form select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.kobo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.kobo-actions dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.kobo-quota {
+  width: 100%;
+  margin: 8px 0 16px;
+  accent-color: var(--accent);
+}
+
+.kobo-drop-zone {
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+}
+
+.kobo-drop-zone.dragging {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.kobo-book,
+.kobo-device {
+  border-block-end: 1px solid var(--border);
+  padding-block: 12px;
+  overflow-wrap: anywhere;
+}
+
+.kobo-device,
+.kobo-subheading {
+  margin-block: 12px;
+}
+
+.kobo-book {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.kobo-book img {
+  width: 60px;
+  max-height: 90px;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+
+.kobo-book-info {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.kobo-muted {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.kobo-warning {
+  color: var(--danger);
+}
+
+.kobo-patch-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg-input);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+}
+
+#kobo details > summary {
+  cursor: pointer;
+  margin-block: 8px;
+}
+
+#kobo-preconvert[hidden] {
+  display: none;
+}

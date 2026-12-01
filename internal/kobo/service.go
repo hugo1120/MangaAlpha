@@ -27,7 +27,11 @@ type Service struct {
 }
 
 func NewService(ctx context.Context, dataDir string, store *database.Store, archives *archive.Service) (*Service, error) {
-	cache, err := NewCache(filepath.Join(dataDir, "kobo-cache"), store.Int64Setting(ctx, "kobo_cache_max_bytes", DefaultCacheMaxBytes))
+	maxBytes := store.Int64Setting(ctx, "kobo_cache_max_bytes", DefaultCacheMaxBytes)
+	if gib := store.Int64Setting(ctx, "kobo_cache_max_gib", 0); gib > 0 && gib <= (1<<63-1)>>30 {
+		maxBytes = gib << 30
+	}
+	cache, err := NewCache(filepath.Join(dataDir, "kobo-cache"), maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -111,15 +115,39 @@ func (s *Service) EnqueueSyncedBooks(ctx context.Context, deviceID string) error
 	if err != nil {
 		return err
 	}
+	_, err = s.enqueueComics(ctx, device, books, false)
+	return err
+}
+
+// EnqueueComics schedules the selected metadata records. An explicit selection
+// may come from a manually requested preconversion of a user's list.
+func (s *Service) EnqueueComics(ctx context.Context, deviceID string, books []database.Book, explicit bool) (int, error) {
+	ctx, device, err := s.deviceContext(ctx, deviceID)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := ResolveModel(device); err != nil {
+		return 0, err
+	}
+	return s.enqueueComics(ctx, device, books, explicit)
+}
+
+func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice, books []database.Book, explicit bool) (int, error) {
+	scope, _ := database.UserScopeFromContext(ctx)
+	count := 0
 	for _, book := range books {
 		if err := ctx.Err(); err != nil {
-			return err
+			return count, err
 		}
-		if err := s.Queue.Enqueue(s.comicJob(ctx, device, book, false)); err != nil {
-			return err
+		if !scope.DisplaysLibrary(book.LibraryID) {
+			continue
 		}
+		if err := s.Queue.Enqueue(s.comicJob(ctx, device, book, explicit)); err != nil {
+			return count, err
+		}
+		count++
 	}
-	return nil
+	return count, nil
 }
 
 // EnsureComic serves an explicit download for a visible comic. The returned
@@ -136,7 +164,14 @@ func (s *Service) EnsureComic(ctx context.Context, deviceID, bookID string) (str
 	if scope, _ := database.UserScopeFromContext(ctx); !scope.DisplaysLibrary(book.LibraryID) {
 		return "", sql.ErrNoRows
 	}
-	return s.Queue.EnsureNow(ctx, s.comicJob(ctx, device, book, true))
+	job := s.comicJob(ctx, device, book, true)
+	convert := job.Convert
+	job.Convert = func(ctx context.Context, out io.Writer, _ func(context.Context) error) error {
+		// The background rate limits speculative reads. A device awaiting a
+		// new download should advance at the archive provider's normal rate.
+		return convert(ctx, out, context.Context.Err)
+	}
+	return s.Queue.EnsureNow(ctx, job)
 }
 
 func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book database.Book, explicit bool) Job {
@@ -183,6 +218,8 @@ type SyncPlan struct {
 	Books         []database.Book
 	Uploads       []database.KoboUpload
 	Changes       []database.KoboEntitlement
+	Progress      map[string]database.BookReadProgress
+	StateOnly     map[string]bool
 }
 
 // PlanSync calculates a delta from the device's last committed state using
@@ -205,18 +242,48 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 	if err != nil {
 		return SyncPlan{}, err
 	}
+	bookIDs := make([]string, 0, len(books))
+	for _, b := range books {
+		bookIDs = append(bookIDs, b.ID)
+	}
+	progress, err := s.store.BookReadProgresses(ctx, bookIDs)
+	if err != nil {
+		return SyncPlan{}, err
+	}
 	desired := make([]database.KoboEntitlement, 0, len(books)+len(uploads))
 	for _, b := range books {
 		key := comicKey(b, device)
+		p := progress[b.ID]
+		content := hashRevision(key.Revision, key.ProfileHash)
+		state := hashRevision(p.UpdatedAt.UTC().Format(time.RFC3339Nano))
 		desired = append(desired, database.KoboEntitlement{DeviceID: deviceID, ItemID: b.ID,
-			ItemType: "comic", Revision: hashRevision(key.Revision, key.ProfileHash)})
+			ItemType: "comic", Revision: content + ":" + state})
 	}
 	for _, u := range uploads {
-		// Reading state has its own lifecycle and does not replace a delivered EPUB.
+		content := hashRevision(u.Title, u.Authors, u.Summary, u.Language, u.FilePath, u.KepubPath, u.CoverPath)
+		state := hashRevision(u.ReadingStateJSON)
 		desired = append(desired, database.KoboEntitlement{DeviceID: deviceID, ItemID: u.ID, ItemType: "upload",
-			Revision: hashRevision(u.Title, u.Authors, u.Summary, u.Language, u.FilePath, u.KepubPath, u.CoverPath)})
+			Revision: content + ":" + state})
 	}
-	return SyncPlan{PreviousPoint: device.SyncPointJSON, Books: books, Uploads: uploads, Changes: diffEntitlements(previous, desired)}, nil
+
+	contentRevisions := make(map[string]string, len(previous))
+	for _, e := range previous {
+		if !e.IsRemoved {
+			content, _, _ := strings.Cut(e.Revision, ":")
+			contentRevisions[e.ItemType+":"+e.ItemID] = content
+		}
+	}
+	changes := diffEntitlements(previous, desired)
+	stateOnly := make(map[string]bool)
+	for _, e := range changes {
+		id := e.ItemType + ":" + e.ItemID
+		content, _, _ := strings.Cut(e.Revision, ":")
+		if !e.IsRemoved && content == contentRevisions[id] {
+			stateOnly[id] = true
+		}
+	}
+	return SyncPlan{PreviousPoint: device.SyncPointJSON, Books: books, Uploads: uploads,
+		Changes: changes, Progress: progress, StateOnly: stateOnly}, nil
 }
 
 func diffEntitlements(previous, desired []database.KoboEntitlement) []database.KoboEntitlement {

@@ -32,6 +32,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
@@ -69,7 +70,10 @@ type Server struct {
 	bgmOAuthStates *bangumiOAuthStateStore
 	agentAuth      *agentAuthStore
 
-	placeholder []byte
+	placeholder    []byte
+	kobo           *kobo.Service
+	koboSettingsMu sync.Mutex
+	koboHints      chan struct{}
 }
 
 type RuntimeInfo struct {
@@ -107,6 +111,7 @@ func New(
 		bgmOAuthStates: newBangumiOAuthStateStore(),
 		agentAuth:      newAgentAuthStore(),
 		placeholder:    makePlaceholder(),
+		koboHints:      make(chan struct{}, 4),
 		web:            template.Must(template.ParseFS(staticFiles, "static/web_*.html")),
 	}
 	s.router = s.routes()
@@ -150,6 +155,11 @@ func (s *Server) WithUpdater(u *updater.Service) *Server {
 	if u != nil {
 		s.updater = u
 	}
+	return s
+}
+
+func (s *Server) WithKobo(service *kobo.Service) *Server {
+	s.kobo = service
 	return s
 }
 
@@ -209,7 +219,25 @@ func staleServiceWorkerMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) routes() chi.Router {
 	r := chi.NewRouter()
-	r.Use(middleware.Recoverer)
+	r.Use(func(next http.Handler) http.Handler {
+		recoverer := middleware.Recoverer(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/kobo/") {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						if recovered == http.ErrAbortHandler {
+							panic(recovered)
+						}
+						s.logger.Error("Kobo request panic")
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+				}()
+				next.ServeHTTP(w, r)
+				return
+			}
+			recoverer.ServeHTTP(w, r)
+		})
+	})
 	r.Use(s.requestLogger)
 	r.Use(securityHeadersMiddleware)
 	r.Use(staleServiceWorkerMiddleware)
@@ -240,6 +268,8 @@ func (s *Server) routes() chi.Router {
 	r.Get("/bgm/{subjectID}", s.serveBangumiJump)
 	r.Get("/agent-auth/{requestID}", s.serveSPA)
 	r.Get("/account", s.serveSPA)
+	r.Get("/kobo-send", s.serveSPA)
+	r.Route("/kobo/{token}", s.koboRoutes)
 	r.Get("/account/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/account", http.StatusTemporaryRedirect)
 	})
@@ -605,6 +635,11 @@ func setStaticContentType(w http.ResponseWriter, rel string) {
 
 func (s *Server) requestLogger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Device credentials are embedded in the route, including on authentication failures.
+		if strings.HasPrefix(r.URL.Path, "/kobo/") || strings.HasPrefix(r.URL.EscapedPath(), "/kobo/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		start := time.Now()
 		wrapped := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		next.ServeHTTP(wrapped, r)
@@ -650,6 +685,9 @@ func (s *Server) writeDBErrorMessage(w http.ResponseWriter, r *http.Request, err
 		method, urlPath := "", ""
 		if r != nil {
 			method, urlPath = r.Method, r.URL.Path
+			if strings.HasPrefix(urlPath, "/kobo/") {
+				urlPath = "/kobo/{token}"
+			}
 		}
 		s.logger.Error("database error", "method", method, "path", urlPath, "error", err, "sqlite_code", database.SQLiteErrorCode(err))
 	}

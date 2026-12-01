@@ -46,6 +46,8 @@ func (s *Server) adminRoutes(r chi.Router) {
 
 	// Personal account overview & preferences
 	r.Get("/me", s.getMyAccount)
+	r.Route("/me/kobo", s.koboAccountRoutes)
+	r.Route("/kobo-send", s.koboSendRoutes)
 	r.Put("/me/preferences", s.putMyPreferences)
 	r.Get("/me/devices", s.listMyDevices)
 	r.Post("/me/devices/register", s.registerMyDevice)
@@ -145,6 +147,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Post("/books/{bookID}/comicinfo/refresh", s.refreshBookComicInfo)
 		s.registerBookBangumiRoutes(ar, "manual")
 		ar.Get("/cache", s.cacheStats)
+		ar.Get("/kobo/queue", s.koboQueueStatus)
 		ar.Delete("/cache/{cacheType}", s.clearCache)
 
 		// Sanitized diagnostics log preview, verbose toggle, export & clear
@@ -982,6 +985,11 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings[database.LowBandwidthPolicyKey] = database.NormalizeLowBandwidthPolicy(settings[database.LowBandwidthPolicyKey])
+	for key, fallback := range koboSettingDefaults {
+		if _, ok := settings[key]; !ok {
+			settings[key] = fallback
+		}
+	}
 	writeJSON(w, 200, settings)
 }
 
@@ -996,6 +1004,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		var text string
 		if err := json.Unmarshal(value, &text); err != nil {
 			var flag bool
+			if _, isKobo := koboSettingDefaults[key]; isKobo && string(value) != "null" {
+				text = string(value)
+				request[key] = text
+				continue
+			}
 			if key != "show_nsfw" || json.Unmarshal(value, &flag) != nil {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "Invalid value for "+key)
 				return
@@ -1026,6 +1039,15 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		"rar_index_block_size": true, "rar_max_dictionary_size": true,
 	}
 	for key, value := range request {
+		if _, isKobo := koboSettingDefaults[key]; isKobo {
+			normalized, ok := normalizeKoboSetting(key, value)
+			if !ok {
+				writeError(w, 400, "INVALID_SETTING", "Invalid value for "+key)
+				return
+			}
+			request[key] = normalized
+			continue
+		}
 		if !allowed[key] {
 			writeError(w, 400, "INVALID_SETTING", "Unknown setting: "+key)
 			return
@@ -1064,6 +1086,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.koboSettingsMu.Lock()
+	defer s.koboSettingsMu.Unlock()
 	for key, value := range request {
 		if err := s.store.SetSetting(r.Context(), key, value); err != nil {
 			s.writeDBError(w, r, err)
@@ -1084,7 +1108,25 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.client.Reload(r.Context())
+	if s.kobo != nil {
+		if value, ok := request["kobo_convert_qps"]; ok {
+			qps, _ := strconv.ParseFloat(value, 64)
+			if err := s.kobo.Queue.SetQPS(qps); err != nil {
+				writeError(w, 500, "KOBO_QUEUE_FAILED", "Unable to update Kobo conversion QPS.")
+				return
+			}
+		}
+		if value, ok := request["kobo_cache_max_gib"]; ok {
+			gib, _ := strconv.ParseInt(value, 10, 64)
+			if err := s.kobo.Cache.SetMaxBytes(gib * koboGiB); err != nil {
+				writeError(w, 500, "CACHE_LIMIT_FAILED", "Unable to update the Kobo cache limit.")
+				return
+			}
+		}
+	}
+	if s.client != nil {
+		s.client.Reload(r.Context())
+	}
 	s.getSettings(w, r)
 }
 
@@ -1306,17 +1348,37 @@ func (s *Server) cacheStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bgmThumbStats, _ := s.thumbs.BangumiStats(r.Context())
+	var koboCache any
+	if s.kobo != nil {
+		stats := s.kobo.Cache.Stats()
+		koboCache = map[string]any{"count": stats.FileCount, "sizeBytes": stats.TotalBytes, "maxBytes": stats.MaxBytes}
+	}
 	writeJSON(w, 200, map[string]any{
 		"entries":          stats,
 		"archiveIndexes":   indexes,
 		"zipIndexes":       indexes,
 		"seriesThumbnails": thumbnailStats,
 		"bangumiCovers":    bgmThumbStats,
+		"koboCache":        koboCache,
 	})
 }
 
 func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 	cacheType := chi.URLParam(r, "cacheType")
+	if cacheType == "kobo" || (cacheType == "all" && s.kobo != nil) {
+		if s.kobo == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if err := s.kobo.Cache.Clear(); err != nil {
+			writeError(w, 500, "CACHE_CLEAR_FAILED", "Unable to clear the Kobo cache.")
+			return
+		}
+		if cacheType == "kobo" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	if cacheType == "archive" || cacheType == "zip" {
 		_, err := s.store.DB().ExecContext(r.Context(), `DELETE FROM zip_indexes`)
 		if err != nil {

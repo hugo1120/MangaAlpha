@@ -1148,7 +1148,8 @@ test('v3.6.0 #7B one-shot poster cards keep badge + subtitle even with origDiff 
       return {};
     },
   });
-  vm.runInContext(coverURLSource + '\n' + colSlice, colCtx);
+  const koboControls = extractSlice('  function koboListControls(', '  function browserDeviceLabel(');
+  vm.runInContext([coverURLSource, koboControls, colSlice].join('\n'), colCtx);
   await colCtx.renderCollectionDetail('c1');
   const colCard = colPage.querySelector('[data-series-id="os-1"]');
   assert.ok(colCard);

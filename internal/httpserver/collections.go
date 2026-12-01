@@ -27,6 +27,7 @@ func collectionDTO(c database.Collection) map[string]any {
 		"createdDate":      c.CreatedAt.UTC().Format(time.RFC3339),
 		"lastModifiedDate": c.UpdatedAt.UTC().Format(time.RFC3339),
 		"filtered":         c.Filtered,
+		"koboSync":         c.KoboSync,
 	}
 }
 
@@ -44,6 +45,7 @@ func readListDTO(rl database.ReadList) map[string]any {
 		"createdDate":      rl.CreatedAt.UTC().Format(time.RFC3339),
 		"lastModifiedDate": rl.UpdatedAt.UTC().Format(time.RFC3339),
 		"filtered":         rl.Filtered,
+		"koboSync":         rl.KoboSync,
 	}
 }
 
@@ -116,6 +118,7 @@ func (s *Server) komgaCreateCollection(w http.ResponseWriter, r *http.Request) {
 func (s *Server) komgaUpdateCollection(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var req struct {
+		KoboSync  *bool     `json:"koboSync"`
 		Name      *string   `json:"name"`
 		Ordered   *bool     `json:"ordered"`
 		SeriesIDs *[]string `json:"seriesIds"`
@@ -124,7 +127,7 @@ func (s *Server) komgaUpdateCollection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	item, err := s.store.UpdateCollection(r.Context(), id, req.Name, req.Ordered, req.SeriesIDs)
+	item, err := s.store.UpdateCollection(r.Context(), id, req.Name, req.Ordered, req.SeriesIDs, req.KoboSync)
 	if err != nil {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -345,16 +348,17 @@ func (s *Server) komgaAppendReadLists(w http.ResponseWriter, r *http.Request) {
 func (s *Server) komgaUpdateReadList(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var req struct {
-		Name    *string   `json:"name"`
-		Summary *string   `json:"summary"`
-		Ordered *bool     `json:"ordered"`
-		BookIDs *[]string `json:"bookIds"`
+		KoboSync *bool     `json:"koboSync"`
+		Name     *string   `json:"name"`
+		Summary  *string   `json:"summary"`
+		Ordered  *bool     `json:"ordered"`
+		BookIDs  *[]string `json:"bookIds"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	item, err := s.store.UpdateReadList(r.Context(), id, req.Name, req.Summary, req.Ordered, req.BookIDs)
+	item, err := s.store.UpdateReadList(r.Context(), id, req.Name, req.Summary, req.Ordered, req.BookIDs, req.KoboSync)
 	if err != nil {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):

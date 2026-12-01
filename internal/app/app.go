@@ -258,7 +258,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 			Port:           options.Port,
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
-	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager)
+	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService)
 
 	rawHandler := handler.Handler()
 	var routes http.Handler = rawHandler

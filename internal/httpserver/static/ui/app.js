@@ -718,7 +718,9 @@
       credentials: 'same-origin',
       headers,
     };
-    if (opts.body !== undefined) {
+    if (typeof FormData !== 'undefined' && opts.body instanceof FormData) {
+      fetchOpts.body = opts.body;
+    } else if (opts.body !== undefined) {
       headers['Content-Type'] = 'application/json';
       fetchOpts.body = JSON.stringify(opts.body);
     }
@@ -1154,6 +1156,7 @@
             <a href="/collections" data-nav class="${activeNav === 'collections' ? 'active' : ''}">收藏夹</a>
             <a href="/readlists" data-nav class="${activeNav === 'readlists' ? 'active' : ''}">阅读列表</a>
             <a href="/history" data-nav class="${activeNav === 'history' ? 'active' : ''}">历史</a>
+            <a href="/kobo-send" data-nav class="${activeNav === 'kobo-send' ? 'active' : ''}">发送到 Kobo</a>
             ${admin
               ? `<a href="/admin" data-nav class="${activeNav === 'admin' ? 'active' : ''}">管理后台</a>`
               : `<a href="/account" data-nav class="${activeNav === 'account' ? 'active' : ''}">账号设置</a>`}
@@ -9194,7 +9197,7 @@
   // --- Admin Jobs Tab (Adaptive Polling ONLY when active!) ---
 
   async function renderAdminJobs(body) {
-    const [pipelines, scans, bgmRuns, extScrapeRes, covers, maints, libs] = await Promise.all([
+    const [pipelines, scans, bgmRuns, extScrapeRes, covers, maints, libs, kobo] = await Promise.all([
       api('/admin/api/pipelines?limit=20').catch(() => []),
       api('/admin/api/scans?limit=25'),
       api('/admin/api/bangumi/runs?limit=20').catch(() => []),
@@ -9202,6 +9205,7 @@
       api('/admin/api/cover-jobs?limit=20'),
       api('/admin/api/maintenance-jobs?limit=20'),
       api('/admin/api/libraries').catch(() => []),
+      api('/admin/api/kobo/queue').catch(() => null),
     ]);
     const extRuns = Array.isArray(extScrapeRes)
       ? extScrapeRes
@@ -9215,10 +9219,11 @@
       bgmRuns || [],
       extRuns,
       Array.isArray(libs) ? libs : [],
+      kobo?.koboQueue,
     );
   }
 
-  function paintAdminJobs(body, pipelines = [], scans = [], covers = [], maints = [], bgmRuns = [], extScrapeRuns = [], libs = []) {
+  function paintAdminJobs(body, pipelines = [], scans = [], covers = [], maints = [], bgmRuns = [], extScrapeRuns = [], libs = [], koboQueue = null) {
     const pipelineList = Array.isArray(pipelines) ? pipelines : [];
     const scanList = Array.isArray(scans) ? scans : [];
     const coverList = Array.isArray(covers) ? covers : [];
@@ -9261,7 +9266,8 @@
       || scanList.some(isActive)
       || mergedScrapes.some(isActive)
       || coverList.some(isActive)
-      || maintList.some(isActive);
+      || maintList.some(isActive)
+      || Boolean(koboQueue?.activeJob || koboQueue?.queuedCount);
     const jobLibrary = (r) => `<strong>${esc(r.libraryName || r.libraryId)}</strong>
       ${r.providerType ? `<span class="badge">${esc(providerLabel(r.providerType, r.webdavAccountName))}</span>` : ''}`;
     const scrapeTargetCell = (r) => {
@@ -9287,6 +9293,15 @@
         </span>
         <button type="button" class="btn btn-sm" id="jobs-refresh-btn">手动刷新</button>
       </div>
+
+      ${koboQueue ? `<div class="card">
+        <h3>Kobo 后台转换</h3>
+        <dl class="kobo-actions">
+          <div><dt>正在转换</dt><dd>${esc(koboQueue.activeJob?.bookId || '空闲')}</dd></div>
+          <div><dt>排队</dt><dd>${koboQueue.queuedCount}</dd></div>
+          <div><dt>QPS</dt><dd>${koboQueue.qps}</dd></div>
+        </dl>
+      </div>` : ''}
 
       <div class="card" id="jobs-pipeline-card">
         <h3>自动化流水线任务（定时 / 手动）</h3>
@@ -9826,6 +9841,7 @@
     const pageStat = entries.page || {};
     const thumbStat = cache.seriesThumbnails || {};
     const bgmThumb = cache.bangumiCovers || {};
+    const koboCache = cache.koboCache;
     const diagStatus = (diagData && diagData.status) || {};
     const diagEvents = (diagData && diagData.events) || [];
     const formatDiagLines = (events) => {
@@ -9914,6 +9930,11 @@
             <div class="v" style="font-size:17px">${fmtMiB(thumbStat.bytes)} · ${thumbStat.files ?? thumbStat.count ?? 0} 张</div>
             <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="thumbnail">清理首卷封面</button>
           </div>
+          ${koboCache ? `<div class="stat-box">
+            <div class="k">Kobo KePub 缓存</div>
+            <div class="v">${fmtBytes(koboCache.sizeBytes)} / ${koboCache.maxBytes / 1024 ** 3} GiB · ${koboCache.count} 本</div>
+            <button type="button" class="btn btn-sm" data-clear-cache="kobo">清理 Kobo 缓存</button>
+          </div>` : ''}
           <div class="stat-box">
             <div class="k">Bangumi 懒加载封面缓存</div>
             <div class="v" style="font-size:17px">${fmtMiB(bgmThumb.bytes)} · ${bgmThumb.files ?? bgmThumb.count ?? 0} 张</div>
@@ -9921,6 +9942,19 @@
           </div>
         </div>
       </div>
+
+      <form class="card kobo-form" id="kobo-settings">
+        <h3>Kobo 转换与上传设置</h3>
+        <div class="grid-2">
+          <label class="field">Kobo 转换 QPS<input name="kobo_convert_qps" type="number" min="0.001" step="any" required value="${esc(settings.kobo_convert_qps)}"></label>
+          <label class="field">KePub 缓存上限（GiB）<input name="kobo_cache_max_gib" type="number" min="1" required value="${esc(settings.kobo_cache_max_gib)}"></label>
+          <label class="field">Kobo 服务基础地址<input name="kobo_base_url" type="url" placeholder="留空自动识别" value="${esc(settings.kobo_base_url)}"></label>
+          <label class="field">单本 EPUB 上限（MiB）<input name="kobo_upload_max_book_mib" type="number" min="1" required value="${esc(settings.kobo_upload_max_book_mib)}"></label>
+          <label class="field">每位用户的上传配额（GiB）<input name="kobo_upload_user_quota_gib" type="number" min="1" required value="${esc(settings.kobo_upload_user_quota_gib)}"></label>
+        </div>
+        <label class="check-row"><input name="kobo_offline_compat_enabled" type="checkbox" ${settings.kobo_offline_compat_enabled === 'true' ? 'checked' : ''}> 启用 Kobo 离线兼容（实验）</label>
+        <div><button type="submit" class="btn btn-primary">保存 Kobo 设置</button></div>
+      </form>
 
       <form class="card" id="sys-settings-form">
         <h3>运行参数与缓存策略</h3>
@@ -10105,6 +10139,19 @@
         } catch (err) { toast(err.message, 'error'); }
       };
     });
+
+    const koboSettingsForm = body.querySelector('#kobo-settings');
+    if (koboSettingsForm) koboSettingsForm.onsubmit = async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const payload = Object.fromEntries(new FormData(form));
+      payload.kobo_offline_compat_enabled = form.elements.kobo_offline_compat_enabled.checked;
+      try {
+        await api('/admin/api/settings', { method: 'PUT', body: payload });
+        toast('Kobo 设置已保存');
+        if (form.isConnected) await renderAdminSettings(body);
+      } catch (err) { toast(err.message, 'error'); }
+    };
 
     document.getElementById('sys-settings-form').onsubmit = async (e) => {
       e.preventDefault();
@@ -10586,6 +10633,9 @@
             <input type="checkbox" id="org-col-ordered" ${existing && existing.ordered ? 'checked' : ''}>
             <span>启用手动排序（支持在详情页调整作品顺序）</span>
           </label>
+          ${isEdit ? `<label class="check-row">
+            <input type="checkbox" id="org-col-kobo" ${existing.koboSync ? 'checked' : ''}> 同步到 Kobo
+          </label>` : ''}
         </form>
       `,
       footHTML: `
@@ -10606,7 +10656,10 @@
             if (isEdit) {
               await api(`/api/v1/collections/${encodeURIComponent(existing.id)}`, {
                 method: 'PATCH',
-                body: { name, ordered },
+                body: { name, ordered,
+                  ...(Boolean(existing.koboSync) !== document.getElementById('org-col-kobo').checked
+                    ? { koboSync: document.getElementById('org-col-kobo').checked } : {}),
+                },
               });
               toast('收藏夹已更新');
             } else {
@@ -10646,6 +10699,9 @@
             <input type="checkbox" id="org-rl-ordered" ${!existing || existing.ordered ? 'checked' : ''}>
             <span>启用手动排序（按添加与调整后的顺序阅读）</span>
           </label>
+          ${isEdit ? `<label class="check-row">
+            <input type="checkbox" id="org-rl-kobo" ${existing.koboSync ? 'checked' : ''}> 同步到 Kobo
+          </label>` : ''}
         </form>
       `,
       footHTML: `
@@ -10667,7 +10723,10 @@
             if (isEdit) {
               await api(`/api/v1/readlists/${encodeURIComponent(existing.id)}`, {
                 method: 'PATCH',
-                body: { name, summary, ordered },
+                body: { name, summary, ordered,
+                  ...(Boolean(existing.koboSync) !== document.getElementById('org-rl-kobo').checked
+                    ? { koboSync: document.getElementById('org-rl-kobo').checked } : {}),
+                },
               });
               toast('阅读列表已更新');
             } else {
@@ -10982,6 +11041,7 @@
             <div class="detail-cta">
               <button type="button" class="btn" id="btn-edit-col">编辑收藏夹</button>
               <button type="button" class="btn" id="btn-delete-col">删除收藏夹</button>
+              ${koboListControls(col.koboSync)}
             </div>
           </div>
         </section>
@@ -11034,6 +11094,7 @@
         </section>
       `;
 
+      bindKoboListControls(content, 'collections', collectionID, () => seq === routeSeq);
       document.getElementById('btn-edit-col').onclick = () => openCollectionFormModal(col, () => renderCollectionDetail(collectionID));
       const deleteColBtn = document.getElementById('btn-delete-col');
       deleteColBtn.onclick = async () => {
@@ -11180,6 +11241,7 @@
             <div class="detail-cta">
               <button type="button" class="btn" id="btn-edit-rl">编辑阅读列表</button>
               <button type="button" class="btn" id="btn-delete-rl">删除阅读列表</button>
+              ${koboListControls(rl.koboSync)}
             </div>
           </div>
         </section>
@@ -11226,6 +11288,7 @@
         </section>
       `;
 
+      bindKoboListControls(content, 'readlists', readListID, () => seq === routeSeq);
       document.getElementById('btn-edit-rl').onclick = () => openReadListFormModal(rl, () => renderReadListDetail(readListID));
       const deleteRlBtn = document.getElementById('btn-delete-rl');
       deleteRlBtn.onclick = async () => {
@@ -11553,6 +11616,303 @@
   }
 
   // --- Personal Account Settings Page (/account) ---
+  const koboDeviceAPI = '/admin/api/me/kobo/devices';
+  const koboSendAPI = '/admin/api/kobo-send';
+
+  function koboProgressBadge(book) {
+    if (book.completed) return '<span class="badge badge-success">已读</span>';
+    if (book.progressPercent > 0) return `<span class="badge badge-accent">在读 ${Math.round(book.progressPercent)}%</span>`;
+    return '<span class="badge">未读</span>';
+  }
+
+  async function renderKoboSend() {
+    const seq = routeSeq;
+    const isCurrent = () => seq === routeSeq;
+    document.title = '发送到 Kobo · MangaAlpha';
+    renderShell('kobo-send', '<h1>发送到 Kobo</h1><section id="kobo-send-panel" class="card">正在加载…</section>');
+    const panel = document.getElementById('kobo-send-panel');
+    const load = async () => {
+      const data = await api(koboSendAPI, { isCurrent });
+      const gib = 1024 ** 3;
+      const used = data.usedBytes < gib ? fmtMiB(data.usedBytes) : `${(data.usedBytes / gib).toFixed(2)} GiB`;
+      panel.innerHTML = `
+        <div class="section-head kobo-actions">
+          <div><h2>上传 EPUB</h2><div>已用 ${used} / ${data.quotaBytes / gib} GiB · 单本上限 ${data.maxBookBytes / 1024 ** 2} MiB</div></div>
+          <a href="/account#kobo" data-nav class="btn btn-sm">管理 Kobo 设备</a>
+        </div>
+        <progress class="kobo-quota" aria-label="Kobo 存储配额" max="${data.quotaBytes}" value="${data.usedBytes}"></progress>
+        <form id="kobo-upload-form" class="kobo-form">
+          <label class="field kobo-drop-zone">选择或拖入 .epub / .kepub.epub
+            <input name="file" type="file" accept=".epub,application/epub+zip">
+            <span class="kobo-muted" data-kobo-file aria-live="polite"></span>
+          </label>
+          <label class="check-row"><input name="convertToKepub" type="checkbox" checked> 自动转为 KePub 格式（推荐）</label>
+          <label class="field">接收设备<select name="targetDeviceId">
+            <option value="">本人全部 Kobo 设备（默认）</option>
+            ${data.devices.map(d => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}
+          </select></label>
+          <div class="kobo-actions"><button type="submit" class="btn btn-primary">上传到 Kobo</button><span role="status"></span></div>
+        </form>
+        <h2 class="kobo-subheading">已上传书籍</h2>
+        ${data.uploads.length ? data.uploads.map(book => `<article class="kobo-book">
+          ${book.hasCover ? `<img loading="lazy" alt="封面" src="${koboSendAPI}/${encodeURIComponent(book.id)}/cover">` : ''}
+          <div class="kobo-book-info"><strong>${esc(book.title)}</strong>
+            ${book.authors ? `<div>${esc(book.authors)}</div>` : ''}
+            <div class="kobo-actions"><span>${fmtBytes(book.sizeBytes)}</span>${koboProgressBadge(book)}</div>
+            <button type="button" class="btn btn-sm" data-kobo-delete-upload="${esc(book.id)}">删除（下次同步从 Kobo 移除）</button>
+          </div>
+        </article>`).join('') : '<p class="kobo-muted">暂无已上传书籍。</p>'}`;
+      const form = panel.querySelector('form');
+      const input = form.elements.file;
+      const zone = panel.querySelector('.kobo-drop-zone');
+      const fileLabel = zone.querySelector('[data-kobo-file]');
+      let dropped;
+      input.onchange = () => {
+        dropped = null;
+        fileLabel.textContent = input.files[0]?.name || '';
+      };
+      zone.ondragover = event => {
+        event.preventDefault();
+        zone.classList.add('dragging');
+      };
+      zone.ondragleave = () => zone.classList.remove('dragging');
+      zone.ondrop = event => {
+        event.preventDefault();
+        zone.classList.remove('dragging');
+        dropped = event.dataTransfer?.files[0];
+        input.value = '';
+        fileLabel.textContent = dropped?.name || '';
+      };
+      form.onsubmit = async event => {
+        event.preventDefault();
+        const file = dropped || input.files[0];
+        if (!file || !/\.epub$/i.test(file.name)) {
+          toast('请选择 .epub 或 .kepub.epub 文件', 'error');
+          return;
+        }
+        if (file.size > data.maxBookBytes || file.size > data.quotaBytes - data.usedBytes) {
+          toast('文件超过单本上限或剩余配额', 'error');
+          return;
+        }
+        const body = new FormData(form);
+        body.set('file', file);
+        body.set('convertToKepub', String(form.elements.convertToKepub.checked));
+        const button = form.querySelector('button');
+        const status = form.querySelector('[role="status"]');
+        button.disabled = true;
+        status.textContent = '正在上传并处理 EPUB…';
+        try {
+          await api(`${koboSendAPI}/upload`, { method: 'POST', body, isCurrent });
+          await load();
+          toast('上传成功');
+        } catch (err) {
+          if (err.name !== 'AbortError') status.textContent = err.message;
+          button.disabled = false;
+        }
+      };
+      panel.querySelectorAll('[data-kobo-delete-upload]').forEach(button => {
+        button.onclick = async () => {
+          if (!(await confirmModal('删除上传的 EPUB？下次设备同步时将从 Kobo 移除。', { title: '删除上传', confirmText: '确认删除' })) || !isCurrent()) return;
+          try {
+            await api(`${koboSendAPI}/${encodeURIComponent(button.dataset.koboDeleteUpload)}`, { method: 'DELETE', isCurrent });
+            await load();
+            toast('已删除');
+          } catch (err) {
+            if (err.name !== 'AbortError') toast(err.message, 'error');
+          }
+        };
+      });
+    };
+    try { await load(); }
+    catch (err) { if (isCurrent() && err.name !== 'AbortError') panel.textContent = err.message; }
+  }
+
+  function koboDeviceFormHTML(models, device = {}) {
+    const modelId = device.modelId || '';
+    const options = color => models.filter(p => p.id && p.id !== 'custom' && p.isColor === color)
+      .map(p => `<option value="${esc(p.id)}" ${modelId === p.id ? 'selected' : ''}>${esc(p.name)}（${p.width} × ${p.height}）</option>`).join('');
+    const check = (name, label, checked) => `<label class="check-row"><input type="checkbox" name="${name}" ${checked ? 'checked' : ''}> ${label}</label>`;
+    return `<form class="kobo-form" data-kobo-device-form>
+      <div class="grid-2">
+        <label class="field">设备名称<input name="name" required maxlength="128" value="${esc(device.name || '')}"></label>
+        <label class="field">Kobo 型号<select name="modelId">
+          <option value="">留空（保持原图分辨率与色彩）</option>
+          <optgroup label="黑白">${options(false)}</optgroup><optgroup label="彩墨 Colour">${options(true)}</optgroup>
+          <option value="custom" ${modelId === 'custom' ? 'selected' : ''}>自定义分辨率</option>
+        </select></label>
+      </div>
+      <div data-kobo-custom ${modelId === 'custom' ? '' : 'hidden'}>
+        <div class="grid-2">
+          <label class="field">宽度（像素）<input name="customWidth" type="number" min="1" value="${esc(device.customWidth || '')}"></label>
+          <label class="field">高度（像素）<input name="customHeight" type="number" min="1" value="${esc(device.customHeight || '')}"></label>
+        </div>
+        ${check('isColor', '彩墨屏幕', device.isColor)}
+      </div>
+      <div class="grid-2">
+        <label class="field">阅读方向<select name="readingDirection">
+          <option value="RTL">RTL · 从右向左</option><option value="LTR" ${device.readingDirection === 'LTR' ? 'selected' : ''}>LTR · 从左向右</option>
+        </select></label>
+        <label class="field">宽幅双页<select name="spreadMode">
+          ${[['split', '切分'], ['rotate', '旋转'], ['keep', '保留']].map(([value, label]) => `<option value="${value}" ${device.spreadMode === value ? 'selected' : ''}>${label}</option>`).join('')}
+        </select></label>
+        <label class="field">Gamma<input type="number" name="gamma" min="0.1" max="10" step="any" required value="${esc(device.gamma || 1)}"></label>
+      </div>
+      <div class="kobo-actions">
+        ${check('cropMargins', '裁边', device.cropMargins !== false)}
+        ${check('antiRainbow', '彩墨消彩虹纹', device.antiRainbow)}
+        ${check('unreadOnly', '仅同步未读/在读（读完自动移除）', device.unreadOnly)}
+      </div>
+      <div><button type="submit" class="btn btn-primary btn-sm">${device.id ? '保存设备设置' : '新增 Kobo 设备'}</button></div>
+    </form>`;
+  }
+
+  function koboDevicePayload(elements) {
+    const payload = {};
+    for (const key of ['name', 'modelId', 'readingDirection', 'spreadMode']) payload[key] = elements[key].value.trim();
+    for (const key of ['customWidth', 'customHeight', 'gamma']) payload[key] = Number(elements[key].value);
+    for (const key of ['isColor', 'cropMargins', 'antiRainbow', 'unreadOnly']) payload[key] = elements[key].checked;
+    return payload;
+  }
+
+  async function renderKoboDevices(panel, isCurrent) {
+    let syncURL = '';
+    const deviceList = panel?.querySelector('[data-kobo-devices]');
+    const wizard = panel?.querySelector('#kobo-wizard');
+    if (!deviceList || !wizard) return;
+    const endpoint = panel.querySelector('[name="apiEndpoint"]');
+    const showError = err => { if (isCurrent() && err.name !== 'AbortError') toast(err.message, 'error'); };
+    const copy = async value => {
+      const copied = await copyTextSafeGlobal(value);
+      toast(copied ? '已复制' : '请手动复制', copied ? undefined : 'error');
+    };
+    const setURL = value => {
+      syncURL = value;
+      endpoint.value = value;
+    };
+    const load = async () => {
+      const { devices = [], models = [], koboBaseUrl = '' } = await api(koboDeviceAPI, { isCurrent });
+      deviceList.innerHTML = `
+        ${syncURL ? `<label class="field">Kobo eReader.conf · [OneStoreServices]
+          <input id="kobo-sync-snippet" value="${esc(`api_endpoint=${syncURL}`)}" readonly>
+        </label><div class="kobo-actions"><button type="button" id="kobo-copy-endpoint" class="btn btn-sm">复制配置</button>
+          <span class="kobo-muted">链接只在新增或重新生成时显示。</span></div>` : ''}
+        ${devices.map(device => `<div class="kobo-device" data-kobo-device="${esc(device.id)}">
+          <div class="kobo-actions"><strong>${esc(device.name)}</strong><span class="badge">${esc(device.tokenPreview)}…</span>
+            <span class="kobo-muted">${device.lastSyncAt ? `最近同步 ${fmtTime(device.lastSyncAt * 1000)}` : '尚未同步'}</span></div>
+          ${device.detectedModel && (device.matchedPreset?.id || device.detectedModel) !== device.modelId ? `<div class="kobo-actions">
+            <span class="badge">检测到型号：${esc(device.detectedModel)}</span>
+            ${device.matchedPreset ? '<button type="button" class="btn btn-sm" data-kobo-adopt>一键采用</button>' : ''}
+          </div>` : ''}
+          <details><summary>转换与同步设置</summary>${koboDeviceFormHTML(models, device)}</details>
+          <div class="kobo-actions"><button type="button" class="btn btn-sm" data-kobo-rotate>重新生成同步链接</button>
+            <button type="button" class="btn btn-sm" data-kobo-remove>删除设备</button></div>
+        </div>`).join('')}
+        <details ${devices.length ? '' : 'open'}><summary>新增 Kobo 设备</summary>${koboDeviceFormHTML(models)}</details>
+        <p class="kobo-muted">同步服务器 ${esc(koboBaseUrl)}</p>`;
+      deviceList.querySelector('#kobo-copy-endpoint')?.addEventListener('click', () => copy(`api_endpoint=${syncURL}`));
+      for (const form of deviceList.querySelectorAll('[data-kobo-device-form]')) {
+        const id = form.closest('[data-kobo-device]')?.dataset.koboDevice;
+        const setupCustom = () => {
+          const custom = form.elements.modelId.value === 'custom';
+          form.querySelector('[data-kobo-custom]').hidden = !custom;
+          form.elements.customWidth.required = custom;
+          form.elements.customHeight.required = custom;
+        };
+        form.elements.modelId.onchange = setupCustom;
+        setupCustom();
+        form.onsubmit = async event => {
+          event.preventDefault();
+          const button = form.querySelector('button');
+          button.disabled = true;
+          try {
+            const result = await api(id ? `${koboDeviceAPI}/${encodeURIComponent(id)}` : koboDeviceAPI,
+              { method: id ? 'PATCH' : 'POST', body: koboDevicePayload(form.elements), isCurrent });
+            if (result.syncUrl) setURL(result.syncUrl);
+            await load();
+            toast(id ? '设备设置已保存' : 'Kobo 设备已新增');
+          } catch (err) { showError(err); }
+          finally { button.disabled = false; }
+        };
+      }
+      for (const row of deviceList.querySelectorAll('[data-kobo-device]')) {
+        const url = `${koboDeviceAPI}/${encodeURIComponent(row.dataset.koboDevice)}`;
+        const bind = (selector, action) => {
+          const button = row.querySelector(selector);
+          if (!button) return;
+          button.onclick = async () => {
+            button.disabled = true;
+            try { if (await action()) await load(); }
+            catch (err) { showError(err); }
+            finally { button.disabled = false; }
+          };
+        };
+        bind('[data-kobo-adopt]', async () => {
+          await api(url, { method: 'PATCH', body: { adoptDetectedModel: true }, isCurrent });
+          return true;
+        });
+        bind('[data-kobo-remove]', async () => {
+          if (!(await confirmModal('删除设备并停用该同步链接？', { title: '删除 Kobo 设备', confirmText: '确认删除' })) || !isCurrent()) return false;
+          await api(url, { method: 'DELETE', isCurrent });
+          setURL('');
+          return true;
+        });
+        bind('[data-kobo-rotate]', async () => {
+          if (!(await confirmModal('重新生成后，设备上的旧同步链接会失效。', { title: '重新生成同步链接', confirmText: '重新生成' })) || !isCurrent()) return false;
+          const result = await api(`${url}/rotate-token`, { method: 'POST', isCurrent });
+          setURL(result.syncUrl);
+          return true;
+        });
+      }
+    };
+    wizard.onsubmit = async event => {
+      event.preventDefault();
+      const output = panel.querySelector('#kobo-patch-result');
+      try {
+        const body = Object.fromEntries(new FormData(wizard));
+        const result = await api('/admin/api/me/kobo/kobopatch', { method: 'POST', body, isCurrent });
+        output.innerHTML = `<p class="kobo-warning">${esc(result.warning)}</p>
+          <ol>${result.checklist.map(item => `<li>${esc(item)}</li>`).join('')}</ol>
+          <pre class="kobo-patch-code">${esc(result.configuration)}\n\n${esc(result.yaml)}</pre>
+          <button type="button" class="btn btn-sm">复制 YAML</button>`;
+        output.querySelector('button').onclick = () => copy(result.yaml);
+      } catch (err) { showError(err); }
+    };
+    try { await load(); }
+    catch (err) { if (isCurrent() && err.name !== 'AbortError') deviceList.textContent = err.message; }
+  }
+
+  function koboListControls(enabled) {
+    return `<label class="check-row"><input type="checkbox" id="kobo-list-sync" ${enabled ? 'checked' : ''}> 同步到 Kobo</label>
+      <button type="button" class="btn btn-sm" id="kobo-preconvert" ${enabled ? '' : 'hidden'}>预先转换</button>`;
+  }
+
+  function bindKoboListControls(panel, kind, id, isCurrent) {
+    const toggle = panel.querySelector('#kobo-list-sync');
+    const convert = panel.querySelector('#kobo-preconvert');
+    toggle.onchange = async () => {
+      const koboSync = toggle.checked;
+      toggle.disabled = true;
+      try {
+        await api(`/api/v1/${kind}/${encodeURIComponent(id)}`, { method: 'PATCH', body: { koboSync }, isCurrent });
+        convert.hidden = !koboSync;
+        toast(koboSync ? '已启用 Kobo 同步' : '已关闭 Kobo 同步');
+      } catch (err) {
+        toggle.checked = !koboSync;
+        if (err.name !== 'AbortError') toast(err.message, 'error');
+      } finally { toggle.disabled = false; }
+    };
+    convert.onclick = async () => {
+      convert.disabled = true;
+      try {
+        const key = kind === 'collections' ? 'collectionId' : 'readListId';
+        const result = await api('/admin/api/me/kobo/preconvert', { method: 'POST', body: { [key]: id }, isCurrent });
+        toast(`已提交 ${result.queuedCount} 项转换`);
+      } catch (err) {
+        if (err.name !== 'AbortError') toast(err.message, 'error');
+      } finally { convert.disabled = false; }
+    };
+  }
+
 
   function isAndroidClient() {
     return typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' && navigator.userAgent.includes('FK115Android/');
@@ -11985,6 +12345,25 @@
             </div>` : ''}
         </div>` : ''}
 
+        <section class="card" id="kobo">
+          <div class="section-head kobo-actions">
+            <h3>Kobo 书库同步</h3><a href="/kobo-send" data-nav class="btn btn-sm">发送到 Kobo</a>
+          </div>
+          <div data-kobo-devices>正在加载 Kobo 设备…</div>
+          <details>
+            <summary>离线/屏蔽官方服务器（高级实验功能）</summary>
+            <p class="kobo-warning"><strong>实验功能，需手工配置与数据库备份。</strong></p>
+            <form id="kobo-wizard" class="kobo-form">
+              <div class="grid-2">
+                <label class="field">固件版本<input name="firmwareVersion" required placeholder="4.38.12345" pattern="4[.][0-9]{1,2}[.][0-9]{5}"></label>
+                <label class="field">api_endpoint<input name="apiEndpoint" required type="url"></label>
+              </div>
+              <div><button type="submit" class="btn btn-sm">生成 kobopatch YAML</button></div>
+            </form>
+            <div id="kobo-patch-result" aria-live="polite"></div>
+          </details>
+        </section>
+
         <div class="card">
           <h3>设备与电纸书模式</h3>
           <div id="acc-devices">正在加载设备…</div>
@@ -12012,6 +12391,8 @@
         </div>
       `;
 
+      void renderKoboDevices(document.getElementById('kobo'), () => seq === routeSeq && state.auth?.userId === uid);
+      if (location.hash === '#kobo') document.getElementById('kobo').scrollIntoView();
       void renderAccountDevices(document.getElementById('acc-devices'), me?.currentDevice,
         () => seq === routeSeq && state.auth?.userId === uid);
 
@@ -13018,6 +13399,10 @@
     if (p.startsWith('/agent-auth/')) {
       const rid = decodeURIComponent(p.slice('/agent-auth/'.length));
       await renderAgentAuthPage(rid);
+      return;
+    }
+    if (p === '/kobo-send') {
+      await renderKoboSend();
       return;
     }
     if (p === '/account' || p === '/account/') {

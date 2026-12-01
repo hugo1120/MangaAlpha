@@ -1,0 +1,160 @@
+package httpserver
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+
+const koboSyncPageSize = 100
+
+// Each committed page retains its change IDs for a retry of the previous cursor.
+type koboSyncPoint struct {
+	Cursor    string                     `json:"cursor"`
+	Previous  string                     `json:"previous,omitempty"`
+	Page      []database.KoboEntitlement `json:"page,omitempty"`
+	StateOnly map[string]bool            `json:"stateOnly,omitempty"`
+	More      bool                       `json:"more,omitempty"`
+}
+
+func koboCursor(cursor string) string {
+	raw, _ := json.Marshal(map[string]string{"cursor": cursor})
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
+	var received koboSyncPoint
+	raw := r.Header.Get("x-kobo-synctoken")
+	if raw != "" {
+		jsonCursor, ok := decodeKoboCursor(raw)
+		if !ok || json.Unmarshal([]byte(jsonCursor), &received) != nil {
+			writeError(w, 400, "INVALID_SYNC_TOKEN", "Invalid Kobo sync token.")
+			return
+		}
+	}
+	ctx := r.Context()
+	device := koboDevice(r)
+	plan, err := s.kobo.PlanSync(ctx, device.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	var current koboSyncPoint
+	_ = json.Unmarshal([]byte(plan.PreviousPoint), &current)
+	replay := current.Cursor != "" && received.Cursor != "" && received.Cursor == current.Previous
+	firstRetry := current.Cursor != "" && current.Previous == "" && raw != ""
+	replay = replay || firstRetry && received.Cursor == ""
+	if raw != "" && !replay && received.Cursor != current.Cursor {
+		writeError(w, http.StatusConflict, "KOBO_SYNC_CONFLICT", "The Kobo sync cursor is no longer current.")
+		return
+	}
+
+	items := make(map[string]koboItem, len(plan.Books)+len(plan.Uploads))
+	for _, book := range plan.Books {
+		i := koboItem{book: book}
+		items[i.id()] = i
+	}
+	for _, upload := range plan.Uploads {
+		i := koboItem{upload: upload}
+		items[i.id()] = i
+	}
+
+	cs := plan.Changes
+	more := len(cs) > koboSyncPageSize
+	if more {
+		cs = cs[:koboSyncPageSize]
+	}
+	next := koboSyncPoint{Cursor: rand.Text(), Previous: current.Cursor, Page: cs, More: more, StateOnly: make(map[string]bool)}
+	for _, c := range cs {
+		id := c.ItemType + ":" + c.ItemID
+		if plan.StateOnly[id] {
+			next.StateOnly[id] = true
+		}
+	}
+	if replay {
+		next = current
+		more = current.More || len(plan.Changes) > 0
+		cs = current.Page
+	}
+	base, now := s.koboEndpoint(r), time.Now().UTC()
+	results := make([]any, 0, len(cs))
+	newBooks := make([]database.Book, 0, len(cs))
+	for _, c := range cs {
+		id := c.ItemType + ":" + c.ItemID
+		i, active := items[id]
+		if c.IsRemoved || !active {
+			results = append(results, map[string]any{"ChangedEntitlement": map[string]any{
+				"BookEntitlement": koboEntitlement(id, now, now, true),
+				"BookMetadata": map[string]any{"Title": id, "RevisionId": id, "EntitlementId": id,
+					"CrossRevisionId": id, "WorkId": id},
+			}})
+			continue
+		}
+		progress := plan.Progress[i.book.ID]
+		if next.StateOnly[id] {
+			if i.book.ID != "" && progress.UpdatedAt.IsZero() {
+				// A deleted web progress row represents a reset. Give the state
+				// change a current timestamp so the device applies it.
+				progress.UpdatedAt = now
+			}
+			results = append(results, map[string]any{"ChangedReadingState": map[string]any{
+				"ReadingState": i.readingState(progress),
+			}})
+			continue
+		}
+		results = append(results, map[string]any{"NewEntitlement": map[string]any{
+			"BookEntitlement": koboEntitlement(id, i.created(), i.modified(), false),
+			"BookMetadata":    i.metadata(base), "ReadingState": i.readingState(progress),
+		}})
+		if i.book.ID != "" {
+			newBooks = append(newBooks, i.book)
+		}
+	}
+	if !replay {
+		encoded, err := json.Marshal(next)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		err = s.store.CommitKoboSync(ctx, device.ID, plan.PreviousPoint, string(encoded), now.Unix(), cs)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusConflict, "KOBO_SYNC_CONFLICT", "Another request updated this device's sync.")
+			return
+		}
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+	}
+	if len(newBooks) != 0 {
+		if _, err := s.kobo.EnqueueComics(ctx, device.ID, newBooks, false); err != nil {
+			s.logger.Warn("Unable to enqueue Kobo sync conversions")
+		}
+	}
+	w.Header().Set("x-kobo-synctoken", koboCursor(next.Cursor))
+	if more {
+		w.Header().Set("x-kobo-sync", "continue")
+	}
+	writeJSON(w, 200, results)
+}
+
+func (i koboItem) created() time.Time {
+	if i.upload.ID != "" {
+		return time.Unix(i.upload.CreatedAt, 0).UTC()
+	}
+	return i.book.CreatedAt.UTC()
+}
+
+func koboEntitlement(id string, created, modified time.Time, removed bool) map[string]any {
+	return map[string]any{
+		"Id": id, "CrossRevisionId": id, "RevisionId": id, "IsRemoved": removed, "Created": created,
+		"LastModified": modified, "Accessibility": "Full", "Status": "Active", "OriginCategory": "Imported",
+		"IsHiddenFromArchive": false, "IsLocked": false, "ActivePeriod": map[string]any{"From": created},
+	}
+}

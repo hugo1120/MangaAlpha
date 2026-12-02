@@ -77,7 +77,7 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /eink + /reader + /
 ## 5. 内置书架、简体中文阅读器、OPDS、客户端生态与 Agent 接口
 
 - **内置书架、电纸书壳、发送到 Kobo 与管理后台 SPA（`internal/httpserver/static/ui/` + `static/eink/`）**：
-  - 全局管理（`/admin`，7 个全局 Tab）与个人设置（`/account`，个人密码、API Key、NSFW 视图、设备登记与电纸书开关、Kobo 设备管理、省流个人开关、书架/首页显示数量偏好、Bangumi 追踪器与油猴脚本）分离；支持自动昼夜主题与小鱼图标同步、阅读历史时间线（`/history`）、收藏夹（`/collections`）与阅读列表（`/readlists`）、自定义弹窗（`confirmModal`）、移动端适配与空闲零轮询；内容哈希静态资产（`/ui/app.js?v=<hash>`、`/ui/app.css?v=<hash>` 与 `/reader/assets/*`）响应 `Cache-Control: public, max-age=31536000, immutable`。
+  - 全局管理（`/admin`，7 个全局 Tab）与个人设置（`/account`，个人密码、API Key、NSFW 视图、设备登记与电纸书开关、Kobo 设备管理、省流个人开关、书架/首页显示数量偏好、Bangumi 追踪器与油猴脚本）分离；支持自动昼夜主题与小鱼图标同步、阅读历史时间线（`/history`）、收藏夹（`/collections`）与阅读列表（`/readlists`）、书架顶部/底部双分页栏与页码直跳、翻页/切库自动滚顶及无限滚动返回锚点恢复（最多回填 5 页）、自定义弹窗（`confirmModal`）、移动端适配与空闲零轮询；内容哈希静态资产（`/ui/app.js?v=<hash>`、`/ui/app.css?v=<hash>` 与 `/reader/assets/*`）响应 `Cache-Control: public, max-age=31536000, immutable`。
   - **电纸书壳（`/eink`）**：面向电子墨水屏与低性能浏览器的纯黑白零滚动 ES5 页面，按视口自动测算行列分页容量并支持页码跳转与切回标准版；配合 `user_devices` 与 `fk115_device_id` Cookie 自动将已标记电纸书的访问从 `/` 引导至 `/eink`。
   - **发送到 Kobo（`/kobo-send`）**：独立按账号配额管理页，支持上传 `.epub` / `.kepub.epub`（默认单本上限 `200 MiB`、单用户配额 `5 GiB`），自动提取元数据与封面并转为 KePub 推送至个人全部或指定 Kobo 设备。
 - **单篇（One-shot）详情**。单册单篇（One-shot）在原有 `/series/{id}` 上展示系列与单卷详情，继续使用同一单册的进度和权限。管理员在同一表单编辑两层元数据，后端在同一事务提交。详情只使用数据库和已缓存数据。
@@ -91,13 +91,17 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /eink + /reader + /
   - **队列与缓存**：后台 `1 QPS`（可配 `kobo_convert_qps`）转换队列在设备发起实际下载时支持即时提权抢占；成品缓存于 `<DataDir>/kobo-cache/` 并受 `10 GiB`（可配 `kobo_cache_max_gib`）LRU 上限管控，用户上传文件隔离于 `<DataDir>/kobo-uploads/`；`kobopatch` 向导与 `kobo_offline_compat_enabled`（默认 `false`）提供可选的实验性离线兼容桩。
 - **大书库 SQLite 查询索引护栏与 Koharia / Mihon 深度兼容**：
   - 独立无内容 FTS5 倒排索引配合 OpenCC 4,543 组字表，实现大库繁简/日文异体字毫秒级检索且非阻塞后台分批构建；
-  - `series` 表通过触发器维护 `books_count` / `sort_modified_at` / `sort_created_at`，配合 `internal/database/shelf_cache.go` 版本化内存缓存、`WarmShelf` 后台防抖预热与分块 `IN` 批查消除大库慢查询；
+  - **书库浏览缓存架构与后台预热（`internal/database/shelf_cache.go` + `catalog.go`）**：
+    - `series` 表通过触发器维护 `books_count` / `sort_modified_at` / `sort_created_at`，`shelf_revision` 通过触发器（仅在 `bulk_mode=0` 时）跟踪 `catalog` 与 `progress` 修订号，并配合 `singleflight` 合并并发冷加载与分块 `IN` 批查消除大库慢查询；
+    - **`groupedShelfCache` 合并代表 ID LRU 缓存**：进程内设置字节上限 `32 MiB`（`groupedShelfMaxBytes`）、最多 `32` 条目（`groupedShelfMaxItems`）的 LRU 缓存（单条超限则跳过不入缓存），按 `VisibilityCacheKey` + `libraryID` + 规范化排序键（`groupedShelfSort`）缓存已合并代表 `seriesID` 切片，由 `shelf_revision.catalog` 校验失效（并在 `SeriesByIDs` 回表前后二次校验修订一致），覆盖 `lastModifiedDate`、`createdDate`、`bgmRank`、`bgmScore`、`metadata.titleSort` 5 种常用排序的升/降序以及全部分页尺寸与页码；
+    - **单库总数缓存与带筛选合并单次扫描 CTE**：无额外筛选条件的单书库未合并列表通过 `cachedLibrarySeriesCount` 按 `VisibilityCacheKey` + `libraryID` + `nsfwMode` 缓存总数（受 `shelf_revision.catalog` 校验并在 SQL 内复核顶层可见性）；带筛选条件或无法走代表 ID 缓存的合并查询在 `querySeriesPage` 中使用 `WITH grouped AS MATERIALIZED` 配合 `_page AS MATERIALIZED` 与 `_total` 完成单次扫描与精确总数统计（含空页与越界页）；
+    - **后台防抖预热（`WarmShelf`）**：以 1 秒周期检查 `shelf_revision`，跳过批量写入期（`!rev.bulk`）并在修订稳定 1 秒后预热；启动及每次 `catalog` 变更后预热在读 `BooksPage`、全库常用排序（含合并与未合并）、前 16 个已启用顶层书库（含合并与未合并，同步填充 `groupedShelfCache` 与 `cachedLibrarySeriesCount`），以及全库计数与筛选维表。
   - **无 `sqlite_stat1` 索引护栏（`detail_query_plan_test.go`）**：强制单系列 `BooksPage` 与 `SeriesDetailSummary` 走 `idx_books_series_eff_number` 并使用 `+b.library_id` / `NOT EXISTS (... +is_nsfw=1)` 避开低选择性扫描；强制 `bookshelfVersions` 走 `idx_series_metadata_bgm_id` + `CROSS JOIN series` + `+gm.is_nsfw=0` 并以 `json_each` 驱动 `lastRead`；强制 `BooksWithExternalCover` 按 `book_cover_candidates` 主键 `book_id` 定位；
   - 递归下降检索解析器（`internal/database/search.go`）支持 `(<q>) OR tag:(<q>)`、`AND`/`OR`/`NOT` 与 `sort=relevance`；
   - `book_read_progress_tombstones`（90 天墓碑）+ HTTP `gzip` + Komga SSE（`/api/v1/sse/v1/events`）确保数十万册大库增量同步流畅。
 - **双入口 OPDS v1.2 + OPDS-PSE（`internal/httpserver/opds.go`）**：提供面向 `opdsforcomic.koplugin` 的 `/api/opds/v1.2`（0-based `pse:lastRead`、零提前建索引、前后章节导航）与标准 Komga `/opds/v1.2/catalog`（1-based `pse:lastRead`、OpenSearch、`?convert=jpeg` 按需转码）。
 - **定时自动化流水线（`internal/pipeline`）**：按服务器本机时区每日/每周串行执行「扫库（联合库可勾选子库）→ 联合刷新 → 多源元数据增量刮削 → 缺封面未匹配作品自动补首卷封面（自动跳过已绑定外部封面作品）」。
-- **Agent 专用接口（`/api/agent/v1/*`）**。`agent.go` 提供设备授权、能力清单、概览、书库 CRUD、系列分页与最多 200 条操作的批处理。`agent_extmeta.go` 提供脱敏的扩展源及优先级链查询、候选搜索、绑定与清除，以及多源刮削任务启动和查询。任务取消沿用通用任务接口。[Agent API 参考手册](AGENT_API.md)
+- **Agent 专用接口（`/api/agent/v1/*`）**。`agent.go` 提供设备授权、能力清单、概览、书库 CRUD、系列分页与最多 200 条操作的批处理。`agent_extmeta.go` 提供脱敏的扩展源及优先级链查询、候选搜索、绑定与清除，以及多源刮削任务启动和查询。`manifest` 与只读 `guide`/`playbooks` JSON 端点统一返回 `feedback` 脱敏 GitHub Issue 引导契约；任务取消沿用通用任务接口。[Agent API 参考手册](AGENT_API.md)
 - **Bangumi 排名与同名合并**。`/admin/api/bookshelf/*` 按正数 `bgm_subject_id` 为网页书架分组合并，官方 Android 客户端内的书架沿用同一视图。真实 ID 与进度按原系列保存，Komga v1/v2 与 OPDS 客户端按原系列展示。
 
 ## 6. 脱敏诊断、跨平台更新、纯 Go 构建与官方 Android 客户端

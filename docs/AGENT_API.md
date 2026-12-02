@@ -47,7 +47,7 @@ X-API-Key: fk115_xxxxxxxxxxxxxxxxxxxxxxxx
 
 ### 2.1 能力清单与全局概览
 
-- `GET /api/agent/v1/manifest`：返回 API 版本、鉴权方式、支持的 `providers`、`scrapeModes`、`metadataSourceKinds`、`batchActions`、`jobTypes` 与完整端点说明。
+- `GET /api/agent/v1/manifest`：返回 API 版本、鉴权方式、`feedback` 反馈契约、支持的 `providers`、`scrapeModes`、`metadataSourceKinds`、`batchActions`、`jobTypes` 与完整端点说明。
 - `GET /api/agent/v1/overview`：返回有效/隐藏书库数、可见系列与单册数、NSFW 系列数、当前 `showNsfw` 开关状态、Bangumi 离线索引与匹配统计，以及 `extmeta` 扩展数据源就绪状态、自定义源链数、待重配书库数、进行中多源任务 ID 与在线补全状态摘要。
 
 ```bash
@@ -209,3 +209,41 @@ Agent 仅开放只读源/源链发现与多源刮削生命周期接口，**不�
 2. 如规则升级、源链变更或新增书库后存在未命中条目，调用 `POST /api/agent/v1/metadata/scrape`（`{"mode": "retry_unmatched", "allowOnline": false}`）或 `POST /api/agent/v1/bangumi/scrape`，随后轮询 `GET /api/agent/v1/metadata/scrape-runs/{runID}` 或 `GET /api/agent/v1/jobs` 直至完成（需要中止时调用 `POST /api/agent/v1/jobs/metadata/{runID}/cancel`）。
 3. 分页拉取剩余未命中条目：`GET /api/agent/v1/series?scrape_status=unmatched&size=50&page=0`（默认排除 NSFW 时加 `&nsfw=exclude`）。
 4. 对疑难目录调用 `GET /api/agent/v1/series/{id}/bangumi/candidates?q=...` 或 `GET /api/agent/v1/series/{id}/metadata/candidates?sourceId=<sourceId>&q=...` 核实准确的 `subjectId` / `entryId`，再通过 `PUT /api/agent/v1/series/{id}/metadata/binding` 或 `POST /api/agent/v1/series/batch`（`bind_bangumi` / `bind_extmeta` / `patch_metadata`）一次性批量提交。
+
+---
+
+## 4. AI Agent GitHub Issue 反馈契约
+
+当 AI Agent 在调用过程中遇到能力缺口、接口契约异常或疑似 Bug 时，应严格遵循服务端返回的反馈契约与脱敏引导规范，仅协助整理脱敏草稿交由用户审阅提交。
+
+### 4.1 统一 `feedback` 契约对象
+
+`GET /api/agent/v1/manifest`、`GET /api/agent/v1/guide?format=json` 与 `GET /api/agent/v1/playbooks/bangumi-match?format=json`（以及 `/guide`、`/playbooks/bangumi-match` 在请求头偏好 `application/json` 且非 `text/markdown` 时）均返回统一的 `feedback` 对象：
+
+```json
+{
+  "newIssueUrl": "https://github.com/xJogger/MangaAlpha/issues/new",
+  "bugUrl": "https://github.com/xJogger/MangaAlpha/issues/new?template=bug_report.yml",
+  "featureUrl": "https://github.com/xJogger/MangaAlpha/issues/new?template=feature_request.yml",
+  "securityUrl": "https://github.com/xJogger/MangaAlpha/security/advisories/new",
+  "draftOnly": true,
+  "diagnosticsEndpoint": "/api/agent/v1/diagnostics"
+}
+```
+
+### 4.2 `guide` 内置 Markdown 规范与脱敏边界
+
+`GET /api/agent/v1/guide` 与 `GET /api/agent/v1/playbooks/bangumi-match` 返回的 Markdown 指引（以及上述 JSON 响应中的 `guideMarkdown` 字段）包含统一的反馈处理规范：
+
+1. **能力缺口走功能模板**：若 `manifest` 中没有对应端点、方法或参数，应如实告知用户——**严禁探测未文档化的内部接口或谎称任务已完成**；整理脱敏功能需求草稿，并提供功能需求模板（`featureUrl`）。
+2. **合法调用异常走 Bug 模板**：遇到 5xx、数据不一致、响应与契约不符或死循环时，先**停止危险重试**，通过已文档化的只读接口核对状态，再整理脱敏 Bug 草稿并提供 Bug 反馈模板（`bugUrl`）。
+3. **疑似安全漏洞走私下报告通道**：涉及鉴权绕过、信息泄露或隐私安全风险时，遵循仓库 [SECURITY.md](../SECURITY.md)，引导使用私下报告安全漏洞通道（`securityUrl`），严禁在公开 Issue 中披露。
+4. **仅出草稿，严禁代发（`draftOnly: true`）**：向用户同时输出对应模板链接（其他反馈可从 `newIssueUrl` 选择模板）和可一键复制的脱敏 Markdown 代码块（避免用超长 URL 参数预填）。**严禁 Agent 代为提交**，必须由用户审阅草稿后自行发布。
+5. **强制脱敏清单与诊断字段限制**：草稿中禁止写入 `status.dir`、真实域名、内网 IP、Token、API Key、Cookie、115 账号、本地绝对路径、私密书名或原始未脱敏错误。需要补充诊断上下文时，**只从 `GET /api/agent/v1/diagnostics` 摘取相关事件的 `component`、`stage`、`status`、`code` 四个字段**并再次检查脱敏；内置标准草稿包含「使用场景或异常现象」「环境与调用（`appVersion`、`apiVersion`、HTTP 方法与路径模板、HTTP 状态码与稳定错误码）」「脱敏复现步骤」与「相关诊断（可选：`component / stage / status / code`）」。
+
+### 4.3 仓库配套 Issue 模板
+
+仓库已在 `.github/ISSUE_TEMPLATE/` 提供与上述契约配套的表单模板：
+
+- [bug_report.yml](../.github/ISSUE_TEMPLATE/bug_report.yml)：在「涉及的存储源、端或模块」多选框中内置 `AI Agent API` 选项，并要求提交前勾选强制性的「隐私脱敏确认」（含 AI Agent 协助起草草稿的人工核对确认）。
+- [feature_request.yml](../.github/ISSUE_TEMPLATE/feature_request.yml)：引导在 `AI Agent API / 部署与运维` 分类下写明 `manifest` 缺失的端点、方法或参数及期望操作流程，同样包含强制性的「隐私脱敏确认」。

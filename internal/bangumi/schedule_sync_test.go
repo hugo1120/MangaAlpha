@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -69,6 +71,92 @@ func TestOfflineSyncRaisesNSFWOnMixedChain(t *testing.T) {
 				t.Fatalf("mixed chain sync: %+v, changed=%v", update, changed)
 			}
 		})
+	}
+}
+
+func TestOfflineSyncRefreshesFixedSeriesBindingsOnUpgrade(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "main.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	execTankobonFixture(t, store, `
+INSERT INTO libraries(id,name,root_cid,enabled,created_at,updated_at) VALUES ('default','Catalog','root',1,'','');
+`)
+	for _, item := range []struct{ id, origin string }{
+		{"manual", "manual"}, {"agent", "agent"}, {"locked", "manual"}, {"mixed", "agent"},
+	} {
+		seedTankobonFixture(t, store, item.id, "default", item.origin)
+	}
+	execTankobonFixture(t, store, `
+UPDATE series_metadata SET title='旧标题',summary='旧简介',bgm_score=7.5,bgm_rank=500;
+UPDATE series_metadata SET title_lock=1,summary_lock=1 WHERE series_id='locked';
+INSERT INTO series_source_bindings(series_id,source_id,entry_id,match_origin,updated_at)
+VALUES ('mixed','fixture-external','external-entry','agent','');
+`)
+
+	data, _ := buildMockArchiveZip(t,
+		`{"id":100,"type":1,"platform":1001,"name":"Fixture","name_cn":"新标题","summary":"新版中文简介","nsfw":false,"score":8.8,"rank":120,"series":true}`+"\n")
+	dumpPath := filepath.Join(dir, "fixture.zip")
+	if err := os.WriteFile(dumpPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	index, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	if err := index.ImportFromZipFile(ctx, dumpPath, "fixture.zip", "2025-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	oldSignature := archiveDumpSignature(index.Status())
+	if oldSignature == "" {
+		t.Fatal("fixture archive has no signature")
+	}
+	if err := store.SetSetting(ctx, settingArchiveSyncedDump, oldSignature); err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{store: store, archive: index}
+	if n, err := svc.syncOfflineMetadata(ctx, false); err != nil || n != 4 {
+		t.Fatalf("upgrade sync = %d, %v", n, err)
+	}
+	if got, err := store.GetSetting(ctx, settingArchiveSyncedDump); err != nil || got != oldSignature+"|algo:v2" {
+		t.Fatalf("series sync signature = %q, %v", got, err)
+	}
+	for _, want := range []struct {
+		id, origin, title, summary string
+		locked                     bool
+	}{
+		{"manual", "manual", "新标题", "新版中文简介", false},
+		{"agent", "agent", "新标题", "新版中文简介", false},
+		{"locked", "manual", "旧标题", "旧简介", true},
+		{"mixed", "agent", "旧标题", "旧简介", false},
+	} {
+		var origin, title, summary string
+		var subjectID, rank int
+		var score float64
+		var titleLock, summaryLock bool
+		err := store.DB().QueryRowContext(ctx, `
+SELECT match_origin,bgm_subject_id,title,summary,bgm_score,bgm_rank,title_lock,summary_lock
+FROM series_metadata WHERE series_id=?`, want.id).Scan(&origin, &subjectID, &title, &summary, &score, &rank, &titleLock, &summaryLock)
+		if err != nil || origin != want.origin || subjectID != 100 || title != want.title || summary != want.summary ||
+			score != 8.8 || rank != 120 || titleLock != want.locked || summaryLock != want.locked {
+			t.Errorf("%s: origin=%q subject=%d title=%q summary=%q score=%v rank=%d locks=%v/%v err=%v",
+				want.id, origin, subjectID, title, summary, score, rank, titleLock, summaryLock, err)
+		}
+	}
+	for _, table := range []string{"series_metadata", "shelf_revision", "settings"} {
+		for _, action := range []string{"INSERT", "UPDATE", "DELETE"} {
+			execTankobonFixture(t, store, fmt.Sprintf(
+				"CREATE TRIGGER repeat_%s_%s BEFORE %s ON %s BEGIN SELECT RAISE(ABORT,'unexpected repeat write'); END",
+				table, action, action, table))
+		}
+	}
+	if n, err := svc.syncOfflineMetadata(ctx, true); err != nil || n != 0 {
+		t.Fatalf("forced repeat sync = %d, %v", n, err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,6 +187,136 @@ VALUES ('priority-binding','komga','komga-vol','http_url','https://covers.exampl
 	}
 }
 
+func TestTankobonBackfillRefreshesFixedBindingsOnUpgrade(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "main.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	execTankobonFixture(t, store, `
+INSERT INTO libraries(id,name,root_cid,enabled,created_at,updated_at) VALUES ('default','Catalog','root',1,'','');
+`)
+	if _, err := store.UpsertMetadataSource(ctx, database.MetadataSource{
+		ID: "komga", Kind: "offline_sqlite", Name: "Komga", Enabled: true, Ready: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetLibraryMetadataSources(ctx, "default", []string{"komga", "bangumi"}); err != nil {
+		t.Fatal(err)
+	}
+
+	bookIDs := []string{"manual", "agent", "binding", "binding-only", "missing", "cleared", "unbound", "legacy", "adult", "orphan-binding"}
+	for _, id := range bookIDs {
+		seedTankobonFixture(t, store, id, "default", "auto")
+	}
+	execTankobonFixture(t, store, `
+UPDATE series_metadata SET bgm_subject_id=200 WHERE series_id='agent';
+UPDATE series SET books_count=2 WHERE id='agent';
+INSERT INTO book_metadata(book_id,title,summary,release_date,isbn,bgm_subject_id,match_origin) VALUES
+ ('manual','手动标题','旧简介','2000-01-01','旧ISBN',909,'manual'),
+ ('agent','Agent 标题','锁定简介','2001-01-01','锁定ISBN',910,'agent'),
+ ('binding','外源标题','外源简介','','外源ISBN',909,'auto'),
+ ('binding-only','旧标题','旧简介','2000-01-01','旧ISBN',0,''),
+ ('missing','离线缺失','旧简介','2000-01-01','旧ISBN',999,'manual'),
+ ('cleared','解除绑定','旧简介','2000-01-01','旧ISBN',0,'manual_unmatched'),
+ ('unbound','手动未绑定','旧简介','2000-01-01','旧ISBN',0,'manual'),
+ ('legacy','升级存量绑定','旧简介','2000-01-01','旧ISBN',909,''),
+ ('adult','分级冲突','旧简介','2000-01-01','旧ISBN',911,'manual');
+UPDATE book_metadata SET title_lock=1,bgm_cover_url='https://covers.example/fixed',
+ bgm_cover_path='fixed.jpg',updated_at='2025-01-01T00:00:00Z';
+UPDATE book_metadata SET release_date_lock=1 WHERE book_id='manual';
+UPDATE book_metadata SET summary_lock=1,isbn_lock=1 WHERE book_id='agent';
+INSERT INTO book_source_bindings(book_id,source_id,series_entry_id,entry_id,match_origin,updated_at) VALUES
+ ('manual','bangumi','100','909','manual',''),
+ ('binding','bangumi','100','909','agent',''),
+ ('binding','komga','external-parent','external-book','auto',''),
+ ('binding-only','bangumi','100','910','agent',''),
+ ('orphan-binding','bangumi','100','909','manual',''),
+ ('unbound','bangumi','100','909','agent','');
+INSERT INTO book_cover_candidates(book_id,source_id,series_entry_id,entry_id,cover_kind,cover_ref,updated_at)
+VALUES ('manual','bangumi','100','909','bangumi','https://covers.example/fixed','');
+`)
+	archiveDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archiveDB.Close()
+	archiveDB.SetMaxOpenConns(1)
+	if _, err := archiveDB.ExecContext(ctx, `
+CREATE TABLE bgm_subject_relations(subject_id,related_subject_id,relation_type,sort_order);
+CREATE TABLE bgm_subjects(id INTEGER PRIMARY KEY, name TEXT, name_cn TEXT, release_date TEXT, summary TEXT, isbn TEXT, is_nsfw INTEGER, is_series INTEGER);
+INSERT INTO bgm_subject_relations VALUES (100,101,?,1);
+INSERT INTO bgm_subjects VALUES
+ (101,'Fixture Vol.1','','2024-01-01','父系列自动匹配卷','auto-isbn',0,0),
+ (200,'Unrelated Parent','','','','',0,1),
+ (909,'Fixed title','','2025-02-03','新版中文简介','',0,0),
+ (910,'Another title','','2025-03-04','新版简介','new-isbn',0,0),
+ (911,'Adult title','','2025-03-04','成人简介','new-isbn',1,0);
+`, relationTypeTankobon); err != nil {
+		t.Fatal(err)
+	}
+
+	type bookState struct {
+		metadata database.BookMetadata
+		exists   bool
+		bindings []database.BookSourceBinding
+		covers   []database.BookCoverCandidate
+	}
+	readState := func(id string) bookState {
+		t.Helper()
+		meta, exists, err := store.BookMetadataByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bindings, err := store.ListBookSourceBindings(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		covers, err := store.ListBookCoverCandidates(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bookState{meta, exists, bindings, covers}
+	}
+	want := make(map[string]bookState)
+	for _, id := range bookIDs {
+		want[id] = readState(id)
+	}
+	status := ArchiveStatus{Ready: true, DumpName: "fixture.zip", DumpDigest: "sha256:fixture"}
+	svc := &Service{store: store, archive: &ArchiveIndex{db: archiveDB, status: status, hasISBNCol: true}}
+	if err := store.SetSetting(ctx, settingArchiveSyncedBooksDump, archiveDumpSignature(status)+"|algo:v3"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := svc.syncOfflineTankobonBooks(ctx, false); err != nil || n != 4 {
+		t.Fatalf("upgrade backfill = %d, %v", n, err)
+	}
+	for id, expected := range want {
+		got := readState(id)
+		switch id {
+		case "manual":
+			expected.metadata.Summary = "新版中文简介"
+		case "agent":
+			expected.metadata.ReleaseDate = "2025-03-04"
+		case "binding":
+			expected.metadata.ReleaseDate = "2025-02-03"
+		case "binding-only":
+			expected.metadata.Summary = "新版简介"
+			expected.metadata.ReleaseDate = "2025-03-04"
+			expected.metadata.ISBN = "new-isbn"
+		}
+		if id == "manual" || id == "agent" || id == "binding" || id == "binding-only" {
+			expected.metadata.UpdatedAt = got.metadata.UpdatedAt
+		}
+		if !reflect.DeepEqual(got, expected) {
+			t.Errorf("%s state = %+v, want %+v", id, got, expected)
+		}
+	}
+	if n, err := svc.syncOfflineTankobonBooks(ctx, true); err != nil || n != 0 {
+		t.Fatalf("forced repeat backfill = %d, %v", n, err)
+	}
+}
+
 var cancelBackfillFixture atomic.Pointer[context.CancelFunc]
 var changeBackfillChainFixture atomic.Pointer[func() error]
 
@@ -291,7 +422,7 @@ INSERT INTO libraries(id,name,root_cid,enabled,created_at,updated_at) VALUES ('d
 	if err := index.ImportFromZipFile(ctx, dumpPath, "fixture.zip", "2025-01-01T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetSetting(ctx, settingArchiveSyncedDump, archiveDumpSignature(index.Status())); err != nil {
+	if err := store.SetSetting(ctx, settingArchiveSyncedDump, seriesBackfillSignature(index.Status())); err != nil {
 		t.Fatal(err)
 	}
 	execTankobonFixture(t, store, `

@@ -15,6 +15,7 @@ import (
 const (
 	settingArchiveSyncedDump      = "bangumi_archive_synced_dump"
 	settingArchiveSyncedBooksDump = "bangumi_archive_synced_books_dump"
+	seriesBackfillAlgoVersion     = "v2"
 )
 
 type syncRequest struct {
@@ -77,9 +78,15 @@ func (s *Service) syncOfflineMetadata(ctx context.Context, force bool) (int, err
 		return 0, nil
 	}
 
-	dumpSig := archiveDumpSignature(status)
-	if !force && dumpSig != "" {
-		if prev, err := s.store.GetSetting(ctx, settingArchiveSyncedDump); err == nil && prev == dumpSig {
+	dumpSig := seriesBackfillSignature(status)
+	var prev string
+	if dumpSig != "" {
+		var err error
+		prev, err = s.store.GetSetting(ctx, settingArchiveSyncedDump)
+		if err != nil && err != sql.ErrNoRows {
+			return 0, err
+		}
+		if !force && prev == dumpSig {
 			_, err := s.syncOfflineTankobonBooks(ctx, force)
 			return 0, err
 		}
@@ -117,8 +124,7 @@ FROM series_metadata sm
 JOIN series s ON s.id = sm.series_id
 JOIN libraries l ON l.id=s.library_id
 WHERE sm.bgm_subject_id > 0 AND l.enabled=1
- AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
- AND sm.match_origin NOT IN ('manual','agent')`)
+ AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`)
 	if err != nil {
 		return 0, err
 	}
@@ -199,8 +205,10 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 		return updatedSeries, err
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
-	if dumpSig != "" {
-		_ = s.store.SetSetting(ctx, settingArchiveSyncedDump, dumpSig)
+	if dumpSig != "" && prev != dumpSig {
+		if err := s.store.SetSetting(ctx, settingArchiveSyncedDump, dumpSig); err != nil {
+			return updatedSeries, err
+		}
 	}
 	a.mu.Lock()
 	a.status.LastSyncAt = nowStr
@@ -236,6 +244,14 @@ func archiveDumpSignature(st ArchiveStatus) string {
 		return ""
 	}
 	return st.DumpName + "|" + st.DumpCreatedAt + "|" + st.DumpDigest
+}
+
+func seriesBackfillSignature(status ArchiveStatus) string {
+	base := archiveDumpSignature(status)
+	if base == "" {
+		return ""
+	}
+	return base + "|algo:" + seriesBackfillAlgoVersion
 }
 
 func loadArchiveSubjectsBatch(ctx context.Context, db *sql.DB, hasTotalEpisodes bool, ids []int64) (map[int64]SubjectCandidate, error) {
@@ -332,7 +348,7 @@ UPDATE series_metadata SET
   SELECT 1 FROM books b CROSS JOIN book_metadata bm ON bm.book_id=b.id
   WHERE b.series_id=series_metadata.series_id AND bm.bgm_subject_id>0 AND bm.bgm_is_nsfw=1
  )) THEN 1 ELSE 0 END,updated_at=?
-WHERE series_id=? AND updated_at=? AND bgm_subject_id=? AND match_origin NOT IN ('manual','agent')
+WHERE series_id=? AND updated_at=? AND bgm_subject_id=?
  AND EXISTS (SELECT 1 FROM series s JOIN libraries l ON l.id=s.library_id
  WHERE s.id=series_metadata.series_id AND l.enabled=1
  AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id))`)

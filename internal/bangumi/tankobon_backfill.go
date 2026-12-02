@@ -15,7 +15,7 @@ import (
 
 const (
 	tankobonSeriesBatchSize     = 50
-	tankobonBackfillAlgoVersion = "v3"
+	tankobonBackfillAlgoVersion = "v4"
 )
 
 func tankobonBackfillSignature(status ArchiveStatus) string {
@@ -145,6 +145,7 @@ type tankobonBookRow struct {
 	parentID                       int64
 	metadata                       tankobonBookMetadata
 	binding                        tankobonBookBinding
+	manualBinding                  tankobonBookBinding
 	cover                          tankobonBookCover
 	summaryLock, releaseDateLock   bool
 	isbnLock                       bool
@@ -207,8 +208,9 @@ ORDER BY b.series_id,b.effective_number_sort,b.name COLLATE NOCASE,b.id,sb.sourc
 		}
 		book := &books[len(books)-1]
 		book.higherPriority = book.higherPriority || higher[source]
-		if (source == "bangumi" || source == chain.sourceID) && (binding.origin == "manual" || binding.origin == "agent") {
-			book.origin = binding.origin
+		if (source == "bangumi" || source == chain.sourceID) && isManualTankobonOrigin(binding.origin) &&
+			(source == chain.sourceID || book.manualBinding.origin == "") {
+			book.manualBinding = binding
 		}
 		if source == chain.sourceID {
 			book.binding = binding
@@ -223,36 +225,73 @@ type tankobonBookUpdate struct {
 	binding              tankobonBookBinding
 	cover                tankobonBookCover
 	writeMetadata        bool
+	writeFieldsOnly      bool
 	writeBinding         bool
 	writeCover           bool
 	searchDirty          bool
 	clearTitle           bool
 }
 
-func diffTankobonBook(book tankobonBookRow, match VolumeMatchResult, chain tankobonChain) (tankobonBookUpdate, bool) {
-	if !match.NSFWKnown || book.origin == "manual" || book.origin == "agent" || book.origin == "manual_unmatched" ||
-		book.binding.origin == "manual" || book.binding.origin == "agent" {
-		return tankobonBookUpdate{}, false
+func isManualTankobonOrigin(origin string) bool {
+	return origin == "manual" || origin == "agent"
+}
+
+func (book tankobonBookRow) protectsBinding() bool {
+	return book.origin == database.BookMatchManualUnmatched ||
+		isManualTankobonOrigin(book.origin) || book.manualBinding.origin != ""
+}
+
+func (book tankobonBookRow) fixedSubjectID() int64 {
+	if !book.exists || book.origin == database.BookMatchManualUnmatched || !book.protectsBinding() {
+		return 0
 	}
-	legacy := book.exists && book.origin == ""
-	if legacy && book.metadata.subjectID > 0 && book.metadata.subjectID != match.SubjectID {
-		return tankobonBookUpdate{}, false
+	if book.metadata.subjectID > 0 || isManualTankobonOrigin(book.origin) {
+		return book.metadata.subjectID
 	}
-	onlyEmpty := legacy || book.higherPriority
+	// A source binding can exist without a Bangumi projection on the metadata row.
+	id, _ := strconv.ParseInt(book.manualBinding.entry, 10, 64)
+	return id
+}
+
+func (book tankobonBookRow) refreshedFields(summary, date, isbn string, onlyEmpty bool) tankobonBookMetadata {
 	m := book.metadata
 	for _, field := range []struct {
 		dst    *string
 		value  string
 		locked bool
 	}{
-		{&m.summary, match.Summary, book.summaryLock},
-		{&m.releaseDate, match.Date, book.releaseDateLock},
-		{&m.isbn, match.ISBN, book.isbnLock},
+		{&m.summary, summary, book.summaryLock},
+		{&m.releaseDate, date, book.releaseDateLock},
+		{&m.isbn, isbn, book.isbnLock},
 	} {
-		if !field.locked && field.value != "" && (!onlyEmpty || strings.TrimSpace(*field.dst) == "") {
+		if !field.locked && strings.TrimSpace(field.value) != "" && (!onlyEmpty || strings.TrimSpace(*field.dst) == "") {
 			*field.dst = field.value
 		}
 	}
+	return m
+}
+
+func diffFixedTankobonBook(book tankobonBookRow, subject TankobonSubject) (tankobonBookUpdate, bool) {
+	// This update leaves visibility as-is, so adult metadata needs an existing NSFW flag.
+	if subject.NSFW && !book.metadata.nsfw && !book.seriesNSFW {
+		return tankobonBookUpdate{}, false
+	}
+	m := book.refreshedFields(subject.Summary, subject.Date, subject.ISBN, book.higherPriority)
+	return tankobonBookUpdate{
+		id: book.BookID, metadata: m, writeMetadata: true, writeFieldsOnly: true,
+		searchDirty: m.summary != book.metadata.summary,
+	}, m != book.metadata
+}
+
+func diffTankobonBook(book tankobonBookRow, match VolumeMatchResult, chain tankobonChain) (tankobonBookUpdate, bool) {
+	if !match.NSFWKnown || book.protectsBinding() {
+		return tankobonBookUpdate{}, false
+	}
+	legacy := book.exists && book.origin == ""
+	if legacy && book.metadata.subjectID > 0 && book.metadata.subjectID != match.SubjectID {
+		return tankobonBookUpdate{}, false
+	}
+	m := book.refreshedFields(match.Summary, match.Date, match.ISBN, legacy || book.higherPriority)
 	if m.subjectID != match.SubjectID || m.coverURL != match.CoverURL {
 		m.coverPath = ""
 	}
@@ -276,7 +315,7 @@ func diffTankobonBook(book tankobonBookRow, match VolumeMatchResult, chain tanko
 	return update, update.writeMetadata || update.writeBinding || update.writeCover
 }
 
-func diffTankobonBatch(ctx context.Context, books []tankobonBookRow, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations) ([]tankobonBookUpdate, int, error) {
+func diffTankobonBatch(ctx context.Context, books []tankobonBookRow, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations, fixedSubjects map[int64]TankobonSubject) ([]tankobonBookUpdate, int, error) {
 	var updates []tankobonBookUpdate
 	matchedSeries := 0
 	for start := 0; start < len(books); {
@@ -297,13 +336,25 @@ func diffTankobonBatch(ctx context.Context, books []tankobonBookRow, targets map
 		if batch[0].parentID != target.subjectID {
 			continue // The series was rebound after we selected its offline subject.
 		}
+		for _, book := range batch {
+			subject, ok := fixedSubjects[book.fixedSubjectID()]
+			if !ok {
+				continue
+			}
+			if update, changed := diffFixedTankobonBook(book, subject); changed {
+				updates = append(updates, update)
+			}
+		}
+		relations := items[target.subjectID]
+		if len(relations.Tankobons) == 0 && len(relations.Related) == 0 && target.BooksCount != 1 {
+			continue
+		}
 		volumes := make([]VolumeMatchBook, 0, len(batch))
 		byID := make(map[string]tankobonBookRow, len(batch))
 		for _, book := range batch {
 			volumes = append(volumes, book.VolumeMatchBook)
 			byID[book.BookID] = book
 		}
-		relations := items[target.subjectID]
 		matches := MatchBooksToSeriesRelations(target.subjectID, target.EffectiveOneShot(), volumes, relations)
 		if len(matches) != 0 {
 			matchedSeries++
@@ -387,16 +438,7 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 		if err != nil {
 			return updatedBooks, err
 		}
-		for id, target := range targets {
-			rels := items[target.subjectID]
-			if len(rels.Tankobons) == 0 && len(rels.Related) == 0 && target.BooksCount != 1 {
-				delete(targets, id)
-			}
-		}
-		if len(targets) == 0 {
-			continue
-		}
-		n, matched, err := s.applyTankobonBookBatch(ctx, db, targets, items, completed)
+		n, matched, err := s.applyTankobonBookBatch(ctx, db, hasISBN, targets, items, completed)
 		if errors.Is(err, database.ErrMetadataChanged) && planRetries < 3 {
 			// A metadata-source sync can change a chain's version just after
 			// the archive import queued us. Retry this batch with a fresh plan.
@@ -452,13 +494,25 @@ WHERE settings.value<>excluded.value`, settingArchiveSyncedBooksDump, signature,
 	return s.commitForArchive(tx, archiveDB)
 }
 
-func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations, clearCompletion bool) (int, int, error) {
+func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, hasISBN bool, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations, clearCompletion bool) (int, int, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		books, err := loadTankobonBookBatch(ctx, s.store.DB(), targets)
 		if err != nil {
 			return 0, 0, err
 		}
-		updates, matched, err := diffTankobonBatch(ctx, books, targets, items)
+		var ids []int64
+		seen := make(map[int64]bool)
+		for _, book := range books {
+			if id := book.fixedSubjectID(); id > 0 && !seen[id] {
+				ids = append(ids, id)
+				seen[id] = true
+			}
+		}
+		fixedSubjects, err := loadArchiveBookSubjects(ctx, archiveDB, hasISBN, ids)
+		if err != nil {
+			return 0, 0, err
+		}
+		updates, matched, err := diffTankobonBatch(ctx, books, targets, items, fixedSubjects)
 		if err != nil || len(updates) == 0 {
 			return 0, matched, err
 		}
@@ -559,7 +613,14 @@ ON CONFLICT(book_id,source_id) DO UPDATE SET series_entry_id=excluded.series_ent
 	}
 	visible = bulk
 	for _, update := range updates {
-		if update.writeMetadata {
+		m := update.metadata
+		if update.writeFieldsOnly {
+			if _, err := tx.ExecContext(ctx, `
+UPDATE book_metadata SET summary=?,release_date=?,isbn=?,updated_at=? WHERE book_id=?`,
+				m.summary, m.releaseDate, m.isbn, now, update.id); err != nil {
+				return false, false, err
+			}
+		} else if update.writeMetadata {
 			if update.clearTitle {
 				cleared, err := database.ClearStaleBangumiBookTitle(ctx, tx, update.id)
 				if err != nil {
@@ -567,12 +628,11 @@ ON CONFLICT(book_id,source_id) DO UPDATE SET series_entry_id=excluded.series_ent
 				}
 				searchDirty = searchDirty || cleared
 			}
-			m := update.metadata
 			if _, err := metadata.ExecContext(ctx, update.id, m.summary, m.releaseDate, m.isbn, m.subjectID, m.coverURL, m.coverPath, m.nsfw, update.origin, now); err != nil {
 				return false, false, err
 			}
-			searchDirty = searchDirty || update.searchDirty
 		}
+		searchDirty = searchDirty || update.searchDirty
 		if update.writeBinding {
 			b := update.binding
 			if _, err := bindings.ExecContext(ctx, update.id, update.sourceID, b.parent, b.entry, b.origin, now); err != nil {

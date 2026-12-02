@@ -61,6 +61,7 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /eink + /reader + /
    - `+` / `&` 合集标题仅在完整标题吻合或各部分同属一部作品正式标题/别名时才自动匹配，防串书。
 2. **内置 Bangumi 离线 SQLite 索引与实时授权客户端（`internal/bangumi`）**：
    - 默认指向与官方 100% 同构的中文简介增强镜像（`zh_cn`：`xJogger/bangumi-archive-zh`），可随时切换 `official`（`bangumi/Archive`）或 `custom` 源；支持每周/每月定时检查更新并自动增量 diff 同步未锁定字段。
+   - 离线包回刷按已有 Bangumi Subject ID 更新系列，包括手动和 Agent 绑定。固定绑定的单行本仅刷新简介、发行日期和 ISBN，遵守字段锁、非空保护和多源优先级，并保留绑定与封面。
    - 启动时若 `terms_schema_version` 落后自动在事务内重建 `bgm_terms` 词表；支持匹配评分明细与 Top-3 近失候选展示。
    - `api.bgm.tv/v0` 客户端支持按关键词或 Subject ID 实时搜索绑定；当当前用户（或回退借用主管理员）已绑定 Bangumi OAuth / PAT 且满足 `EffectiveShowNSFW()` 时，携带授权检索 NSFW 条目并拉取封面（落实 5 道防泄露防线）；每用户独立 Bangumi 单向进度追踪器支持 OAuth 2.0 自动续期。
    - 单向追踪器在至少一卷或一话的阅读进度标记为 `completed = true` 后计算可同步进度。按识别出的卷或话分别更新 Bangumi 收藏的 `vol_status` 和 `ep_status`。

@@ -62,7 +62,9 @@ def assert_layout(page, expect_tiles=True):
     assert page.evaluate("""() => {
       const nodes = [...document.querySelectorAll('body, nav a, .tile, #pager button')];
       const black = 'rgb(0, 0, 0)', white = 'rgb(255, 255, 255)';
-      return document.documentElement.scrollHeight <= innerHeight + 2 &&
+      const grid = document.querySelector('#grid');
+      return grid.scrollHeight <= grid.clientHeight &&
+        document.documentElement.scrollHeight <= innerHeight + 2 &&
         document.documentElement.scrollWidth <= innerWidth + 2 &&
         nodes.every((node) => {
           const style = getComputedStyle(node);
@@ -71,9 +73,13 @@ def assert_layout(page, expect_tiles=True):
             style.color === (inverted ? white : black) &&
             style.backgroundColor === (inverted ? black : white);
         }) &&
-        [...document.querySelectorAll('.tile')].every(
-          (tile) => tile.getBoundingClientRect().bottom <= document.querySelector('#pager').getBoundingClientRect().top
-        );
+        [...document.querySelectorAll('.tile')].every((tile) => {
+          const frame = tile.querySelector('.tile-cover').getBoundingClientRect();
+          const bounds = tile.getBoundingClientRect();
+          return Math.abs(frame.width * 7 / 5 - frame.height) <= 0.5 &&
+            tile.lastElementChild.getBoundingClientRect().bottom <= bounds.bottom &&
+            bounds.bottom <= document.querySelector('#pager').getBoundingClientRect().top;
+        });
     }"""), "shell layout exceeded the viewport or used unexpected computed styles"
 
 
@@ -165,6 +171,64 @@ def account_devices(page, context, origin):
     expect(page).to_have_url(re.compile(r"/eink$"))
 
 
+def library_controls(page, library):
+    page.goto("/eink/libraries?page=2&sort=lastModifiedDate,desc&merge=0")
+    assert_layout(page)
+    expect(page.locator(".tile").first).to_have_attribute("href", re.compile(r"^/eink/series/"))
+    page.get_by_role("combobox", name="作品排序").select_option("bgmRank,asc")
+    expect(page).to_have_url(re.compile(r"/eink/libraries\?sort=bgmRank%2Casc&merge=0$"))
+    page.get_by_role("checkbox", name="合并同名").check()
+    expect(page).to_have_url(re.compile(r"/eink/libraries\?sort=bgmRank%2Casc&merge=1$"))
+    expect(page.get_by_role("checkbox", name="合并同名")).to_be_checked()
+    page.get_by_role("link", name="E-ink fixture library").click()
+    expect(page).to_have_url(re.compile(rf"/eink/libraries/{re.escape(library)}\?sort=bgmRank%2Casc&merge=1$"))
+    page.get_by_role("searchbox", name="快速搜索").fill("Fixture 00")
+    page.get_by_role("button", name="搜索").click()
+    expect(page).to_have_url(re.compile(r"search=Fixture\+00&sort=bgmRank%2Casc&merge=1$"))
+    expect(page.locator(".tile")).to_have_count(1)
+    expect(page.locator(".tile-cover img")).to_be_visible()
+    assert_layout(page)
+
+
+def cover_geometry(page):
+    covers = re.compile(r"/api/v1/series/[^/]+/thumbnail\?")
+    pngs = [png_page(1, width=116, height=400), png_page(2, width=496, height=200)]
+    index = 0
+
+    def cover(route):
+        nonlocal index
+        png = pngs[index % 2]
+        index += 1
+        route.fulfill(content_type="image/png", body=png)
+
+    page.route(covers, cover)
+    try:
+        page.set_viewport_size({"width": 580, "height": 270})
+        page.goto("/eink/libraries")
+        expect(page.get_by_role("combobox", name="书库切换")).to_be_visible()
+        assert_layout(page)
+        page.wait_for_function("""() => {
+          const imgs = [...document.querySelectorAll('.tile-cover img')];
+          return imgs.length >= 2 && imgs.every((img) => !img.hidden);
+        }""")
+        geometry = page.locator(".tile-cover img").evaluate_all("""(imgs) => imgs.map((img) => {
+          const frame = img.parentElement.getBoundingClientRect();
+          const bounds = img.getBoundingClientRect();
+          return {
+            ratio: img.naturalWidth / img.naturalHeight,
+            contained: bounds.width > 0 && bounds.height > 0 &&
+              bounds.width <= frame.width && bounds.height <= frame.height,
+            proportional: Math.abs(bounds.width - bounds.height * img.naturalWidth / img.naturalHeight) < 0.1,
+            centered: Math.abs(bounds.x + bounds.width / 2 - frame.x - frame.width / 2) < 0.1 &&
+              Math.abs(bounds.y + bounds.height / 2 - frame.y - frame.height / 2) < 0.1,
+          };
+        })""")
+        assert {item["ratio"] for item in geometry} == {0.29, 2.48}, geometry
+        assert all(item["contained"] and item["proportional"] and item["centered"] for item in geometry), geometry
+    finally:
+        page.unroute(covers)
+
+
 def run(browser, origin, root):
     password = secrets.token_urlsafe(24)
     context = browser.new_context(base_url=origin, viewport={"width": 1200, "height": 800})
@@ -186,17 +250,21 @@ def run(browser, origin, root):
     ):
         page.goto(route)
         assert_layout(page)
-    page.goto(f"/eink/libraries/{library}")
-    page.get_by_role("searchbox", name="快速搜索").fill("Fixture 00")
-    page.get_by_role("button", name="搜索").click()
-    expect(page.locator(".tile")).to_have_count(1)
+        expect(page.locator(".tile-cover img").first).to_be_visible()
+    library_controls(page, library)
+    assert json_request(context, origin, "GET", f"/api/v1/books/{book}")["media"]["pagesCount"] == 0
+    cover_geometry(page)
     book_launch(page, series, book)
 
     page.set_viewport_size({"width": 360, "height": 800})
     account_devices(page, context, origin)
     assert_layout(page)
+    page.goto("/eink/libraries")
+    expect(page.get_by_role("combobox", name="书库切换")).to_be_visible()
+    assert_layout(page)
     assert not errors, errors
     print(f"PASS e-ink desktop ({desktop_capacity} items), portrait ({portrait_capacity} items), resize, navigation, pager, and both book launch paths")
+    print("PASS library controls, cover proportions and centering, and cold archive pagesCount remains zero")
     print("PASS device registration, label editing, remote toggle, deletion, and standard-mode override")
     context.close()
 

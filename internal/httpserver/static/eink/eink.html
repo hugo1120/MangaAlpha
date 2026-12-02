@@ -56,10 +56,29 @@
       <h1 id="view-title" hidden></h1>
       <form id="search" role="search">
         <input id="search-input" name="search" type="search" aria-label="快速搜索" placeholder="快速搜索">
+        <input id="search-sort" name="sort" type="hidden" disabled>
+        <input id="search-merge" name="merge" type="hidden" disabled>
         <button type="submit">搜索</button>
       </form>
     </div>
+    <div id="library-controls" hidden>
+      <div class="switcher">
+        <div id="library-links" class="switch-links" aria-label="书库切换" hidden></div>
+        <select id="library-select" aria-label="书库切换"></select>
+      </div>
+      <select id="sort" aria-label="作品排序">
+        <option value="lastModifiedDate,desc">最近更新</option>
+        <option value="createdDate,desc">最新入库</option>
+        <option value="metadata.titleSort,asc">标题</option>
+        <option value="bgmRank,asc">Bangumi 排名</option>
+      </select>
+      <label id="merge-label"><input id="merge" type="checkbox">合并同名</label>
+    </div>
     <p id="series-meta" class="truncate" hidden></p>
+    <div id="versions" class="switcher" hidden>
+      <div id="version-links" class="switch-links" aria-label="作品版本" hidden></div>
+      <select id="version-select" aria-label="作品版本"></select>
+    </div>
   </header>
   <main id="grid" aria-label="书架内容" aria-busy="true">
     <p role="status">正在加载…</p>

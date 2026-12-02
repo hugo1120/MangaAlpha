@@ -20,12 +20,13 @@ const (
 	maxClientSettingKeyLength   = 256
 	maxClientSettingValueLength = 8192
 	androidReaderGlobalKey      = "android.reader.global"
+	androidReaderEinkGlobalKey  = "android.reader.eink.global"
 )
 
-var androidReaderSeriesKey = regexp.MustCompile(`^android\.reader\.series\.[a-zA-Z0-9_-]+$`)
+var androidReaderSeriesKey = regexp.MustCompile(`^android\.reader\.(?:eink\.)?series\.[a-zA-Z0-9_-]+$`)
 
 func isAndroidReaderSetting(key string) bool {
-	return key == androidReaderGlobalKey || androidReaderSeriesKey.MatchString(key)
+	return key == androidReaderGlobalKey || key == androidReaderEinkGlobalKey || androidReaderSeriesKey.MatchString(key)
 }
 
 // webUIClientSettingRanges keeps the built-in web UI's display preferences
@@ -262,7 +263,7 @@ func validateClientSetting(key string, value *string) error {
 	case len(key) > maxClientSettingKeyLength:
 		return errors.New("client setting key is too long")
 	case strings.HasPrefix(key, "android.") && !isAndroidReaderSetting(rawKey):
-		return errors.New("Android reader setting key must be android.reader.global or android.reader.series.<seriesId>")
+		return errors.New("Android reader setting key must be android.reader.global, android.reader.series.<seriesId>, android.reader.eink.global or android.reader.eink.series.<seriesId>")
 	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui.") && !isAndroidReaderSetting(rawKey):
 		return errors.New("client setting key must start with koharia., webui. or android.reader.")
 	}

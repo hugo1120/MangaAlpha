@@ -65,34 +65,57 @@ func TestAndroidReaderClientSettings(t *testing.T) {
 
 	const global = "android.reader.global"
 	const series = "android.reader.series.s_One-2"
+	const einkGlobal = "android.reader.eink.global"
+	const einkSeries = "android.reader.eink.series.s_One-2"
 	const web = "webui.reader.series.s_One-2"
 	patch("alice", `{
 		"android.reader.global":{"value":"{\"layout\":{\"crop\":true},\"useWebReader\":true}","allowUnauthenticated":true},
 		"android.reader.series.s_One-2":{"value":{"direction":"rtl","zoom":2}},
+		"android.reader.eink.global":{"value":{"layout":{"crop":false},"useWebReader":false},"allowUnauthenticated":true},
+		"android.reader.eink.series.s_One-2":{"value":{"direction":"ltr","zoom":3}},
 		"webui.reader.series.s_One-2":{"changes":{"direction":"ltr"}},
 		"webui.reader.global":{"value":"original"}
 	}`, http.StatusNoContent)
+	initial := read("alice")
+	assertSetting(initial, einkGlobal, `{"layout":{"crop":false},"useWebReader":false}`)
+	assertSetting(initial, einkSeries, `{"direction":"ltr","zoom":3}`)
 	if got := read("bob"); len(got) != 0 {
 		t.Fatalf("Bob saw Alice's settings: %+v", got)
 	}
-	patch("bob", `{"android.reader.global":{"changes":{"useWebReader":true}}}`, http.StatusNoContent)
+	patch("bob", `{
+		"android.reader.global":{"changes":{"useWebReader":true}},
+		"android.reader.eink.global":{"changes":{"scale":2}},
+		"android.reader.eink.series.s_One-2":{"changes":{"zoom":4}}
+	}`, http.StatusNoContent)
 
 	var writes sync.WaitGroup
 	for _, body := range []string{
 		`{"android.reader.global":{"changes":{"useWebReader":false},"allowUnauthenticated":true}}`,
 		`{"android.reader.global":{"changes":{"scale":1.5}}}`,
 		`{"android.reader.series.s_One-2":{"changes":{"zoom":null}}}`,
+		`{"android.reader.eink.global":{"changes":{"layout":null,"useWebReader":true},"allowUnauthenticated":true}}`,
+		`{"android.reader.eink.global":{"changes":{"scale":2.5}}}`,
+		`{"android.reader.eink.series.s_One-2":{"changes":{"direction":null,"keys":[true,2]}}}`,
 	} {
 		writes.Go(func() { patch("alice", body, http.StatusNoContent) })
 	}
 	writes.Wait()
 
-	for _, key := range []string{"android.reader.series.", "android.reader.series. ", "android.reader.series.a/b", "android.reader.other"} {
+	for _, key := range []string{
+		"android.reader.series.", "android.reader.series. ", "android.reader.series.a/b", "android.reader.other",
+		"android.reader.eink", "android.reader.eink.", "android.reader.eink.other", "android.reader.eink.global.extra",
+		" android.reader.eink.global", "android.reader.eink.global\t", "android.reader.eink.series.",
+		"android.reader.eink.series.a b", "android.reader.eink.series.a/b", "android.reader.eink.series.a.b",
+		"android.reader.eink.series.a\n", "android.reader.eink.series.a\x00b",
+	} {
 		rawKey, err := json.Marshal(key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		patch("alice", `{`+string(rawKey)+`:{"changes":{"useWebReader":false}}}`, http.StatusBadRequest)
+		w := do(http.MethodPatch, endpoint, "alice", `{`+string(rawKey)+`:{"changes":{"useWebReader":false}}}`)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("PATCH invalid key %q: status %d, want 400: %s", key, w.Code, w.Body)
+		}
 	}
 	patch("alice", `{"android.reader.global":{"changes":{"large":"`+strings.Repeat("x", 8192)+`"}}}`, http.StatusBadRequest)
 	patch("alice", `{"android.reader.series.s_One-2":{"value":{"large":"`+strings.Repeat("x", 8192)+`"}}}`, http.StatusBadRequest)
@@ -104,7 +127,26 @@ func TestAndroidReaderClientSettings(t *testing.T) {
 	alice := read("alice")
 	assertSetting(alice, global, `{"layout":{"crop":true},"scale":1.5,"useWebReader":false}`)
 	assertSetting(alice, series, `{"direction":"rtl"}`)
+	assertSetting(alice, einkGlobal, `{"scale":2.5,"useWebReader":true}`)
+	assertSetting(alice, einkSeries, `{"keys":[true,2],"zoom":3}`)
 	assertSetting(alice, web, `{"direction":"ltr"}`)
 	assertSetting(alice, "webui.reader.global", "original")
-	assertSetting(read("bob"), global, `{"useWebReader":true}`)
+
+	patch("alice", `{
+		"android.reader.eink.global":{"value":null},
+		"android.reader.eink.series.s_One-2":{"value":null}
+	}`, http.StatusNoContent)
+	alice = read("alice")
+	for _, key := range []string{einkGlobal, einkSeries} {
+		if _, exists := alice[key]; exists {
+			t.Errorf("Alice's setting %s still exists after deletion", key)
+		}
+	}
+	assertSetting(alice, global, `{"layout":{"crop":true},"scale":1.5,"useWebReader":false}`)
+	assertSetting(alice, series, `{"direction":"rtl"}`)
+
+	bob := read("bob")
+	assertSetting(bob, global, `{"useWebReader":true}`)
+	assertSetting(bob, einkGlobal, `{"scale":2}`)
+	assertSetting(bob, einkSeries, `{"zoom":4}`)
 }

@@ -216,7 +216,7 @@ func (s *Server) komgaCollectionThumbnail(w http.ResponseWriter, r *http.Request
 	}
 	seriesID, err := s.store.CollectionFirstVisibleSeriesID(r.Context(), id)
 	if err != nil || seriesID == "" {
-		s.writeUncachedPlaceholder(w)
+		s.writeKomgaThumbnailFallback(w, r, nil)
 		return
 	}
 	s.serveSeriesThumbOrPlaceholder(w, r, seriesID)
@@ -483,7 +483,7 @@ func (s *Server) komgaReadListThumbnail(w http.ResponseWriter, r *http.Request) 
 	}
 	seriesID, err := s.store.ReadListFirstVisibleSeriesID(r.Context(), id)
 	if err != nil || seriesID == "" {
-		s.writeUncachedPlaceholder(w)
+		s.writeKomgaThumbnailFallback(w, r, nil)
 		return
 	}
 	s.serveSeriesThumbOrPlaceholder(w, r, seriesID)
@@ -512,9 +512,17 @@ func (s *Server) komgaBookReadLists(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveSeriesThumbOrPlaceholder(w http.ResponseWriter, r *http.Request, seriesID string) {
+	if s.thumbs == nil {
+		s.writeKomgaThumbnailFallback(w, r, nil)
+		return
+	}
 	data, ok, err := s.thumbs.GetForThumbnail(r.Context(), seriesID)
 	if err != nil || !ok {
-		s.writeUncachedPlaceholder(w)
+		// Preserve the default fallback for collection, read list and OPDS covers.
+		if r.URL.Query().Get("placeholder") != "0" {
+			err = nil
+		}
+		s.writeKomgaThumbnailFallback(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", data.MediaType)

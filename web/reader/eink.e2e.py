@@ -36,6 +36,8 @@ def prepare_library(context, origin, root, password):
             with ZipFile(folder / "Volume 01.cbz", "w") as archive:
                 archive.writestr("001.png", png_page(1))
                 archive.writestr("002.png", png_page(2))
+            for volume in range(2, 27):
+                (folder / f"Volume {volume:02}.cbz").write_bytes(b"directory-scan fixture")
         else:
             (folder / "Volume 01.cbz").write_bytes(b"directory-scan fixture")
     library = api("POST", "/api/agent/v1/libraries", {
@@ -47,19 +49,20 @@ def prepare_library(context, origin, root, password):
         assert time.monotonic() < deadline, "scan did not finish"
         time.sleep(0.05)
     series = api("GET", "/api/v1/series?search=Fixture%2000")["content"][0]["id"]
+    other_series = api("GET", "/api/v1/series?search=Fixture%2001")["content"][0]["id"]
     book = api("GET", f"/api/v1/series/{series}/books")["content"][0]
     assert book["media"]["pagesCount"] == 0, "browse populated the archive index"
     api("PATCH", f"/api/v1/books/{book['id']}/read-progress", {"page": 2, "completed": False})
     collection = api("POST", "/api/v1/collections", {"name": "Fixture collection", "seriesIds": [series]})
     readlist = api("POST", "/api/v1/readlists", {"name": "Fixture readlist", "bookIds": [book["id"]]})
-    return library["id"], series, book["id"], collection["id"], readlist["id"]
+    return library["id"], series, other_series, book["id"], collection["id"], readlist["id"]
 
 
 def assert_layout(page, expect_tiles=True):
     expect(page.locator("#grid")).to_have_attribute("aria-busy", "false")
     if expect_tiles:
         expect(page.locator(".tile").first).to_be_visible()
-    assert page.evaluate("""() => {
+    checks = page.evaluate("""() => {
       const nodes = [...document.querySelectorAll('body, nav a, .tile, #pager button, #view-bar a')];
       const black = 'rgb(0, 0, 0)', white = 'rgb(255, 255, 255)';
       const grid = document.querySelector('#grid');
@@ -70,10 +73,13 @@ def assert_layout(page, expect_tiles=True):
       const navBounds = nav.getBoundingClientRect();
       const tabs = [...nav.querySelectorAll('a')];
       const header = bounds('#view-bar');
+      const pager = document.querySelector('#pager');
+      const pagerStyle = getComputedStyle(pager);
       const leftHeader = document.querySelector('#home-views').hidden ? '#view-title' : '#home-views';
-      return [document.documentElement, document.body, grid, nav, document.querySelector('#view-bar'),
-        document.querySelector('#pager')].every(fits) &&
-        navBounds.bottom === innerHeight && navBounds.top === bounds('#pager').bottom &&
+      return {
+      noScroll: [document.documentElement, document.body, grid, nav, document.querySelector('#view-bar'),
+        pager].every(fits),
+      navigation: navBounds.bottom === innerHeight && navBounds.top === bounds('#pager').bottom &&
         navBounds.height === (short ? 36 : 44) && getComputedStyle(nav).borderTopWidth === '1px' &&
         tabs.length === 5 && tabs.every((tab, index) => {
           const box = tab.getBoundingClientRect();
@@ -81,48 +87,85 @@ def assert_layout(page, expect_tiles=True):
             Math.abs(box.left - navBounds.left - index * navBounds.width / 5) < 0.1 &&
             box.top === navBounds.top + 1 && box.bottom === navBounds.bottom &&
             getComputedStyle(tab).whiteSpace === 'nowrap' && fits(tab);
-        }) &&
-        header.height === (short ? 36 : 40) &&
+        }),
+      pagination: pagerStyle.paddingTop === '1px' && pagerStyle.paddingBottom === '1px' &&
+        [...pager.querySelectorAll('button, input')].every((control) =>
+          control.getBoundingClientRect().height === (short ? 30 : 36)),
+      gridMargin: grid.getBoundingClientRect().left === 4 && grid.getBoundingClientRect().right === innerWidth - 4,
+      header: header.height === 36 &&
         [leftHeader, '#search', '#standard'].every((selector) => {
           const box = bounds(selector);
           return box.top >= header.top && box.bottom <= header.bottom &&
             box.left >= header.left && box.right <= header.right;
         }) &&
         bounds(leftHeader).right <= bounds('#search').left &&
-        bounds('#search').right <= bounds('#standard').left &&
-        nodes.every((node) => {
+        bounds('#search').right <= bounds('#standard').left,
+      colors: nodes.every((node) => {
           const style = getComputedStyle(node);
           const inverted = node.hasAttribute('aria-current');
           return style.transitionDuration === '0s' && style.animationName === 'none' &&
             style.color === (inverted ? white : black) &&
             style.backgroundColor === (inverted ? black : white);
-        }) &&
-        [...document.querySelectorAll('.tile')].every((tile) => {
+        }),
+      cards: [...document.querySelectorAll('.tile')].every((tile) => {
           const slot = tile.querySelector('.tile-cover');
           const frame = slot.getBoundingClientRect();
           const card = tile.getBoundingClientRect();
           const gridBox = grid.getBoundingClientRect();
+          const meta = tile.querySelector('.tile-meta');
+          const metaBox = meta.getBoundingClientRect();
+          const title = meta.querySelector('strong');
+          const titleBox = title.getBoundingClientRect();
+          const status = meta.querySelector('.tile-status');
+          const style = getComputedStyle(title);
           return getComputedStyle(tile).borderTopWidth === '0px' &&
-            getComputedStyle(slot).borderTopWidth === '0px' &&
-            frame.width === card.width - 8 && frame.height > 0 &&
-            frame.bottom <= tile.querySelector('strong').getBoundingClientRect().top &&
-            tile.lastElementChild.getBoundingClientRect().bottom <= card.bottom &&
+            getComputedStyle(tile).paddingTop === '0px' &&
+            frame.width === card.width && frame.height > 0 &&
+            metaBox.top === frame.bottom + 2 && metaBox.height === 16 && metaBox.bottom === card.bottom &&
+            titleBox.left === card.left && style.whiteSpace === 'nowrap' && style.textOverflow === 'ellipsis' &&
+            style.fontSize === '13px' && style.lineHeight === '16px' &&
+            (status ? status.getBoundingClientRect().right === card.right &&
+              status.getBoundingClientRect().left === titleBox.right + 4 : titleBox.right === card.right) &&
+            tile.title === tile.getAttribute('aria-label') && tile.title.startsWith(title.textContent) &&
             card.left >= gridBox.left && card.right <= gridBox.right &&
             card.top >= gridBox.top && card.bottom <= gridBox.bottom;
-        });
-    }"""), "shell layout exceeded the viewport or used unexpected computed styles"
+        }),
+      };
+    }""")
+    assert all(checks.values()), f"{page.url}: {checks}"
 
 
 def assert_grid_size(page, cols, rows):
     expect(page.locator(".tile")).to_have_count(cols * rows)
-    assert page.locator(".tile").evaluate_all("""(tiles, cols) => tiles.every((tile, index) => {
-      const box = tile.getBoundingClientRect();
-      const firstInRow = tiles[index - index % cols].getBoundingClientRect();
-      const firstInColumn = tiles[index % cols].getBoundingClientRect();
-      return box.top === firstInRow.top && box.left === firstInColumn.left &&
-        (index % cols === 0 || box.left > tiles[index - 1].getBoundingClientRect().right) &&
-        (index < cols || box.top > tiles[index - cols].getBoundingClientRect().bottom);
-    })""", cols)
+    geometry = page.locator(".tile").evaluate_all("""(tiles, {cols, rows}) => {
+      const grid = document.querySelector('#grid').getBoundingClientRect();
+      const boxes = tiles.map((tile) => tile.getBoundingClientRect());
+      const first = boxes[0];
+      const lastInRow = boxes[cols - 1];
+      const width = first.width, height = first.height - 18;
+      const maxWidth = Math.floor((grid.width - (cols - 1) * 4) / cols);
+      const maxHeight = Math.floor((grid.height + 4) / rows) - 22;
+      return {
+        width, height,
+        centered: Math.abs(first.left - grid.left - (grid.right - lastInRow.right)) <= 1,
+        sized: width === Math.min(maxWidth, Math.floor(2 + 0.70 * (maxHeight - 2))) &&
+          height === Math.min(maxHeight, Math.round(2 + (width - 2) / 0.70)),
+        aligned: boxes.every((box, index) => box.top === boxes[index - index % cols].top &&
+          box.left === boxes[index % cols].left &&
+          (index % cols === 0 || box.left - boxes[index - 1].right === 4) &&
+          (index < cols || box.top - boxes[index - cols].bottom === 4)),
+      };
+    }""", {"cols": cols, "rows": rows})
+    assert geometry["centered"] and geometry["sized"] and geometry["aligned"], geometry
+    return f"{geometry['width']}×{geometry['height']}"
+
+
+def assert_missing_cover(page):
+    frame = page.locator(".tile-cover.cover-empty").first
+    expect(frame).to_be_visible()
+    expect(frame).to_have_css("background-color", "rgb(255, 255, 255)")
+    expect(frame).to_have_css("border-top", "1px dashed rgb(0, 0, 0)")
+    expect(frame.locator("img")).to_be_hidden()
 
 
 def assert_focus_order(page, tile_count):
@@ -133,7 +176,11 @@ def assert_focus_order(page, tile_count):
         "#nav-home", "#nav-libraries", "#nav-collections", "#nav-readlists", "#nav-history",
     ):
         page.keyboard.press("Tab")
-        expect(page.locator(selector)).to_be_focused()
+        focused = page.locator(selector)
+        expect(focused).to_be_focused()
+        if selector.startswith(".tile"):
+            expect(focused).to_have_css("outline-offset", "-2px")
+            expect(focused.locator(".tile-title")).to_have_css("text-decoration-line", "underline")
 
 
 def pagination(page):
@@ -169,7 +216,7 @@ def pagination(page):
 
 def book_launch(page, series, book):
     page.goto(f"/eink/series/{series}")
-    expect(page.locator("#series-meta")).to_contain_text("1 卷")
+    expect(page.locator("#series-meta")).to_contain_text("26 卷")
     link = page.get_by_role("link", name=re.compile("Volume 01.*第 2 页"))
     link.click()
     modal = page.get_by_role("dialog")
@@ -239,7 +286,7 @@ def library_controls(page, library):
     page.get_by_role("button", name="搜索").click()
     expect(page).to_have_url(re.compile(r"search=Fixture\+00&sort=bgmRank%2Casc&merge=1$"))
     expect(page.locator(".tile")).to_have_count(1)
-    expect(page.locator(".tile-cover img")).to_be_visible()
+    assert_missing_cover(page)
     assert_layout(page)
 
 
@@ -261,12 +308,13 @@ def android_settings(context):
 
 def cover_geometry(page):
     covers = re.compile(r"/api/v1/series/[^/]+/thumbnail\?")
-    pngs = [png_page(1, width=116, height=400), png_page(2, width=496, height=200)]
+    sizes = [(116, 400), (496, 200), (120, 120), (18, 27)]
+    pngs = [png_page(index, width, height) for index, (width, height) in enumerate(sizes, 1)]
     index = 0
 
     def cover(route):
         nonlocal index
-        png = pngs[index % 2]
+        png = pngs[index % len(pngs)]
         index += 1
         route.fulfill(content_type="image/png", body=png)
 
@@ -276,7 +324,7 @@ def cover_geometry(page):
         page.goto("/eink/libraries")
         expect(page.get_by_role("combobox", name="书库切换")).to_be_visible()
         assert_layout(page)
-        assert_grid_size(page, 3, 1)
+        assert_grid_size(page, 6, 1)
         page.wait_for_function("""() => {
           const imgs = [...document.querySelectorAll('.tile-cover img')];
           return imgs.length >= 2 && imgs.every((img) => !img.hidden);
@@ -288,19 +336,28 @@ def cover_geometry(page):
           const borders = ['Top', 'Right', 'Bottom', 'Left'].map((side) => parseFloat(style['border' + side + 'Width']));
           const contentWidth = bounds.width - borders[1] - borders[3];
           const contentHeight = bounds.height - borders[0] - borders[2];
+          const slot = getComputedStyle(img.parentElement);
           return {
-            ratio: img.naturalWidth / img.naturalHeight,
+            intrinsic: [img.naturalWidth, img.naturalHeight],
+            rendered: [contentWidth, contentHeight],
             thinBorder: borders.every((width) => width === 1) && style.borderTopColor === 'rgb(0, 0, 0)' &&
-              style.borderTopStyle === 'solid' && style.boxSizing === 'border-box',
+              style.borderTopStyle === 'solid' && style.boxSizing === 'border-box' &&
+              slot.borderTopWidth === '0px' && !img.parentElement.classList.contains('cover-empty'),
             contained: contentWidth > 0 && contentHeight > 0 &&
-              bounds.width <= frame.width && bounds.height <= frame.height,
+              bounds.width <= frame.width && bounds.height <= frame.height &&
+              (bounds.width === frame.width || bounds.height === frame.height),
             proportional: Math.abs(contentWidth - contentHeight * img.naturalWidth / img.naturalHeight) < 0.1,
             centered: Math.abs(bounds.x + bounds.width / 2 - frame.x - frame.width / 2) < 0.1 &&
               Math.abs(bounds.y + bounds.height / 2 - frame.y - frame.height / 2) < 0.1,
           };
         })""")
-        assert {item["ratio"] for item in geometry} == {0.29, 2.48}, geometry
-        assert all(all(value for key, value in item.items() if key != "ratio") for item in geometry), geometry
+        assert {tuple(item["intrinsic"]) for item in geometry} == set(sizes), geometry
+        assert all(item["thinBorder"] and item["contained"] and item["proportional"] and item["centered"]
+                   for item in geometry), geometry
+        rendered = [item["rendered"] for item in geometry if item["intrinsic"] == [18, 27]][0]
+        assert rendered[0] > 18 and rendered[1] > 27, geometry
+        print(f"PASS centered, uncropped portrait, landscape and square covers, thin borders, 18×27 upscaled to "
+              f"{rendered[0]:.1f}×{rendered[1]:.1f}px")
     finally:
         page.unroute(covers)
 
@@ -308,35 +365,60 @@ def cover_geometry(page):
 def run(browser, origin, root):
     password = secrets.token_urlsafe(24)
     context = browser.new_context(base_url=origin, viewport={"width": 1200, "height": 800})
-    library, series, book, collection, readlist = prepare_library(context, origin, root / "comics", password)
+    library, series, other_series, book, collection, readlist = prepare_library(context, origin, root / "comics", password)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
     desktop_capacity = pagination(page)
-    assert_grid_size(page, 5, 3)
+    assert_grid_size(page, 8, 3)
     page.set_viewport_size({"width": 768, "height": 1024})
-    assert_grid_size(page, 4, 4)
+    assert_grid_size(page, 5, 4)
     assert_layout(page)
     portrait_capacity = pagination(page)
     assert desktop_capacity != portrait_capacity
-    for width, height, cols, rows in ((360, 800, 2, 3), (600, 800, 3, 3), (768, 1024, 4, 4), (580, 270, 3, 1)):
-        page.set_viewport_size({"width": width, "height": height})
-        page.goto("/eink")
-        assert_layout(page)
-        assert_grid_size(page, cols, rows)
-        expect(page.locator('nav a[aria-current="page"]')).to_have_text("首页")
-        assert_focus_order(page, cols * rows)
-        assert_layout(page)
+    versions = re.compile(rf"/admin/api/bookshelf/versions/{re.escape(series)}$")
+    page.route(versions, lambda route: route.fulfill(json={"versions": [
+        {"id": series, "library": "Fixture edition A", "booksCount": 26},
+        {"id": other_series, "library": "Fixture edition B", "booksCount": 1},
+    ]}))
+    viewports = ((360, 800, 3, 4), (390, 844, 3, 4), (412, 915, 3, 4), (600, 800, 4, 3),
+                 (768, 1024, 5, 4), (1200, 800, 8, 3), (580, 270, 6, 1))
+    try:
+        for width, height, cols, rows in viewports:
+            page.set_viewport_size({"width": width, "height": height})
+            page.goto("/eink")
+            assert_layout(page)
+            home_slot = assert_grid_size(page, cols, rows)
+            expect(page.locator('nav a[aria-current="page"]')).to_have_text("首页")
+            expect(page.locator(".tile-status").first).to_have_text(re.compile(r"^\d+卷$"))
+            assert_focus_order(page, cols * rows)
+            assert_layout(page)
+
+            page.goto("/eink/libraries")
+            assert_layout(page)
+            library_slot = assert_grid_size(page, cols, rows)
+            page.goto(f"/eink/series/{series}")
+            expect(page.locator("#versions")).to_be_visible()
+            expect(page.locator("#series-meta")).to_be_visible()
+            assert_layout(page)
+            series_slot = assert_grid_size(page, cols, rows)
+            print(f"PASS {width}×{height} {cols}×{rows}, cover slots (home/library/series) "
+                  f"{home_slot}/{library_slot}/{series_slot}px")
+    finally:
+        page.unroute(versions)
     page.set_viewport_size({"width": 768, "height": 1024})
     for route in (
         "/eink?view=continue", "/eink/libraries", f"/eink/libraries/{library}?search=Fixture%2000",
         "/eink/collections", f"/eink/collections/{collection}", "/eink/readlists",
         f"/eink/readlists/{readlist}", "/eink/history", f"/eink/series/{series}",
     ):
-        page.goto(route)
+        with page.expect_response(lambda response: "/thumbnail?" in response.url and response.status == 404) as missing:
+            page.goto(route)
+        assert "placeholder=0" in missing.value.url
+        assert missing.value.header_value("x-fk115-cover-status") == "missing"
         assert_layout(page)
-        expect(page.locator(".tile-cover img").first).to_be_visible()
+        assert_missing_cover(page)
     library_controls(page, library)
     assert json_request(context, origin, "GET", f"/api/v1/books/{book}")["media"]["pagesCount"] == 0
     cover_geometry(page)
@@ -351,8 +433,8 @@ def run(browser, origin, root):
     android_settings(context)
     assert not errors, errors
     print(f"PASS e-ink desktop ({desktop_capacity} items), portrait ({portrait_capacity} items), resize, navigation, pager, and both book launch paths")
-    print("PASS four compact/portrait viewports, equal bottom tabs, zero scrolling, and keyboard focus order")
-    print("PASS library controls, cover proportions and centering, and cold archive pagesCount remains zero")
+    print("PASS 4px horizontal/vertical gaps, 36px top bar, 44px/36px bottom bar, zero scrolling and keyboard focus order")
+    print("PASS library controls, 1px white dashed placeholders, and cold archive pagesCount remains zero")
     print("PASS device registration, label editing, remote toggle, deletion, standard-mode override, and native settings link")
     context.close()
 

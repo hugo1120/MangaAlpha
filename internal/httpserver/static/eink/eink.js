@@ -89,10 +89,10 @@
   var pageSize = 0;
   var total = 0;
   var tiles = [];
-  var covers = [];
   var switchers = [];
-  var tileWidth;
-  var tileHeight;
+  var tileLayout;
+  var tileGap = 4;
+  var textHeight = 18;
   var pending;
   var resizeTimer;
   var endpoint;
@@ -315,12 +315,11 @@
   }
 
   function cancelCovers() {
-    for (var i = 0; i < covers.length; i++) {
-      var cover = covers[i];
+    for (var i = 0; i < tiles.length; i++) {
+      var cover = tiles[i].cover;
       window.clearTimeout(cover.timer);
       cover.image.onload = cover.image.onerror = null;
     }
-    covers = [];
   }
 
   function clearTiles() {
@@ -333,19 +332,28 @@
     var resource = { series: 'series', book: 'books', collection: 'collections', readlist: 'readlists' }[kind];
     var url = '/api/v1/' + resource + '/' + itemID + '/thumbnail';
     var defer = kind === 'series' || kind === 'book';
-    var userParam = defer && userID ? 'u=' + encodeURIComponent(userID) : '';
-    var deferredURL = url + '?defer=1' + (userParam ? '&' + userParam : '');
+    var params = 'placeholder=0' + (defer && userID ? '&u=' + encodeURIComponent(userID) : '');
+    var deferredURL = url + '?defer=1&' + params;
     var frame = document.createElement('div');
-    frame.className = 'tile-cover';
+    frame.className = 'tile-cover cover-empty';
     var image = document.createElement('img');
     image.alt = '';
     image.hidden = true;
     frame.appendChild(image);
-    var cover = { image: image };
-    covers.push(cover);
+    var cover = { frame: frame, image: image };
     var retry = 0;
+    cover.finish = function () {
+      window.clearTimeout(cover.timer);
+      cover.timer = null;
+      defer = false;
+      image.src = url + '?' + params;
+    };
     image.onload = function () {
-      image.hidden = false;
+      if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+        sizeCover(image);
+        frame.className = 'tile-cover';
+        image.hidden = false;
+      }
       image.onload = image.onerror = null;
     };
     image.onerror = function () {
@@ -354,23 +362,33 @@
         return;
       }
       if (retry === 2) {
-        defer = false;
-        image.src = url + (userParam ? '?' + userParam : '');
+        cover.finish();
         return;
       }
       retry++;
       cover.timer = window.setTimeout(function () {
+        cover.timer = null;
         image.src = deferredURL + '&_r=' + retry;
       }, retry * 2000);
     };
-    image.src = defer ? deferredURL : url;
-    return frame;
+    image.src = defer ? deferredURL : url + '?' + params;
+    return cover;
+  }
+
+  function sizeCover(image) {
+    var scale = Math.min((tileLayout.width - 2) / image.naturalWidth,
+      (tileLayout.height - 2) / image.naturalHeight);
+    image.style.width = (image.naturalWidth * scale + 2) + 'px';
+    image.style.height = (image.naturalHeight * scale + 2) + 'px';
   }
 
   function tile(item) {
     var link = document.createElement('a');
     var name = itemTitle(item);
     var note = '';
+    var fullNote = '';
+    var date = '';
+    var completed = false;
     var itemID = encodeURIComponent(item.id);
     if (kind === 'book') {
       var progress = item.readProgress;
@@ -378,51 +396,66 @@
       var pages = item.media && item.media.pagesCount;
       link.href = '/reader/book/' + itemID + '?page=' + resume;
       link.onclick = openBook;
-      note = progress ? (progress.completed ? '已读' : '阅读中 · 第 ' + resume + (pages ? ' / ' + pages : '') + ' 页') : '未读';
+      completed = !!(progress && progress.completed);
+      note = completed ? '已读' : (progress ? resume + (pages ? '/' + pages : '页') : '未读');
+      fullNote = progress && !completed ? '阅读中 · 第 ' + resume + (pages ? ' / ' + pages : '') + ' 页' : note;
       if (section !== 'series' && item.seriesTitle) {
         if (item.seriesTitle !== name) name = item.seriesTitle + ' · ' + name;
-        if (section === 'history' && progress && progress.lastModified) {
-          note += ' · ' + progress.lastModified.slice(0, 10);
-        }
+      }
+      if (section === 'history' && progress && progress.lastModified) {
+        date = progress.lastModified.slice(0, 10);
+        fullNote += ' · ' + date;
       }
     } else if (kind === 'series') {
       link.href = seriesURL(itemID);
-      note = item.booksCount + ' 卷';
+      note = item.booksCount + '卷';
+      fullNote = item.booksCount + ' 卷';
     } else {
       link.href = '/eink/' + section + '/' + itemID;
     }
     link.className = 'tile';
-    link.title = name;
-    var frame = coverFrame(itemID);
-    link.appendChild(frame);
+    link.title = name + (fullNote ? ' · ' + fullNote : '');
+    link.setAttribute('aria-label', link.title);
+    var cover = coverFrame(itemID);
+    link.appendChild(cover.frame);
+    var meta = document.createElement('div');
+    meta.className = 'tile-meta';
     var label = document.createElement('strong');
+    label.className = 'tile-title';
     label.textContent = name;
-    link.appendChild(label);
+    meta.appendChild(label);
+    var status;
     if (note) {
-      var status = document.createElement('span');
+      status = document.createElement('span');
       status.className = 'tile-status';
-      status.textContent = note;
-      link.appendChild(status);
+      meta.appendChild(status);
     }
-    return { link: link, frame: frame };
+    link.appendChild(meta);
+    return { link: link, cover: cover, status: status, note: note, date: date.slice(5), completed: completed };
   }
 
   function sizeTiles() {
-    var width = tileWidth - 8;
-    var height = tileHeight - 6;
-    var compact = window.innerHeight <= 370 || height < 84;
-    var statusHeight = kind === 'series' || kind === 'book' ? 15 : 0;
-    // Reserve vertical padding, the title margin and lines, and any status line.
-    var frameWidth = width - 8;
-    var frameHeight = height - 8 - 3 - (compact ? 18 : 36) - statusHeight;
-    grid.className = compact ? 'compact-tiles' : '';
+    var width = tileLayout.width;
+    var height = tileLayout.height;
+    var cols = tileLayout.cols;
+    var slack = tileLayout.slack;
+    var left = Math.floor(slack / 2);
     for (var i = 0; i < tiles.length; i++) {
-      var tileStyle = tiles[i].link.style;
+      var item = tiles[i];
+      var tileStyle = item.link.style;
       tileStyle.width = width + 'px';
-      tileStyle.height = height + 'px';
-      tileStyle.margin = '3px 4px';
-      tiles[i].frame.style.width = frameWidth + 'px';
-      tiles[i].frame.style.height = frameHeight + 'px';
+      tileStyle.height = (height + textHeight) + 'px';
+      tileStyle.marginLeft = (i % cols ? tileGap : left) + 'px';
+      tileStyle.marginRight = (i % cols === cols - 1 ? slack - left : 0) + 'px';
+      tileStyle.marginTop = (i >= cols ? tileGap : 0) + 'px';
+      item.cover.frame.style.width = width + 'px';
+      item.cover.frame.style.height = height + 'px';
+      if (!item.cover.image.hidden) sizeCover(item.cover.image);
+      if (item.status) {
+        item.status.textContent = item.note;
+        if (item.date && width >= 130) item.status.textContent += ' · ' + item.date;
+        else if (item.date && item.completed) item.status.textContent = item.date;
+      }
     }
   }
 
@@ -485,7 +518,33 @@
     });
   }
 
-  function layout() {
+  function chooseLayout(width, height) {
+    var short = window.innerHeight <= 370;
+    // Keep covers readable as more columns fit, with a lower minimum on short screens.
+    var preferredWidth = Math.min(width, short ? 84 : Math.min(128, Math.max(64, Math.floor(width / 4) + 1)));
+    // A shallow grid can limit even a single row. Keep the column width requirement.
+    var minWidth = Math.min(preferredWidth, 2 + Math.floor((height - textHeight - 2) * 7 / 10));
+    var best;
+    for (var rows = 1; rows <= (short ? 1 : 4); rows++) {
+      var maxHeight = Math.floor((height + tileGap) / rows) - textHeight - tileGap;
+      if (maxHeight < 4) break;
+      for (var cols = 1; cols <= 8; cols++) {
+        var maxWidth = Math.floor((width - (cols - 1) * tileGap) / cols);
+        if (maxWidth < preferredWidth) break;
+        // Apply the 7:10 aspect ratio to the area inside the 1px frame.
+        var frameWidth = Math.min(maxWidth, 2 + Math.floor((maxHeight - 2) * 7 / 10));
+        var frameHeight = Math.min(maxHeight, 2 + Math.round((frameWidth - 2) * 10 / 7));
+        var size = cols * rows;
+        if (frameWidth >= minWidth && (!best || size > best.size || (size === best.size && frameWidth > best.width))) {
+          best = { cols: cols, width: frameWidth, height: frameHeight, size: size,
+            slack: width - cols * frameWidth - (cols - 1) * tileGap };
+        }
+      }
+    }
+    return best;
+  }
+
+  function layout(resized) {
     for (var i = 0; i < switchers.length; i++) {
       var group = switchers[i];
       group.links.hidden = !group.links.childNodes.length ||
@@ -496,16 +555,26 @@
         group.select.hidden = false;
       }
     }
-    var width = grid.clientWidth;
-    var height = grid.clientHeight;
-    if (width < 16 || height < 59) return;
-    var cols = Math.min(5, Math.max(width >= 280 ? 2 : 1, Math.floor(width / 185)));
-    var rows = Math.min(4, Math.max(1, Math.floor(height / 210)));
-    tileWidth = Math.floor(width / cols);
-    tileHeight = Math.floor(height / rows);
-    var size = cols * rows;
+    // clientHeight rounds up when a header row has a fractional line height.
+    var bounds = grid.getBoundingClientRect();
+    tileLayout = chooseLayout(Math.floor(bounds.right - bounds.left), Math.floor(bounds.bottom - bounds.top));
+    if (!tileLayout) {
+      if (pending) pending.abort();
+      pending = null;
+      pageSize = 0;
+      clearTiles();
+      grid.setAttribute('aria-busy', 'false');
+      previous.disabled = next.disabled = true;
+      return;
+    }
+    var size = tileLayout.size;
     if (pageSize === size) {
       sizeTiles();
+      if (resized) {
+        for (var j = 0; j < tiles.length; j++) {
+          if (tiles[j].cover.timer) tiles[j].cover.finish();
+        }
+      }
       return;
     }
     page = Math.floor(page * (pageSize || size) / size);
@@ -566,11 +635,14 @@
 
   function scheduleLayout() {
     window.clearTimeout(resizeTimer);
-    resizeTimer = window.setTimeout(layout, 80);
+    resizeTimer = window.setTimeout(function () { layout(true); }, 80);
   }
   window.addEventListener('resize', scheduleLayout);
   window.addEventListener('orientationchange', scheduleLayout);
-  window.addEventListener('pagehide', cancelCovers);
+  window.addEventListener('pagehide', function () {
+    window.clearTimeout(resizeTimer);
+    cancelCovers();
+  });
   window.addEventListener('pageshow', function (event) {
     if (event.persisted && pageSize) load();
   });

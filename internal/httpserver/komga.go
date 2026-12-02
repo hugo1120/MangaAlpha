@@ -877,7 +877,7 @@ func (s *Server) komgaBookPlaceholderThumbnail(w http.ResponseWriter, r *http.Re
 		s.writeDBError(w, r, err)
 		return
 	}
-	s.writeUncachedPlaceholder(w)
+	s.writeKomgaThumbnailFallback(w, r, nil)
 }
 
 func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
@@ -906,10 +906,18 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeKomgaThumbnailFallback(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, thumbnail.ErrCoverWarming) && r.URL.Query().Get("defer") == "1" {
+	query := r.URL.Query()
+	if errors.Is(err, thumbnail.ErrCoverWarming) && query.Get("defer") == "1" {
+		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("Retry-After", "2")
 		w.Header().Set("X-FK115-Cover-Status", "warming")
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if query.Get("placeholder") == "0" {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-FK115-Cover-Status", "missing")
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	s.writeUncachedPlaceholder(w)

@@ -77,14 +77,14 @@
     <p role="status">正在加载…</p>
   </main>
   <footer id="pager">
-    <button id="previous" type="button" disabled>上一页</button>
+    <button id="previous" type="button" aria-controls="grid" disabled>上一页</button>
     <form id="jump">
       <label for="page-number">第</label>
       <input id="page-number" aria-label="页码" type="number" min="1" max="1" value="1" required>
       <span id="page-count">/ 1 页</span>
-      <button type="submit">跳转</button>
+      <button type="submit" aria-controls="grid">跳转</button>
     </form>
-    <button id="next" type="button" disabled>下一页</button>
+    <button id="next" type="button" aria-controls="grid" disabled>下一页</button>
   </footer>
   <nav aria-label="主导航">
     <a href="/eink" id="nav-home">首页</a>

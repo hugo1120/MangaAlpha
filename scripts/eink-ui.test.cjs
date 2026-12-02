@@ -19,15 +19,24 @@ test('e-ink uses legacy syntax, XHR, and black-and-white styling', () => {
   const colors = [...css.matchAll(/#[0-9a-f]{6}\b/gi)].map(([color]) => color);
   assert.deepEqual([...new Set(colors)].sort(), ['#000000', '#FFFFFF']);
   assert.match(css, /html, body\s*{[^}]*overflow:\s*hidden/);
-  assert.match(css, /\.tile\s*{[^}]*border: 0;[^}]*background: #FFFFFF;/);
+  assert.match(css, /#grid\s*{[^}]*margin: 0 4px;[^}]*overflow: hidden;[^}]*display: -webkit-flex;/);
+  assert.match(css, /#view-bar\s*{[^}]*height: 36px;/);
+  assert.match(css, /#pager\s*{[^}]*padding: 1px 0;/);
+  assert.match(css, /\.tile\s*{[^}]*border: 0;[^}]*padding: 0;/);
   assert.match(css, /\.tile:focus\s*{[^}]*outline-offset:/);
-  assert.match(css, /\.tile-cover img\s*{[^}]*box-sizing: border-box;[^}]*max-width: 100%;[^}]*max-height: 100%;[^}]*width: auto;[^}]*height: auto;[^}]*display: block;[^}]*border: 1px solid #000000;/);
+  assert.match(css, /\.tile:focus \.tile-title\s*{[^}]*text-decoration: underline;/);
+  assert.match(css, /\.tile-cover img\s*{[^}]*box-sizing: border-box;[^}]*border: 1px solid #000000;/);
   assert.match(css, /\.tile-cover\s*{[^}]*align-items: center;[^}]*justify-content: center;/);
   assert.doesNotMatch(css, /\.tile-cover\s*{[^}]*border\s*:/);
-  assert.doesNotMatch(css, /grayscale\(/);
+  assert.match(css, /\.tile-cover\.cover-empty\s*{[^}]*background: #FFFFFF;[^}]*border: 1px dashed #000000;/);
+  assert.match(css, /\.tile-meta\s*{[^}]*justify-content: space-between;[^}]*height: 16px;[^}]*margin-top: 2px;/);
+  assert.match(css, /\.tile-title, \.tile-status, \.truncate\s*{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/);
+  assert.match(css, /\.tile-title\s*{[^}]*min-width: 0; font-size: 13px; line-height: 16px; text-align: left;/);
+  assert.match(css, /\.tile-status\s*{[^}]*margin-left: 4px; font-size: 12px; line-height: 16px;/);
+  assert.doesNotMatch(css, /grayscale\(|object-fit|-webkit-line-clamp/);
 });
 
-function shell(url, { width = 1200, height = 680, viewportHeight = height + 127, bridge, agent = '', savedMerge = '0' } = {}) {
+function shell(url, { width = 1192, height = 681, viewportHeight = height + 119, bridge, agent = '', savedMerge = '0' } = {}) {
   class Element {
     constructor(tagName = 'div') {
       this.tagName = tagName.toUpperCase();
@@ -41,6 +50,7 @@ function shell(url, { width = 1200, height = 680, viewportHeight = height + 127,
     }
     set textContent(text) { this.text = text; this.childNodes.length = 0; }
     get textContent() { return this.text; }
+    getBoundingClientRect() { return { left: 0, right: this.clientWidth, top: 0, bottom: this.clientHeight }; }
     appendChild(child) {
       if (child.tagName === 'FRAGMENT') this.childNodes.push(...child.childNodes);
       else this.childNodes.push(child);
@@ -78,7 +88,7 @@ function shell(url, { width = 1200, height = 680, viewportHeight = height + 127,
     set href(value) { locationURL = new URL(value, locationURL); },
   };
   const window = {
-    location, MangaAlphaAndroid: bridge, innerWidth: width, innerHeight: viewportHeight,
+    location, MangaAlphaAndroid: bridge, innerWidth: width + 8, innerHeight: viewportHeight,
     localStorage: {
       getItem: () => savedMerge,
       setItem: (...args) => stored.push(args),
@@ -141,13 +151,13 @@ test('primary navigation follows the pager and preserves the five destinations',
 function thumbnail(view, item, resource, deferred) {
   view.list.respond({ totalElements: 90, content: [item] });
   const frame = view.card.childNodes[0];
-  assert.equal(frame.className, 'tile-cover');
+  assert.equal(frame.className, 'tile-cover cover-empty');
   const image = frame.childNodes[0];
   assert.equal(image.tagName, 'IMG');
   assert.equal(image.alt, '');
   assert.equal(image.hidden, true);
   const base = '/api/v1/' + resource + '/' + encodeURIComponent(item.id) + '/thumbnail';
-  assert.equal(image.src, base + (deferred ? '?defer=1&u=reader%2F1' : ''));
+  assert.equal(image.src, base + (deferred ? '?defer=1&placeholder=0&u=reader%2F1' : '?placeholder=0'));
   return { image, base, frame };
 }
 
@@ -179,28 +189,45 @@ test('all listing surfaces render thumbnails with the matching resource and cach
     ['/eink/series/s1', book, 'books', true],
   ]) {
     const view = shell(path);
-    const { image } = thumbnail(view, item, resource, deferred);
+    const { image, frame } = thumbnail(view, item, resource, deferred);
+    image.naturalWidth = 120;
+    image.naturalHeight = 200;
     image.onload();
     assert.equal(image.hidden, false);
+    assert.equal(frame.className, 'tile-cover');
     assert.equal(view.timers.size, 0);
   }
 });
 
 test('cold covers stay hidden through two delayed retries and a single fallback', () => {
   const view = shell('/eink');
-  const { image, base } = thumbnail(view, series, 'series', true);
+  const { image, base, frame } = thumbnail(view, series, 'series', true);
   for (const retry of [1, 2]) {
     image.onerror();
     assert.equal(image.hidden, true);
     view.tick(retry * 2000);
-    assert.equal(image.src, base + '?defer=1&u=reader%2F1&_r=' + retry);
+    assert.equal(image.src, base + '?defer=1&placeholder=0&u=reader%2F1&_r=' + retry);
   }
   image.onerror();
-  assert.equal(image.src, base + '?u=reader%2F1');
+  assert.equal(image.src, base + '?placeholder=0&u=reader%2F1');
   image.onerror();
   assert.equal(image.onerror, null);
   assert.equal(image.hidden, true);
+  assert.equal(frame.className, 'tile-cover cover-empty');
   assert.equal(view.timers.size, 0);
+});
+
+test('resize at the same capacity cancels the retry and settles the cover in place', () => {
+  const view = shell('/eink');
+  const { image, base } = thumbnail(view, series, 'series', true);
+  image.onerror();
+  const originalCard = view.card;
+  view.elements.grid.clientWidth -= 8;
+  view.events.resize();
+  view.tick(80);
+  assert.equal(view.timers.size, 0);
+  assert.equal(view.card, originalCard);
+  assert.equal(image.src, base + '?placeholder=0&u=reader%2F1');
 });
 
 test('changing pages, resizing to a new capacity, and leaving cancel scheduled covers', () => {
@@ -227,7 +254,7 @@ test('library controls drive the series API and preserve filters through search 
   const view = shell('/eink/libraries?page=3&sort=bgmRank,asc&merge=0&search=Fixture', { savedMerge: '1' });
   const { elements, window } = view;
   assert.equal(view.list.url.pathname, '/admin/api/bookshelf/series');
-  assert.deepEqual(Object.fromEntries(view.list.url.searchParams), { sort: 'bgmRank,asc', page: '2', size: '15', search: 'Fixture' });
+  assert.deepEqual(Object.fromEntries(view.list.url.searchParams), { sort: 'bgmRank,asc', page: '2', size: '24', search: 'Fixture' });
   assert.equal(elements['search-sort'].value, 'bgmRank,asc');
   assert.equal(elements['search-merge'].value, '0');
   assert.equal(elements.search.action, '/eink/libraries');
@@ -252,8 +279,8 @@ test('library controls drive the series API and preserve filters through search 
   assert.deepEqual(view.stored, [['fk115_merge_bangumi', '1']]);
   assert.deepEqual(Object.fromEntries(window.location.searchParams), { sort: 'bgmRank,asc', merge: '1', search: 'Fixture' });
 
-  const scoped = shell('/eink/libraries/local?page=2', { width: 360, savedMerge: '1' });
-  assert.deepEqual(Object.fromEntries(scoped.list.url.searchParams), { sort: 'lastModifiedDate,desc', library_id: 'local', merge_bangumi: '1', page: '1', size: '6' });
+  const scoped = shell('/eink/libraries/local?page=2', { width: 352, height: 647, viewportHeight: 800, savedMerge: '1' });
+  assert.deepEqual(Object.fromEntries(scoped.list.url.searchParams), { sort: 'lastModifiedDate,desc', library_id: 'local', merge_bangumi: '1', page: '1', size: '12' });
   scoped.requests[0].respond([{ id: 'local', name: '本地' }]);
   assert.equal(scoped.elements['view-title'].textContent, '本地');
   assert.equal(scoped.elements['library-links'].hidden, true);
@@ -269,45 +296,125 @@ test('library controls drive the series API and preserve filters through search 
   assert.equal(many.elements['library-select'].options.length, 8);
 });
 
-test('series details link accessible versions and recalculate capacity after the bar appears', () => {
-  const view = shell('/eink/series/s1?sort=bgmRank,asc&merge=1', { height: 650 });
-  assert.equal(view.list.url.searchParams.get('size'), '15');
+test('the version bar resizes covers without changing the page at the same capacity', () => {
+  const view = shell('/eink/series/s1?sort=bgmRank,asc&merge=1', { height: 650, viewportHeight: 800 });
+  assert.equal(view.list.url.searchParams.get('size'), '24');
   assert.equal(view.requests[1].url.pathname, '/admin/api/bookshelf/versions/s1');
   const firstRequest = view.list;
+  const { frame } = thumbnail(view, book, 'books', true);
+  const firstHeight = parseInt(frame.style.height);
   view.elements.grid.clientHeight = 620;
   view.requests[1].respond({ versions: [
     { id: 's1', library: '本地', booksCount: 3 },
     { id: 's2', library: 'WebDAV', booksCount: 2 },
   ] });
   assert.equal(view.elements.versions.hidden, false);
-  assert.equal(firstRequest.aborted, true);
-  assert.equal(view.list.url.searchParams.get('size'), '10');
+  assert.equal(firstRequest.aborted, undefined);
+  assert.equal(view.list, firstRequest);
+  assert.ok(parseInt(frame.style.height) < firstHeight);
   const [current, other] = view.elements['version-links'].childNodes;
   assert.equal(current.getAttribute('aria-current'), 'page');
   assert.equal(other.href, '/eink/series/s2?sort=bgmRank%2Casc&merge=1');
   assert.equal(view.elements['search-merge'].value, '1');
 });
 
-test('capacity and full-width cover slots fit the measured grid', () => {
-  for (const [width, height, viewportHeight, cols, rows] of [
-    [344, 673, 800, 2, 3],
-    [584, 673, 800, 3, 3],
-    [752, 897, 1024, 4, 4],
-    [1184, 673, 800, 5, 3],
-    [564, 161, 270, 3, 1],
-    [564, 127, 270, 3, 1],
+test('integer cover slots fit each measured grid with exact gaps and centered rows', () => {
+  for (const [viewportWidth, viewportHeight, cols, rows] of [
+    [360, 800, 3, 4], [390, 844, 3, 4], [412, 915, 3, 4], [600, 800, 4, 3],
+    [768, 1024, 5, 4], [1200, 800, 8, 3], [580, 270, 6, 1],
   ]) {
-    const view = shell('/eink', { width, height, viewportHeight });
-    assert.equal(Number(view.list.url.searchParams.get('size')), cols * rows);
-    const { frame } = thumbnail(view, series, 'series', true);
-    const cardWidth = parseInt(view.card.style.width);
-    const cardHeight = parseInt(view.card.style.height);
-    assert.equal(view.card.style.margin, '3px 4px');
-    assert.ok((cardWidth + 8) * cols <= width);
-    assert.ok((cardHeight + 6) * rows <= height);
-    assert.equal(parseInt(frame.style.width), cardWidth - 8);
-    assert.equal(view.elements.grid.className, viewportHeight <= 370 ? 'compact-tiles' : '');
-    assert.equal(parseInt(frame.style.height), cardHeight - (viewportHeight <= 370 ? 44 : 62));
+    const chrome = viewportHeight <= 370 ? 105 : 119;
+    const width = viewportWidth - 8;
+    for (const [path, extra] of [['/eink', 0], ['/eink/libraries', 34], ['/eink/series/s1', 52]]) {
+      const height = viewportHeight - chrome - extra;
+      const view = shell(path, { width, height, viewportHeight });
+      const size = cols * rows;
+      assert.equal(Number(view.list.url.searchParams.get('size')), size, `${path} ${width}x${height}`);
+      view.list.respond({ totalElements: size, content: Array(size).fill(path.startsWith('/eink/series') ? book : series) });
+      const maxHeight = Math.floor((height + 4) / rows) - 22;
+      const frameWidth = Math.min(Math.floor((width - (cols - 1) * 4) / cols), Math.floor(2 + 0.70 * (maxHeight - 2)));
+      const frameHeight = Math.min(maxHeight, Math.round(2 + (frameWidth - 2) / 0.70));
+      const unused = width - frameWidth * cols - (cols - 1) * 4;
+      const left = Math.floor(unused / 2);
+      assert.ok(0 <= unused);
+      assert.ok(rows * (frameHeight + 18) + (rows - 1) * 4 <= height);
+      for (const [i, card] of view.elements.grid.childNodes.entries()) {
+        const [frame] = card.childNodes;
+        assert.equal(frame.style.width, `${frameWidth}px`);
+        assert.equal(frame.style.height, `${frameHeight}px`);
+        assert.equal(card.style.width, frame.style.width);
+        assert.equal(card.style.height, `${frameHeight + 18}px`);
+        assert.equal(card.style.marginLeft, `${i % cols ? 4 : left}px`);
+        assert.equal(card.style.marginRight, `${i % cols === cols - 1 ? unused - left : 0}px`);
+        assert.equal(card.style.marginTop, `${i >= cols ? 4 : 0}px`);
+      }
+    }
+  }
+});
+
+test('loaded covers fit the slot, including small images after resizing', () => {
+  for (const [width, height] of [[500, 160], [120, 120], [18, 27]]) {
+    const view = shell('/eink');
+    const { frame, image } = thumbnail(view, series, 'series', true);
+    image.naturalWidth = width;
+    image.naturalHeight = height;
+    const assertImageSize = () => {
+      const available = [parseFloat(frame.style.width) - 2, parseFloat(frame.style.height) - 2];
+      const actual = [parseFloat(image.style.width) - 2, parseFloat(image.style.height) - 2];
+      assert.ok(actual.every((value, index) => value <= available[index] + 0.001));
+      assert.ok(actual.some((value, index) => Math.abs(value - available[index]) < 0.001));
+      assert.ok(Math.abs(actual[0] / actual[1] - width / height) < 0.001);
+      if (width === 18) assert.ok(actual[0] > width && actual[1] > height);
+    };
+    image.onload();
+    assertImageSize();
+    const before = image.style.width;
+    view.elements.grid.clientWidth -= 32;
+    view.events.resize();
+    view.tick(80);
+    assert.notEqual(image.style.width, before);
+    assertImageSize();
+  }
+});
+
+test('single-line metadata retains full accessible progress and dates across resizing', () => {
+  const label = (view) => view.card.childNodes[1];
+  for (const [path, item, resource, note] of [
+    ['/eink', series, 'series', '3卷'],
+    ['/eink?view=continue', book, 'books', '未读'],
+    ['/eink/series/s1', { ...book, readProgress: { page: 3 } }, 'books', '3页'],
+    ['/eink/readlists/r1', { ...book, readProgress: { completed: true } }, 'books', '已读'],
+    ['/eink/collections', { id: 'c1', name: '收藏夹' }, 'collections', undefined],
+    ['/eink/readlists', { id: 'r1', name: '阅读列表' }, 'readlists', undefined],
+  ]) {
+    const view = shell(path);
+    thumbnail(view, item, resource, Boolean(note));
+    const meta = label(view);
+    assert.equal(meta.className, 'tile-meta');
+    assert.equal(meta.childNodes[0].tagName, 'STRONG');
+    assert.equal(meta.childNodes[0].className, 'tile-title');
+    assert.equal(meta.childNodes[1]?.textContent, note);
+    assert.equal(view.card.getAttribute('aria-label'), view.card.title);
+    assert.ok(view.card.title.includes(item.name));
+  }
+  for (const [completed, lastModified, wide, narrow] of [
+    [false, '2026-12-02T12:00:00Z', '3/20 · 12-02', '3/20'],
+    [true, '2026-12-02T12:00:00Z', '已读 · 12-02', '12-02'],
+    [true, undefined, '已读', '已读'],
+  ]) {
+    const view = shell('/eink/history', { width: 550, height: 681 });
+    thumbnail(view, { ...book, media: { pagesCount: 20 }, readProgress: { page: 3, completed, lastModified } }, 'books', true);
+    const status = label(view).childNodes[1];
+    const fullTitle = view.card.title;
+    assert.equal(status.textContent, wide);
+    if (lastModified) assert.match(fullTitle, /2026-12-02/);
+    view.elements.grid.clientWidth = 528;
+    view.events.resize();
+    view.tick(80);
+    assert.equal(label(view).childNodes[1], status);
+    assert.equal(status.textContent, narrow);
+    assert.equal(view.card.title, fullTitle);
+    assert.equal(view.card.getAttribute('aria-label'), fullTitle);
   }
 });
 

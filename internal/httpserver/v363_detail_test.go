@@ -258,9 +258,10 @@ VALUES('volume',43,'bangumi',CURRENT_TIMESTAMP)`)
 		deferred bool
 		rec      *httptest.ResponseRecorder
 	}
-	responses := make(chan response, len(paths)*2)
+	responses := make(chan response, len(paths)*3)
 	for _, path := range paths {
 		go func() { responses <- response{path, true, request(path + "?defer=1")} }()
+		go func() { responses <- response{path, true, request(path + "?defer=1&placeholder=0")} }()
 		go func() { responses <- response{path, false, request(path)} }()
 	}
 	for range cap(responses) {
@@ -278,10 +279,65 @@ VALUES('volume',43,'bangumi',CURRENT_TIMESTAMP)`)
 	}
 	close(release)
 	for _, path := range paths {
-		rec := request(path + "?defer=1&_r=1")
+		rec := request(path + "?defer=1&placeholder=0&_r=1")
 		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/jpeg" || rec.Body.Len() == 0 {
 			t.Errorf("%s warmed response: status=%d headers=%v bytes=%d", path, rec.Code, rec.Header(), rec.Body.Len())
 		}
+	}
+}
+
+func TestKomgaThumbnailWithoutPlaceholderKeepsColdArchivesUnindexed(t *testing.T) {
+	f := newAdminV34Fixture(t)
+	f.library(t, "catalog", "Catalog", true)
+	f.book(t, "catalog", "series", "volume", true)
+	ctx := t.Context()
+	collection, err := f.store.CreateCollection(ctx, "Favorites", true, []string{"series"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := f.store.CreateReadList(ctx, "Queue", "", true, []string{"volume"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyCollection, err := f.store.CreateCollection(ctx, "Empty favorites", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyList, err := f.store.CreateReadList(ctx, "Empty queue", "", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{
+		"series/series", "books/volume", "collections/" + collection.ID, "readlists/" + list.ID,
+		"collections/" + emptyCollection.ID, "readlists/" + emptyList.ID,
+	} {
+		t.Run(path, func(t *testing.T) {
+			url := "/api/v1/" + path + "/thumbnail"
+			missing := f.request(t, "owner", http.MethodGet, url+"?placeholder=0", "", http.StatusNotFound)
+			if missing.Header().Get("X-FK115-Cover-Status") != "missing" ||
+				missing.Header().Get("Cache-Control") != "private, no-store" || missing.Body.Len() != 0 {
+				t.Fatalf("missing thumbnail: headers=%v bytes=%d", missing.Header(), missing.Body.Len())
+			}
+			placeholder := f.request(t, "owner", http.MethodGet, url, "", http.StatusOK)
+			if placeholder.Header().Get("Content-Type") != "image/png" ||
+				placeholder.Header().Get("Cache-Control") != "private, no-store" ||
+				placeholder.Header().Get("X-FK115-Cover-Status") != "" {
+				t.Fatalf("placeholder headers: %v", placeholder.Header())
+			}
+			if _, err := png.Decode(placeholder.Body); err != nil {
+				t.Fatalf("decode placeholder PNG: %v", err)
+			}
+		})
+	}
+
+	book := decodeV33[struct {
+		Media struct {
+			PagesCount *int `json:"pagesCount"`
+		} `json:"media"`
+	}](t, f.request(t, "owner", http.MethodGet, "/api/v1/books/volume", "", http.StatusOK))
+	if book.Media.PagesCount == nil || *book.Media.PagesCount != 0 {
+		t.Fatalf("expected an unindexed archive, got media %+v", book.Media)
 	}
 }
 

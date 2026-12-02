@@ -8,42 +8,62 @@ import android.graphics.Color as AndroidColor
 import android.graphics.Paint
 import android.graphics.Rect as AndroidRect
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inspector.WindowInspector
 import android.widget.Button
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.ColorUtils
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
+import io.github.xjogger.fakekomga115.readerHidesSystemBars
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
@@ -93,6 +113,7 @@ class ReaderUiScreenshotTest {
 
     @Test
     fun einkChromeHasOpaqueBlackAndWhiteContrastAndDarkSystemIcons() {
+        val visible = mutableStateOf(true)
         lateinit var scheme: ColorScheme
         compose.setContent {
             ReaderTheme(einkMode = true) {
@@ -103,8 +124,8 @@ class ReaderUiScreenshotTest {
                     applyReaderSystemBarAppearance((view.context as ComponentActivity).window, view, lightBars = true)
                 }
                 Box(Modifier.fillMaxSize().background(pageColor)) {
-                    ReaderTopBar(true, seriesTitle, bookTitle, false, {}, null, Modifier.align(Alignment.TopCenter))
-                    Column(Modifier.align(Alignment.BottomCenter)) {
+                    ReaderTopBar(visible.value, seriesTitle, bookTitle, false, {}, null, Modifier.align(Alignment.TopCenter))
+                    if (visible.value) Column(Modifier.align(Alignment.BottomCenter)) {
                         ReaderBottomBar(false, {}, {}, {}, {})
                     }
                 }
@@ -134,19 +155,155 @@ class ReaderUiScreenshotTest {
         val bars = WindowInspector.getGlobalWindowViews().last().windowInsetsController?.systemBarsAppearance ?: 0
         val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         assertEquals(mask, bars and mask)
+
+        val changeAt = compose.mainClock.currentTime
+        compose.runOnIdle { visible.value = false }
+        compose.onNodeWithText(seriesTitle).assertDoesNotExist()
+        assertTrue(compose.mainClock.currentTime - changeAt < 200)
+        compose.runOnIdle { visible.value = true }
+        compose.onNodeWithText(seriesTitle).assertIsDisplayed()
     }
 
     @Test
-    fun einkSettingsSheetUsesDarkSystemIconsAndBlackText() {
+    fun einkQuickSettingsShareTheActivityWindowAndBackDismissesImmediately() {
+        val open = mutableStateOf(false)
+        lateinit var activity: ComponentActivity
         compose.setContent {
             ReaderTheme(einkMode = true) {
-                ReaderQuickSettingsSheet(
-                    ReaderQuickSetting.ORIENTATION, config, ReadingMode.RIGHT_TO_LEFT,
-                    config.orientation, ReadingMode.RIGHT_TO_LEFT, controls, {},
-                )
+                val view = LocalView.current
+                SideEffect {
+                    activity = view.context as ComponentActivity
+                    applyReaderSystemBarAppearance(activity.window, view, lightBars = true)
+                }
+                Box(Modifier.fillMaxSize().background(pageColor)) {
+                    if (open.value) {
+                        ReaderQuickSettingsSheet(
+                            ReaderQuickSetting.ORIENTATION, config, ReadingMode.RIGHT_TO_LEFT,
+                            config.orientation, ReadingMode.RIGHT_TO_LEFT, controls, { open.value = false },
+                        )
+                    }
+                }
             }
         }
-        captureSheet(Theme("eink", ReaderEinkColors, isDark = false), "orientation", listOf("屏幕旋转"))
+        val windows = WindowInspector.getGlobalWindowViews()
+        compose.runOnIdle { open.value = true }
+        compose.onNodeWithText("屏幕旋转").assertIsDisplayed()
+        compose.onNodeWithText("关闭").assertIsDisplayed()
+        assertEquals(windows, WindowInspector.getGlobalWindowViews())
+        val file = screenshot("eink-orientation")
+        compose.onRoot().captureRoboImage(file)
+        val image = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
+        assertReadable(image, compose.onNodeWithText("屏幕旋转"), AndroidColor.WHITE, "屏幕旋转", minimumContrast = 7.0)
+        image.recycle()
+        compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
+        compose.onNodeWithText("屏幕旋转").assertDoesNotExist()
+        assertEquals(windows, WindowInspector.getGlobalWindowViews())
+    }
+
+    @Test
+    fun einkImmersionKeepsSystemBarsIndependentOfChromeAndStatus() {
+        for (fullscreen in listOf(false, true)) {
+            for (chrome in listOf(false, true)) {
+                for (status in listOf(false, true)) {
+                    assertEquals(fullscreen, readerHidesSystemBars(true, fullscreen, chrome, status))
+                    assertEquals(fullscreen && !chrome && !status, readerHidesSystemBars(false, fullscreen, chrome, status))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun einkSettingsReachTheFinalSliderAndKeepTheColorPreviewTransparent() {
+        val tab = mutableIntStateOf(0)
+        var change: Pair<String, Any>? = null
+        var open by mutableStateOf(true)
+        var pageTaps = 0
+        lateinit var view: View
+        compose.setContent {
+            ReaderTheme(einkMode = true) {
+                view = LocalView.current
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 1.6f)) {
+                    Box(Modifier.size(380.dp, 300.dp)) {
+                        Box(Modifier.matchParentSize().background(pageColor).clickable { pageTaps++ })
+                        if (open) {
+                            ReaderSettingsSheet(
+                                config.copy(flashOnPageChange = true), ReadingMode.RIGHT_TO_LEFT, ReadingMode.RIGHT_TO_LEFT,
+                                ReaderSettingControls(false, {}, { false }, false, {}, {}, { key, value, _ ->
+                                    change = key to value
+                                }, { _, _ -> }),
+                                tab.intValue, { tab.intValue = it }, { open = false },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("常规").performScrollTo().performClick().assertIsSelected()
+        compose.onNodeWithText("↓ 向下滑动查看更多").assertIsDisplayed()
+        compose.onNodeWithText("反转音量键").performScrollTo().assertFullyDisplayed().performTouchInput { click(center) }
+        assertEquals("invertVolumeKeys" to true, change)
+        compose.onNodeWithContentDescription("全刷间隔").performScrollTo().assertFullyDisplayed()
+            .performSemanticsAction(SemanticsActions.SetProgress) { it(8f) }
+        assertEquals("flashEveryPages" to 8, change)
+        compose.runOnIdle {
+            view.dispatchApplyWindowInsets(
+                WindowInsets.Builder()
+                    .setInsetsIgnoringVisibility(WindowInsets.Type.statusBars(), android.graphics.Insets.of(0, 22, 0, 0))
+                    .setInsetsIgnoringVisibility(WindowInsets.Type.navigationBars(), android.graphics.Insets.of(0, 0, 48, 32))
+                    .build(),
+            )
+        }
+        val panel = compose.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "阅读设置"))
+        val bounds = panel.fetchSemanticsNode().boundsInRoot
+        assertTrue("sheet clears the bottom navigation bar", bounds.bottom <= 300f - 32f)
+        assertTrue("sheet clears side navigation", bounds.right <= 380f - 48f)
+        compose.onNodeWithText("关闭").performClick()
+        panel.assertDoesNotExist()
+
+        compose.runOnIdle {
+            tab.intValue = ReaderColorTab
+            open = true
+        }
+        compose.onNodeWithText("反色模式").performScrollTo().assertFullyDisplayed().performTouchInput { click(center) }
+        assertEquals("invertedColors" to true, change)
+        val file = screenshot("eink-color-preview")
+        compose.onRoot().captureRoboImage(file)
+        val preview = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
+        assertEquals(pageColor.toArgb(), preview.getPixel(12, 12))
+        preview.recycle()
+        compose.onRoot().performTouchInput { click(Offset(12f, 12f)) }
+        panel.assertDoesNotExist()
+        assertEquals(0, pageTaps)
+    }
+
+    @Test
+    fun einkQuickSettingsAndPageActionsCanActivateTheirLastItemsInAShortViewport() {
+        val pageActions = mutableStateOf(false)
+        var selected: Any? = null
+        compose.setContent {
+            ReaderTheme(einkMode = true) {
+                Box(Modifier.size(380.dp, 220.dp)) {
+                    if (pageActions.value) {
+                        ReaderPageActionsSheet(LongPressPageTarget(2, 3), true, {}, { action, _ -> selected = action })
+                    } else {
+                        ReaderQuickSettingsSheet(
+                            ReaderQuickSetting.ORIENTATION, config, ReadingMode.RIGHT_TO_LEFT,
+                            config.orientation, ReadingMode.RIGHT_TO_LEFT,
+                            ReaderSettingControls(false, {}, { false }, false, {}, {}, { _, value, _ ->
+                                selected = value
+                            }, { _, _ -> }), {},
+                        )
+                    }
+                }
+            }
+        }
+        val orientation = ReaderOrientation.entries.last()
+        compose.onNodeWithText(orientation.label).performScrollTo().assertFullyDisplayed().performTouchInput { click(center) }
+        assertEquals(orientation.name, selected)
+        compose.runOnIdle { pageActions.value = true }
+        compose.onNodeWithText(ReaderPageAction.COVER.label).performScrollTo().assertFullyDisplayed()
+            .performTouchInput { click(center) }
+        assertEquals(ReaderPageAction.COVER, selected)
     }
 
     private fun checkChrome(theme: Theme) {
@@ -366,6 +523,12 @@ class ReaderUiScreenshotTest {
                 Box(Modifier.fillMaxSize().background(pageColor), content = content)
             }
         }
+    }
+
+    private fun SemanticsNodeInteraction.assertFullyDisplayed(): SemanticsNodeInteraction {
+        assertIsDisplayed()
+        assertEquals(getUnclippedBoundsInRoot(), getBoundsInRoot())
+        return this
     }
 
     private fun captureSheet(theme: Theme, name: String, labels: List<String>, selectedChip: String? = null) {

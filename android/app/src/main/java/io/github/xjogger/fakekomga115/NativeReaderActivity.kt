@@ -30,7 +30,6 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
@@ -105,6 +104,8 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderUnlockDialog
 import io.github.xjogger.fakekomga115.reader.ui.VerticalChapterNavigator
 import io.github.xjogger.fakekomga115.reader.ui.applyReaderColorMatrix
 import io.github.xjogger.fakekomga115.reader.ui.applyReaderSystemBarAppearance
+import io.github.xjogger.fakekomga115.reader.ui.readerNavigationBarInsets
+import io.github.xjogger.fakekomga115.reader.ui.readerStatusBarInsets
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
 import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
@@ -146,6 +147,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var seriesTitle by mutableStateOf("")
     private var incognito = false
     private var einkMode = false
+    private var appliedEinkSystemBarsHidden: Boolean? = null
     private val pageKeys = mutableSetOf<Int>()
     private var book by mutableStateOf<ReaderBook?>(null)
     private var pages by mutableStateOf(emptyList<ReaderPage>())
@@ -298,6 +300,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val effectConfig = displayEffects
         val systemBars = WindowInsets.systemBars
         val cutout = WindowInsets.displayCutout
+        val navigationBars = readerNavigationBarInsets()
+        val chromeInsets = if (einkMode) readerStatusBarInsets().union(navigationBars).union(cutout)
+        else systemBars.union(cutout)
         val pageInsets = if (snapshot?.fullscreen == true) {
             if (snapshot.drawUnderCutout) WindowInsets(0, 0, 0, 0) else cutout
         } else {
@@ -334,8 +339,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         Box(Modifier.fillMaxSize()) {
             effectConfig?.let { ReaderColorOverlay(it) }
             if (!showChrome && !colorTab && status == null && snapshot?.showPageNumber == true && total > 0) {
-                val safeBottom = if (snapshot.fullscreen) Modifier else Modifier.windowInsetsPadding(
-                    WindowInsets.navigationBars.union(cutout).only(WindowInsetsSides.Bottom),
+                val safeBottom = if (snapshot.fullscreen && !einkMode) Modifier else Modifier.windowInsetsPadding(
+                    navigationBars.union(cutout).only(WindowInsetsSides.Bottom),
                 )
                 ReaderPageIndicator(page, total, Modifier.align(Alignment.BottomCenter).then(safeBottom).padding(bottom = 10.dp))
             }
@@ -358,7 +363,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                                 !previousKnown || previous != null, !nextKnown || next != null,
                                 ::seek, ::transition,
                                 Modifier.windowInsetsPadding(
-                                    systemBars.union(cutout).only(WindowInsetsSides.Horizontal),
+                                    chromeInsets.only(WindowInsetsSides.Horizontal),
                                 ).padding(bottom = 8.dp),
                             )
                         }
@@ -376,7 +381,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 ReaderChromeVisibility(
                     visible = visible && total > 0,
                     modifier = Modifier.align(if (rightSide) AbsoluteAlignment.CenterRight else AbsoluteAlignment.CenterLeft)
-                        .windowInsetsPadding(systemBars.union(cutout))
+                        .windowInsetsPadding(chromeInsets)
                         .padding(top = if (incognito) 84.dp else 60.dp, bottom = 56.dp),
                     enter = fadeIn(tween(200)),
                     exit = fadeOut(tween(200)),
@@ -413,8 +418,13 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 )
             }
             ReaderFlashOverlay(flashColor)
-        }
 
+            ReaderMenus(snapshot, activeUnlock)
+        }
+    }
+
+    @Composable
+    private fun ReaderMenus(snapshot: ReaderConfigSnapshot?, activeUnlock: PendingUnlock?) {
         val edited = settingsConfig
         val preferences = settings
         if (snapshot != null && edited != null && preferences != null && sheet != null) {
@@ -1221,8 +1231,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             AndroidColor.luminance(background) > .5f
         }
         applyReaderSystemBarAppearance(window, root, darkIcons)
-        if (snapshot?.fullscreen == true && !chromeVisible && status == null) insets.hide(WindowInsetsCompat.Type.systemBars())
-        else insets.show(WindowInsetsCompat.Type.systemBars())
+        val hideBars = readerHidesSystemBars(einkMode, snapshot?.fullscreen == true, chromeVisible, status != null)
+        if (!einkMode || appliedEinkSystemBarsHidden != hideBars) {
+            if (hideBars) insets.hide(WindowInsetsCompat.Type.systemBars())
+            else insets.show(WindowInsetsCompat.Type.systemBars())
+            if (einkMode) appliedEinkSystemBarsHidden = hideBars
+        }
         ViewCompat.requestApplyInsets(root)
     }
 
@@ -1387,3 +1401,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
     }
 }
+
+internal fun readerHidesSystemBars(
+    einkMode: Boolean,
+    fullscreen: Boolean,
+    chromeVisible: Boolean,
+    statusVisible: Boolean,
+): Boolean = fullscreen && (einkMode || (!chromeVisible && !statusVisible))

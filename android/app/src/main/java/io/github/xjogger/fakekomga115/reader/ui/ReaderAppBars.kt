@@ -7,9 +7,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -17,10 +19,12 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -69,6 +73,17 @@ import kotlin.math.roundToInt
 
 private const val ChromeAnimationMillis = 200
 
+// Reserve stable bar bounds so a transient system-bar swipe cannot move or cover reader controls.
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun readerStatusBarInsets(): WindowInsets =
+    if (LocalReaderEinkMode.current) WindowInsets.statusBarsIgnoringVisibility else WindowInsets.statusBars
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun readerNavigationBarInsets(): WindowInsets =
+    if (LocalReaderEinkMode.current) WindowInsets.navigationBarsIgnoringVisibility else WindowInsets.navigationBars
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReaderTopBar(
@@ -92,7 +107,7 @@ internal fun ReaderTopBar(
         ) {
             Column(
                 Modifier.fillMaxWidth().windowInsetsPadding(
-                    WindowInsets.statusBars.union(
+                    readerStatusBarInsets().union(
                         WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
                     ),
                 ),
@@ -153,16 +168,24 @@ internal fun ReaderBottomBar(
             if (LocalReaderEinkMode.current) HorizontalDivider(thickness = 1.dp, color = Color.Black)
             Row(
                 modifier = Modifier.fillMaxWidth().windowInsetsPadding(
-                    WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
+                    readerNavigationBarInsets().union(
+                        WindowInsets.displayCutout.only(
+                            if (LocalReaderEinkMode.current) WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
+                            else WindowInsetsSides.Horizontal,
+                        ),
+                    ),
                 ).height(56.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ChromeButton(ReaderIcons.ReadingMode, "阅读模式", onMode)
                 ChromeButton(ReaderIcons.ScreenRotation, "屏幕旋转", onOrientation)
+                val interactions = rememberEinkControlInteractions()
                 IconButton(
                     onClick = onCrop,
-                    modifier = Modifier.semantics { stateDescription = if (cropBorders) "已开启" else "已关闭" },
+                    modifier = Modifier.einkControlIndication(interactions)
+                        .semantics { stateDescription = if (cropBorders) "已开启" else "已关闭" },
+                    interactionSource = interactions,
                 ) {
                     Icon(
                         if (cropBorders) ReaderIcons.CropBorders else ReaderIcons.CropBordersOff,
@@ -178,7 +201,10 @@ internal fun ReaderBottomBar(
 
 @Composable
 private fun ChromeButton(icon: ImageVector, label: String, onClick: () -> Unit) {
-    IconButton(onClick = onClick) { Icon(icon, label, tint = MaterialTheme.colorScheme.onSurface) }
+    val interactions = rememberEinkControlInteractions()
+    IconButton(onClick, Modifier.einkControlIndication(interactions), interactionSource = interactions) {
+        Icon(icon, label, tint = MaterialTheme.colorScheme.onSurface)
+    }
 }
 
 @Composable
@@ -306,10 +332,12 @@ private fun PageNavigationSlider(
     onFinish: () -> Unit,
     modifier: Modifier,
 ) {
+    val interactions = rememberEinkControlInteractions()
     Slider(
         value = page.toFloat(),
         onValueChange = onChange,
-        modifier = modifier.semantics { contentDescription = "跳转页码" },
+        modifier = modifier.einkControlIndication(interactions).semantics { contentDescription = "跳转页码" },
+        interactionSource = interactions ?: remember { MutableInteractionSource() },
         enabled = total > 1,
         valueRange = 1f..total.coerceAtLeast(2).toFloat(),
         steps = if (total <= 120) (total - 2).coerceAtLeast(0) else 0,
@@ -340,10 +368,12 @@ private fun VolumeButton(
 ) {
     val colors = MaterialTheme.colorScheme
     val background = readerChromeBackgroundColor()
+    val interactions = rememberEinkControlInteractions()
     FilledIconButton(
         onClick = { onVolume(next) },
         enabled = enabled,
-        modifier = Modifier.size(48.dp),
+        modifier = Modifier.size(48.dp).einkControlIndication(interactions),
+        interactionSource = interactions,
         colors = IconButtonDefaults.filledIconButtonColors(
             containerColor = background,
             contentColor = colors.onSurface,

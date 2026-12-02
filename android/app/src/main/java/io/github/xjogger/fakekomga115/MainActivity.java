@@ -736,7 +736,10 @@ public final class MainActivity extends Activity {
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(view, false);
         Runnable load = () -> {
-            if (web == view) loadMainFrame(view, target.url + (einkMode ? "/eink" : "/"));
+            if (web == view) {
+                // The previous remote device registration may still mark this device as e-ink.
+                loadMainFrame(view, target.url + (local ? "/" : einkMode ? "/eink" : "/?standard=1"));
+            }
         };
         if (local) {
             cookies.setCookie(target.url, ServerHttp.GUARD + "=" + guard + "; Path=/; HttpOnly; SameSite=Strict",

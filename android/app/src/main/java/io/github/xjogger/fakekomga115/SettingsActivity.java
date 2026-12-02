@@ -183,7 +183,7 @@ public final class SettingsActivity extends Activity {
                 "黑白分页书架，原生阅读支持全刷、实体键和条漫按屏步进。",
                 mutedColor, () -> connectRemote(true));
         addModeOption(modeCard, "阅读器模式（连接远程服务器）",
-                "常规书架与原生 Mihon 阅读器，无需启动本机服务。",
+                "标准书架与原生 Mihon 阅读器，无需启动本机服务。",
                 mutedColor, () -> connectRemote(false));
         addModeOption(modeCard, "服务器 + 阅读器模式（本机内嵌服务）",
                 "管理本机目录（SAF）、115 和 WebDAV 书库，可向局域网共享。", mutedColor, () -> {

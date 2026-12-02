@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
@@ -44,8 +43,10 @@ internal fun ReaderPageActionsSheet(
 ) {
     var selected by remember(target) { mutableIntStateOf(target.primaryPage) }
 
-    ReaderModalSheet(onDismiss) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 12.dp)) {
+    ReaderModalSheet(onDismiss, title = "页面操作") {
+        val scroll = if (LocalReaderEinkMode.current) Modifier
+        else Modifier.verticalScroll(rememberScrollState()).padding(bottom = 12.dp)
+        Column(Modifier.fillMaxWidth().then(scroll)) {
             val secondary = target.secondaryPage
             if (secondary == null) {
                 Text(
@@ -56,7 +57,7 @@ internal fun ReaderPageActionsSheet(
             } else {
                 Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(target.primaryPage, secondary).forEach { page ->
-                        FilterChip(selected == page, onClick = { selected = page }, label = { Text("第 ${page} 页") })
+                        ReaderFilterChip(selected == page, onClick = { selected = page }, label = { Text("第 ${page} 页") })
                     }
                 }
             }

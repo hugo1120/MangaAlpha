@@ -2,29 +2,43 @@
 // Reader settings sheet adapted from Mihon v0.21.3 (Mihon Open Source Project).
 package io.github.xjogger.fakekomga115.reader.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.FlingBehavior
+import androidx.compose.foundation.gestures.ScrollScope
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Surface
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -38,14 +52,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
@@ -94,32 +110,20 @@ internal fun ReaderSettingsSheet(
     savingLowBandwidth: Boolean = false,
     onLowBandwidthChange: (Boolean) -> Unit = {},
 ) {
+    val einkMode = LocalReaderEinkMode.current
     val colorPreview = selectedTab == ReaderColorTab
     val height = LocalConfiguration.current.screenHeightDp.dp * if (colorPreview) 0.55f else 0.82f
     ReaderModalSheet(
         onDismiss, scrim = if (colorPreview) Color.Transparent else Color.Black.copy(alpha = 0.48f),
-        clearDim = true,
+        title = "阅读设置", colorPreview = colorPreview, clearDim = true,
     ) {
-        Column(Modifier.fillMaxWidth().heightIn(max = height)) {
+        Column(if (einkMode) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(max = height)) {
             ScopeControls(controls)
-            PrimaryTabRow(
-                selectedTabIndex = selectedTab,
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                contentColor = MaterialTheme.colorScheme.onSurface,
-            ) {
-                listOf("阅读模式", "常规", "色彩滤镜").forEachIndexed { index, label ->
-                    Tab(
-                        selected = selectedTab == index,
-                        onClick = { onTabChange(index) },
-                        selectedContentColor = MaterialTheme.colorScheme.primary,
-                        unselectedContentColor = MaterialTheme.colorScheme.onSurface,
-                        text = { Text(label) },
-                    )
-                }
-            }
+            ReaderSettingsTabs(selectedTab, onTabChange)
             key(selectedTab, controls.perSeries) {
+                val scroll = if (einkMode) Modifier else Modifier.verticalScroll(rememberScrollState())
                 Column(
-                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().then(scroll).padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     when (selectedTab) {
@@ -140,6 +144,45 @@ internal fun ReaderSettingsSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun ReaderSettingsTabs(selectedTab: Int, onTabChange: (Int) -> Unit) {
+    val labels = listOf("阅读模式", "常规", "色彩滤镜")
+    if (LocalReaderEinkMode.current) {
+        Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 16.dp)) {
+            labels.forEachIndexed { index, label ->
+                val selected = selectedTab == index
+                Box(
+                    Modifier.weight(1f).heightIn(min = 48.dp)
+                        .background(if (selected) Color.Black else Color.White)
+                        .border(1.dp, Color.Black)
+                        .selectable(selected = selected, role = Role.Tab, onClick = { onTabChange(index) })
+                        .padding(4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(label, color = if (selected) Color.White else Color.Black, textAlign = TextAlign.Center)
+                }
+            }
+        }
+    } else {
+        PrimaryTabRow(
+            selectedTabIndex = selectedTab,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ) {
+            labels.forEachIndexed { index, label ->
+                Tab(
+                    selected = selectedTab == index,
+                    onClick = { onTabChange(index) },
+                    selectedContentColor = MaterialTheme.colorScheme.primary,
+                    unselectedContentColor = MaterialTheme.colorScheme.onSurface,
+                    text = { Text(label) },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 internal fun ReaderQuickSettingsSheet(
     setting: ReaderQuickSetting,
     config: ReaderConfigSnapshot,
@@ -152,9 +195,11 @@ internal fun ReaderQuickSettingsSheet(
     val isMode = setting == ReaderQuickSetting.MODE
     val label = if (isMode) "阅读模式" else "屏幕旋转"
     val current = if (isMode) effectiveMode.label else effectiveOrientation.label
-    ReaderModalSheet(onDismiss) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
-            Text(label, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleLarge)
+    val einkMode = LocalReaderEinkMode.current
+    ReaderModalSheet(onDismiss, title = label) {
+        val scroll = if (einkMode) Modifier else Modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp)
+        Column(Modifier.fillMaxWidth().then(scroll)) {
+            if (!einkMode) Text(label, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleLarge)
             Text(
                 "当前：$current",
                 Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
@@ -177,23 +222,14 @@ internal fun ReaderQuickSettingsSheet(
 @Composable
 internal fun ReaderModalSheet(
     onDismiss: () -> Unit,
+    title: String,
     scrim: Color = Color.Black.copy(alpha = 0.32f),
+    colorPreview: Boolean = false,
     clearDim: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     if (LocalReaderEinkMode.current) {
-        Dialog(onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-            ReaderSheetSystemBars()
-            Box(Modifier.fillMaxSize()) {
-                Box(Modifier.fillMaxSize().clickable(onClickLabel = "关闭设置", onClick = onDismiss))
-                Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), color = Color.White) {
-                    Column(Modifier.safeDrawingPadding()) {
-                        HorizontalDivider(thickness = 1.dp, color = Color.Black)
-                        content()
-                    }
-                }
-            }
-        }
+        EinkModalSheet(onDismiss, title, scrim, colorPreview, content)
     } else {
         ModalBottomSheet(
             onDismissRequest = onDismiss,
@@ -208,6 +244,76 @@ internal fun ReaderModalSheet(
     }
 }
 
+private object EinkSheetFling : FlingBehavior {
+    override suspend fun ScrollScope.performFling(initialVelocity: Float): Float = initialVelocity
+}
+
+@Composable
+private fun EinkModalSheet(
+    onDismiss: () -> Unit,
+    title: String,
+    scrim: Color,
+    colorPreview: Boolean,
+    content: @Composable () -> Unit,
+) {
+    BackHandler(enabled = true, onBack = onDismiss)
+    val cutout = WindowInsets.displayCutout
+    val top = readerStatusBarInsets().union(cutout).only(WindowInsetsSides.Top)
+    val bottomAndSides = readerNavigationBarInsets().union(cutout)
+        .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+    val scrollState = rememberScrollState()
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier.matchParentSize().background(scrim)
+                .clickable(interactionSource = null, indication = null, onClickLabel = "关闭菜单", onClick = onDismiss),
+        )
+        BoxWithConstraints(
+            Modifier.fillMaxSize().windowInsetsPadding(top.union(bottomAndSides)).padding(bottom = 8.dp),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            val regularHeight = maxHeight * 0.85f
+            // On short screens, keep room for a touch target between the title and scroll hint.
+            val maximumHeight = if (colorPreview) maxOf(maxHeight * 0.55f, minOf(168.dp, regularHeight))
+            else regularHeight
+            Surface(
+                Modifier.fillMaxWidth().heightIn(max = maximumHeight)
+                    .semantics { paneTitle = title },
+                color = Color.White,
+                contentColor = Color.Black,
+            ) {
+                Column {
+                    HorizontalDivider(color = Color.Black)
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        Box(
+                            Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onDismiss)
+                                .padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) { Text("关闭") }
+                    }
+                    Column(
+                        Modifier.weight(1f, fill = false).fillMaxWidth()
+                            .verticalScroll(scrollState, flingBehavior = EinkSheetFling).padding(bottom = 24.dp),
+                    ) { content() }
+                    val more = scrollState.canScrollForward
+                    // Keep the scroll viewport the same height when the hint disappears at the end.
+                    Text(
+                        "↓ 向下滑动查看更多",
+                        Modifier.fillMaxWidth().then(if (more) Modifier else Modifier.alpha(0f).clearAndSetSemantics {})
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ScopeControls(controls: ReaderSettingControls) {
@@ -216,13 +322,13 @@ private fun ScopeControls(controls: ReaderSettingControls) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        FilterChip(
+        ReaderFilterChip(
             selected = controls.perSeries,
             onClick = { controls.onScope(!controls.perSeries) },
             label = { Text(if (controls.perSeries) "当前系列专属设置" else "全局默认设置") },
         )
         if (controls.hasAnyOverride) {
-            TextButton(onClick = controls.onReset) { Text("重置本系列覆盖") }
+            ReaderTextButton(onClick = controls.onReset) { Text("重置本系列覆盖") }
         }
     }
 }
@@ -299,7 +405,7 @@ private fun LowBandwidthToggle(state: LowBandwidthState?, saving: Boolean, onCha
                 Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
+        SettingSwitch(checked, enabled)
     }
 }
 
@@ -337,12 +443,12 @@ private fun GeneralSettingsPage(config: ReaderConfigSnapshot, controls: ReaderSe
     if (einkMode) return
     Text("默认阅读器", style = MaterialTheme.typography.titleSmall)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(
+        ReaderFilterChip(
             !config.useWebReader,
             onClick = { controls.onChange("useWebReader", false, false) },
             label = { Text("原生 Mihon 阅读器") },
         )
-        FilterChip(
+        ReaderFilterChip(
             config.useWebReader,
             onClick = { controls.onChange("useWebReader", true, false) },
             label = { Text("网页内置阅读器") },
@@ -386,7 +492,7 @@ private fun <T : Enum<T>> Choices(
         if (title != null) FieldHeading(title, field, controls)
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             options.forEach { item ->
-                FilterChip(
+                ReaderFilterChip(
                     item == selected,
                     onClick = {
                         controls.change(field, item.name)
@@ -413,9 +519,23 @@ private fun Toggle(title: String, field: String, checked: Boolean, controls: Rea
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-            Switch(checked = checked, onCheckedChange = null)
+            SettingSwitch(checked)
         }
         Inherit(field, controls)
+    }
+}
+
+@Composable
+private fun SettingSwitch(checked: Boolean, enabled: Boolean = true) {
+    if (LocalReaderEinkMode.current) {
+        Text(
+            if (checked) "开" else "关",
+            Modifier.background(if (checked) Color.Black else Color.White).border(1.dp, Color.Black)
+                .clearAndSetSemantics {}.padding(horizontal = 12.dp, vertical = 4.dp),
+            color = if (checked) Color.White else Color.Black,
+        )
+    } else {
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 
@@ -433,6 +553,7 @@ private fun NumberSetting(
     var draft by remember { mutableStateOf<Int?>(null) }
     val shown = draft ?: value.coerceIn(range)
     val increments = (range.last - range.first) / step
+    val interactions = rememberEinkControlInteractions()
     Column {
         FieldHeading("$title · $shown$suffix", field, controls)
         Slider(
@@ -444,7 +565,8 @@ private fun NumberSetting(
                     if (preview) controls.onPreview(field, next)
                 }
             },
-            modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
+            modifier = Modifier.fillMaxWidth().einkControlIndication(interactions).semantics { contentDescription = title },
+            interactionSource = interactions ?: remember { MutableInteractionSource() },
             valueRange = range.first.toFloat()..range.last.toFloat(),
             steps = if (increments <= 40) increments - 1 else 0,
             onValueChangeFinished = {
@@ -466,6 +588,18 @@ private fun FieldHeading(title: String, field: String, controls: ReaderSettingCo
 @Composable
 private fun Inherit(field: String, controls: ReaderSettingControls) {
     if (controls.perSeries && controls.hasOverride(field)) {
-        TextButton(onClick = { controls.onClear(field) }) { Text("沿用全局") }
+        ReaderTextButton(onClick = { controls.onClear(field) }) { Text("沿用全局") }
     }
+}
+
+@Composable
+internal fun ReaderFilterChip(selected: Boolean, onClick: () -> Unit, label: @Composable () -> Unit) {
+    val interactions = rememberEinkControlInteractions()
+    FilterChip(selected, onClick, label, Modifier.einkControlIndication(interactions), interactionSource = interactions)
+}
+
+@Composable
+private fun ReaderTextButton(onClick: () -> Unit, content: @Composable () -> Unit) {
+    val interactions = rememberEinkControlInteractions()
+    TextButton(onClick, Modifier.einkControlIndication(interactions), interactionSource = interactions) { content() }
 }

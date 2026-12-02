@@ -8,12 +8,24 @@ import android.view.Window
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.IndicationNodeFactory
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.LocalOverscrollConfiguration
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.FocusInteraction
+import androidx.compose.foundation.interaction.Interaction
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -25,14 +37,21 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.compositionLocalWithComputedDefaultOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import kotlinx.coroutines.launch
 
 // Mihon's Default palette, from TachiyomiColorScheme (primary #2979FF, neutral #919094).
 internal val ReaderMihonDarkColors = darkColorScheme(
@@ -155,6 +174,7 @@ internal fun ReaderChromeVisibility(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReaderTheme(einkMode: Boolean = false, content: @Composable () -> Unit) {
     val isDark = !einkMode && isSystemInDarkTheme()
@@ -164,8 +184,57 @@ internal fun ReaderTheme(einkMode: Boolean = false, content: @Composable () -> U
         else -> ReaderMihonLightColors
     }
     CompositionLocalProvider(LocalReaderEinkMode provides einkMode) {
-        ReaderTheme(colors, isDark, content)
+        ReaderTheme(colors, isDark) {
+            if (einkMode) {
+                CompositionLocalProvider(
+                    LocalIndication provides EinkControlIndication,
+                    LocalRippleConfiguration provides null,
+                    LocalOverscrollConfiguration provides null,
+                    content = content,
+                )
+            } else {
+                content()
+            }
+        }
     }
+}
+
+@Composable
+internal fun rememberEinkControlInteractions(): MutableInteractionSource? =
+    if (LocalReaderEinkMode.current) remember { MutableInteractionSource() } else null
+
+internal fun Modifier.einkControlIndication(interactions: MutableInteractionSource?): Modifier =
+    if (interactions == null) this else indication(interactions, EinkControlIndication)
+
+private data object EinkControlIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode =
+        object : Modifier.Node(), DrawModifierNode {
+            private val active = mutableSetOf<Interaction>()
+
+            override fun onAttach() {
+                coroutineScope.launch {
+                    interactionSource.interactions.collect { interaction ->
+                        when (interaction) {
+                            is PressInteraction.Press, is FocusInteraction.Focus -> active.add(interaction)
+                            is PressInteraction.Release -> active.remove(interaction.press)
+                            is PressInteraction.Cancel -> active.remove(interaction.press)
+                            is FocusInteraction.Unfocus -> active.remove(interaction.focus)
+                        }
+                        invalidateDraw()
+                    }
+                }
+            }
+
+            override fun onDetach() = active.clear()
+
+            override fun ContentDrawScope.draw() {
+                drawContent()
+                if (active.isNotEmpty()) {
+                    drawRect(Color.White, style = Stroke(4.dp.toPx()))
+                    drawRect(Color.Black, style = Stroke(2.dp.toPx()))
+                }
+            }
+        }
 }
 
 @Composable
@@ -190,12 +259,10 @@ internal fun applyReaderSystemBarAppearance(window: Window, view: View, lightBar
 internal fun ReaderSheetSystemBars(clearDim: Boolean = false) {
     val view = LocalView.current
     val window = (view.parent as? DialogWindowProvider)?.window
-    val einkMode = LocalReaderEinkMode.current
-    val lightBars = einkMode || !LocalReaderDarkTheme.current
+    val lightBars = !LocalReaderDarkTheme.current
     SideEffect {
         if (window != null) {
-            if (clearDim || einkMode) window.setDimAmount(0f)
-            if (einkMode) window.setWindowAnimations(0)
+            if (clearDim) window.setDimAmount(0f)
             applyReaderSystemBarAppearance(window, view, lightBars)
         }
     }

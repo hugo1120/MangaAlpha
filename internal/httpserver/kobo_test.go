@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -434,7 +435,7 @@ func TestKoboHTTPSendUploadIsolationProgressAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, file := range []string{row.FilePath, row.KepubPath, row.CoverPath} {
-		if _, err := os.Stat(file); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(f.server.kobo.UploadsDir, filepath.FromSlash(file))); !os.IsNotExist(err) {
 			t.Fatal("an upload file remained after deletion")
 		}
 	}
@@ -686,7 +687,11 @@ func TestKoboUploadDiskQuotaIncludesAllFilesAndSerializesUploads(t *testing.T) {
 	}
 	var actual int64
 	for _, path := range []string{upload.FilePath, upload.KepubPath, upload.CoverPath} {
-		info, err := os.Stat(path)
+		wantPrefix := database.PrimaryAdminUserID + "/" + upload.ID + "/"
+		if !strings.HasPrefix(path, wantPrefix) || strings.Contains(path, "\\") {
+			t.Fatalf("invalid stored upload path: %q", path)
+		}
+		info, err := os.Stat(filepath.Join(f.server.kobo.UploadsDir, filepath.FromSlash(path)))
 		if err != nil || info.Size() == 0 {
 			t.Fatalf("missing retained upload file: %v", err)
 		}
@@ -706,7 +711,7 @@ func TestKoboUploadDiskQuotaIncludesAllFilesAndSerializesUploads(t *testing.T) {
 		t.Fatalf("deletion left %d reserved bytes: %v", used, err)
 	}
 
-	dir := filepath.Dir(filepath.Dir(upload.FilePath))
+	dir := filepath.Join(f.server.kobo.UploadsDir, database.PrimaryAdminUserID)
 	// Seed a quota balance so the original and cover fit, but conversion does not.
 	balance := 5*koboGiB - actual + 1
 	f.sql(`INSERT INTO kobo_uploads(id,user_id,filename,title,file_path,size_bytes,created_at,updated_at)
@@ -956,4 +961,105 @@ func TestKoboHTTPCatalogScopeAndPreconversion(t *testing.T) {
 	f.request("GET", path+"/v1/library/kbook/metadata", "", nil, nil, 404)
 	f.sql("UPDATE users SET enabled=0 WHERE id=?", user.ID)
 	f.request("GET", path+"/v1/initialization", "", nil, nil, 401)
+}
+
+func TestKoboHTTPUploadsAfterDataDirMove(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	device, deviceID := f.createDevice(owner, map[string]any{"name": "Relocation fixture"})
+	ctx := t.Context()
+	cursor := ""
+	for _, style := range []string{"unix", "windows", "native-copy"} {
+		created := koboTestDecode[struct{ ID string }](t, f.upload(owner, bytes.NewReader(koboFixtureEPUB(t)), "", 201))
+		u, err := f.store.KoboUploadByID(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		originals := []string{u.FilePath, u.KepubPath, u.CoverPath}
+		legacy := make([]string, len(originals))
+		contents := make([][]byte, len(originals))
+		oldRoot := filepath.Join(t.TempDir(), "kobo-uploads")
+		var total int64
+		for i, rel := range originals {
+			contents[i], err = os.ReadFile(filepath.Join(f.server.kobo.UploadsDir, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			total += int64(len(contents[i]))
+			switch style {
+			case "unix":
+				legacy[i] = "/old/data/kobo-uploads/" + rel
+			case "windows":
+				legacy[i] = `C:\old\data\kobo-uploads\` + strings.ReplaceAll(rel, "/", `\`)
+			case "native-copy":
+				legacy[i] = filepath.Join(oldRoot, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(legacy[i]), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(legacy[i], []byte("old copy"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		f.sql(`UPDATE kobo_uploads SET file_path=?,kepub_path=?,cover_path=?,size_bytes=? WHERE id=?`,
+			legacy[0], legacy[1], legacy[2], len(contents[0]), u.ID)
+		f.server.koboUploadAccounts.Delete(u.UserID)
+		sendURL := "/admin/api/kobo-send/" + u.ID
+		item := "upload:" + u.ID
+		list := koboTestDecode[struct {
+			UsedBytes int64
+			Uploads   []struct {
+				ID       string
+				HasCover bool
+			}
+		}](t, f.request("GET", "/admin/api/kobo-send", owner, nil, nil, 200))
+		if list.UsedBytes != total || len(list.Uploads) != 1 || list.Uploads[0].ID != u.ID || !list.Uploads[0].HasCover {
+			t.Fatalf("%s: moved upload missing or miscounted: %+v", style, list)
+		}
+		meta := koboTestDecode[[]struct {
+			DownloadURLs []struct{ Size int }
+		}](t, f.request("GET", device+"/v1/library/"+item+"/metadata", "", nil, nil, 200))
+		if meta[0].DownloadURLs[0].Size != len(contents[1]) {
+			t.Fatalf("%s: incorrect download size", style)
+		}
+		for _, target := range []struct {
+			path, username string
+			content        []byte
+		}{
+			{device + "/v1/books/" + item + "/download", "", contents[1]},
+			{device + "/v1/books/" + item + "/thumbnail", "", contents[2]},
+			{sendURL + "/cover", owner, contents[2]},
+		} {
+			rec := f.request("GET", target.path, target.username, nil, nil, 200)
+			if !bytes.Equal(rec.Body.Bytes(), target.content) {
+				t.Fatalf("%s: served the wrong file", style)
+			}
+		}
+		cursor = f.sync(device, cursor, "NewEntitlement", item)
+		// Simulate an acknowledged revision produced by a pre-move server.
+		fields, err := json.Marshal([]string{u.Title, u.Authors, u.Summary, u.Language, legacy[0], legacy[1], legacy[2]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := json.Marshal([]string{u.ReadingStateJSON})
+		if err != nil {
+			t.Fatal(err)
+		}
+		revision := fmt.Sprintf("%x:%x", sha256.Sum256(fields), sha256.Sum256(state))
+		f.sql(`UPDATE kobo_device_entitlements SET revision=? WHERE device_id=? AND item_id=?`, revision, deviceID, u.ID)
+		cursor = f.sync(device, cursor, "", "")
+		f.jsonRequest("DELETE", sendURL, owner, nil, 204)
+		cursor = f.sync(device, cursor, "ChangedEntitlement", item)
+		for i, rel := range originals {
+			if _, err := os.Stat(filepath.Join(f.server.kobo.UploadsDir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+				t.Errorf("%s: moved upload survived deletion: %v", style, err)
+			}
+			if style == "native-copy" {
+				raw, err := os.ReadFile(legacy[i])
+				if err != nil || string(raw) != "old copy" {
+					t.Errorf("old upload was changed: %v", err)
+				}
+			}
+		}
+	}
 }

@@ -286,7 +286,10 @@ func (s *Server) readCachedExternalBookCover(ctx context.Context, sourceID, entr
 		}
 		if sourceID != "" && !s.store.ShowNSFW(ctx) {
 			// The external renderer also requires a public upstream entry for these cached bytes.
-			sidecar, err := extmeta.OpenSidecarStore(source.ID, source.LocalPath, source.SidecarPath, source.SchemaType)
+			if s.metadata == nil {
+				return nil, "", nil
+			}
+			sidecar, err := s.metadata.OpenOfflineSidecar(source)
 			if err != nil {
 				return nil, "", nil
 			}

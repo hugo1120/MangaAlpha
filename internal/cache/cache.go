@@ -244,13 +244,13 @@ ON CONFLICT(cache_key) DO UPDATE SET
  cache_type=excluded.cache_type,path=excluded.path,size=excluded.size,last_access_at=excluded.last_access_at`,
 		key, cacheType, path, len(data), now, now)
 	if err != nil {
-		_ = os.Remove(path)
+		_ = m.remove(cacheType, key)
 		if fromLoad {
 			return database.OptionalCacheWriteError(ctx, "upsert "+cacheType+" cache entry", err)
 		}
 		return err
 	}
-	err = enforceLimit(ctx, db, cacheType, maxBytes)
+	err = m.enforceLimit(ctx, db, cacheType, maxBytes)
 	if fromLoad {
 		return database.OptionalCacheWriteError(ctx, "enforce "+cacheType+" cache limit", err)
 	}
@@ -332,7 +332,7 @@ func (m *Manager) EnforceLimit(ctx context.Context, cacheType string, maxBytes i
 	default:
 		return fmt.Errorf("unknown cache type %q", cacheType)
 	}
-	return enforceLimit(ctx, m.store.DB(), cacheType, maxBytes)
+	return m.enforceLimit(ctx, m.store.DB(), cacheType, maxBytes)
 }
 
 // DeleteBookPages removes cached decrypted/decompressed page entries belonging to
@@ -351,17 +351,17 @@ func (m *Manager) DeleteBookPages(ctx context.Context, bookIDs []string) error {
 		seen[bookID] = true
 		prefix := bookID + ":"
 		rows, err := m.store.DB().QueryContext(ctx, `
-SELECT cache_key, path FROM cache_entries
+SELECT cache_key, cache_type FROM cache_entries
 WHERE cache_type IN (?,?) AND cache_key >= ? AND cache_key < ?`,
 			TypePage, TypePDFPage, prefix, bookID+";")
 		if err != nil {
 			return err
 		}
-		type item struct{ key, path string }
+		type item struct{ key, cacheType string }
 		var victims []item
 		for rows.Next() {
 			var v item
-			if err := rows.Scan(&v.key, &v.path); err != nil {
+			if err := rows.Scan(&v.key, &v.cacheType); err != nil {
 				rows.Close()
 				return err
 			}
@@ -373,7 +373,9 @@ WHERE cache_type IN (?,?) AND cache_key >= ? AND cache_key < ?`,
 		}
 		rows.Close()
 		for _, v := range victims {
-			_ = os.Remove(v.path)
+			if err := m.remove(v.cacheType, v.key); err != nil {
+				return err
+			}
 			if _, err := m.store.DB().ExecContext(ctx,
 				`DELETE FROM cache_entries WHERE cache_key=? AND cache_type IN (?,?)`, v.key, TypePage, TypePDFPage); err != nil {
 				return err
@@ -384,9 +386,35 @@ WHERE cache_type IN (?,?) AND cache_key >= ? AND cache_key < ?`,
 }
 
 func (m *Manager) path(cacheType, key string) string {
+	return filepath.Join(m.root, entryPath(cacheType, key))
+}
+
+func entryPath(cacheType, key string) string {
 	sum := sha256.Sum256([]byte(cacheType + "\x00" + key))
 	name := hex.EncodeToString(sum[:])
-	return filepath.Join(m.root, cacheType, name[:2], name[2:]+".cache")
+	return filepath.Join(cacheType, name[:2], name[2:]+".cache")
+}
+
+// Remove only the derived entry within this cache, regardless of the path in SQLite.
+func (m *Manager) remove(cacheType, key string) error {
+	switch cacheType {
+	case TypeRange, TypePage, TypePDFPage:
+	default:
+		return fmt.Errorf("unknown cache type %q", cacheType)
+	}
+	root, err := os.OpenRoot(m.root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	err = root.Remove(entryPath(cacheType, key))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 type cacheQueries interface {
@@ -425,7 +453,7 @@ func rangeWriteConnection(ctx context.Context, db *sql.DB) (*sql.Conn, func(), e
 	}, nil
 }
 
-func enforceLimit(ctx context.Context, db cacheQueries, cacheType string, maxBytes int64) error {
+func (m *Manager) enforceLimit(ctx context.Context, db cacheQueries, cacheType string, maxBytes int64) error {
 	if maxBytes <= 0 {
 		return nil
 	}
@@ -445,20 +473,20 @@ func enforceLimit(ctx context.Context, db cacheQueries, cacheType string, maxByt
 		return nil
 	}
 	rows, err := db.QueryContext(ctx, `
-SELECT cache_key,path,size FROM cache_entries
+SELECT cache_key,cache_type,size FROM cache_entries
 WHERE cache_type IN (?,?) ORDER BY last_access_at ASC`, cacheType, other)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	type victim struct {
-		key, path string
-		size      int64
+		key, cacheType string
+		size           int64
 	}
 	var victims []victim
 	for rows.Next() && total > maxBytes {
 		var item victim
-		if err := rows.Scan(&item.key, &item.path, &item.size); err != nil {
+		if err := rows.Scan(&item.key, &item.cacheType, &item.size); err != nil {
 			return err
 		}
 		victims = append(victims, item)
@@ -471,11 +499,13 @@ WHERE cache_type IN (?,?) ORDER BY last_access_at ASC`, cacheType, other)
 		return err
 	}
 	for _, item := range victims {
+		if err := m.remove(item.cacheType, item.key); err != nil {
+			return err
+		}
 		if _, err := db.ExecContext(ctx,
 			`DELETE FROM cache_entries WHERE cache_key=? AND cache_type IN (?,?)`, item.key, cacheType, other); err != nil {
 			return fmt.Errorf("evict cache entry: %w", err)
 		}
-		_ = os.Remove(item.path)
 	}
 	return nil
 }

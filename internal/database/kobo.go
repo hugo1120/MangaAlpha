@@ -137,6 +137,7 @@ func koboAffected(result sql.Result, err error) error {
 type KoboUpload struct {
 	ID, UserID, TargetDeviceID                  string
 	Filename, Title, Authors, Summary, Language string
+	// Upload paths are relative to the managed upload root. Legacy rows may be absolute.
 	FilePath, KepubPath, CoverPath              string
 	SizeBytes                                   int64
 	IsKepub, ConvertToKepub                     bool
@@ -144,6 +145,14 @@ type KoboUpload struct {
 	Completed                                   bool
 	ReadingStateJSON                            string
 	LastReadAt, DeletedAt, CreatedAt, UpdatedAt int64
+}
+
+// DownloadPath returns the stored path for the preferred download variant.
+func (u KoboUpload) DownloadPath() string {
+	if u.KepubPath != "" {
+		return u.KepubPath
+	}
+	return u.FilePath
 }
 
 const koboUploadColumns = `id,user_id,target_device_id,filename,title,authors,summary,language,

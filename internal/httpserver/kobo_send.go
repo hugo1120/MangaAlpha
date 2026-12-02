@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -40,8 +41,8 @@ func (s *Server) koboUploadAccount(ctx context.Context) *koboUploadAccount {
 
 // Older uploads recorded only the original EPUB size. Reconcile each
 // account's existing files once per server process before using its quota.
-func (a *koboUploadAccount) reconcile(ctx context.Context, store *database.Store) error {
-	if a.reconciled {
+func (a *koboUploadAccount) reconcile(ctx context.Context, store *database.Store, service *kobo.Service) error {
+	if a.reconciled || service == nil {
 		return nil
 	}
 	uploads, err := store.ListKoboUploads(ctx)
@@ -51,11 +52,8 @@ func (a *koboUploadAccount) reconcile(ctx context.Context, store *database.Store
 	user := database.UserIDFromContext(ctx)
 	for _, u := range uploads {
 		var size int64
-		for _, path := range []string{u.FilePath, u.KepubPath, u.CoverPath} {
-			if path == "" {
-				continue
-			}
-			info, err := os.Stat(path)
+		for _, stored := range []string{u.FilePath, u.KepubPath, u.CoverPath} {
+			info, err := service.StatUpload(u.UserID, stored)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
@@ -115,7 +113,7 @@ func (s *Server) koboSendList(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	account := s.koboUploadAccount(ctx)
 	account.Lock()
-	err := account.reconcile(ctx, s.store)
+	err := account.reconcile(ctx, s.store, s.kobo)
 	account.Unlock()
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -157,7 +155,7 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		return
 	}
-	if err := account.reconcile(ctx, s.store); err != nil {
+	if err := account.reconcile(ctx, s.store, s.kobo); err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
@@ -180,12 +178,8 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userID := database.UserIDFromContext(ctx)
-	parent := filepath.Join(s.kobo.UploadsDir, userID)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot prepare Kobo upload storage.")
-		return
-	}
-	dir, err := os.MkdirTemp(parent, "book-")
+	u := database.KoboUpload{ID: "upload_" + rand.Text(), ConvertToKepub: true}
+	dir, err := s.kobo.CreateUploadDir(userID, u.ID)
 	if err != nil {
 		writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot prepare Kobo upload storage.")
 		return
@@ -199,7 +193,8 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	u := database.KoboUpload{ID: "upload_" + rand.Text(), ConvertToKepub: true}
+	relDir := path.Join(userID, u.ID)
+	original := filepath.Join(dir, "book.epub")
 	for {
 		part, err := multipart.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -216,8 +211,8 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			u.Filename = name
-			u.FilePath = filepath.Join(dir, "book.epub")
-			f, err := os.OpenFile(u.FilePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			u.FilePath = path.Join(relDir, "book.epub")
+			f, err := os.OpenFile(original, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
 				writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot write Kobo upload.")
 				return
@@ -280,7 +275,7 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	meta, err := kobo.ExtractEPUBMetadata(u.FilePath)
+	meta, err := kobo.ExtractEPUBMetadata(original)
 	if err != nil {
 		writeError(w, 400, "INVALID_EPUB_UPLOAD", "Cannot read EPUB metadata.")
 		return
@@ -297,23 +292,23 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 413, "KOBO_QUOTA_EXCEEDED", "Kobo upload quota exceeded.")
 			return
 		}
-		u.CoverPath = filepath.Join(dir, "cover")
-		if err := os.WriteFile(u.CoverPath, meta.Cover, 0o600); err != nil {
+		u.CoverPath = path.Join(relDir, "cover")
+		if err := os.WriteFile(filepath.Join(dir, "cover"), meta.Cover, 0o600); err != nil {
 			writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot save the EPUB cover.")
 			return
 		}
 		u.SizeBytes += coverBytes
 	}
 	if u.ConvertToKepub && !u.IsKepub {
-		u.KepubPath = filepath.Join(dir, "book.kepub.epub")
-		out, err := os.OpenFile(u.KepubPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		u.KepubPath = path.Join(relDir, "book.kepub.epub")
+		out, err := os.OpenFile(filepath.Join(dir, "book.kepub.epub"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot write converted EPUB.")
 			return
 		}
 		budget := quota - used - u.SizeBytes
 		bounded := &koboQuotaWriter{dst: out, remaining: budget}
-		err = kobo.WriteTextKepub(ctx, u.FilePath, bounded)
+		err = kobo.WriteTextKepub(ctx, original, bounded)
 		closeErr := out.Close()
 		var pathErr *os.PathError
 		switch {
@@ -393,7 +388,7 @@ func (s *Server) koboSendCover(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	serveKoboFile(w, r, u.CoverPath, "", "")
+	s.serveKoboUpload(w, r, u.UserID, u.CoverPath, "", "")
 }
 
 func (s *Server) koboSendDelete(w http.ResponseWriter, r *http.Request) {
@@ -406,16 +401,11 @@ func (s *Server) koboSendDelete(w http.ResponseWriter, r *http.Request) {
 		s.writeKoboItemError(w, r, err)
 		return
 	}
-	// Remove individual files so uploads created by earlier versions are also handled.
-	var cleanup error
-	for _, path := range []string{u.FilePath, u.KepubPath, u.CoverPath} {
-		if path != "" {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				cleanup = err
-			}
-		}
+	if s.kobo == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
 	}
-	if cleanup != nil {
+	if err := s.kobo.RemoveUploadFiles(u.UserID, u.ID, u.FilePath, u.KepubPath, u.CoverPath); err != nil {
 		writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot remove Kobo upload files. Retry deletion to finish cleanup.")
 		return
 	}
@@ -427,9 +417,6 @@ func (s *Server) koboSendDelete(w http.ResponseWriter, r *http.Request) {
 			s.writeDBError(w, r, err)
 			return
 		}
-	}
-	if dir := filepath.Dir(u.FilePath); strings.HasPrefix(filepath.Base(dir), "book-") {
-		_ = os.Remove(dir)
 	}
 	w.WriteHeader(204)
 }

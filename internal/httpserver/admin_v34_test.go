@@ -28,6 +28,7 @@ import (
 
 type adminV34Fixture struct {
 	v33HTTPFixture
+	server   *Server
 	archives *archive.Service
 	thumbs   *thumbnail.Service
 	tasks    *maintenance.Manager
@@ -51,8 +52,9 @@ func newAdminV34Fixture(t *testing.T) adminV34Fixture {
 	}
 	tasks := maintenance.New(f.store, archives, thumbs, logger)
 	t.Cleanup(tasks.Close)
-	f.handler = New(f.store, client, nil, cacheMgr, archives, thumbs, nil, tasks, RuntimeInfo{DataDir: f.dir}, logger).Handler()
-	return adminV34Fixture{f, archives, thumbs, tasks}
+	server := New(f.store, client, nil, cacheMgr, archives, thumbs, nil, tasks, RuntimeInfo{DataDir: f.dir}, logger)
+	f.handler = server.Handler()
+	return adminV34Fixture{f, server, archives, thumbs, tasks}
 }
 
 func parseAdminV34ComicInfo(reader io.Reader) (database.BookScrapedMetadata, database.SeriesComicInfoBackfill, error) {
@@ -656,7 +658,7 @@ func TestAdminV34MaintenanceDuplicateAndLegacy(t *testing.T) {
 	}
 }
 
-func TestAdminEffectiveBookCoverUsesExistingCaches(t *testing.T) {
+func TestAdminV34EffectiveBookCoverUsesExistingCaches(t *testing.T) {
 	f := newAdminV34Fixture(t)
 	ctx := t.Context()
 	f.library(t, "catalog", "Catalog", true)
@@ -688,17 +690,31 @@ func TestAdminEffectiveBookCoverUsesExistingCaches(t *testing.T) {
 	assertDetail("placeholder", "默认占位图")
 	f.exec(t, `UPDATE books SET size=size-1 WHERE id='book'`)
 
-	upstream, sidecar := filepath.Join(f.dir, "metadata.db"), filepath.Join(f.dir, "sidecar.db")
+	indexDir := filepath.Join(f.dir, "extmeta")
+	if err := os.MkdirAll(indexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	upstream, sidecar := filepath.Join(f.dir, "metadata.db"), filepath.Join(indexDir, "offline.index.db")
 	createMetadataAPIFixture(t, upstream)
+	upstream, err = filepath.EvalSymlinks(upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := extmeta.BuildSidecarIndex(ctx, upstream, sidecar, extmeta.SchemaMangaAlphaMetaV1, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.store.UpsertMetadataSource(ctx, database.MetadataSource{
 		ID: "offline", Name: "离线测试源", Kind: extmeta.KindOfflineSQLite, SchemaType: extmeta.SchemaMangaAlphaMetaV1,
-		LocalPath: upstream, SidecarPath: sidecar, Enabled: true, Ready: true,
+		LocalPath: upstream, SidecarPath: filepath.Join(t.TempDir(), "offline.index.db"), Enabled: true, Ready: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	manager, err := extmeta.NewManager(f.store, nil, nil, f.dir, slog.Default(), extmeta.ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	f.server.WithMetadata(manager)
 	var fetches int
 	coverCache, err := extmeta.NewCoverService(extmeta.CoverConfig{
 		DataDir: f.dir,
@@ -809,4 +825,71 @@ func TestBookCoverUnreadableCacheDoesNotFailDetailOrMutations(t *testing.T) {
 	assertAdminV34Fields(t, decodeV33[map[string]any](t, rec), map[string]any{
 		"coverSource": "book", "hasCustomCover": false, "effectiveCoverSource": "placeholder",
 	})
+}
+
+func TestAdminV34CachedCoverAfterManagedSourceMove(t *testing.T) {
+	f := newAdminV34Fixture(t)
+	ctx := t.Context()
+	root := filepath.Join(f.dir, "extmeta")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const sourceID = "uploaded"
+	upstream := filepath.Join(root, sourceID+".sqlite")
+	sidecar := filepath.Join(root, sourceID+".index.db")
+	createMetadataAPIFixture(t, upstream)
+	if err := extmeta.BuildSidecarIndex(ctx, upstream, sidecar, extmeta.SchemaMangaAlphaMetaV1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.UpsertMetadataSource(ctx, database.MetadataSource{
+		ID: sourceID, Name: "Uploaded fixture", Kind: extmeta.KindOfflineSQLite,
+		SchemaType: extmeta.SchemaMangaAlphaMetaV1, Enabled: true, Ready: true,
+		SidecarPath: filepath.Join(t.TempDir(), "extmeta", sourceID+".index.db"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := extmeta.NewManager(f.store, nil, nil, f.dir, slog.Default(), extmeta.ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	f.server.WithMetadata(manager)
+	f.library(t, "catalog", "Catalog", true)
+	f.book(t, "catalog", "series", "book", false)
+	imageBytes := makeTestPNGBytes(t, 80, 60, 100)
+	coverCache, err := extmeta.NewCoverService(extmeta.CoverConfig{
+		DataDir: f.dir,
+		Burst:   10,
+		Client: &http.Client{Transport: bangumiTestTransport(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(imageBytes)), Header: http.Header{}}, nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.thumbs.SetBookExternalCoverFetcher(func(context.Context, string, string, string, string) ([]byte, string, error) {
+		t.Error("cached preview invoked the external cover fetcher")
+		return nil, "", os.ErrNotExist
+	})
+	for _, tc := range []struct{ entry, url, source string }{
+		{"101", "https://upstream.example.test/good.png", "ext"},
+		{"104", "https://upstream.example.test/restricted.png", "placeholder"},
+		{"missing", "https://upstream.example.test/missing.png", "placeholder"},
+	} {
+		if _, err := coverCache.GetOrFetch(ctx, sourceID, tc.entry, tc.url); err != nil {
+			t.Fatal(err)
+		}
+		// The candidate says public. The preview must verify its parent against the upstream.
+		if err := f.store.UpsertBookCoverCandidates(ctx, []database.BookCoverCandidate{{
+			BookID: "book", SourceID: sourceID, SeriesEntryID: tc.entry, EntryID: "volume",
+			CoverKind: database.CoverKindHTTPURL, CoverRef: tc.url, NSFWKnown: true,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		rec := f.request(t, "owner", http.MethodGet, "/admin/api/books/book/detail", "", http.StatusOK)
+		meta := decodeV33[struct{ RawBookMeta map[string]any }](t, rec).RawBookMeta
+		if got := meta["effectiveCoverSource"]; got != tc.source {
+			t.Errorf("entry %q: cover source = %v, want %s", tc.entry, got, tc.source)
+		}
+	}
 }

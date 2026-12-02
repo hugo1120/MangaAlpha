@@ -315,3 +315,109 @@ func TestRangeLoadPersistsAfterCallerCancels(t *testing.T) {
 		t.Fatalf("range cache metadata: size=%d, err=%v", size, err)
 	}
 }
+
+func TestCacheRelocation(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	old, err := New(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	entries := []struct {
+		cacheType, key string
+	}{
+		{TypePage, "book:page"},
+		{TypePDFPage, "book:pdf"},
+		{TypePage, "unrelated:page"},
+		{TypeRange, "first"},
+		{TypeRange, "second"},
+	}
+	raw := []byte("cached")
+	for _, entry := range entries {
+		if err := old.Put(ctx, entry.cacheType, entry.key, raw, 0); err != nil {
+			t.Fatal(err)
+		}
+		copied, err := os.ReadFile(old.path(entry.cacheType, entry.key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(root, entryPath(entry.cacheType, entry.key))
+		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dest, copied, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current, err := New(store, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		got, hit, err := current.Get(ctx, entry.cacheType, entry.key)
+		if err != nil || !hit || string(got) != string(raw) {
+			t.Fatalf("moved entry %q: data=%q, hit=%v, err=%v", entry.key, got, hit, err)
+		}
+	}
+	if err := current.DeleteBookPages(ctx, []string{"book"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, "UPDATE cache_entries SET last_access_at='2000-01-01T00:00:00Z' WHERE cache_key='first'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := current.EnforceLimit(ctx, TypeRange, int64(len(raw))); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		removed := entry.key == "first" || strings.HasPrefix(entry.key, "book:")
+		_, err := os.Stat(current.path(entry.cacheType, entry.key))
+		if (removed && !errors.Is(err, os.ErrNotExist)) || (!removed && err != nil) {
+			t.Errorf("moved entry %q: removed=%v, stat err=%v", entry.key, removed, err)
+		}
+		original, err := os.ReadFile(old.path(entry.cacheType, entry.key))
+		if err != nil || string(original) != string(raw) {
+			t.Errorf("original entry %q was changed: %v", entry.key, err)
+		}
+	}
+}
+
+func TestCacheEvictionRejectsSymlinkOutsideRoot(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	manager, err := New(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	key := "outside"
+	if err := manager.Put(ctx, TypeRange, key, []byte("cached"), 0); err != nil {
+		t.Fatal(err)
+	}
+	target := manager.path(TypeRange, key)
+	bucket := filepath.Dir(target)
+	outside := t.TempDir()
+	external := filepath.Join(outside, filepath.Base(target))
+	if err := os.Rename(target, external); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(bucket); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, bucket); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := manager.EnforceLimit(ctx, TypeRange, 1); err == nil {
+		t.Fatal("eviction accepted an external cache directory")
+	}
+	if _, err := os.Stat(external); err != nil {
+		t.Fatalf("external file was changed: %v", err)
+	}
+}

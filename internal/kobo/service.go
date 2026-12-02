@@ -35,7 +35,7 @@ func NewService(ctx context.Context, dataDir string, store *database.Store, arch
 	if err != nil {
 		return nil, err
 	}
-	uploads := filepath.Join(dataDir, "kobo-uploads")
+	uploads := filepath.Join(dataDir, uploadsDirName)
 	if err := os.MkdirAll(uploads, 0o700); err != nil {
 		return nil, err
 	}
@@ -260,7 +260,7 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 type SyncPlan struct {
 	PreviousPoint string
 	Books         []database.Book
-	Uploads       []database.KoboUpload
+	Uploads       []UploadedBook
 	Active        []database.KoboEntitlement
 	Changes       []database.KoboEntitlement
 	Progress      map[string]database.BookReadProgress
@@ -304,13 +304,6 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 		desired = append(desired, database.KoboEntitlement{DeviceID: deviceID, ItemID: b.ID,
 			ItemType: "comic", Revision: content + ":" + state})
 	}
-	for _, u := range uploads {
-		content := hashRevision(u.Title, u.Authors, u.Summary, u.Language, u.FilePath, u.KepubPath, u.CoverPath)
-		state := hashRevision(u.ReadingStateJSON)
-		desired = append(desired, database.KoboEntitlement{DeviceID: deviceID, ItemID: u.ID, ItemType: "upload",
-			Revision: content + ":" + state})
-	}
-
 	contentRevisions := make(map[string]string, len(previous))
 	for _, e := range previous {
 		if !e.IsRemoved {
@@ -318,6 +311,15 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 			contentRevisions[e.ItemType+":"+e.ItemID] = content
 		}
 	}
+	uploadedBooks := make([]UploadedBook, 0, len(uploads))
+	for _, u := range uploads {
+		uploadedBooks = append(uploadedBooks, s.UploadedBook(u))
+		content := s.uploadContentRevision(u, contentRevisions["upload:"+u.ID])
+		state := hashRevision(u.ReadingStateJSON)
+		desired = append(desired, database.KoboEntitlement{DeviceID: deviceID, ItemID: u.ID, ItemType: "upload",
+			Revision: content + ":" + state})
+	}
+
 	changes := diffEntitlements(previous, desired)
 	stateOnly := make(map[string]bool)
 	for _, e := range changes {
@@ -327,7 +329,7 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 			stateOnly[id] = true
 		}
 	}
-	return SyncPlan{PreviousPoint: device.SyncPointJSON, Books: books, Uploads: uploads,
+	return SyncPlan{PreviousPoint: device.SyncPointJSON, Books: books, Uploads: uploadedBooks,
 		Active: desired, Changes: changes, Progress: progress, StateOnly: stateOnly}, nil
 }
 

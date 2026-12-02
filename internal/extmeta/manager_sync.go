@@ -362,6 +362,20 @@ func (m *Manager) upstreamPath(src database.MetadataSource) string {
 	return m.sqlitePath(src.ID)
 }
 
+// OpenOfflineSidecar opens the source from its current managed index and upstream paths.
+func (m *Manager) OpenOfflineSidecar(src database.MetadataSource) (*SidecarStore, error) {
+	if src.Kind != KindOfflineSQLite || !isValidSourceID(src.ID) {
+		return nil, ErrInvalidConfig
+	}
+	upstream := m.upstreamPath(src)
+	if filepath.Clean(upstream) != m.sqlitePath(src.ID) {
+		if _, err := checkedLocalFile(upstream); err != nil {
+			return nil, err
+		}
+	}
+	return OpenSidecarStore(src.ID, upstream, m.indexPath(src.ID), src.SchemaType)
+}
+
 func needsKomgaIndexUpgrade(sidecar *SidecarStore) bool {
 	return sidecar != nil && sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != komgaIndexVersion
 }
@@ -483,12 +497,7 @@ func (m *Manager) loadSource(src database.MetadataSource) error {
 	}
 	switch src.Kind {
 	case KindOfflineSQLite:
-		if src.LocalPath != "" && filepath.Clean(src.LocalPath) != m.sqlitePath(src.ID) {
-			if _, err := checkedLocalFile(src.LocalPath); err != nil {
-				return err
-			}
-		}
-		sidecar, err := OpenSidecarStore(src.ID, m.upstreamPath(src), m.indexPath(src.ID), src.SchemaType)
+		sidecar, err := m.OpenOfflineSidecar(src)
 		if err != nil {
 			return err
 		}

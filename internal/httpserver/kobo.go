@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
 
 type koboDeviceContextKey struct{}
@@ -155,7 +156,7 @@ func (s *Server) koboInitialization(w http.ResponseWriter, r *http.Request) {
 
 type koboItem struct {
 	book   database.Book
-	upload database.KoboUpload
+	upload kobo.UploadedBook
 }
 
 func (i koboItem) id() string {
@@ -179,14 +180,7 @@ func (i koboItem) metadata(base string) map[string]any {
 	var description, language string
 	size, format := i.book.Size, "KEPUB"
 	if u := i.upload; u.ID != "" {
-		title, description, language, size = u.Title, u.Summary, u.Language, u.SizeBytes
-		download := u.FilePath
-		if u.KepubPath != "" {
-			download = u.KepubPath
-		}
-		if info, err := os.Stat(download); err == nil {
-			size = info.Size()
-		}
+		title, description, language, size = u.Title, u.Summary, u.Language, u.DownloadSize()
 		if u.Authors != "" {
 			authors = strings.Split(u.Authors, ", ")
 		}
@@ -226,7 +220,7 @@ func (s *Server) koboLookup(r *http.Request) (koboItem, error) {
 		if err == nil && (u.DeletedAt != 0 || (u.TargetDeviceID != "" && u.TargetDeviceID != koboDevice(r).ID)) {
 			err = sql.ErrNoRows
 		}
-		return koboItem{upload: u}, err
+		return koboItem{upload: s.kobo.UploadedBook(u)}, err
 	}
 	b, err := s.store.BookByID(ctx, strings.TrimPrefix(id, "comic:"))
 	if scope, _ := database.UserScopeFromContext(ctx); err == nil && !scope.DisplaysLibrary(b.LibraryID) {
@@ -251,14 +245,11 @@ func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if u := i.upload; u.ID != "" {
-		file, name := u.FilePath, u.Filename
-		if u.KepubPath != "" {
-			file = u.KepubPath
-		}
+		name := u.Filename
 		if (u.IsKepub || u.KepubPath != "") && !strings.HasSuffix(strings.ToLower(name), ".kepub.epub") {
 			name = strings.TrimSuffix(name, filepath.Ext(name)) + ".kepub.epub"
 		}
-		serveKoboFile(w, r, file, name, "application/epub+zip")
+		s.serveKoboUpload(w, r, u.UserID, u.DownloadPath(), name, "application/epub+zip")
 		return
 	}
 	book := i.book
@@ -280,6 +271,23 @@ func serveKoboFile(w http.ResponseWriter, r *http.Request, path, name, mediaType
 		http.NotFound(w, r)
 		return
 	}
+	serveKoboContent(w, r, f, name, mediaType)
+}
+
+func (s *Server) serveKoboUpload(w http.ResponseWriter, r *http.Request, userID, stored, name, mediaType string) {
+	if s.kobo == nil {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := s.kobo.OpenUpload(userID, stored)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	serveKoboContent(w, r, f, name, mediaType)
+}
+
+func serveKoboContent(w http.ResponseWriter, r *http.Request, f *os.File, name, mediaType string) {
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
@@ -303,7 +311,7 @@ func (s *Server) koboThumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if i.upload.CoverPath != "" {
-		serveKoboFile(w, r, i.upload.CoverPath, "", "")
+		s.serveKoboUpload(w, r, i.upload.UserID, i.upload.CoverPath, "", "")
 		return
 	}
 	if i.book.ID != "" && s.thumbs != nil {

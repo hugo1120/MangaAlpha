@@ -891,7 +891,8 @@ func (s *Service) runSelfUpdate(
 
 	var stagingParent string
 	if capRes.Layout == LayoutSymlinkCurrent {
-		stagingParent = capRes.BaseDir
+		// The staged executable and the new version directory must share a mount.
+		stagingParent = capRes.ReleasesDir
 	} else {
 		stagingParent = filepath.Dir(capRes.TargetBinPath)
 	}

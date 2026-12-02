@@ -108,12 +108,13 @@ func TestApplyUnixPlan_SymlinkCurrentRelativeAndAbsolute(t *testing.T) {
 				GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v3.4.0",
 				ExecutablePath: oldBin, Args0: "./fake-komga-115", WorkingDir: oldRelDir,
 			})
+			baseDir, releasesDir := CurrentReleaseDirs(oldBin)
 			if !insideCurrent.Supported || insideCurrent.Layout != LayoutSymlinkCurrent ||
-				insideCurrent.CurrentLinkPath != currentLink || CurrentReleaseBase(oldBin) != base {
+				insideCurrent.CurrentLinkPath != currentLink || baseDir != base || releasesDir != filepath.Join(base, "releases") {
 				t.Fatalf("physical working directory did not preserve the current layout: %+v", insideCurrent)
 			}
 
-			stagingDir := filepath.Join(base, ".mangaalpha-update-sym")
+			stagingDir := filepath.Join(releasesDir, ".mangaalpha-update-sym")
 			_ = os.MkdirAll(stagingDir, 0o700)
 			staged := filepath.Join(stagingDir, "mangaalpha")
 			if err := os.WriteFile(staged, []byte("new-v3.5.0"), 0o755); err != nil {
@@ -179,7 +180,7 @@ func TestApplyUnixPlanPreservesExistingRelease(t *testing.T) {
 			releases := filepath.Join(base, "releases")
 			active := filepath.Join(releases, "v3.4.0")
 			target := filepath.Join(releases, "v3.5.0")
-			stage := filepath.Join(base, StagingDirPrefix+"test")
+			stage := filepath.Join(releases, StagingDirPrefix+"test")
 			for _, dir := range []string{active, stage} {
 				if err := os.MkdirAll(dir, 0o755); err != nil {
 					t.Fatal(err)

@@ -114,6 +114,7 @@ func applyUnixSymlinkCurrent(plan SelfUpdatePlan) (rollback func() error, execTa
 }
 
 func replaceCurrentLink(plan SelfUpdatePlan, previous, next string) error {
+	// Stage the link on the same mount as current, separately from the executable.
 	dir, err := os.MkdirTemp(plan.BaseDir, StagingDirPrefix)
 	if err != nil {
 		return UpdateError("创建链接暂存目录失败", err)

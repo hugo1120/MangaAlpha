@@ -45,7 +45,7 @@ func waitForPIDExit(pid int, timeout time.Duration) {
 	_, _ = windows.WaitForSingleObject(handle, waitMs)
 }
 
-func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, _ []string, trayMode bool) error {
+func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, _ []string, dataDir string, trayMode bool) error {
 	rollback, targetPath, err := updater.ApplyWindowsSwap(plan)
 	if err != nil {
 		if trayMode {
@@ -54,6 +54,7 @@ func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, _ []string
 		return err
 	}
 
+	origArgs = pinRestartDataDir(origArgs, dataDir)
 	var restArgs []string
 	if len(origArgs) > 1 {
 		restArgs = origArgs[1:]

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -25,11 +24,10 @@ import (
 )
 
 func main() {
-	defaultDir := defaultDataDir(runtime.GOOS, os.Getenv, os.UserConfigDir)
 	var (
 		host        = flag.String("host", envOr("FK115_HOST", "0.0.0.0"), "listen host")
 		port        = flag.Int("port", envInt("FK115_PORT", 25600), "listen port")
-		dataDir     = flag.String("data-dir", envOr("FK115_DATA_DIR", defaultDir), "data directory")
+		dataDirFlag = flag.String("data-dir", "", "data directory (overrides FK115_DATA_DIR and the platform default)")
 		openBrowser = flag.Bool(
 			"open-browser",
 			envBool("FK115_OPEN_BROWSER", runtime.GOOS == "windows"),
@@ -49,38 +47,59 @@ func main() {
 		waitPID     = flag.Int("wait-pid", 0, "internal: wait for previous process PID to exit before starting")
 	)
 	flag.Parse()
+	explicitDataDir := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "data-dir" {
+			explicitDataDir = true
+		}
+	})
+	dataDir, dataDirWarning, err := prepareStartupDataDir(*showVersion, *waitPID,
+		func() { printVersionForPlatform(buildinfo.Version) }, waitForPIDExit,
+		func() (string, error, error) {
+			return resolveStartupDataDir(runtime.GOOS, *dataDirFlag, explicitDataDir, systemWindowsDataDirDeps())
+		})
 	if *showVersion {
-		printVersionForPlatform(buildinfo.Version)
 		return
 	}
-	if *waitPID > 0 {
-		waitForPIDExit(*waitPID, 30*time.Second)
+
+	trayMode := isWindowsTrayEnabled(*noTray)
+	shelfURL := localAdminURL(*host, *port)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		if trayMode {
+			showStartupErrorDialog(err, *port, shelfURL, "")
+		}
+		os.Exit(1)
 	}
 	cleanupStaleUpdateFilesForCurrentExe()
 
-	trayMode := isWindowsTrayEnabled(*noTray)
-	logger, logPath, closeLogger := newServerLogger(*dataDir, trayMode)
+	logger, logPath, closeLogger := newServerLogger(dataDir, trayMode)
 	defer closeLogger()
+	if dataDirWarning != nil {
+		logger.Warn("data directory fallback", "error", dataDirWarning)
+	}
+	if runtime.GOOS == "windows" {
+		logger.Info("using data directory", "path", dataDir)
+	}
 
 	parentCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	shelfURL := localAdminURL(*host, *port)
 	adminURL := strings.TrimRight(shelfURL, "/") + "/admin"
 
 	a, err := app.New(ctx, app.Options{
 		Host:                 *host,
 		Port:                 *port,
-		DataDir:              *dataDir,
+		DataDir:              dataDir,
 		Logger:               logger,
 		TrustedProxies:       *trustedProxies,
 		InitialAdminUsername: os.Getenv("FK115_ADMIN_USERNAME"),
 		InitialAdminPassword: os.Getenv("FK115_ADMIN_PASSWORD"),
 	})
 	if err != nil {
-		diagnostics.WriteStartupFailure(*dataDir, "server", "startup", err)
+		diagnostics.WriteStartupFailure(dataDir, "server", "startup", err)
 		logger.Error("initialize application", "error", err)
 		if trayMode {
 			showStartupErrorDialog(err, *port, shelfURL, logPath)
@@ -89,7 +108,7 @@ func main() {
 	}
 	errCh, err := a.Start()
 	if err != nil {
-		diagnostics.WriteStartupFailure(*dataDir, "server", "startup", err)
+		diagnostics.WriteStartupFailure(dataDir, "server", "startup", err)
 		logger.Error("start server", "error", err)
 		_ = a.Close()
 		if trayMode {
@@ -135,7 +154,7 @@ func main() {
 			Port:     *port,
 			ShelfURL: shelfURL,
 			AdminURL: adminURL,
-			DataDir:  *dataDir,
+			DataDir:  dataDir,
 			LogPath:  logPath,
 			IconPNG:  httpserver.AppIconPNG(),
 			Logger:   logger,
@@ -189,7 +208,11 @@ func main() {
 		os.Exit(1)
 	}
 	closeLogger()
-	if err := applySelfUpdateAndRestart(*pendingPlan, os.Args, os.Environ(), trayMode); err != nil {
+	restartDataDir := dataDir
+	if explicitDataDir {
+		restartDataDir = ""
+	}
+	if err := applySelfUpdateAndRestart(*pendingPlan, os.Args, os.Environ(), restartDataDir, trayMode); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, diagnostics.SanitizeText(err.Error()))
 		os.Exit(1)
 	}
@@ -220,23 +243,6 @@ func envBool(key string, fallback bool) bool {
 		return fallback
 	}
 	return parsed
-}
-
-func defaultDataDir(
-	goos string,
-	getenv func(string) string,
-	userConfigDir func() (string, error),
-) string {
-	if goos != "windows" {
-		return "./data"
-	}
-	if base := strings.TrimSpace(getenv("LOCALAPPDATA")); base != "" {
-		return filepath.Join(base, "fake-komga-115", "data")
-	}
-	if base, err := userConfigDir(); err == nil && strings.TrimSpace(base) != "" {
-		return filepath.Join(base, "fake-komga-115", "data")
-	}
-	return filepath.Join(".", "data")
 }
 
 func localAdminURL(host string, port int) string {

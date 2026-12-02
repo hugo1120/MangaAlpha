@@ -21,8 +21,9 @@ func cleanupStaleUpdateFilesForCurrentExe() {
 	}
 	now := time.Now()
 	cleanupStaleUpdateDirs(filepath.Dir(exe), now)
-	if base := updater.CurrentReleaseBase(exe); base != "" {
+	if base, releases := updater.CurrentReleaseDirs(exe); base != "" {
 		cleanupStaleUpdateDirs(base, now)
+		cleanupStaleUpdateDirs(releases, now)
 	}
 }
 
@@ -45,20 +46,41 @@ func waitForPIDExit(pid int, timeout time.Duration) {
 	}
 }
 
-func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, environ []string, _ bool) error {
+func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, environ []string, dataDir string, _ bool) error {
 	if runtime.GOOS == "android" {
 		return fmt.Errorf("self-update restart is not supported on android")
 	}
 	previousExe, _ := os.Executable()
+	restartArgs, err := unixRestartArgs(plan, origArgs, dataDir)
+	if err != nil {
+		plan.CleanupStaging()
+		return restartPreviousUnix(previousExe, pinRestartDataDir(origArgs, dataDir), environ, err)
+	}
 	rollback, execTarget, err := updater.ApplyUnixPlan(plan)
 	if err != nil {
-		if previousExe == "" {
-			return err
-		}
-		_, _ = fmt.Fprintln(os.Stderr, err, "正在重新启动旧版本。")
-		return errors.Join(err, updater.UpdateError("重新启动旧版本失败", syscall.Exec(previousExe, origArgs, environ)))
+		return restartPreviousUnix(previousExe, restartArgs, environ, err)
 	}
-	return execWithRollback(execTarget, origArgs, environ, rollback, syscall.Exec)
+	return execWithRollback(execTarget, restartArgs, environ, rollback, syscall.Exec)
+}
+
+func unixRestartArgs(plan updater.SelfUpdatePlan, args []string, dataDir string) ([]string, error) {
+	if plan.Layout == updater.LayoutSymlinkCurrent && dataDir != "" {
+		// Resolve aliases to current while it still points to the running release.
+		resolved, err := filepath.EvalSymlinks(dataDir)
+		if err != nil {
+			return nil, updater.UpdateError("确认当前数据目录失败，已停止自升级", err)
+		}
+		dataDir = resolved
+	}
+	return pinRestartDataDir(args, dataDir), nil
+}
+
+func restartPreviousUnix(exe string, args, environ []string, cause error) error {
+	if exe == "" {
+		return cause
+	}
+	_, _ = fmt.Fprintln(os.Stderr, cause, "正在重新启动旧版本。")
+	return errors.Join(cause, updater.UpdateError("重新启动旧版本失败", syscall.Exec(exe, args, environ)))
 }
 
 func execWithRollback(target string, args, environ []string, rollback func() error, exec func(string, []string, []string) error) error {

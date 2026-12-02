@@ -10,6 +10,19 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/updater"
 )
 
+// dataDir is empty when the original command explicitly set --data-dir.
+func pinRestartDataDir(args []string, dataDir string) []string {
+	if dataDir == "" {
+		return args
+	}
+	if len(args) == 0 {
+		args = []string{"mangaalpha"}
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, args[0], "--data-dir="+dataDir)
+	return append(out, args[1:]...)
+}
+
 func buildWindowsRestartArgs(origArgs []string, currentPID int) []string {
 	out := make([]string, 0, len(origArgs)+3)
 	var trailing []string

@@ -530,6 +530,17 @@ func TestSelfUpdateApplyFlowBackupAndFailureHandling(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		t.Skip("native server self-update is unavailable")
 	}
+	t.Run(LayoutStandalone, func(t *testing.T) {
+		testSelfUpdateApplyFlow(t, LayoutStandalone)
+	})
+	if runtime.GOOS != "windows" {
+		t.Run(LayoutSymlinkCurrent, func(t *testing.T) {
+			testSelfUpdateApplyFlow(t, LayoutSymlinkCurrent)
+		})
+	}
+}
+
+func testSelfUpdateApplyFlow(t *testing.T, layout string) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	store, err := database.Open(filepath.Join(dataDir, "fake-komga-115.db"))
@@ -539,9 +550,24 @@ func TestSelfUpdateApplyFlowBackupAndFailureHandling(t *testing.T) {
 	defer store.Close()
 
 	installDir := filepath.Join(t.TempDir(), "install")
-	_ = os.MkdirAll(installDir, 0o755)
-	curBin := filepath.Join(installDir, expectedReleaseBinaryName(runtime.GOOS))
-	_ = os.WriteFile(curBin, []byte("old-binary"), 0o755)
+	stagingParent := installDir
+	exeDir := installDir
+	if layout == LayoutSymlinkCurrent {
+		stagingParent = filepath.Join(installDir, "releases")
+		exeDir = filepath.Join(stagingParent, "v3.4.0")
+	}
+	if err := os.MkdirAll(exeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	curBin := filepath.Join(exeDir, expectedReleaseBinaryName(runtime.GOOS))
+	if err := os.WriteFile(curBin, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if layout == LayoutSymlinkCurrent {
+		if err := os.Symlink(filepath.Join("releases", "v3.4.0"), filepath.Join(installDir, "current")); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	pkg := expectedReleasePackagePrefix("v3.5.0", runtime.GOOS, runtime.GOARCH)
 	assetName := expectedAssetFilename("v3.5.0", runtime.GOOS, runtime.GOARCH)
@@ -649,9 +675,12 @@ func TestSelfUpdateApplyFlowBackupAndFailureHandling(t *testing.T) {
 	if st := svc.Status(ctx); st.SelfUpdateState != SelfUpdateStateFailed {
 		t.Fatalf("expected state=failed, got %+v", st)
 	}
-	entries, _ := os.ReadDir(installDir)
+	entries, err := os.ReadDir(stagingParent)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".mangaalpha-update-") {
+		if strings.HasPrefix(e.Name(), StagingDirPrefix) {
 			t.Fatalf("leftover staging dir %s after failure", e.Name())
 		}
 	}
@@ -671,8 +700,20 @@ func TestSelfUpdateApplyFlowBackupAndFailureHandling(t *testing.T) {
 	case <-time.After(8 * time.Second):
 		t.Fatalf("timed out waiting for RestartCh plan (status=%+v)", svc.Status(ctx))
 	}
-	if plan.TargetVersion != "v3.5.0" || plan.Layout != LayoutStandalone || plan.BackupPath == "" {
+	defer plan.CleanupStaging()
+	if plan.TargetVersion != "v3.5.0" || plan.Layout != layout || plan.BackupPath == "" {
 		t.Fatalf("unexpected SelfUpdatePlan: %+v", plan)
+	}
+	stagedInParent, err := filepath.EvalSymlinks(filepath.Dir(plan.StagingDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantParent, err := filepath.EvalSymlinks(stagingParent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stagedInParent != wantParent || filepath.Dir(plan.StagedBinPath) != plan.StagingDir {
+		t.Fatalf("staged binary at %q, want a staging directory in %q", plan.StagedBinPath, wantParent)
 	}
 	if !strings.Contains(plan.BackupPath, "db-before-self-update-v3.4.0-to-v3.5.0-") || filepath.Base(plan.BackupPath) != "fake-komga-115.db" {
 		t.Fatalf("unexpected backup path: %q", plan.BackupPath)

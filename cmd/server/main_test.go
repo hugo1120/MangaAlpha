@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -11,27 +10,6 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
 )
-
-func TestDefaultDataDir(t *testing.T) {
-	failedConfig := func() (string, error) { return "", errors.New("unavailable") }
-	if got := defaultDataDir("linux", func(string) string { return "" }, failedConfig); got != "./data" {
-		t.Fatalf("linux data directory = %q", got)
-	}
-	got := defaultDataDir(
-		"windows",
-		func(key string) string {
-			if key == "LOCALAPPDATA" {
-				return `C:\Users\reader\AppData\Local`
-			}
-			return ""
-		},
-		failedConfig,
-	)
-	want := filepath.Join(`C:\Users\reader\AppData\Local`, "fake-komga-115", "data")
-	if got != want {
-		t.Fatalf("windows data directory = %q, want %q", got, want)
-	}
-}
 
 func TestLocalAdminURL(t *testing.T) {
 	if got := localAdminURL("0.0.0.0", 25600); got != "http://127.0.0.1:25600/" {

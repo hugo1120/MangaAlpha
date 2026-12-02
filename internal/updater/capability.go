@@ -303,16 +303,16 @@ func matchCurrentRelease(executable string, p EnvProbe) (SelfUpdateCapability, b
 	return matchSymlinkCurrentLayout(filepath.Join(current, filepath.Base(executable)), current, executable, p)
 }
 
-// CurrentReleaseBase reports where staging directories live for a running
-// executable in the current release, independent of argv[0] and write access.
-func CurrentReleaseBase(executable string) string {
+// CurrentReleaseDirs reports the link and binary staging parents for the running
+// release, independent of argv[0] and write access.
+func CurrentReleaseDirs(executable string) (base, releases string) {
 	p := normalizeEnvProbe(EnvProbe{})
 	resolved, err := p.EvalSymlinksFn(executable)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	capRes, _ := matchCurrentRelease(resolved, p)
-	return capRes.BaseDir
+	return capRes.BaseDir, capRes.ReleasesDir
 }
 
 func matchSymlinkCurrentLayout(invokedPath, invokedDir, exeResolved string, p EnvProbe) (SelfUpdateCapability, bool) {
@@ -400,25 +400,31 @@ func resolveInvokedPath(args0, workingDir string, lookPathFn func(string) (strin
 }
 
 func isGoRunOrTempBinary(exeClean, exeResolved string, p EnvProbe) bool {
-	candidates := []string{exeClean}
-	if exeResolved != "" && exeResolved != exeClean {
-		candidates = append(candidates, exeResolved)
+	return isTemporaryExecutable(exeClean, p.TempDir, p.GoCacheDirs, p.EvalSymlinksFn) ||
+		(exeResolved != exeClean && isTemporaryExecutable(exeResolved, p.TempDir, p.GoCacheDirs, p.EvalSymlinksFn))
+}
+
+// IsTemporaryExecutable identifies binaries launched from a system temp or Go build directory.
+func IsTemporaryExecutable(executable, tempDir string, goCacheDirs []string) bool {
+	evalSymlinks := filepath.EvalSymlinks
+	if isTemporaryExecutable(executable, tempDir, goCacheDirs, evalSymlinks) {
+		return true
 	}
-	for _, cand := range candidates {
-		slash := strings.ToLower(filepath.ToSlash(cand))
-		if strings.Contains(slash, "/go-build") || strings.Contains(slash, "___go_build") {
+	resolved, err := evalSymlinks(executable)
+	return err == nil && resolved != executable && isTemporaryExecutable(resolved, tempDir, goCacheDirs, evalSymlinks)
+}
+
+func isTemporaryExecutable(executable, tempDir string, goCacheDirs []string, evalSymlinks func(string) (string, error)) bool {
+	slash := strings.ToLower(filepath.ToSlash(executable))
+	if strings.Contains(slash, "/go-build") || strings.Contains(slash, "___go_build") {
+		return true
+	}
+	for _, dir := range goCacheDirs {
+		if isWithinDir(dir, executable, evalSymlinks) {
 			return true
 		}
-		for _, dir := range p.GoCacheDirs {
-			if isWithinDir(dir, cand, p.EvalSymlinksFn) {
-				return true
-			}
-		}
-		if p.TempDir != "" && isWithinDir(p.TempDir, cand, p.EvalSymlinksFn) {
-			return true
-		}
 	}
-	return false
+	return isWithinDir(tempDir, executable, evalSymlinks)
 }
 
 func isWithinDir(baseDir, targetPath string, evalFn func(string) (string, error)) bool {

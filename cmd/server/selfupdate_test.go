@@ -103,3 +103,31 @@ func TestWaitForPIDExitNonExistent(t *testing.T) {
 		t.Fatalf("expected immediate return for invalid PID")
 	}
 }
+
+func TestPinWindowsRestartDataDir(t *testing.T) {
+	resolved := filepath.Join(t.TempDir(), "data with spaces")
+	for _, tc := range []struct {
+		name, dataDir string
+		args, want    []string
+	}{
+		{
+			name:    "implicit directory comes before separator",
+			dataDir: resolved,
+			args:    []string{"mangaalpha.exe", "--no-tray", "--", "--data-dir=ignored"},
+			want:    []string{"--data-dir=" + resolved, "--no-tray", "--wait-pid", "42", "--open-browser=false", "--", "--data-dir=ignored"},
+		},
+		{
+			name: "explicit directory is preserved",
+			args: []string{"mangaalpha.exe", "-data-dir", "custom", "--no-tray"},
+			want: []string{"-data-dir", "custom", "--no-tray", "--wait-pid", "42", "--open-browser=false"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := pinRestartDataDir(tc.args, tc.dataDir)
+			got := buildWindowsRestartArgs(args[1:], 42)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("restart args = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

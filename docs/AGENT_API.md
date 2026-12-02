@@ -186,7 +186,7 @@ Agent 仅开放只读源/源链发现与多源刮削生命周期接口，**不�
   - `incremental`：仅刮削新增未处理（`none`）系列
   - `retry_unmatched`：重新刮削 `unmatched` 与新增 `none` 系列（跳过已匹配系列）
   - `force`：全量重新自动匹配（仍保护手动绑定与已锁定字段）
-- `POST /api/agent/v1/bangumi/archive/update`：后台检查并更新官方 `bangumi/Archive` 本地离线索引包（默认比对快照名称/摘要，未更新自动跳过下载；可选传 `{"force": true}` 强制重下；导入新版后自动本地增量同步已匹配作品的未锁定元数据）。
+- `POST /api/agent/v1/bangumi/archive/update`：后台检查并更新**当前配置的离线快照源**（默认为中文简介增强镜像 `zh_cn`，可在管理后台或经 `/api/agent/v1/bangumi/archive/source` 切换 `official` / `custom`；默认比对快照名称/摘要，未更新自动跳过下载；可选传 `{"force": true}` 强制重下；导入新版后自动本地增量同步已匹配作品的未锁定元数据）。若当前运行在移动蜂窝计量网络且未显式确认，返回 `409 Conflict`（`{"code":"CELLULAR_CONFIRM_REQUIRED",...}`）；确认需在蜂窝网络继续下载时可传请求体 `"allowCellular": true` 或查询参数 `?allow_cellular=1` 单次授权。
 - `GET /api/agent/v1/bangumi/archive/schedule` / `PUT /api/agent/v1/bangumi/archive/schedule`：读取或设置 Bangumi 离线库定时更新（支持 `weekly` / `monthly`，按服务器本机时区执行）。
 - `GET /api/agent/v1/diagnostics` / `PUT /api/agent/v1/diagnostics/config` / `GET /api/agent/v1/diagnostics/export` / `DELETE /api/agent/v1/diagnostics`：查看、切换详细模式、导出或清空全平台脱敏诊断日志。
 - `GET /api/agent/v1/bangumi/archive/source` / `PUT /api/agent/v1/bangumi/archive/source`：查询或切换 Bangumi 离线索引库数据源（支持 `zh_cn` 中文简介增强镜像 [默认]、`official` 官方原版或 `custom` 自定义 `aux/latest.json` URL）。

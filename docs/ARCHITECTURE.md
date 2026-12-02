@@ -3,38 +3,42 @@
 ## 1. 总体数据与请求流（v3）
 
 ```text
-浏览器（书架 / 历史 / 简体中文阅读器 / /account / /admin） · 官方 Android 客户端 · Mihon / Koharia · KOReader (OPDS) · AI Agent
-       │  Session Cookie / HTTP Basic Auth / Authorization: Bearer / X-API-Key
+浏览器（书架 / 电纸书壳 /eink / 历史 / 阅读器 / /kobo-send / /account / /admin） · 官方 Android 客户端 · Kobo 设备 · Mihon / Koharia · KOReader (OPDS) · AI Agent
+       │  Session Cookie / HTTP Basic Auth / Bearer & X-API-Key / Kobo Token
        ▼
-internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/api + /api/agent/v1 + /api/v1,/v2 + OPDS)
-       ├── SQLite 主库（WAL + _txlock=immediate；多用户、书库/联合库、FTS5、进度/墓碑、多源元数据）─ internal/database
+internal/httpserver (authMiddleware + UserScope RBAC + SPA + /eink + /reader + /kobo/* + /kobo-send + /admin/api + /api/agent/v1 + /api/v1,/v2 + OPDS)
+       ├── SQLite 主库（WAL + _txlock=immediate；多用户、设备注册、书库/联合库、FTS5、进度/墓碑、Kobo 同步与页映射、多源元数据）─ internal/database
        ├── 繁简与日文异体字折叠字表（OpenCC 4,543 组） ─────────────────── internal/cjk
        ├── Bangumi 离线索引库 + 实时授权客户端 + 代理 + 单向追踪器 ──────── internal/bangumi
        ├── 多源元数据市场、纯 Go 流式解压、只读 Sidecar、映射包与 SSRF 防护 ─ internal/extmeta
+       ├── 蜂窝计量网络守卫（控制远程离线包手动确认与定时跳过） ─────────── internal/netguard
        ├── 多源递归扫描器（含 115 / 本地与 SMB / WebDAV 空根目录保护） ──── internal/scanner
        ├── 单库与联合库自动化定时流水线 ────────────────────────────────── internal/pipeline
-       ├── 统一归档读取器（ZIP / RAR / PDF 按页流式） ── internal/archive
+       ├── 统一归档读取器（ZIP / RAR / PDF 按页流式与批量渲染） ────────── internal/archive
        │     ├── 115 Open API（downurl + Range 分块缓存） ─────────────── internal/oneonefive + internal/cache
        │     ├── WebDAV（令牌桶限速 + HTTP Range + 分块缓存） ─────────── internal/webdav + internal/cache
        │     └── Local / SMB FS（*os.File 原生直读，跳过 Range 缓存） ─── internal/localfs
+       ├── Kobo 同步规划、纯 Go KePub 转换引擎、QPS 队列与 LRU 缓存 ────── internal/kobo
        ├── 系列封面（外部源 / Bangumi 懒加载缓存与首卷回退） ────────────── internal/thumbnail
        ├── 单部/系列归档维护、全平台脱敏诊断与 24h 跨平台更新检测 ───────── internal/maintenance + diagnostics + updater
-       └── Android 客户端本机模式（gomobile bind + SAF + 可选局域网服务） ── mobile + android
+       └── Android 客户端本机模式（gomobile bind + SAF + 蜂窝桥接 + 局域网）─ mobile + android
 ```
 
-核心铁律（所有后续开发必须严格遵守）：**扫库只读目录与文件名，初始元数据与封面只从离线数据库与已缓存数据获取；严禁在启动、扫库、离线元数据刮削或书架/详情浏览过程中隐式打开或读取任何漫画归档内部字节（包括本地与 SMB 挂载书库）**。一切必须读取归档内部字节才能获得的信息（页表索引、`ComicInfo.xml`、归档第 1 页封面等），只在用户真正打开/阅读该文件时顺带按需读取并缓存，或由管理员显式触发批量任务 / 主动开启可选定时选项时才执行，以保障超大型网络书库的入库与浏览速度。
+核心铁律（所有后续开发必须严格遵守）：**扫库只读目录与文件名，初始元数据与封面只从离线数据库与已缓存数据获取；严禁在启动、扫库、离线元数据刮削、书架/详情浏览或 Kobo 同步清单计算过程中隐式打开或读取任何漫画归档内部字节（包括本地与 SMB 挂载书库）**。一切必须读取归档内部字节才能获得的信息（页表索引、`ComicInfo.xml`、归档第 1 页封面、KePub 转换等），只在用户真正打开/阅读该文件时顺带按需读取并缓存，或由管理员显式触发批量任务 / 用户主动触发 Kobo 转换 / 主动开启可选定时选项时才执行，以保障超大型网络书库的入库与浏览速度。
 
 ## 2. 鉴权、多用户分权与会话安全
 
 1. **初始化与强制设密**：服务端通过 `auth_admin` / `users` 表判定是否已完成主管理员初始化（`HasAdmin`）。未初始化时仅 `GET /health`、`/setup`、公开静态资源与 `POST /api/v1/claim` 可访问；初始化完成（或通过 `FK115_ADMIN_USERNAME` + `FK115_ADMIN_PASSWORD` 首次启动自动预设）后永久关闭。
 2. **1 主管理员 + N 普通用户（`UserScope`）**：
-   - 普通用户仅由管理员在 `/admin` 创建与授权（禁止自助注册与自行改名）；后台管理接口、元数据写操作、任务/诊断、明文加密密码本与 `/api/agent/v1/*` 均由 `requireAdmin` 拦截返回 `403`。
+   - 普通用户仅由管理员在 `/admin` 创建与授权（禁止自助注册与自行改名）；后台管理接口、元数据写操作、任务/诊断、明文加密密码本、Kobo 转换队列（`/admin/api/kobo/queue`）、系统参数配置（含 `low_bandwidth_policy` 与 `kobo_*`）及 `/api/agent/v1/*` 均由 `requireAdmin` 拦截返回 `403`。
+   - `/admin/api/me/devices`、`/admin/api/me/kobo/*`（设备配置、同步链接轮换、`kobopatch` 向导与列表预转换）及 `/admin/api/kobo-send/*` 为按当前已登录用户 `UserScope` 隔离的个人端点。
    - 所有目录、搜索、详情、封面、进度、墓碑、历史、收藏夹、阅读列表、客户端设置、SSE 与 Bangumi 追踪查询均通过 `database.UserScope`（`user_id`、书库白名单 fail-closed、`allow_nsfw` / `show_nsfw`）严格隔离。
-   - SPA 与内置阅读器状态变更请求附带 `X-FK115-User-Id` 校验防切号错写；受保护的漫画页图与封面响应强制携带 `Cache-Control: private, no-store`；未登录态与公开接口不暴露版本号或代号。
-3. **认证凭证与防护**：
+   - SPA 与内置阅读器状态变更请求附带 `X-FK115-User-Id` 校验防切号错写；受权限保护的正文页图与占位封面回退（含 `u` 不匹配请求）强制携带 `Cache-Control: private, no-store`，系列与单卷真实封面在携带经服务端核验的 `?u=<userId>&v=<coverVer>` 且当前账号未开启 NSFW 显示时返回 `private, max-age=300, must-revalidate` + `ETag`（未带作用域或开启 NSFW 显示的账号返回 `private, no-cache` + `ETag`）；未登录态与公开接口不暴露版本号或代号。
+3. **认证凭证、Kobo 令牌与防护**：
    - **Session Cookie**：`fk115_session` 与兼容 Cookie `KOMGA-SESSION`（`HttpOnly`, `SameSite=Lax`，HTTPS 下经可信代理 `FK115_TRUSTED_PROXIES` 自动启用 `Secure`），支持滑动续期；数据库仅存 `SHA-256(token)`。
    - **API Key**：支持 `Authorization: Bearer <key>` 与 `X-API-Key: <key>`，按用户独立管理与吊销；数据库仅存 `SHA-256(key)`。
    - **HTTP Basic Auth**：兼容 Mihon、Koharia 与 KOReader OPDS；内存维护短时凭据摘要缓存避免高并发图片流重复触发 `argon2id`；登录与 Basic Auth 均具备双层 Per-IP / Per-Account 限流与退避，状态变更校验同源 CSRF。
+   - **Kobo 同步令牌（`/kobo/{token}/...`）**：每个 Kobo 设备拥有独立随机令牌（`kobo_devices.token_hash` 仅存 `SHA-256` 摘要，停用账号即时拒绝访问）；路由所有响应固定 `Cache-Control: private, no-store` 与 `Referrer-Policy: no-referrer`，请求日志与数据库错误日志自动将路径脱敏为 `/kobo/{token}`。
 
 ## 3. 多存储源、联合库、加密归档与隐藏隔离
 
@@ -43,11 +47,11 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/ap
   - **本地与 SMB 挂载目录（`local`）**：`root_cid` 为 `"local:" + cleanRootPath`；优先复用 `DirEntry.Info()` 减少 SMB 元数据放大；根目录返回 `0` 项且已有书籍时拒绝提交扫描；归档读取直接使用 `*os.File`（`io.ReaderAt`）跳过 Range 分块磁盘缓存。
   - **WebDAV（`webdav`）**：支持多账号配置（CloudDrive2 / OpenList / NAS），令牌桶限速同时约束 `PROPFIND` 与 `FetchRange`，支持瞬断重试、重定向 Range 保留与空根目录保护。
   - **分层叠加联合库（`union`，OverlayFS 风格）**：按优先级将多个物理子库物化叠合为单一逻辑库（`union_layers` / `union_series_sources` / `union_book_sources`），按归一化相对路径对齐、卷级互补叠加、同名上层覆盖，读取失败透明回退下层副本；物理子库对前台隐藏，子库手动扫完自动静默刷新所属联合库；阅读进度双向回写底层单册，解散无损保留；任意物理源为 NSFW 时保守继承 `is_nsfw = 1`。
-  - **普通与加密归档按页流式读取（`internal/archive`）**：纯 Go 支持普通及非固实加密 ZIP（ZipCrypto / WinZip AES-128/192/256）与 RAR4/RAR5（`-p` / `-hp`），保持 HTTP Range 按页流式解密；网页阅读器解锁后按同文件夹自动复用密码，明文密码本仅主管理员可在后台查看或清空。
+  - **普通与加密归档按页流式读取（`internal/archive`）**：纯 Go 支持普通及非固实加密 ZIP（ZipCrypto / WinZip AES-128/192/256）与 RAR4/RAR5（`-p` / `-hp`），保持 HTTP Range 按页流式解密；ZIP 建索引阶段延迟解析局部文件头 `DataOffset`（索引仅记录 `ArchiveIndex` 并在读页时按需定位偏移与缓存近期目录），并发 `ListPages` 经 `singleflight` 合并去重（按版本、逻辑书库与显式密码上下文隔离）；Range 分块落盘具备 `1.5s` 写盘宽限（`rangeWriteGrace`），写盘超时时仍允许当前活跃请求使用已拉取分块；网页阅读器解锁后按同文件夹自动复用密码，明文密码本仅主管理员可在后台查看或清空。
   - **PDF 按需索引与逐页读取**：扫描仅识别扩展名。显式阅读或管理任务从文件尾部定位交叉引用，以版本化条目复用 `zip_indexes`。联合库按物理副本缓存索引和渲染页。标准 OPDS 单册详情使用已知页数，冷缓存通过独立阅读入口建索引。KOReader 章节元数据与 Komga 页列表按需建索引。
-  - **PDF 图像直抽与 WebAssembly 渲染**：单图页优先直抽原始 JPEG 或解码为 PNG，空白页按原页比例生成。复杂页和空用户密码加密 PDF 使用懒初始化的 PDFium 实例池，使用 `io.ReaderAt` 回调读取，长边上限 2200 像素。渲染结果落盘在 `cache/pdf-pages`，与归档页共享缓存统计、容量和清理操作。非空打开密码返回 `PDF_PASSWORD_NOT_SUPPORTED`。
+  - **PDF 图像直抽与 WebAssembly 渲染**：单图页优先直抽原始 JPEG 或解码为 PNG，空白页按原页比例生成。复杂页和空用户密码加密 PDF 使用懒初始化的 PDFium 实例池，使用 `io.ReaderAt` 回调读取，长边上限 2200 像素（并支持 `RenderPDFPages` 批量复用跨页渲染服务于 Kobo 显式转换）。渲染结果落盘在 `cache/pdf-pages`，与归档页共享缓存统计、容量和清理操作。非空打开密码返回 `PDF_PASSWORD_NOT_SUPPORTED`。
   - **隐藏书库（`enabled = 0`）**：保留全部数据与缓存，在前台、Komga API、OPDS、阅读器直链（统一返回 `404`）及扫库/刮削任务中彻底隔离，隐藏瞬间自动取消进行中任务。
-- **SQLite 并发写入策略**：主库启用 WAL 模式并在 DSN 中配置 `_txlock=immediate`，确保写事务在并发场景下（如后台 FTS5 回填与联合库刷新并行）正确等待 `busy_timeout` 而非立即抛出 `SQLITE_BUSY`。
+- **SQLite 并发写入与新增表结构**：主库启用 WAL 模式并在 DSN 中配置 `_txlock=immediate`，确保写事务在并发场景下（如后台 FTS5 回填与联合库刷新并行）正确等待 `busy_timeout` 而非立即抛出 `SQLITE_BUSY`；新增表包含 `user_devices`（按账号电纸书设备注册表）、`kobo_devices`、`kobo_device_entitlements`、`kobo_uploads`、`kobo_comic_page_maps`，并在 `users` 扩展 `low_bandwidth_mode`、`collections` 与 `readlists` 扩展 `kobo_sync`。
 
 ## 4. 多源元数据刮削中心（`internal/bangumi` + `internal/extmeta`）与 NSFW 隔离
 
@@ -72,12 +76,23 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/ap
 
 ## 5. 内置书架、简体中文阅读器、OPDS、客户端生态与 Agent 接口
 
-- **内置书架、个人账号页与管理后台 SPA（`internal/httpserver/static/ui/`）**：全局管理（`/admin`，7 个全局 Tab）与个人设置（`/account`，个人密码、API Key、NSFW 视图、书架/首页显示数量偏好、Bangumi 追踪器与油猴脚本）分离；支持自动昼夜主题与小鱼图标同步、阅读历史时间线（`/history`）、收藏夹（`/collections`）与阅读列表（`/readlists`）、自定义弹窗（`confirmModal`）、移动端适配与空闲零轮询。
-- **单篇（One-shot）详情**。单册 One-shot 在原有 `/series/{id}` 上展示系列与单卷详情，继续使用同一单册的进度和权限。管理员在同一表单编辑两层元数据，后端在同一事务提交。详情只使用数据库和已缓存数据。
-- **内置简体中文阅读器（`/reader/*`，`web/reader/` + `scripts/build-reader.sh`）**：基于上游 `Suwayomi/Suwayomi-WebUI`（`MPL-2.0`，锁定 `r3592`）构建，默认简体中文与纯黑画布，支持浏览器端自动裁切白边/黑边（手机 `< 900px` 默认开启、桌面默认关闭）、加密包弹窗解锁、以及通过 `GET /api/v1/books/{bookID}/load-status` 实时展示网络串流加载进度。
-- **大书库检索与 Koharia / Mihon 深度兼容**：
+- **内置书架、电纸书壳、发送到 Kobo 与管理后台 SPA（`internal/httpserver/static/ui/` + `static/eink/`）**：
+  - 全局管理（`/admin`，7 个全局 Tab）与个人设置（`/account`，个人密码、API Key、NSFW 视图、设备登记与电纸书开关、Kobo 设备管理、省流个人开关、书架/首页显示数量偏好、Bangumi 追踪器与油猴脚本）分离；支持自动昼夜主题与小鱼图标同步、阅读历史时间线（`/history`）、收藏夹（`/collections`）与阅读列表（`/readlists`）、自定义弹窗（`confirmModal`）、移动端适配与空闲零轮询；内容哈希静态资产（`/ui/app.js?v=<hash>`、`/ui/app.css?v=<hash>` 与 `/reader/assets/*`）响应 `Cache-Control: public, max-age=31536000, immutable`。
+  - **电纸书壳（`/eink`）**：面向电子墨水屏与低性能浏览器的纯黑白零滚动 ES5 页面，按视口自动测算行列分页容量并支持页码跳转与切回标准版；配合 `user_devices` 与 `fk115_device_id` Cookie 自动将已标记电纸书的访问从 `/` 引导至 `/eink`。
+  - **发送到 Kobo（`/kobo-send`）**：独立按账号配额管理页，支持上传 `.epub` / `.kepub.epub`（默认单本上限 `200 MiB`、单用户配额 `5 GiB`），自动提取元数据与封面并转为 KePub 推送至个人全部或指定 Kobo 设备。
+- **单篇（One-shot）详情**。单册单篇（One-shot）在原有 `/series/{id}` 上展示系列与单卷详情，继续使用同一单册的进度和权限。管理员在同一表单编辑两层元数据，后端在同一事务提交。详情只使用数据库和已缓存数据。
+- **内置简体中文阅读器（`/reader/*`，`web/reader/` + `scripts/build-reader.sh`）**：基于上游 `Suwayomi/Suwayomi-WebUI`（`MPL-2.0`，锁定 `r3592`）构建，默认简体中文与纯黑画布，支持并行预加载入口数据、浏览器端自动裁切白边/黑边（手机 `< 900px` 默认开启、桌面默认关闭）、加密包弹窗解锁、以及通过 `GET /api/v1/books/{bookID}/load-status` 实时展示网络串流加载进度。
+- **三态省流模式与冷封面预算控制（`internal/httpserver/low_bandwidth.go` + `internal/thumbnail`）**：
+  - 支持管理员三态策略（`low_bandwidth_policy`: `off` | `default_on` | `force_on`）与用户个人开关（`users.low_bandwidth_mode`）；命中省流时由受限并发工作池（`2~4` 核、最大解码像素 `40,000,000`）重采样页图至最大宽度 `1280px`、JPEG 质量 `75%`（仅在输出更小时生效），缓存 `5 分钟` 并附带 `X-FK115-Low-Bandwidth: 1`；保留 `/api/v1/books/{bookID}/pages/{pageNumber}/raw` 输出无损原图；单页慢加载（`> 3.5s` 且 `>= 1.5 MiB`）提示本卷临时开启省流。
+  - 封面请求通过 `waitForThumbnail` 限制前台 HTTP 最长等待 `1.5s`（超时先行返回占位图防阻塞详情与书架首屏），后台以 `20s` 预算继续完成下载并落盘缓存。
+- **Kobo 无线书库同步与纯 Go KePub 转换引擎（`internal/kobo` + `internal/httpserver/kobo*.go`）**：
+  - **设备与范围**：支持按账号管理多台 Kobo 设备（内置 19 款 KCC 黑白/彩墨预设机型、自定义分辨率、自动识别 `x-kobo-devicemodel` 一键采用、仅同步未读选项）与收藏夹/阅读列表 `koboSync` 开关；通过 `100` 条游标分页（`x-kobo-synctoken` / `x-kobo-sync: continue`）及无游标重放实现稳定全量/增量同步。
+  - **纯 Go 转换与进度映射**：漫画归档（ZIP/RAR）与 PDF 批量渲染（`RenderPDFPages`）按设备参数裁边、切分/旋转/保留宽幅双页、调节 Gamma 与彩墨消彩虹纹后输出定版 KePub；上传文字 EPUB 通过 HTML 解析注入 `koboSpan` 并规范包结构；拆页映射持久化至 `kobo_comic_page_maps`，支持跨页双向换算阅读百分比、章节位置及 `book_read_progress_tombstones` 未读重置同步。
+  - **队列与缓存**：后台 `1 QPS`（可配 `kobo_convert_qps`）转换队列在设备发起实际下载时支持即时提权抢占；成品缓存于 `<DataDir>/kobo-cache/` 并受 `10 GiB`（可配 `kobo_cache_max_gib`）LRU 上限管控，用户上传文件隔离于 `<DataDir>/kobo-uploads/`；`kobopatch` 向导与 `kobo_offline_compat_enabled`（默认 `false`）提供可选的实验性离线兼容桩。
+- **大书库 SQLite 查询索引护栏与 Koharia / Mihon 深度兼容**：
   - 独立无内容 FTS5 倒排索引配合 OpenCC 4,543 组字表，实现大库繁简/日文异体字毫秒级检索且非阻塞后台分批构建；
-  - `series` 表通过触发器维护 `books_count` / `sort_modified_at` / `sort_created_at`，配合 `internal/database/shelf_cache.go` 版本化内存缓存与分块 `IN` 批查消除大库慢查询；
+  - `series` 表通过触发器维护 `books_count` / `sort_modified_at` / `sort_created_at`，配合 `internal/database/shelf_cache.go` 版本化内存缓存、`WarmShelf` 后台防抖预热与分块 `IN` 批查消除大库慢查询；
+  - **无 `sqlite_stat1` 索引护栏（`detail_query_plan_test.go`）**：强制单系列 `BooksPage` 与 `SeriesDetailSummary` 走 `idx_books_series_eff_number` 并使用 `+b.library_id` / `NOT EXISTS (... +is_nsfw=1)` 避开低选择性扫描；强制 `bookshelfVersions` 走 `idx_series_metadata_bgm_id` + `CROSS JOIN series` + `+gm.is_nsfw=0` 并以 `json_each` 驱动 `lastRead`；强制 `BooksWithExternalCover` 按 `book_cover_candidates` 主键 `book_id` 定位；
   - 递归下降检索解析器（`internal/database/search.go`）支持 `(<q>) OR tag:(<q>)`、`AND`/`OR`/`NOT` 与 `sort=relevance`；
   - `book_read_progress_tombstones`（90 天墓碑）+ HTTP `gzip` + Komga SSE（`/api/v1/sse/v1/events`）确保数十万册大库增量同步流畅。
 - **双入口 OPDS v1.2 + OPDS-PSE（`internal/httpserver/opds.go`）**：提供面向 `opdsforcomic.koplugin` 的 `/api/opds/v1.2`（0-based `pse:lastRead`、零提前建索引、前后章节导航）与标准 Komga `/opds/v1.2/catalog`（1-based `pse:lastRead`、OpenSearch、`?convert=jpeg` 按需转码）。
@@ -85,9 +100,9 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /reader + /admin/ap
 - **Agent 专用接口（`/api/agent/v1/*`）**。`agent.go` 提供设备授权、能力清单、概览、书库 CRUD、系列分页与最多 200 条操作的批处理。`agent_extmeta.go` 提供脱敏的扩展源及优先级链查询、候选搜索、绑定与清除，以及多源刮削任务启动和查询。任务取消沿用通用任务接口。[Agent API 参考手册](AGENT_API.md)
 - **Bangumi 排名与同名合并**。`/admin/api/bookshelf/*` 按正数 `bgm_subject_id` 为网页书架分组合并，官方 Android 客户端内的书架沿用同一视图。真实 ID 与进度按原系列保存，Komga v1/v2 与 OPDS 客户端按原系列展示。
 
-## 6. 脱敏诊断、跨平台更新、纯 Go 构建与官方 Android 双模式客户端
+## 6. 脱敏诊断、跨平台更新、纯 Go 构建与官方 Android 客户端
 
 - **全平台脱敏诊断（`internal/diagnostics`）**：白名单结构化事件本地轮转存储于 `<DataDir>/diagnostics/`（自动脱敏 URL、凭据、Token、Cookie、API Key、原始 IP 与私人路径；`ClassifyError` 分类前先剥离 URL 防文件名误判），覆盖扫描、归档、WebDAV、Bangumi、扩展元数据（`extmeta_repo` / `extmeta_sync` / `extmeta_cover`）、更新检测与启动失败。
-- **跨平台版本更新检测**。`internal/updater` 每 24 小时检查 GitHub Releases，复用服务端的网络代理配置。Android 远端模式可从原生「手机端设置」检查 APK 更新。本机模式复用内嵌服务的版本检测。两种模式均校验 `SHA256SUMS`，再由 `PackageInstaller` 请求覆盖安装。
+- **跨平台版本更新检测与蜂窝计量保护（`internal/updater` + `internal/netguard`）**：`internal/updater` 每 24 小时检查 GitHub Releases 并复用服务端网络代理配置，Android 远端模式由原生层检查并在蜂窝网络跳过自动检查、下载确认；本机模式经 `mobile.SetNetworkMetered` 将计量网络状态桥接至 `internal/netguard`，使 Bangumi 与扩展源远程离线包同步在蜂窝网络下要求手动二次确认（`409 CELLULAR_CONFIRM_REQUIRED`）并跳过定时更新。两种模式均校验 `SHA256SUMS` 后交由 `PackageInstaller` 安装。
 - **纯 Go 服务端**。桌面和服务端构建使用 `CGO_ENABLED=0`，包括 `modernc.org/sqlite`、`klauspost/compress/zstd` 和 `nwaples/rardecode`，Windows 支持系统托盘（`-H=windowsgui`）。
-- **官方 Android 双模式客户端**。远端模式直接连接已有服务器，无需本机 Go 服务或前台服务通知。本机模式通过 `gomobile bind` 内嵌 `internal/app.App`，支持 SAF 随机读取和可选的 `0.0.0.0:<端口>` 局域网监听。两种模式共用无原生顶栏的 WebView 书架和基于 Mihon 的原生阅读器。原生阅读器通过 Komga 接口按账号同步进度，设置使用独立的 `android.reader.*` 命名空间。[Android 使用说明](ANDROID.md)
+- **官方 Android 客户端（远端连接 / 本机内嵌服务两种架构）**。首次启动提供三选一引导（电纸书模式远程 / 阅读器模式远程 / 服务器 + 阅读器模式本机内嵌服务）。远端连接无需本机 Go 服务或前台通知；本机模式通过 `gomobile bind` 内嵌 `internal/app.App`，支持 SAF 随机读取和可选 `0.0.0.0:<端口>` 局域网监听。客户端内置 Mihon 经典浅/深色 30-token 主题与电纸书纯黑白无动画模式（硬件反射 EPD 全刷 + `250ms` 白黑双闪回退、实体键翻页、条漫 `85%` 步进），通过 Komga 接口按账号同步进度并保存于 `android.reader.*` 设置命名空间。[Android 使用说明](ANDROID.md)

@@ -17,18 +17,18 @@
 
 **MangaAlpha**（原名 `fake-komga-115`）是一个 **100% 纯 Go（`CGO_ENABLED=0`）单文件自包含**的 Komga 兼容漫画书库与阅读服务端，并提供支持**远端连接与本机独立运行**的**官方 Android 客户端**，内置原生阅读器。
 
-它把 **115 网盘**、**服务器本地 / SMB 挂载目录** 与 **WebDAV（CloudDrive2 / OpenList / NAS）** 统一汇入同一个书库（支持多源分层叠加联合库），内置 **响应式网页书架与阅读历史时间线**、**支持自动裁切白边的简体中文双页网页阅读器**、**多源元数据刮削中心（内置 Bangumi 中文简介增强镜像与声明式元数据市场）**、**跨平台更新检测** 与 **AI Agent 书库治理接口**，并完整兼容 **Mihon（Komga 扩展）**、**Koharia** 与 **KOReader（OPDS v1.2 + OPDS-PSE）** 客户端。
+它把 **115 网盘**、**服务器本地 / SMB 挂载目录** 与 **WebDAV（CloudDrive2 / OpenList / NAS）** 统一汇入同一个书库（支持多源分层叠加联合库），内置 **响应式网页书架与阅读历史时间线**、**零滚动电纸书分页壳（`/eink`）**、**支持自动裁切白边的简体中文双页网页阅读器**、**Kobo 书库同步与发送到 Kobo（`/kobo-send`）**、**多源元数据刮削中心（内置 Bangumi 中文简介增强镜像与声明式元数据市场）**、**跨平台更新检测** 与 **AI Agent 书库治理接口**，并完整兼容 **Mihon（Komga 扩展）**、**Koharia** 与 **KOReader（OPDS v1.2 + OPDS-PSE）** 客户端。
 
 ```text
-内置网页书架 (/) · 阅读历史 (/history) · 简体中文阅读器 (/reader/*) · 官方 Android 客户端 · Mihon / Koharia · KOReader OPDS · AI Agent (/api/agent/v1)
-                       ↓ (Session Cookie / HTTP Basic Auth / Bearer & X-API-Key)
+内置网页书架 (/) · 电纸书壳 (/eink) · 阅读历史 (/history) · 阅读器 (/reader/*) · 官方 Android 客户端 · Kobo (/kobo/*, /kobo-send) · Mihon / Koharia · KOReader OPDS · AI Agent (/api/agent/v1)
+                       ↓ (Session Cookie / HTTP Basic Auth / Bearer & X-API-Key / Kobo Token)
                                      MangaAlpha
                ├── 115 Open API ──────────────→ downurl + HTTP Range 分块按需流式解压
                ├── WebDAV (CloudDrive2/OpenList) ─→ PROPFIND + 令牌桶限速 + HTTP Range 按需解压
                └── 本地 / SMB 挂载目录 ────────→ 原生 io.ReaderAt 随机直读（免分块缓存 + 空挂载点保护）
 ```
 
-> **按需流式核心承诺**：启动与目录扫描阶段仅读取目录层级及文件大小/修改时间元数据，**绝不提前下载整包压缩文件**；仅当读者打开某一卷并翻到具体页面时，才按需读取对应图片所需的字节区间。
+> **零隐式拆包与按需流式承诺**：启动、目录扫描、离线元数据刮削与书架/详情浏览阶段仅读取目录层级及已落库元数据，**绝不隐式打开或读取漫画归档内部字节**；仅当读者实际打开某一卷翻页、管理员显式触发维护任务，或主动触发 Kobo KePub 转换时，才按需读取对应归档字节。
 
 ---
 
@@ -44,16 +44,20 @@
 - **日漫友好默认体验**：默认简体中文界面、纯黑护眼画布（无初始触摸区与模式弹窗干扰）；桌面端默认日漫右翻双页对开（宽幅跨页图自动独占一屏），移动端默认单页自适应；支持条漫长图模式、跨卷无缝连读与页级阅读进度双向同步。
 - **默认支持 PDF**：115、本地 / SMB 和 WebDAV 书库均可扫描并逐页阅读 PDF。常见单图扫描页按需直抽，JPEG 原图在无需旋转时原样传输。图文排版等复杂页由内置 PDFium WebAssembly 渲染并缓存。PDF 支持空用户密码的权限加密。
 - **网络串流加载进度可视化**：在阅读 115 / WebDAV 远程归档时，实时展示首次建索引与单页拉取/解压的来源、阶段、已缓冲字节、百分比进度条与耗时；本地或缓存命中页面零额外干扰。
+- **三态省流模式与 `/raw` 无损原图**：管理员可配置全服省流策略（关闭 / 默认开启 / 强制全服开启），用户可在阅读器或个人设置覆盖。开启后服务端有界重采样页图至最大宽度 `1280px`、JPEG 质量 `75%`（缓存 `5 分钟`，仅在体积更小时返回），单页耗时超过 `3.5s` 且体积不小于 `1.5 MiB` 时提示本卷临时开启省流；保留 `/raw` 原图接口供无损查看或保存。
+- **公网冷开书与大库查询加速**：ZIP 建索引延迟解析局部文件头 `DataOffset`，并发 `ListPages` 经 `singleflight` 合并去重，网页阅读器并行启动；内容哈希静态前端资产启用 `immutable` 缓存；冷封面受 `1.5s` 前台/`20s` 后台预算约束；单系列、多版本与外部封面查询针对无 `sqlite_stat1` 场景强制走选择性索引，避免大库全表扫描。
 
 ### 2. 响应式书架、阅读历史时间线与客户端生态
 
 - **全端自适应书架（`/`）与昼夜图标统一**：默认自动跟随系统日/夜模式（可手动固定），顶栏与浏览器标签页（含 `/reader/*` 阅读器）统一按书架主题切换黑底白鱼 / 白底线稿鱼标识；针对 `360px ~ 412px` 手机竖屏深度适配，零挤压裁切，空闲状态零后台轮询。
+- **电纸书模式（`/eink`）**：支持按账号登记当前设备为电纸书并自动从 `/` 进入零动画纯黑白 ES5 分页壳 `/eink`，按视口尺寸自动计算网格容量、支持页码直跳与随时切回标准版；配合 Android 电纸书模式提供完整电纸书浏览与阅读链路。
 - **阅读历史时间线（`/history`）**：按本机自然日分组（`今天` / `1~6 天前` / `YYYY-MM-DD`）记录阅读中与已读完卷；同一天连读同一部作品的多卷自动折叠并可一键展开「当天另有 N 卷」，支持按书名/卷名检索与分页加载。
-- **收藏夹（`/collections`）与阅读列表（`/readlists`）**支持手动排序、从作品或单卷页快捷加入，并与官方 Android 客户端及支持 Komga REST 的客户端同步。
+- **收藏夹（`/collections`）与阅读列表（`/readlists`）**支持手动排序、从作品或单卷页快捷加入，并与官方 Android 客户端、Kobo 书库同步及支持 Komga REST 的客户端同步。
+- **Kobo 书库同步与发送到 Kobo（`/kobo-send`）**：按账号管理 Kobo 设备（内置 19 款黑白/彩墨 KCC 预设机型及自定义分辨率，支持根据请求头自动识别型号一键采用），按收藏夹与阅读列表勾选「同步到 Kobo（`koboSync`）」；纯 Go 将漫画（ZIP/RAR/PDF）与上传的文字 `.epub`/`.kepub.epub` 转换为 KePub 推送至 Kobo 原生书架并双向同步阅读进度与未读重置；独立 `/kobo-send` 页面支持按配额上传电子书至个人全部或指定 Kobo 设备。
 - **多版本切换与 Bangumi 油猴脚本**。网页书架（含官方 Android 客户端内的书架）支持按 Bangumi 排名排序及「合并相同 Bangumi ID」。作品页可切换版本，跨库卡片和详情页标注书库及文件来源。可从个人账号页（`/account`）安装 Bangumi 油猴脚本，在浏览 `bgm.tv` 时查询本库收录状态，并通过 `/bgm/{subjectID}` 打开作品。
-- **系列分卷元数据与单篇详情**。Komga `booksMetadata` 汇总各卷标签、作者、最早有效发行日和按卷序首个非空简介。系列简介为空时，书架使用该分卷简介。单册 One-shot 固定显示「单篇」标识，在原有 `/series/{id}` 地址提供系列与单卷一体化详情。管理员可在同一窗口编辑系列与单卷元数据，并在同一事务内保存。
-- **Android 手机和平板首选官方 Android 客户端**。远端直连无需手机常驻本机服务，可使用完整网页书架和基于 Mihon 的原生阅读器。服务端继续兼容 **Koharia** 与 **Mihon（Komga 扩展）**，提供联合检索、`relevance` 排序、90 天进度重置墓碑、Komga SSE、分页作者接口与 HTTP `gzip`。
-- **墨水屏与 OPDS**。开放式 Android 墨水屏可用官方 Android 客户端关闭翻页动画并按需开启消残影闪屏，也可使用 Koharia 的无动画模式。支持安装 KOReader 的封闭式墨水屏推荐使用 KOReader 搭配漫画 OPDS 插件，从 `/api/opds/v1.2` 逐章阅读并同步进度。标准 Komga OPDS v1.2（`/opds/v1.2/catalog`）支持 OPDS-PSE 和 `?convert=jpeg` 按需转码。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
+- **系列分卷元数据与单篇（One-shot）详情**。Komga `booksMetadata` 汇总各卷标签、作者、最早有效发行日和按卷序首个非空简介。系列简介为空时，书架使用该分卷简介。单册单篇（One-shot）固定显示「单篇」标识，在原有 `/series/{id}` 地址提供系列与单卷一体化详情。管理员可在同一窗口编辑系列与单卷元数据，并在同一事务内保存。
+- **Android 手机和平板首选官方 Android 客户端**。远端连接模式无需手机常驻本机服务，首次启动提供电纸书模式（远程）、阅读器模式（远程）与服务器 + 阅读器模式（本机内嵌服务）三选一引导，内置 Mihon 经典默认浅/深色配色原生阅读器；在移动蜂窝网络下下载 APK 或通过内嵌服务拉取离线元数据包均提供确认/跳过保护。服务端继续兼容 **Koharia** 与 **Mihon（Komga 扩展）**，提供联合检索、`relevance` 排序、90 天进度重置墓碑、Komga SSE、分页作者接口与 HTTP `gzip`。
+- **墨水屏与 OPDS**。开放式 Android 墨水屏可在官方 Android 客户端选择「电纸书模式」，优先打开 `/eink`（连接旧版服务端 404 时平滑回退标准书架）并默认使用原生阅读器，支持零动画纯黑白界面、运行时反射硬件 EPD 全刷（失败回退 `250ms` 白黑双闪消残影）、`PageUp`/`PageDown`/方向键/音量键翻页及条漫 `85%` 视口按屏步进；也可使用 Koharia 的无动画模式。支持安装 KOReader 的封闭式墨水屏推荐使用 KOReader 搭配漫画 OPDS 插件，从 `/api/opds/v1.2` 逐章阅读并同步进度。标准 Komga OPDS v1.2（`/opds/v1.2/catalog`）支持 OPDS-PSE 和 `?convert=jpeg` 按需转码。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
 
 ### 3. 多存储源共存、分层联合库与自动化流水线
 
@@ -79,14 +83,14 @@
   - 支持独立专用代理（`http` / `https` / `socks5` / `socks5h`），统一加速 Bangumi、元数据市场/封面抓取与 GitHub 更新检测，**不影响 115 与 WebDAV 直连流量**。
 - **Bangumi 单向进度追踪**在至少读完一卷或一话后触发，按账号向 Bangumi 同步卷进度（`vol_status`）和话进度（`ep_status`）。
 - **NSFW 精准分级与默认隐藏**：严格依据 Bangumi 官方 `nsfw: true` 字段与扩展源分级规则（如 `gallery_v1` 严格按 `Non-H` 分类豁免，辅以未命中目录成人关键词识别与手动锁定）标记，默认隐藏；支持按用户授权与个人开关独立控制。
-- **多用户分权体系、跨平台更新与自升级、AI Agent API**。支持 1 个主管理员和多个普通用户（`argon2id` 密码哈希），按账号分配书库及 NSFW 访问权限。阅读数据、客户端设置、API Key 与 Bangumi 追踪均按账号隔离。接口支持 Session Cookie、HTTP Basic Auth、Bearer 和 `X-API-Key`。服务端每 24 小时检测更新，支持校验 `SHA256SUMS` 后自升级，也可导出脱敏诊断日志。管理员专属 `/api/agent/v1` 支持查询扩展数据源、绑定元数据和调度多源刮削。[Agent API 参考手册](docs/AGENT_API.md)
+- **多用户分权体系、跨平台更新与自升级、AI Agent API**。支持 1 个主管理员和多个普通用户（`argon2id` 密码哈希），按账号分配书库及 NSFW 访问权限。阅读数据、客户端设置、API Key 与 Bangumi 追踪均按账号隔离。接口支持 Session Cookie、HTTP Basic Auth、Bearer 和 `X-API-Key`；受保护真实封面在携带经核验的 `?u=<userId>&v=<coverVer>` 且非 NSFW 显示账号时返回 `private, max-age=300, must-revalidate` 与 `ETag`（未带作用域或开启 NSFW 显示的账号返回 `private, no-cache` + `ETag`），占位回退与正文页图保持 `private, no-store`。服务端每 24 小时检测更新，支持校验 `SHA256SUMS` 后自升级，也可导出脱敏诊断日志；本地与桌面端在移动蜂窝网络下同步保护远程离线包下载。管理员专属 `/api/agent/v1` 支持查询扩展数据源、绑定元数据和调度多源刮削。[Agent API 参考手册](docs/AGENT_API.md)
 
 ---
 
 ## 尚不支持
 
 - 固实（Solid）RAR、分卷 RAR、7z（非固实加密 ZIP / RAR4 / RAR5 已支持在网页阅读器输入并记住解压密码，同文件夹自动复用并在后台集中查看或清空）
-- 设置了非空打开密码的 PDF，以及 `epub`、`mobi` 等流式排版电子书格式
+- 设置了非空打开密码的 PDF；主书库目录扫库仍不支持 `epub`、`mobi` 等流式排版电子书格式（但「发送到 Kobo（`/kobo-send`）」支持上传 `.epub` / `.kepub.epub` 并自动转为 KePub 推送至个人 Kobo 设备）
 - 对远程网盘或本地磁盘上的原始文件执行上传、删除、移动或重命名（书库始终只读访问你的漫画源文件）
 - 公开自助注册（普通用户均由管理员在后台统一创建与授权）
 - 上游 `downurl` 或 WebDAV 服务端不支持 HTTP `Range` 时静默整包下载（会明确返回 `501 RANGE_NOT_SUPPORTED`）
@@ -99,7 +103,7 @@
 
 ### 方式一：Windows 下载即用
 
-1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v3.6.3_windows_amd64.zip`）并解压。
+1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v3.7.0_windows_amd64.zip`）并解压。
 2. 双击运行 `mangaalpha.exe`（无控制台黑窗，自动常驻系统托盘）后，默认浏览器会自动打开 `http://127.0.0.1:25600/` 并引导完成首次管理员用户名与密码设置；点击托盘小鱼图标可随时打开书架，右键菜单可打开管理后台、数据目录、运行日志（`mangaalpha.log`）或安全退出服务。如需以无托盘命令行/Windows 服务模式运行，可附加 `--no-tray` 参数。
 3. 数据默认存储在 `%LOCALAPPDATA%\fake-komga-115\data`（保持兼容，原地升级无需迁移目录）。
 
@@ -124,7 +128,7 @@ docker run -d \
   -v fake-komga-115-data:/data \
   -v /share/manga:/manga:ro \
   -e TZ=Asia/Shanghai \
-  blacktal/fake-komga-115:v3.6.3
+  blacktal/fake-komga-115:v3.7.0
 ```
 
 > 从 `v2.3.0` 起，GitHub Release 桌面/服务端压缩包与本地构建产物名统一为 `mangaalpha`；Docker 镜像名 `blacktal/fake-komga-115`、容器入口、`FK115_*` 环境变量与既有默认数据路径保持不变。已有容器升级时请保留 `/data` 数据卷，建议固定版本标签升级。
@@ -140,11 +144,15 @@ make build
 ./mangaalpha
 ```
 
-### 官方 Android 客户端（远端连接 + 本机服务双模式）
+### 官方 Android 客户端（远端连接 + 本机服务两种架构）
 
-下载官方签名包 `mangaalpha-arm64.apk`，支持 Android 8.0+ ARM64 设备。首次启动时可连接现有 MangaAlpha 服务器，使用服务器账号在设备间同步阅读数据，也可在手机上启动内嵌服务，管理手机目录（SAF）、115 和 WebDAV 书库。两种模式均提供内置原生阅读器，并可在「手机端设置」切换。[APK 下载](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
+下载官方签名包 `mangaalpha-arm64.apk`，支持 Android 8.0+ ARM64 设备。首次启动提供三选一引导：
 
-本机模式可按需向局域网提供服务。两种模式均可从「手机端设置」检查应用更新、校验 APK 并导出脱敏诊断日志。
+- **电纸书模式（连接远程服务器）**：优先进入 `/eink` 黑白分页书架（连接旧服务端返回 404 时自动回退标准书架）并默认使用原生阅读器；
+- **阅读器模式（连接远程服务器）**：使用常规书架与原生 Mihon 阅读器，不启动本机服务或常驻通知；
+- **服务器 + 阅读器模式（本机内嵌服务）**：在手机上运行内嵌纯 Go 服务，管理手机目录（SAF）、115 和 WebDAV 书库，可按需开启局域网共享。
+
+两种架构均可在「手机端设置」切换模式、检查应用更新（移动蜂窝网络下下载前二次确认）、校验 `SHA256SUMS` 并导出脱敏诊断日志；本机服务模式同时通过蜂窝网络状态桥接保护离线元数据包下载。[APK 下载](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
 
 ### 命令行参数与环境变量
 
@@ -155,9 +163,10 @@ make build
 | `--data-dir` | `FK115_DATA_DIR` | Windows: `%LOCALAPPDATA%\fake-komga-115\data`<br>其他平台: `./data` | SQLite 数据库、Bangumi 索引、封面与缓存目录 |
 | `--open-browser` | `FK115_OPEN_BROWSER` | Windows: `true` / 其他: `false` | 启动后是否自动打开浏览器 |
 | `--no-tray` | `FK115_NO_TRAY` | `false` | 仅 Windows 生效：禁用系统托盘图标，以无界面后台模式运行 |
+| `--trusted-proxies` | `FK115_TRUSTED_PROXIES` | 默认信任回环与常见私网段 | 逗号分隔的可信反向代理 IP/CIDR（传 `none` 禁用） |
 | `--version` | — | — | 打印版本号并退出 |
 
-> 公网反代或无人值守首次部署另支持 `FK115_TRUSTED_PROXIES`、`FK115_ADMIN_USERNAME`、`FK115_ADMIN_PASSWORD`，详见 [docs/REVERSE_PROXY.md](docs/REVERSE_PROXY.md)。
+> 无人值守首次部署另支持 `FK115_ADMIN_USERNAME`、`FK115_ADMIN_PASSWORD`，可信代理与公网部署清单详见 [docs/REVERSE_PROXY.md](docs/REVERSE_PROXY.md)。
 
 ---
 
@@ -179,10 +188,11 @@ make build
 
 ### 连接客户端与 AI Agent
 
-1. **官方 Android 客户端（Android 手机、平板及墨水屏首选）**。下载 `mangaalpha-arm64.apk`，首次打开选择「连接远端服务器」，填入 `http://<服务器IP>:25600` 后登录，即可使用完整书架与内置原生阅读器。Android 墨水屏可在阅读设置中关闭翻页动画并开启消残影闪屏。[Releases](https://github.com/xJogger/MangaAlpha/releases/latest)
+1. **官方 Android 客户端（Android 手机、平板及墨水屏首选）**。下载 `mangaalpha-arm64.apk`，首次打开按设备选择「电纸书模式（连接远程服务器）」或「阅读器模式（连接远程服务器）」，填入服务器地址后登录，即可使用 `/eink` 或完整书架与内置原生阅读器。[Releases](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
 2. **Koharia 与 Mihon（第三方 Komga 客户端）**。Koharia 新增 Komga 服务器时填入 `http://<服务器IP>:25600` 与账号密码，或使用个人 API Key。Mihon 安装 Komga 扩展后填入同一地址与账号密码。[Koharia](https://github.com/Mister-album/Koharia) · [Mihon](https://mihon.app/)
-3. **KOReader（封闭式墨水屏推荐）**。安装漫画 OPDS 插件后，在 `OPDS catalog (Comic)` 填入 `http://<服务器IP>:25600/api/opds/v1.2` 与账号密码，支持章节直读、前后章节导航、章末切换下一章和双向进度同步。其他标准 OPDS 客户端可接入 `http://<服务器IP>:25600/opds/v1.2/catalog`，使用 OPDS-PSE 在线页流与 OpenSearch 搜索。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
-4. **AI Agent 治理**。携带 `Authorization: Bearer <API_KEY>` 请求 `GET /api/agent/v1/manifest` 可发现管理能力。[Agent API 参考手册](docs/AGENT_API.md)
+3. **Kobo 阅读器（无线书库同步与 `/kobo-send`）**。在网页「账号设置（`/account#kobo`）」添加 Kobo 设备并选择机型或自定义分辨率，将生成的同步链接填入 Kobo 配置文件的 `[OneStoreServices]` `api_endpoint`，即可无线同步勾选了「同步到 Kobo」的收藏夹/阅读列表及 `/kobo-send` 上传的 EPUB。
+4. **KOReader（封闭式墨水屏推荐）**。安装漫画 OPDS 插件后，在 `OPDS catalog (Comic)` 填入 `http://<服务器IP>:25600/api/opds/v1.2` 与账号密码，支持章节直读、前后章节导航、章末切换下一章和双向进度同步。其他标准 OPDS 客户端可接入 `http://<服务器IP>:25600/opds/v1.2/catalog`，使用 OPDS-PSE 在线页流与 OpenSearch 搜索。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
+5. **AI Agent 治理**。携带 `Authorization: Bearer <API_KEY>` 请求 `GET /api/agent/v1/manifest` 可发现管理能力。[Agent API 参考手册](docs/AGENT_API.md)
 
 ---
 

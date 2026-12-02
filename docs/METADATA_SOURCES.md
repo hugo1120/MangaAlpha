@@ -406,3 +406,9 @@ CREATE TABLE gallery_meta (
 3. **负缓存与自动熔断器**：
    - 404 或非图片魔数等失败写入 **5 分钟** 负缓存，避免短时间反复请求失效地址；
    - 上游返回 HTTP `403`、`429` 或 `503` 时自动打开熔断器并按指数退避进入冷却：**`30s → 60s → 180s → 10m`（封顶）**，冷却期内直接拦截请求直到恢复 `200 OK` 后自动复位。
+4. **蜂窝计量网络保护（移动端 / 内嵌服务）**：
+   - 当 Android 内嵌服务检测到设备处于移动蜂窝计量网络（经 `mobile.SetNetworkMetered` 同步至 `internal/netguard`）时，所有远程离线包下载（含 Bangumi 离线索引及扩展元数据 `offline_sqlite`、`tag_dictionary`、`mapping_pack`）均受保护：
+     - **手动触发需二次确认**：未授权时返回 `409 Conflict`（`code: "CELLULAR_CONFIRM_REQUIRED"`），确认后可通过请求体 `"allowCellular": true` 或查询参数 `?allow_cellular=1` 单次放行；
+     - **定时同步自动跳过**：周期性定时更新检测到计量网络时直接跳过（`skipped` / `skipped_metered`）；
+     - **本地导入不受影响**：通过 Web 上传（`POST /admin/api/metadata/sources/upload`）或引用本机 `localPath` 同步不发起外网下载，不受蜂窝守卫拦截；
+     - **多包同步逐包复检**：同步含多个 `packs` 的远程映射包清单时，每次拉取子包前都会重新核验网络计量状态，切换为蜂窝网络即刻中止跳过。

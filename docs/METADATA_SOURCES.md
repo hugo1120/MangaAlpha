@@ -208,7 +208,7 @@ MangaAlpha 原生支持将导出的只读 Komga `database.sqlite` 作为离线�
 
 - **接口端点**：`POST /admin/api/metadata/sources/upload`（受 `requireAdmin`、同源 CSRF 与 `X-FK115-User-Id` 校验保护）。
 - **流式协议**。使用 `multipart/form-data`，支持 `name`、`sourceId`、`description`、`kind`、`enabled`、`tagDictSourceId`、`tagDisplayMode`、`autoUpdate` 和一个 `file` 字段。服务端逐块暂存上传文件，支持 `.sqlite`、`.sqlite3`、`.db`、`.zip`、`.gz`、`.zst`，单文件上限 **10 GiB**。读完整个 multipart 请求并验证 SQLite 文件头、表结构及 Sidecar 索引后，才发布新源（`201 Created`）或替换已有源（`200 OK`）。
-- **临时空间**。系统临时目录需要容纳上传文件。导入目录同时需要容纳解压后的 SQLite、正在构建的 Sidecar 和覆盖时保留的旧文件。ZIP 还需要一份压缩包副本用于读取中央目录。系统临时目录与数据目录位于同一磁盘时，按各项空间之和预留容量。
+- **临时空间**。上传暂存直接写入 `<DataDir>/extmeta/tmp`（请求结束后自动清理，服务启动时自动清理异常中断残留文件，不再占用系统临时目录 / C 盘 `%TEMP%` / 容器 `/tmp` / Android 不可写路径）。导入期间 `<DataDir>` 需同时容纳上传暂存、解压后的 SQLite、正在构建的 Sidecar 与覆盖时保留的旧文件；ZIP 还需一份压缩包副本用于读取中央目录。
 - **反向代理**。请求体上限需计入 multipart 边界与表单字段。服务端总请求体上限为 **10 GiB + 2 MiB**。可将 Nginx 的 `client_max_body_size` 或 Caddy 的 `request_body max_size` 设为 `10739515392` 字节，并为上传、解压和索引构建预留足够的超时。
 
 ### 4.2 本机 `localPath` 挂载与 `-wal` Checkpoint 注意事项

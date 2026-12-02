@@ -106,7 +106,7 @@
 
 1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v3.7.0_windows_amd64.zip`）并解压。
 2. 双击运行 `mangaalpha.exe`（无控制台黑窗，自动常驻系统托盘）后，默认浏览器会自动打开 `http://127.0.0.1:25600/` 并引导完成首次管理员用户名与密码设置；点击托盘小鱼图标可随时打开书架，右键菜单可打开管理后台、数据目录、运行日志（`mangaalpha.log`）或安全退出服务。如需以无托盘命令行/Windows 服务模式运行，可附加 `--no-tray` 参数。
-3. 数据默认存储在 `%LOCALAPPDATA%\fake-komga-115\data`（保持兼容，原地升级无需迁移目录）。
+3. **数据目录策略（v3.7.0+）**：未显式传入 `--data-dir` / `FK115_DATA_DIR` 时，全新安装默认优先在 `mangaalpha.exe` 同目录创建并使用 `data` 文件夹（避免长期占用 C 盘空间）；若安装目录无读写权限（如 `C:\Program Files\`）则自动回退至 `%LOCALAPPDATA%\fake-komga-115\data`。从旧版原地升级且 C 盘已有主库 `fake-komga-115.db` 时会自动沿用旧目录，零数据丢失；如需迁出 C 盘，右键托盘退出程序后将旧数据目录整体复制到 `mangaalpha.exe` 同目录并命名为 `data` 即可自动切换。
 
 ### 方式二：Linux / macOS 二进制运行
 
@@ -161,7 +161,7 @@ make build
 | --- | --- | --- | --- |
 | `--host` | `FK115_HOST` | `0.0.0.0` | HTTP 监听地址 |
 | `--port` | `FK115_PORT` | `25600` | HTTP 监听端口 |
-| `--data-dir` | `FK115_DATA_DIR` | Windows: `%LOCALAPPDATA%\fake-komga-115\data`<br>其他平台: `./data` | SQLite 数据库、Bangumi 索引、封面与缓存目录 |
+| `--data-dir` | `FK115_DATA_DIR` | Windows: 优先 `<exeDir>\data`（已有 C 盘旧库沿用旧目录，无写权限回退 `%LOCALAPPDATA%\fake-komga-115\data`）<br>Linux / macOS: `./data`（服务部署建议显式传绝对路径）<br>Docker: `/data` | SQLite 数据库、Bangumi 索引、封面与缓存目录 |
 | `--open-browser` | `FK115_OPEN_BROWSER` | Windows: `true` / 其他: `false` | 启动后是否自动打开浏览器 |
 | `--no-tray` | `FK115_NO_TRAY` | `false` | 仅 Windows 生效：禁用系统托盘图标，以无界面后台模式运行 |
 | `--trusted-proxies` | `FK115_TRUSTED_PROXIES` | 默认信任回环与常见私网段 | 逗号分隔的可信反向代理 IP/CIDR（传 `none` 禁用） |

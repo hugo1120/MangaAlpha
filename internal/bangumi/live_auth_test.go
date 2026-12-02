@@ -121,6 +121,64 @@ type bangumiErrReader struct {
 	err error
 }
 
+func TestPublicCoverVerificationUsesIndependentLimiter(t *testing.T) {
+	client := NewLiveClient()
+	client.limiter = rate.NewLimiter(0, 0)
+	client.readToken = func(context.Context) string {
+		t.Error("public cover verification tried to read a bearer token")
+		return ""
+	}
+	for _, tc := range []struct {
+		name   string
+		code   int
+		rating string
+		public bool
+	}{
+		{"public", http.StatusOK, `,"nsfw":false`, true},
+		{"private", http.StatusOK, `,"nsfw":true`, false},
+		{"unknown", http.StatusOK, "", false},
+		{"missing", http.StatusNotFound, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const publicCover = "https://lain.bgm.tv/pic/cover/c/verified.jpg"
+			checks, downloads := 0, 0
+			client.http = newLiveHTTPClient(matchingTransport(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				if r.Header.Get("Authorization") != "" {
+					t.Error("public cover request carried authorization")
+				}
+				switch r.URL.String() {
+				case "https://api.bgm.tv/v0/subjects/303":
+					checks++
+					w.WriteHeader(tc.code)
+					_, _ = io.WriteString(w, `{"id":303,"images":{"common":"`+publicCover+`"}`+tc.rating+`}`)
+				case publicCover:
+					downloads++
+					_, _ = io.WriteString(w, "fixture-cover")
+				default:
+					t.Errorf("unexpected request URL: %s", r.URL)
+					w.WriteHeader(http.StatusNotFound)
+				}
+				return w.Result(), nil
+			}))
+			if _, err := client.SubjectByID(t.Context(), 303); err == nil || checks != 0 {
+				t.Fatalf("metadata lookup bypassed its limiter: checks=%d err=%v", checks, err)
+			}
+			data, err := client.FetchCoverBytes(t.Context(), "https://lain.bgm.tv/pic/cover/c/unverified.jpg", 303)
+			if tc.public {
+				if err != nil || string(data) != "fixture-cover" || downloads != 1 {
+					t.Fatalf("public cover: bytes=%q downloads=%d err=%v", data, downloads, err)
+				}
+			} else if !errors.Is(err, ErrCoverUnavailable) || len(data) != 0 || downloads != 0 {
+				t.Fatalf("blocked cover: bytes=%q downloads=%d err=%v", data, downloads, err)
+			}
+			if checks != 1 {
+				t.Fatalf("public visibility checks = %d, want 1", checks)
+			}
+		})
+	}
+}
+
 func (r bangumiErrReader) Read([]byte) (int, error) {
 	return 0, r.err
 }

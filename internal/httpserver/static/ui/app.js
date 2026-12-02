@@ -2290,13 +2290,15 @@
     const btn = top ? 'btn btn-sm' : 'btn';
     return `
       <nav class="${top ? 'shelf-pager-top' : 'pagination'}" aria-label="${top ? '顶部分页' : '底部分页'}">
-        <button type="button" class="${btn}" id="pg-prev${suffix}" ${page <= 0 ? 'disabled' : ''}>← 上一页</button>
+        <button type="button" class="${btn}" id="pg-prev${suffix}" aria-label="上一页" ${page <= 0 ? 'disabled' : ''}>← <span class="shelf-pager-label">上一页</span></button>
         <form class="shelf-page-jump" id="pg-jump${suffix}">
+          ${top ? '' : '<label class="pagination-info" for="pg-input">第</label>'}
           <input type="text" inputmode="numeric" id="pg-input${suffix}" aria-label="页码" value="${page + 1}">
-          <span class="pagination-info">/ 共 ${totalPages} 页</span>
+          <span class="pagination-info">/ ${top ? '共 ' : ''}${totalPages} 页</span>
           <button type="submit" class="${btn}">跳转</button>
         </form>
-        <button type="button" class="${btn}" id="pg-next${suffix}" ${page + 1 >= totalPages ? 'disabled' : ''}>下一页 →</button>
+        ${top ? `<span class="pagination-info shelf-pager-position" aria-label="第 ${page + 1} 页，共 ${totalPages} 页">${page + 1} / ${totalPages}</span>` : ''}
+        <button type="button" class="${btn}" id="pg-next${suffix}" aria-label="下一页" ${page + 1 >= totalPages ? 'disabled' : ''}><span class="shelf-pager-label">下一页</span> →</button>
       </nav>`;
   }
 
@@ -2455,7 +2457,7 @@
   function coverThumbURL(type, id, version = state.coverVer) {
     const uid = currentUserId();
     const scope = uid ? `u=${encodeURIComponent(uid)}&` : '';
-    return `/api/v1/${type}/${encodeURIComponent(id)}/thumbnail?${scope}v=${encodeURIComponent(version)}`;
+    return `/api/v1/${type}/${encodeURIComponent(id)}/thumbnail?${scope}v=${encodeURIComponent(version)}&defer=1`;
   }
 
   function isSeriesPath(seriesID) {
@@ -13113,6 +13115,55 @@
       renderAdminBangumi(target);
     }
   });
+
+  const coverRetryDelays = [1500, 2500, 4000];
+  const coverRetries = new WeakMap();
+
+  function clearCoverRetry(img, retry) {
+    clearTimeout(retry.timer);
+    coverRetries.delete(img);
+    img.classList.remove('cover-warming');
+  }
+
+  function handleCoverEvent({ target: img, type }) {
+    if (img.tagName !== 'IMG') return;
+    let retry = coverRetries.get(img);
+    if (retry && (type === 'load' || retry.src !== img.src || retry.fallback)) {
+      clearCoverRetry(img, retry);
+      retry = undefined;
+    }
+    if (type !== 'error' || !img.isConnected || !img.src || retry?.timer != null) return;
+
+    const url = new URL(img.src);
+    if (url.origin !== location.origin || !/^\/api\/v1\/(series|books)\/[^/]+\/thumbnail$/.test(url.pathname) ||
+        url.searchParams.get('defer') !== '1') return;
+
+    if (!retry) {
+      retry = { src: img.src, attempt: 0, timer: null, fallback: false };
+      coverRetries.set(img, retry);
+      img.classList.add('cover-warming');
+    }
+    if (retry.attempt === coverRetryDelays.length) {
+      url.searchParams.delete('defer');
+      retry.fallback = true;
+      img.src = url.href;
+      retry.src = img.src;
+      return;
+    }
+    retry.timer = setTimeout(() => {
+      retry.timer = null;
+      if (!img.isConnected || img.src !== retry.src) {
+        clearCoverRetry(img, retry);
+        return;
+      }
+      url.searchParams.set('_r', String(++retry.attempt));
+      img.src = url.href;
+      retry.src = img.src;
+    }, coverRetryDelays[retry.attempt]);
+  }
+
+  document.addEventListener('error', handleCoverEvent, true);
+  document.addEventListener('load', handleCoverEvent, true);
 
   // --- Reader Return Silent Refresh ---
 

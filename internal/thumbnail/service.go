@@ -52,6 +52,11 @@ const (
 
 var errBangumiCoverUnavailable = errors.New("Bangumi cover unavailable")
 
+// ErrCoverWarming indicates that cover resolution is continuing in the background.
+var ErrCoverWarming = errors.New("cover is warming")
+
+var foregroundBudget = 4 * time.Second
+
 type bgmNSFWFailure struct {
 	consecutive int
 	until       time.Time
@@ -286,7 +291,6 @@ func (s *Service) GetForThumbnail(ctx context.Context, seriesID string) (Data, b
 }
 
 func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, bool, error)) (Data, bool, error) {
-	const foregroundBudget = 1500 * time.Millisecond
 	const backgroundBudget = 20 * time.Second
 	if err := ctx.Err(); err != nil {
 		return Data{}, false, err
@@ -309,7 +313,12 @@ func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, 
 	case <-ctx.Done():
 		return Data{}, false, ctx.Err()
 	case <-timer.C:
-		return Data{}, false, nil
+		select {
+		case result := <-ready:
+			return result.data, result.found, result.err
+		default:
+			return Data{}, false, ErrCoverWarming
+		}
 	case result := <-ready:
 		return result.data, result.found, result.err
 	}

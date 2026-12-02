@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"image"
@@ -204,6 +205,84 @@ INSERT INTO series_metadata(series_id,updated_at) VALUES('series','2026-01-01T00
 	}
 	request("reader", seriesPath+scoped, enabled.Header().Get("ETag"), http.StatusNotFound)
 	request("reader", bookPath+scoped, enabled.Header().Get("ETag"), http.StatusNotFound)
+}
+
+func TestKomgaThumbnailWarmingOptIn(t *testing.T) {
+	f := newAdminV34Fixture(t)
+	f.library(t, "catalog", "Catalog", true)
+	f.book(t, "catalog", "series", "volume", false)
+	request := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.SetBasicAuth("owner", v33TestPassword)
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		return rec
+	}
+	assertPlaceholder := func(rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" ||
+			rec.Header().Get("Cache-Control") != "private, no-store" || rec.Body.Len() == 0 ||
+			rec.Header().Get("Retry-After") != "" || rec.Header().Get("X-FK115-Cover-Status") != "" {
+			t.Errorf("placeholder response: status=%d headers=%v bytes=%d", rec.Code, rec.Header(), rec.Body.Len())
+		}
+	}
+	paths := []string{"/api/v1/series/series/thumbnail", "/api/v1/books/volume/thumbnail"}
+	for _, path := range paths {
+		assertPlaceholder(request(path + "?defer=1"))
+	}
+	f.exec(t, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,cover_source,updated_at)
+VALUES('series',42,'bangumi',CURRENT_TIMESTAMP);
+INSERT INTO book_metadata(book_id,bgm_subject_id,cover_source,updated_at)
+VALUES('volume',43,'bangumi',CURRENT_TIMESTAMP)`)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	raw := makeTestPNGBytes(t, 20, 40, 190)
+	f.thumbs.SetBangumiCoverFetcher(func(ctx context.Context, _ string, _ int64) ([]byte, error) {
+		select {
+		case <-release:
+			return raw, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	type response struct {
+		path     string
+		deferred bool
+		rec      *httptest.ResponseRecorder
+	}
+	responses := make(chan response, len(paths)*2)
+	for _, path := range paths {
+		go func() { responses <- response{path, true, request(path + "?defer=1")} }()
+		go func() { responses <- response{path, false, request(path)} }()
+	}
+	for range cap(responses) {
+		got := <-responses
+		if !got.deferred {
+			assertPlaceholder(got.rec)
+			continue
+		}
+		rec := got.rec
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Cache-Control") != "private, no-store" ||
+			rec.Header().Get("Retry-After") != "2" || rec.Header().Get("X-FK115-Cover-Status") != "warming" ||
+			rec.Body.Len() != 0 {
+			t.Errorf("%s deferred response: status=%d headers=%v bytes=%d", got.path, rec.Code, rec.Header(), rec.Body.Len())
+		}
+	}
+	close(release)
+	for _, path := range paths {
+		rec := request(path + "?defer=1&_r=1")
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/jpeg" || rec.Body.Len() == 0 {
+			t.Errorf("%s warmed response: status=%d headers=%v bytes=%d", path, rec.Code, rec.Header(), rec.Body.Len())
+		}
+	}
 }
 
 func TestV363PaginatedSeriesDetail(t *testing.T) {

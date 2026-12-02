@@ -883,6 +883,11 @@ test('top and bottom shelf pagers share submit logic and stay outside the filter
   assert.match(html, /class="shelf-pager-top"/);
   assert.match(html, /class="pagination"/);
   assert.match(html, /\/ 共 9 页/);
+  assert.match(html, /class="pagination-info shelf-pager-position"[^>]*>1 \/ 9<\/span>/);
+  assert.equal((html.match(/\bshelf-pager-position\b/g) || []).length, 1);
+  assert.match(html, /<label class="pagination-info" for="pg-input">第<\/label>[\s\S]*?\/ 9 页/);
+  assert.match(html, /id="pg-prev-top" aria-label="上一页"[^>]*>← <span class="shelf-pager-label">上一页<\/span>/);
+  assert.match(html, /id="pg-next-top" aria-label="下一页"[^>]*><span class="shelf-pager-label">下一页<\/span> →/);
 
   const submit = (suffix, value) => {
     const input = h.doc.getElementById('pg-input' + suffix);
@@ -903,6 +908,125 @@ test('top and bottom shelf pagers share submit logic and stay outside the filter
   assert.equal(submit('-top', '99999999999999999999'), '');
   h.doc.getElementById('pg-next-top').onclick();
   assert.deepEqual(h.navigated, ['/libraries/lib1?page=2', '/libraries/lib1?page=8', '/libraries/lib1?page=1']);
+});
+
+test('mobile shelf pagination fits two equal buttons above a centered jump form', () => {
+  const css = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
+  const mobile = css.slice(css.indexOf('@media (max-width: 640px)'), css.indexOf('@media (max-width: 520px)'));
+  assert.match(css, /\.shelf-page-jump input \{[^}]*height: 36px;[^}]*var\(--border-strong\)[^}]*var\(--radius-sm\)[^}]*font-size: 13.5px;[^}]*tabular-nums/);
+  assert.match(css, /\.shelf-pager-top \.shelf-page-jump input \{\s*height: 30px;/);
+  assert.match(mobile, /\.pagination \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);\s*grid-template-areas:\s*"prev next"\s*"jump jump";\s*gap: 10px;/);
+  assert.match(mobile, /\.pagination #pg-prev \{\s*grid-area: prev;/);
+  assert.match(mobile, /\.pagination #pg-next \{\s*grid-area: next;/);
+  assert.match(mobile, /\.pagination \.shelf-page-jump \{\s*grid-area: jump;\s*justify-content: center;/);
+  assert.match(mobile, /\.pagination \.shelf-page-jump input,\s*\.pagination \.shelf-page-jump \.btn \{\s*height: 32px;/);
+  assert.doesNotMatch(mobile, /flex:\s*1 1 120px/);
+  assert.match(mobile, /\.shelf-toolbar \{\s*flex-wrap: nowrap;/);
+  assert.match(mobile, /#shelf-count \{\s*display: block;\s*min-width: 0;\s*overflow: hidden;\s*text-overflow: ellipsis;/);
+  assert.match(mobile, /\.shelf-pager-top \.shelf-page-jump,\s*\.shelf-pager-top \.shelf-pager-label \{\s*display: none;/);
+  assert.match(mobile, /\.shelf-pager-top \.shelf-pager-position \{\s*display: inline;/);
+});
+
+function createCoverRetryHarness() {
+  const origin = 'https://fixture.example';
+  const listeners = new Map();
+  const timers = new Set();
+  const context = vm.createContext({
+    URL,
+    location: { origin },
+    state: { coverVer: 17 },
+    currentUserId: () => 'reader',
+    document: { addEventListener(type, listener, capture) {
+      assert.equal(capture, true);
+      listeners.set(type, listener);
+    } },
+    setTimeout(run, delay) {
+      const timer = { run, delay };
+      timers.add(timer);
+      return timer;
+    },
+    clearTimeout(timer) { timers.delete(timer); },
+  });
+  vm.runInContext([
+    extractSlice('  function coverThumbURL(', '  function isSeriesPath('),
+    extractSlice('  const coverRetryDelays', '  // --- Reader Return Silent Refresh ---'),
+    'globalThis.retries = coverRetries;',
+  ].join('\n'), context);
+  return {
+    timers,
+    retries: context.retries,
+    image(type = 'series') {
+      const classes = new Set();
+      return {
+        tagName: 'IMG',
+        src: origin + context.coverThumbURL(type, 'volume'),
+        isConnected: true,
+        classes,
+        classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name) },
+      };
+    },
+    dispatch(type, target) { listeners.get(type)({ type, target }); },
+    fireTimer(delay) {
+      assert.equal(timers.size, 1);
+      const [timer] = timers;
+      assert.equal(timer.delay, delay);
+      timers.delete(timer);
+      timer.run();
+    },
+  };
+}
+
+test('SPA cover errors retry with distinct URLs and fall back once', () => {
+  const h = createCoverRetryHarness();
+  const img = h.image();
+  assert.match(img.src, /\/api\/v1\/series\/volume\/thumbnail\?u=reader&v=17&defer=1$/);
+  for (const [i, delay] of [1500, 2500, 4000].entries()) {
+    h.dispatch('error', img);
+    h.dispatch('error', img);
+    assert.equal(img.classes.has('cover-warming'), true);
+    h.fireTimer(delay);
+    assert.ok(img.src.endsWith(`&defer=1&_r=${i + 1}`));
+  }
+  h.dispatch('error', img);
+  assert.ok(img.src.endsWith('?u=reader&v=17&_r=3'));
+  assert.equal(h.timers.size, 0);
+  h.dispatch('error', img);
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.retries.has(img), false);
+});
+
+test('SPA cover retry clears on load, disconnect or source replacement', () => {
+  const h = createCoverRetryHarness();
+  const img = h.image('books');
+  h.dispatch('error', img);
+  h.fireTimer(1500);
+  h.dispatch('load', img);
+  assert.equal(h.retries.has(img), false);
+  assert.equal(img.classes.has('cover-warming'), false);
+
+  for (const change of [
+    (image) => { image.isConnected = false; },
+    (image) => { image.src = 'https://fixture.example/different.png'; },
+  ]) {
+    const image = h.image('books');
+    h.dispatch('error', image);
+    change(image);
+    const src = image.src;
+    h.fireTimer(1500);
+    assert.equal(image.src, src);
+    assert.equal(h.retries.has(image), false);
+    assert.equal(image.classes.has('cover-warming'), false);
+  }
+
+  for (const src of [
+    'https://other.example/api/v1/books/volume/thumbnail?defer=1',
+    'https://fixture.example/api/v1/collections/volume/thumbnail?defer=1',
+    'https://fixture.example/api/v1/books/volume/thumbnail',
+  ]) {
+    img.src = src;
+    h.dispatch('error', img);
+    assert.equal(h.timers.size, 0);
+  }
 });
 
 test('pagination and library navigation scroll to the top after painting the grid', async () => {

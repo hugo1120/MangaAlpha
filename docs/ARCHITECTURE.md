@@ -84,7 +84,7 @@ internal/httpserver (authMiddleware + UserScope RBAC + SPA + /eink + /reader + /
 - **内置简体中文阅读器（`/reader/*`，`web/reader/` + `scripts/build-reader.sh`）**：基于上游 `Suwayomi/Suwayomi-WebUI`（`MPL-2.0`，锁定 `r3592`）构建，默认简体中文与纯黑画布，支持并行预加载入口数据、浏览器端自动裁切白边/黑边（手机 `< 900px` 默认开启、桌面默认关闭）、加密包弹窗解锁、以及通过 `GET /api/v1/books/{bookID}/load-status` 实时展示网络串流加载进度。
 - **三态省流模式与冷封面预算控制（`internal/httpserver/low_bandwidth.go` + `internal/thumbnail`）**：
   - 支持管理员三态策略（`low_bandwidth_policy`: `off` | `default_on` | `force_on`）与用户个人开关（`users.low_bandwidth_mode`）；命中省流时由受限并发工作池（`2~4` 核、最大解码像素 `40,000,000`）重采样页图至最大宽度 `1280px`、JPEG 质量 `75%`（仅在输出更小时生效），缓存 `5 分钟` 并附带 `X-FK115-Low-Bandwidth: 1`；保留 `/api/v1/books/{bookID}/pages/{pageNumber}/raw` 输出无损原图；单页慢加载（`> 3.5s` 且 `>= 1.5 MiB`）提示本卷临时开启省流。
-  - 封面请求通过 `waitForThumbnail` 限制前台 HTTP 最长等待 `1.5s`（超时先行返回占位图防阻塞详情与书架首屏），后台以 `20s` 预算继续完成下载并落盘缓存。
+  - 封面请求通过 `waitForThumbnail` 限制前台 HTTP 最长等待 `4s`、后台以 `20s` 预算继续完成下载并落盘缓存；网页 SPA 携带 `defer=1` 时前台超时返回 `503`（`Retry-After: 2`、`X-FK115-Cover-Status: warming`）并最多自动重试 3 次破缓存、最终回退占位图，非 `defer=1` 客户端继续返回占位图；Bangumi 匿名封面可见性校验使用独立限速器避免被刮削限速排队阻塞。
 - **Kobo 无线书库同步与纯 Go KePub 转换引擎（`internal/kobo` + `internal/httpserver/kobo*.go`）**：
   - **设备与范围**：支持按账号管理多台 Kobo 设备（内置 19 款 KCC 黑白/彩墨预设机型、自定义分辨率、自动识别 `x-kobo-devicemodel` 一键采用、仅同步未读选项）与收藏夹/阅读列表 `koboSync` 开关；通过 `100` 条游标分页（`x-kobo-synctoken` / `x-kobo-sync: continue`）及无游标重放实现稳定全量/增量同步。
   - **纯 Go 转换与进度映射**：漫画归档（ZIP/RAR）与 PDF 批量渲染（`RenderPDFPages`）按设备参数裁边、切分/旋转/保留宽幅双页、调节 Gamma 与彩墨消彩虹纹后输出定版 KePub；上传文字 EPUB 通过 HTML 解析注入 `koboSpan` 并规范包结构；拆页映射持久化至 `kobo_comic_page_maps`，支持跨页双向换算阅读百分比、章节位置及 `book_read_progress_tombstones` 未读重置同步。

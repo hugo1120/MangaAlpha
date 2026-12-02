@@ -45,7 +45,7 @@
 - **默认支持 PDF**：115、本地 / SMB 和 WebDAV 书库均可扫描并逐页阅读 PDF。常见单图扫描页按需直抽，JPEG 原图在无需旋转时原样传输。图文排版等复杂页由内置 PDFium WebAssembly 渲染并缓存。PDF 支持空用户密码的权限加密。
 - **网络串流加载进度可视化**：在阅读 115 / WebDAV 远程归档时，实时展示首次建索引与单页拉取/解压的来源、阶段、已缓冲字节、百分比进度条与耗时；本地或缓存命中页面零额外干扰。
 - **三态省流模式与 `/raw` 无损原图**：管理员可配置全服省流策略（关闭 / 默认开启 / 强制全服开启），用户可在阅读器或个人设置覆盖。开启后服务端有界重采样页图至最大宽度 `1280px`、JPEG 质量 `75%`（缓存 `5 分钟`，仅在体积更小时返回），单页耗时超过 `3.5s` 且体积不小于 `1.5 MiB` 时提示本卷临时开启省流；保留 `/raw` 原图接口供无损查看或保存。
-- **公网冷开书与大库查询加速**：ZIP 建索引延迟解析局部文件头 `DataOffset`，并发 `ListPages` 经 `singleflight` 合并去重，网页阅读器并行启动；内容哈希静态前端资产启用 `immutable` 缓存；冷封面受 `1.5s` 前台/`20s` 后台预算约束；单系列、多版本与外部封面查询针对无 `sqlite_stat1` 场景强制走选择性索引，避免大库全表扫描；后台系统设置表单 6 处兜底默认值（`api_rate_per_second=1`、`downurl_ttl_seconds=1200`、`range_block_size=1 MiB`、`range_cache_max_bytes=10240 MiB`、`page_cache_max_bytes=5120 MiB`、`max_page_size=100 MiB`）与真实运行默认保持一致（同时保留显式 `0` 配置）。
+- **公网冷开书与大库查询加速**：ZIP 建索引延迟解析局部文件头 `DataOffset`，并发 `ListPages` 经 `singleflight` 合并去重，网页阅读器并行启动；内容哈希静态前端资产启用 `immutable` 缓存；冷封面受 `4s` 前台/`20s` 后台预算约束（网页 SPA 携带 `defer=1` 时预热超时返回 `503` 并自动重试破缓存，第三方客户端继续返回占位图）；单系列、多版本与外部封面查询针对无 `sqlite_stat1` 场景强制走选择性索引，避免大库全表扫描；后台系统设置表单 6 处兜底默认值（`api_rate_per_second=1`、`downurl_ttl_seconds=1200`、`range_block_size=1 MiB`、`range_cache_max_bytes=10240 MiB`、`page_cache_max_bytes=5120 MiB`、`max_page_size=100 MiB`）与真实运行默认保持一致（同时保留显式 `0` 配置）。
 
 ### 2. 响应式书架、阅读历史时间线与客户端生态
 

@@ -771,6 +771,10 @@ button, input, select, textarea {
   transition: transform 0.25s ease;
 }
 
+img.cover-warming {
+  opacity: 0;
+}
+
 .poster-card:hover .poster-thumb img {
   transform: scale(1.025);
 }
@@ -1313,6 +1317,11 @@ button, input, select, textarea {
   gap: 6px;
 }
 
+.shelf-pager-top .shelf-pager-position {
+  display: none;
+  white-space: nowrap;
+}
+
 .shelf-page-jump {
   gap: 4px;
   margin: 0;
@@ -1320,14 +1329,21 @@ button, input, select, textarea {
 
 .shelf-page-jump input {
   width: 3.5em;
-  padding: 4px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  height: 36px;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
   background: var(--bg-input);
   color: var(--text);
   text-align: center;
   font: inherit;
+  font-size: 13.5px;
   font-variant-numeric: tabular-nums;
+}
+
+.shelf-pager-top .shelf-page-jump input {
+  height: 30px;
+  font-size: 12.5px;
 }
 
 .shelf-page-jump .pagination-info {
@@ -2864,12 +2880,6 @@ table.data-table .btn {
   .shelf-status {
     font-size: 12px;
   }
-  .pagination .btn {
-    flex: 1 1 120px;
-  }
-  .shelf-page-jump .btn {
-    flex: none;
-  }
   .volume-row {
     flex-direction: column;
     align-items: flex-start;
@@ -2880,6 +2890,65 @@ table.data-table .btn {
   }
   .union-layer-item {
     flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 640px) {
+  .pagination {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-areas:
+      "prev next"
+      "jump jump";
+    gap: 10px;
+  }
+  .pagination #pg-prev {
+    grid-area: prev;
+  }
+  .pagination #pg-next {
+    grid-area: next;
+  }
+  .pagination .shelf-page-jump {
+    grid-area: jump;
+    justify-content: center;
+  }
+  .pagination .shelf-page-jump input,
+  .pagination .shelf-page-jump .btn {
+    height: 32px;
+    min-height: 32px;
+  }
+  .pagination .shelf-page-jump .btn {
+    padding: 0 12px;
+  }
+  .pagination > #btn-history-more {
+    grid-column: 1 / -1;
+    justify-self: center;
+  }
+  .shelf-toolbar {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+  .shelf-toolbar #shelf-count {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .shelf-pager-top {
+    flex: none;
+    flex-wrap: nowrap;
+  }
+  .shelf-pager-top .btn {
+    width: 30px;
+    padding: 0;
+  }
+  .shelf-pager-top .shelf-page-jump,
+  .shelf-pager-top .shelf-pager-label {
+    display: none;
+  }
+  .shelf-pager-top .shelf-pager-position {
+    display: inline;
   }
 }
 

@@ -33,26 +33,28 @@ func (coverUnavailableError) Error() string          { return "Bangumi cover una
 func (coverUnavailableError) CoverUnavailable() bool { return true }
 
 type LiveClient struct {
-	baseURL         string
-	clientMu        sync.RWMutex
-	http            *http.Client
-	proxyRaw        string
-	limiter         *rate.Limiter
-	coverLimiter    *rate.Limiter
-	readToken       func(context.Context) string
-	coverRetryWaits []time.Duration
-	coverRetryWait  func(context.Context, time.Duration) error
+	baseURL           string
+	clientMu          sync.RWMutex
+	http              *http.Client
+	proxyRaw          string
+	limiter           *rate.Limiter
+	coverLimiter      *rate.Limiter
+	coverCheckLimiter *rate.Limiter
+	readToken         func(context.Context) string
+	coverRetryWaits   []time.Duration
+	coverRetryWait    func(context.Context, time.Duration) error
 }
 
 func NewLiveClient() *LiveClient {
 	tr, _ := NewBangumiTransport("", 20*time.Second)
 	return &LiveClient{
-		baseURL:         "https://api.bgm.tv",
-		http:            newLiveHTTPClient(tr),
-		limiter:         rate.NewLimiter(rate.Limit(2.0), 2),
-		coverLimiter:    rate.NewLimiter(rate.Limit(12.0), 8),
-		coverRetryWaits: []time.Duration{250 * time.Millisecond, 600 * time.Millisecond},
-		coverRetryWait:  waitCoverRetry,
+		baseURL:           "https://api.bgm.tv",
+		http:              newLiveHTTPClient(tr),
+		limiter:           rate.NewLimiter(rate.Limit(2.0), 2),
+		coverLimiter:      rate.NewLimiter(rate.Limit(12.0), 8),
+		coverCheckLimiter: rate.NewLimiter(rate.Limit(8.0), 6),
+		coverRetryWaits:   []time.Duration{250 * time.Millisecond, 600 * time.Millisecond},
+		coverRetryWait:    waitCoverRetry,
 	}
 }
 
@@ -336,10 +338,14 @@ func (c *LiveClient) SubjectByID(ctx context.Context, subjectID int64) (SubjectC
 }
 
 func (c *LiveClient) subject(ctx context.Context, subjectID int64) (apiSubjectResponse, string, error) {
+	return c.subjectWithLimiter(ctx, subjectID, c.limiter)
+}
+
+func (c *LiveClient) subjectWithLimiter(ctx context.Context, subjectID int64, limiter *rate.Limiter) (apiSubjectResponse, string, error) {
 	if subjectID <= 0 {
 		return apiSubjectResponse{}, "", ErrSubjectNotFound
 	}
-	if err := c.limiter.Wait(ctx); err != nil {
+	if err := limiter.Wait(ctx); err != nil {
 		return apiSubjectResponse{}, "", err
 	}
 	url := fmt.Sprintf("%s/v0/subjects/%d", strings.TrimRight(c.baseURL, "/"), subjectID)
@@ -514,7 +520,7 @@ func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subje
 	if !showLiveNSFW(ctx) {
 		// A local NSFW lock can override the upstream flag. Verify public
 		// visibility anonymously before downloading an image for this scope.
-		item, _, err := c.subject(ctx, subjectID)
+		item, _, err := c.subjectWithLimiter(ctx, subjectID, c.coverCheckLimiter)
 		switch {
 		case errors.Is(err, ErrSubjectNotFound), errors.Is(err, ErrNSFWBlocked):
 			return nil, ErrCoverUnavailable

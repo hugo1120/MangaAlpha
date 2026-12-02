@@ -857,6 +857,10 @@ VALUES('pb','ps','phys','pf','ps','PhysShot.cbz',123,'','sha',?,?,1,?,?,'scan')`
 }
 
 func TestColdThumbnailReturnsBeforeBangumiDownloadAndWarmsDisk(t *testing.T) {
+	originalBudget := foregroundBudget
+	foregroundBudget = 25 * time.Millisecond
+	t.Cleanup(func() { foregroundBudget = originalBudget })
+
 	store, first, _ := thumbnailTestStore(t)
 	service, err := New(store, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
@@ -898,10 +902,11 @@ VALUES(?,42,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
 	foreground := make(chan error, 1)
 	go func() {
 		data, found, err := service.GetForThumbnail(ctx, first.SeriesID)
-		if err == nil && (found || len(data.Bytes) != 0) {
-			err = fmt.Errorf("cold request returned a cover")
+		if !errors.Is(err, ErrCoverWarming) || found || len(data.Bytes) != 0 {
+			foreground <- fmt.Errorf("cold request: found=%v, bytes=%d, err=%v", found, len(data.Bytes), err)
+			return
 		}
-		foreground <- err
+		foreground <- nil
 	}()
 	select {
 	case <-started:
@@ -917,6 +922,7 @@ VALUES(?,42,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
 		t.Fatal("cold cover blocked the foreground request")
 	}
 	close(release)
+	foregroundBudget = originalBudget
 
 	data, found, err := service.GetForThumbnail(ctx, first.SeriesID)
 	if err != nil || !found || data.MediaType != "image/jpeg" || calls.Load() != 1 {
@@ -924,5 +930,16 @@ VALUES(?,42,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
 	}
 	if _, err := os.Stat(filepath.Join(service.bgmDir, "bgm_42.jpg")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWaitForThumbnailCompletedWithoutCover(t *testing.T) {
+	for _, wantErr := range []error{nil, errBangumiCoverUnavailable} {
+		data, found, err := waitForThumbnail(t.Context(), func(context.Context) (Data, bool, error) {
+			return Data{}, false, wantErr
+		})
+		if found || len(data.Bytes) != 0 || err != wantErr {
+			t.Fatalf("completed lookup: found=%v, bytes=%d, err=%v, want %v", found, len(data.Bytes), err, wantErr)
+		}
 	}
 }

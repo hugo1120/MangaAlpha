@@ -91,7 +91,7 @@ LEFT JOIN series_metadata sm ON sm.series_id=? WHERE l.id=?`, source.SeriesID, s
 	return out, nil
 }
 
-// GetBookCoverForThumbnail applies the foreground budget to the ordered cover lookup.
+// GetBookCoverForThumbnail returns ErrCoverWarming if the ordered lookup is still running.
 func (s *Service) GetBookCoverForThumbnail(ctx context.Context, bookID string) (Data, bool, error) {
 	return waitForThumbnail(ctx, func(ctx context.Context) (Data, bool, error) {
 		return s.GetBookCover(ctx, bookID)

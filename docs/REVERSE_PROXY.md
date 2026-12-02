@@ -25,7 +25,7 @@ MangaAlpha 内置了管理员强鉴权、登录限流、Argon2id 防 OOM 并发�
    - MangaAlpha 默认信任本机回环（`127.0.0.0/8`、`::1/128`）与常见 Docker/局域网私网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`），并仅对可信代理采信 `X-Forwarded-Proto` 与 `X-Forwarded-For`（用于自动给登录 Cookie 加上 `Secure` 标记、生成 HTTPS 油猴脚本地址、以及按真实访客 IP 执行登录防爆破限流）。
    - 若反代就在同一台宿主机，可进一步收紧为 `FK115_TRUSTED_PROXIES=127.0.0.1/32,::1/128`；若反代位于特定公网节点，可逗号分隔填入对应 IP/CIDR。
 4. **反代转发、缓存隔离与 Kobo 必配项**
-   - 透传 `Host`、`X-Real-IP`、`X-Forwarded-For`、`X-Forwarded-Proto`。
+   - 透传 `Host`、`X-Real-IP`、`X-Forwarded-For`、`X-Forwarded-Proto`。Nginx 使用 `$http_host` 保留客户端请求中的公网端口，供同源写请求校验。
    - 对实时同步事件流 **`/api/v1/sse/`** 关闭代理缓冲并调大读超时（例如 `3600s`），避免 Mihon / Koharia 或多标签页实时推送频繁断连（MangaAlpha 已自带 `X-Accel-Buffering: no`，但 Nginx / NPM 仍建议显式放宽超时）。
    - **静态哈希资产与受保护资源缓存区分**：内容哈希前端资产（`/ui/app.js?v=<hash>`、`/ui/app.css?v=<hash>` 与 `/reader/assets/*`）响应 `Cache-Control: public, max-age=31536000, immutable`；受权限保护的封面、正文页图与 Kobo 下载由应用按用户和 NSFW 权限动态返回 `private, max-age=300, must-revalidate` + `ETag`、`private, no-cache` + `ETag` 或 `private, no-store`，**切勿在反代或 CDN 启用通用静态资源缓存覆盖应用响应头**。
    - **Kobo 无线同步与 `/kobo-send` 上传注意事项**：
@@ -89,7 +89,7 @@ server {
     # 1. Komga SSE 实时事件流：关闭缓冲 + 长读超时
     location /api/v1/sse/ {
         proxy_pass         http://127.0.0.1:25600;
-        proxy_set_header   Host              $host;
+        proxy_set_header   Host              $http_host;
         proxy_set_header   X-Real-IP         $remote_addr;
         proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header   X-Forwarded-Proto $scheme;
@@ -104,7 +104,7 @@ server {
     # 2. 发送到 Kobo 上传接口：放宽单本默认 200 MiB（+1 MiB multipart 开销）限制
     location = /admin/api/kobo-send/upload {
         proxy_pass         http://127.0.0.1:25600;
-        proxy_set_header   Host              $host;
+        proxy_set_header   Host              $http_host;
         proxy_set_header   X-Real-IP         $remote_addr;
         proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header   X-Forwarded-Proto $scheme;
@@ -118,7 +118,7 @@ server {
     # 3. Kobo 设备无线同步端点：足额读超时 + 避免访问日志泄露 URL Token
     location ^~ /kobo/ {
         proxy_pass         http://127.0.0.1:25600;
-        proxy_set_header   Host              $host;
+        proxy_set_header   Host              $http_host;
         proxy_set_header   X-Real-IP         $remote_addr;
         proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header   X-Forwarded-Proto $scheme;
@@ -132,7 +132,7 @@ server {
     # 4. 主站、书架、内置阅读器与 Komga API
     location / {
         proxy_pass         http://127.0.0.1:25600;
-        proxy_set_header   Host              $host;
+        proxy_set_header   Host              $http_host;
         proxy_set_header   X-Real-IP         $remote_addr;
         proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header   X-Forwarded-Proto $scheme;
@@ -170,7 +170,7 @@ server {
    location /api/v1/sse/ {
        proxy_pass http://$server:$port;
        proxy_http_version 1.1;
-       proxy_set_header Host $host;
+       proxy_set_header Host $http_host;
        proxy_set_header X-Real-IP $remote_addr;
        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
        proxy_set_header X-Forwarded-Proto $scheme;
@@ -183,7 +183,7 @@ server {
    location = /admin/api/kobo-send/upload {
        proxy_pass http://$server:$port;
        proxy_http_version 1.1;
-       proxy_set_header Host $host;
+       proxy_set_header Host $http_host;
        proxy_set_header X-Real-IP $remote_addr;
        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
        proxy_set_header X-Forwarded-Proto $scheme;
@@ -196,7 +196,7 @@ server {
    location ^~ /kobo/ {
        proxy_pass http://$server:$port;
        proxy_http_version 1.1;
-       proxy_set_header Host $host;
+       proxy_set_header Host $http_host;
        proxy_set_header X-Real-IP $remote_addr;
        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
        proxy_set_header X-Forwarded-Proto $scheme;

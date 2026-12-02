@@ -196,6 +196,7 @@ function createShelfHarness({
     removeEventListener(type, listener) { if (this.events.get(type) === listener) this.events.delete(type); },
     scrollTo(opts, y) {
       this.scrollToCalls.push(opts);
+      if (typeof opts === 'number') this.scrollX = opts;
       this.scrollY = typeof opts === 'object' ? opts.top : y;
     },
     requestAnimationFrame(fn) { return setTimeout(fn, 0); },
@@ -931,11 +932,12 @@ function createCoverRetryHarness() {
   const origin = 'https://fixture.example';
   const listeners = new Map();
   const timers = new Set();
+  let userId = 'reader';
   const context = vm.createContext({
     URL,
     location: { origin },
     state: { coverVer: 17 },
-    currentUserId: () => 'reader',
+    currentUserId: () => userId,
     document: { addEventListener(type, listener, capture) {
       assert.equal(capture, true);
       listeners.set(type, listener);
@@ -955,6 +957,7 @@ function createCoverRetryHarness() {
   return {
     timers,
     retries: context.retries,
+    setUser(id) { userId = id; },
     image(type = 'series') {
       const classes = new Set();
       return {
@@ -1024,6 +1027,34 @@ test('SPA cover retry clears on load, disconnect or source replacement', () => {
     'https://fixture.example/api/v1/books/volume/thumbnail',
   ]) {
     img.src = src;
+    h.dispatch('error', img);
+    assert.equal(h.timers.size, 0);
+  }
+});
+
+test('SPA cover retry ignores malformed URLs and cancels requests scoped to the previous account', () => {
+  const malformed = createCoverRetryHarness();
+  const invalid = malformed.image();
+  invalid.src = 'http://[';
+  assert.doesNotThrow(() => malformed.dispatch('error', invalid));
+  assert.equal(malformed.timers.size, 0);
+  assert.equal(malformed.retries.has(invalid), false);
+
+  for (const onAccountChange of [
+    (h, img) => h.dispatch('error', img),
+    (h) => h.fireTimer(1500),
+  ]) {
+    const h = createCoverRetryHarness();
+    const img = h.image();
+    const src = img.src;
+    h.dispatch('error', img);
+    assert.equal(h.timers.size, 1);
+    h.setUser('another-reader');
+    onAccountChange(h, img);
+    assert.equal(img.src, src);
+    assert.equal(h.timers.size, 0);
+    assert.equal(h.retries.has(img), false);
+    assert.equal(img.classes.has('cover-warming'), false);
     h.dispatch('error', img);
     assert.equal(h.timers.size, 0);
   }
@@ -1112,6 +1143,47 @@ test('infinite append does not scroll and back restores at most five pages per h
   pages.length = 0;
   await h.ctx.renderLibraries('lib1', { shelfAnchor: other });
   assert.deepEqual(pages, [0]);
+});
+
+test('silent infinite shelf refresh restores the scroll position at DOM replacement', async () => {
+  let refreshing = false;
+  let finishPage;
+  let startPage;
+  const pageStarted = new Promise((resolve) => { startPage = resolve; });
+  const h = createShelfHarness({
+    pageSize: 1,
+    apiHandler: async (path) => {
+      if (path === '/api/v1/libraries') return [{ id: 'lib1', name: '主库' }];
+      if (!path.startsWith('/api/v1/series?')) return [];
+      const page = Number(new URLSearchParams(path.split('?')[1]).get('page'));
+      const response = { content: [{ id: 's' + page, name: 'Series ' + page }], totalElements: 2, totalPages: 2 };
+      if (refreshing && page === 1) {
+        return new Promise((resolve) => {
+          finishPage = () => resolve(response);
+          startPage();
+        });
+      }
+      return response;
+    },
+  });
+  await h.ctx.renderLibraries('lib1');
+  h.observers[0].trigger();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.ctx.state.shelfView.loadedPages, 2);
+
+  refreshing = true;
+  h.win.scrollX = 0;
+  h.win.scrollY = 100;
+  const refresh = h.ctx.renderLibraries('lib1', { silent: true });
+  await pageStarted;
+  h.win.scrollX = 12;
+  h.win.scrollY = 460;
+  finishPage();
+  await refresh;
+
+  assert.equal(h.ctx.state.shelfView.loadedPages, 2);
+  assert.deepEqual(h.win.scrollToCalls, [12]);
+  assert.equal(h.win.scrollY, 460);
 });
 
 test('single-library merged cards and legacy detail bookmarks request all visible editions', async () => {

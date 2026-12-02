@@ -228,6 +228,57 @@ INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,updated_
 			t.Errorf("versions%s lastRead = %+v, want %+v", tc.query, body.LastRead, tc.last)
 		}
 	}
+
+	t.Run("lastRead rechecks stale version IDs", func(t *testing.T) {
+		reader, err := store.CreateUser(ctx, database.CreateUserInput{
+			Username: "reader", Password: "fixture-password",
+			AllowedLibraryIDs: []string{localLib.ID, remoteLib.ID},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,updated_at) VALUES
+ (?, 's_local_2_b_a', 's_local_2', 4, 0, '2026-06-12T00:00:00Z'),
+ (?, 's_remote_5_b_a', 's_remote_5', 7, 1, '2026-06-11T00:00:00Z')`, reader.ID, reader.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		args := []any{`["s_local_2","s_remote_5"]`, reader.ID, localLib.ID, remoteLib.ID}
+		query := bookshelfVersionsLastReadQuery(2, false, false)
+		for _, tc := range []struct {
+			name   string
+			change string
+			args   []any
+		}{
+			{name: "disabled library", change: "UPDATE libraries SET enabled=0 WHERE id=?", args: []any{localLib.ID}},
+			{name: "union member", change: "INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at) VALUES (?,?,0,?)", args: []any{unionLib.ID, localLib.ID, now}},
+			{name: "NSFW series", change: "UPDATE series_metadata SET is_nsfw=1 WHERE series_id='s_local_2'"},
+			{name: "personally hidden library", change: "INSERT INTO user_hidden_libraries(user_id,library_id,created_at) VALUES (?,?,?)", args: []any{reader.ID, localLib.ID, now}},
+			{name: "revoked library access", change: "DELETE FROM user_library_access WHERE user_id=? AND library_id=?", args: []any{reader.ID, localLib.ID}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tx, err := store.DB().BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				check := func(want lastRead) {
+					t.Helper()
+					var got lastRead
+					err := tx.QueryRowContext(ctx, query, args...).Scan(&got.SeriesID, &got.BookID, &got.Page, &got.Completed)
+					if err != nil || got != want {
+						t.Fatalf("lastRead = %+v, err = %v, want %+v", got, err, want)
+					}
+				}
+				check(lastRead{SeriesID: "s_local_2", BookID: "s_local_2_b_a", Page: 4})
+				if _, err := tx.ExecContext(ctx, tc.change, tc.args...); err != nil {
+					t.Fatal(err)
+				}
+				check(lastRead{SeriesID: "s_remote_5", BookID: "s_remote_5_b_a", Page: 7, Completed: true})
+			})
+		}
+	})
 }
 
 func TestBookshelfVersionsQueryPlans(t *testing.T) {
@@ -272,7 +323,7 @@ func TestBookshelfVersionsQueryPlans(t *testing.T) {
 			t.Errorf("unexpected version lookup plan:\n%s", plan)
 		}
 	}
-	plan := explain(bookshelfVersionsLastReadQuery, `["series-a","series-b"]`, "admin")
+	plan := explain(bookshelfVersionsLastReadQuery(2, false, false), `["series-a","series-b"]`, "admin", "library-a", "library-b")
 	if !strings.Contains(plan, "idx_books_series_") || !strings.Contains(plan, "(user_id=? AND book_id=?)") ||
 		strings.Contains(plan, "idx_book_read_progress_updated") {
 		t.Errorf("unexpected lastRead plan:\n%s", plan)

@@ -1165,7 +1165,6 @@
             <a href="/collections" data-nav class="${activeNav === 'collections' ? 'active' : ''}">收藏夹</a>
             <a href="/readlists" data-nav class="${activeNav === 'readlists' ? 'active' : ''}">阅读列表</a>
             <a href="/history" data-nav class="${activeNav === 'history' ? 'active' : ''}">历史</a>
-            <a href="/kobo-send" data-nav class="${activeNav === 'kobo-send' ? 'active' : ''}">发送到 Kobo</a>
             ${admin
               ? `<a href="/admin" data-nav class="${activeNav === 'admin' ? 'active' : ''}">管理后台</a>`
               : `<a href="/account" data-nav class="${activeNav === 'account' ? 'active' : ''}">账号设置</a>`}
@@ -1630,8 +1629,6 @@
       && (renderedView ? state.shelfView === renderedView : reqSeq === state.shelfReqSeq)
       && ((state.auth && state.auth.userId) || '') === shelfUserId
       && (!silent || ((location.pathname || '') === startPathname && (location.search || '') === startSearch));
-    const prevScrollX = silent && typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
-    const prevScrollY = silent && typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
     const prevAdvOpen = silent ? Boolean(document.getElementById('filter-advanced-panel') && !document.getElementById('filter-advanced-panel').hidden) : false;
     const prevSelectSnapshots = silent ? new Map() : null;
     if (silent) {
@@ -1823,6 +1820,8 @@
       const modeLabel = infinite
         ? '无限滚动'
         : (isRandomSort && infiniteEnabled ? '随机漫游 · 分页浏览' : '分页浏览');
+      const prevScrollX = silent ? window.scrollX : 0;
+      const prevScrollY = silent ? window.scrollY : 0;
       content.innerHTML = `
         <div class="browse-head">
           <div class="browse-heading">
@@ -11786,16 +11785,23 @@
     const seq = routeSeq;
     const isCurrent = () => seq === routeSeq;
     document.title = '发送到 Kobo · MangaAlpha';
-    renderShell('kobo-send', '<h1>发送到 Kobo</h1><section id="kobo-send-panel" class="card">正在加载…</section>');
+    renderShell('account', `
+      <div class="section-head">
+        <h1>发送到 Kobo</h1>
+        <div class="kobo-actions">
+          <a href="/account" data-nav class="btn btn-sm">← 返回账号设置</a>
+          <a href="/account#kobo" data-nav class="btn btn-sm">管理 Kobo 设备</a>
+        </div>
+      </div>
+      <section id="kobo-send-panel" class="card">正在加载…</section>`);
     const panel = document.getElementById('kobo-send-panel');
     const load = async () => {
       const data = await api(koboSendAPI, { isCurrent });
       const gib = 1024 ** 3;
       const used = data.usedBytes < gib ? fmtMiB(data.usedBytes) : `${(data.usedBytes / gib).toFixed(2)} GiB`;
       panel.innerHTML = `
-        <div class="section-head kobo-actions">
+        <div class="section-head">
           <div><h2>上传 EPUB</h2><div>已用 ${used} / ${data.quotaBytes / gib} GiB · 单本上限 ${data.maxBookBytes / 1024 ** 2} MiB</div></div>
-          <a href="/account#kobo" data-nav class="btn btn-sm">管理 Kobo 设备</a>
         </div>
         <progress class="kobo-quota" aria-label="Kobo 存储配额" max="${data.quotaBytes}" value="${data.usedBytes}"></progress>
         <form id="kobo-upload-form" class="kobo-form">
@@ -12243,7 +12249,10 @@
             <h2 style="margin:0">账号设置</h2>
             <div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px">以下设置仅影响当前登录账号，不会修改其他用户或全服配置。</div>
           </div>
-          ${isAdmin ? `<a href="/admin" data-nav class="btn btn-sm">前往管理后台 →</a>` : ''}
+          <div class="kobo-actions">
+            <a href="/kobo-send" data-nav class="btn btn-sm">发送到 Kobo</a>
+            ${isAdmin ? `<a href="/admin" data-nav class="btn btn-sm">前往管理后台 →</a>` : ''}
+          </div>
         </div>
 
         <div class="grid-2">
@@ -13132,9 +13141,21 @@
       clearCoverRetry(img, retry);
       retry = undefined;
     }
-    if (type !== 'error' || !img.isConnected || !img.src || retry?.timer != null) return;
+    if (type !== 'error' || !img.isConnected || !img.src) return;
 
-    const url = new URL(img.src);
+    let url;
+    try {
+      url = new URL(img.src);
+    } catch (_) {
+      if (retry) clearCoverRetry(img, retry);
+      return;
+    }
+    const owner = url.searchParams.get('u');
+    if (owner !== null && owner !== currentUserId()) {
+      if (retry) clearCoverRetry(img, retry);
+      return;
+    }
+    if (retry?.timer != null) return;
     if (url.origin !== location.origin || !/^\/api\/v1\/(series|books)\/[^/]+\/thumbnail$/.test(url.pathname) ||
         url.searchParams.get('defer') !== '1') return;
 
@@ -13152,7 +13173,7 @@
     }
     retry.timer = setTimeout(() => {
       retry.timer = null;
-      if (!img.isConnected || img.src !== retry.src) {
+      if (!img.isConnected || img.src !== retry.src || (owner !== null && owner !== currentUserId())) {
         clearCoverRetry(img, retry);
         return;
       }

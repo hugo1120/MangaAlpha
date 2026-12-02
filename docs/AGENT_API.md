@@ -239,7 +239,7 @@ Agent 仅开放只读源/源链发现与多源刮削生命周期接口，**不�
 2. **合法调用异常走 Bug 模板**：遇到 5xx、数据不一致、响应与契约不符或死循环时，先**停止危险重试**，通过已文档化的只读接口核对状态，再整理脱敏 Bug 草稿并提供 Bug 反馈模板（`bugUrl`）。
 3. **疑似安全漏洞走私下报告通道**：涉及鉴权绕过、信息泄露或隐私安全风险时，遵循仓库 [SECURITY.md](../SECURITY.md)，引导使用私下报告安全漏洞通道（`securityUrl`），严禁在公开 Issue 中披露。
 4. **仅出草稿，严禁代发（`draftOnly: true`）**：向用户同时输出对应模板链接（其他反馈可从 `newIssueUrl` 选择模板）和可一键复制的脱敏 Markdown 代码块（避免用超长 URL 参数预填）。**严禁 Agent 代为提交**，必须由用户审阅草稿后自行发布。
-5. **强制脱敏清单与诊断字段限制**：草稿中禁止写入 `status.dir`、真实域名、内网 IP、Token、API Key、Cookie、115 账号、本地绝对路径、私密书名或原始未脱敏错误。需要补充诊断上下文时，**只从 `GET /api/agent/v1/diagnostics` 摘取相关事件的 `component`、`stage`、`status`、`code` 四个字段**并再次检查脱敏；内置标准草稿包含「使用场景或异常现象」「环境与调用（`appVersion`、`apiVersion`、HTTP 方法与路径模板、HTTP 状态码与稳定错误码）」「脱敏复现步骤」与「相关诊断（可选：`component / stage / status / code`）」。
+5. **强制脱敏清单与诊断字段限制**：草稿中禁止写入 `status.dir`、真实域名、内网 IP、Token、API Key、Cookie、密码、真实下载链接、115 账号、本地绝对路径、私密书名或原始未脱敏错误。需要补充诊断上下文时，**只从 `GET /api/agent/v1/diagnostics` 摘取相关事件的 `component`、`stage`、`status`、`code` 四个字段**并再次检查脱敏；内置标准草稿包含「使用场景或异常现象」「环境与调用（`appVersion`、`apiVersion`、HTTP 方法与路径模板、HTTP 状态码与稳定错误码）」「脱敏复现步骤」与「相关诊断（可选：`component / stage / status / code`）」。
 
 ### 4.3 仓库配套 Issue 模板
 

@@ -14,6 +14,33 @@ function load(start, end, bindings = {}) {
   return sandbox;
 }
 
+test('Kobo send is linked from account settings and uses its navigation highlight', async () => {
+  const topnav = app.match(/<nav class="topnav">([\s\S]*?)<\/nav>/)[1];
+  assert.doesNotMatch(topnav, /href="\/kobo-send"/);
+
+  const account = app.slice(app.indexOf('  async function renderAccountPage()'));
+  const header = account.match(/<div class="section-head"[^>]*>([\s\S]*?)<div class="grid-2">/)[1];
+  const koboCard = account.match(/<section class="card" id="kobo">([\s\S]*?)<\/section>/)[1];
+  const sendLink = /<a href="\/kobo-send" data-nav class="btn btn-sm">发送到 Kobo<\/a>/;
+  assert.match(header, sendLink);
+  assert.match(header, /<div class="kobo-actions">[\s\S]*?href="\/kobo-send"[\s\S]*?\$\{isAdmin \? `<a href="\/admin"/);
+  assert.match(koboCard, sendLink);
+
+  const panel = {};
+  let shell;
+  const { renderKoboSend } = load('  async function renderKoboSend', '  function koboDeviceFormHTML', {
+    routeSeq: 1,
+    document: { getElementById: () => panel },
+    renderShell: (...args) => { shell = args; },
+    koboSendAPI: '/admin/api/kobo-send',
+    api: async () => { throw new Error('network unavailable'); },
+  });
+  await renderKoboSend();
+  assert.equal(shell[0], 'account');
+  assert.match(shell[1], /<a href="\/account" data-nav class="btn btn-sm">← 返回账号设置<\/a>/);
+  assert.match(shell[1], /<a href="\/account#kobo" data-nav class="btn btn-sm">管理 Kobo 设备<\/a>/);
+});
+
 test('Kobo upload badges give completion precedence and round in-progress percentages', () => {
   const { koboProgressBadge } = load('  function koboProgressBadge', '  async function renderKoboSend');
   assert.match(koboProgressBadge({ completed: true, progressPercent: 44 }), /已读/);

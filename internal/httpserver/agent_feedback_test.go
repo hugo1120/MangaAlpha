@@ -49,7 +49,7 @@ func TestAgentFeedbackContract(t *testing.T) {
 			want["featureUrl"].(string), want["securityUrl"].(string), want["diagnosticsEndpoint"].(string),
 			"SECURITY.md", "能力缺口", "停止危险重试", "严禁探测未文档化", "严禁 Agent 代为提交",
 			"用户审阅草稿后自行发布", "status.dir", "真实域名", "内网 IP", "Token", "API Key",
-			"Cookie", "115 账号", "本地绝对路径", "私密书名", "原始未脱敏错误",
+			"Cookie", "密码", "真实下载链接", "115 账号", "本地绝对路径", "私密书名", "原始未脱敏错误",
 			"~~~markdown", "appVersion", "apiVersion", "路径模板", "稳定错误码", "脱敏复现步骤",
 			"component、stage、status、code",
 		} {

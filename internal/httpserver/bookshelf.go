@@ -42,15 +42,16 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"versions": []any{}})
 		return
 	}
-	args := []any{*meta.BgmSubjectID}
+	libraryArgs := make([]any, 0, len(visibleLibs)+1)
 	for _, lib := range visibleLibs {
-		args = append(args, lib.ID)
+		libraryArgs = append(libraryArgs, lib.ID)
 	}
 	if scope != "" {
-		args = append(args, scope)
+		libraryArgs = append(libraryArgs, scope)
 	}
-	query := bookshelfVersionsQuery(len(visibleLibs), s.store.ShowNSFW(ctx), scope != "")
-	rows, err := s.store.DB().QueryContext(ctx, query, args...)
+	showNSFW := s.store.ShowNSFW(ctx)
+	query := bookshelfVersionsQuery(len(visibleLibs), showNSFW, scope != "")
+	rows, err := s.store.DB().QueryContext(ctx, query, append([]any{*meta.BgmSubjectID}, libraryArgs...)...)
 	if err != nil {
 		s.writeDBErrorMessage(w, r, err, "Could not load versions.")
 		return
@@ -87,7 +88,9 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 		var seriesID, bookID string
 		var page int
 		var done bool
-		err := s.store.DB().QueryRowContext(ctx, bookshelfVersionsLastReadQuery, string(ids), database.UserIDFromContext(ctx)).
+		query := bookshelfVersionsLastReadQuery(len(visibleLibs), showNSFW, scope != "")
+		args := append([]any{string(ids), database.UserIDFromContext(ctx)}, libraryArgs...)
+		err := s.store.DB().QueryRowContext(ctx, query, args...).
 			Scan(&seriesID, &bookID, &page, &done)
 		if err == nil {
 			result["lastRead"] = map[string]any{"seriesId": seriesID, "bookId": bookID, "page": page, "completed": done}
@@ -97,34 +100,51 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 }
 
 func bookshelfVersionsQuery(libraryCount int, showNSFW, scoped bool) string {
-	query := `
+	return `
 SELECT s.id,s.name,l.name,l.provider_type,s.books_count
 FROM series_metadata gm
 CROSS JOIN series s ON s.id=gm.series_id
 JOIN libraries l ON l.id=s.library_id
 WHERE gm.bgm_subject_id=?
  AND NOT (s.one_shot=1 OR (s.one_shot_override=1 AND s.books_count=1))
- AND l.enabled=1
- AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
- AND s.library_id IN ` + database.Placeholders(libraryCount)
-	if !showNSFW {
-		query += " AND +gm.is_nsfw=0"
-	}
-	if scoped {
-		query += " AND s.library_id=?"
-	}
-	return query + `
+` + bookshelfVersionVisibility(libraryCount, showNSFW, scoped) + `
 ORDER BY s.books_count DESC, CASE WHEN l.provider_type='union' THEN 0 ELSE 1 END ASC,
  l.name COLLATE NOCASE ASC, s.name COLLATE NOCASE ASC, s.id ASC`
 }
 
-// Bind the version IDs as one JSON array and seek progress for each matching book.
-const bookshelfVersionsLastReadQuery = `
+func bookshelfVersionVisibility(libraryCount int, showNSFW, scoped bool) string {
+	visibility := `
+ AND l.enabled=1
+ AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+ AND s.library_id IN ` + database.Placeholders(libraryCount)
+	if !showNSFW {
+		visibility += " AND +gm.is_nsfw=0"
+	}
+	if scoped {
+		visibility += " AND s.library_id=?"
+	}
+	return visibility
+}
+
+// Seek progress by version ID and recheck visibility in the progress lookup snapshot.
+func bookshelfVersionsLastReadQuery(libraryCount int, showNSFW, scoped bool) string {
+	return `
 SELECT b.series_id,b.id,coalesce(p.page,1),p.completed
 FROM books b
 CROSS JOIN book_read_progress p ON p.book_id=b.id
+CROSS JOIN series s ON s.id=b.series_id
+CROSS JOIN series_metadata gm ON gm.series_id=s.id
+CROSS JOIN libraries l ON l.id=s.library_id
+CROSS JOIN users u ON u.id=p.user_id
 WHERE b.series_id IN (SELECT value FROM json_each(?)) AND p.user_id=?
+ AND u.enabled<>0
+ AND (u.role='admin' COLLATE NOCASE OR u.all_libraries<>0 OR EXISTS (
+   SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
+ AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
+ AND (gm.is_nsfw=0 OR (u.show_nsfw<>0 AND (u.allow_nsfw<>0 OR u.role='admin' COLLATE NOCASE)))
+` + bookshelfVersionVisibility(libraryCount, showNSFW, scoped) + `
 ORDER BY p.updated_at DESC,b.id LIMIT 1`
+}
 
 func (s *Server) bookshelfContinueReading(w http.ResponseWriter, r *http.Request) {
 	size := min(50, max(1, intQuery(r, "size", 8)))

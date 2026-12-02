@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -168,5 +170,111 @@ func TestBookshelfVersionsAndMergedSelectionPreferMostBooks(t *testing.T) {
 		if item.ID == "s_override_1" {
 			t.Fatalf("effective one-shot s_override_1 leaked into multi-version list: %+v", vListBody.Versions)
 		}
+	}
+
+	hiddenLib := database.Library{ID: "lib_hidden", Name: "Hidden", RootCID: "cid_hidden"}
+	if err := store.UpsertLibrary(ctx, hiddenLib); err != nil {
+		t.Fatal(err)
+	}
+	seedSeries(hiddenLib.ID, "s_hidden", "Hidden edition", 2)
+	seedSeries(localLib.ID, "s_adult", "NSFW edition", 2)
+	seedSeries(localLib.ID, "s_unrelated", "Another work", 2)
+	if _, err := store.DB().ExecContext(ctx, `
+UPDATE series_metadata SET is_nsfw=1 WHERE series_id='s_adult';
+UPDATE series_metadata SET bgm_subject_id=4243 WHERE series_id='s_unrelated';
+INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,updated_at) VALUES
+ ('admin','s_local_2_b_b','s_local_2',4,0,'2026-06-11T00:00:00Z'),
+ ('admin','s_remote_5_b_a','s_remote_5',7,1,'2026-06-11T00:00:00Z'),
+ ('other','s_union_2_b_a','s_union_2',9,0,'2026-06-12T00:00:00Z'),
+ ('admin','s_hidden_b_a','s_hidden',9,0,'2026-06-12T00:00:00Z'),
+ ('admin','s_adult_b_a','s_adult',9,0,'2026-06-12T00:00:00Z'),
+ ('admin','s_unrelated_b_a','s_unrelated',9,0,'2026-06-12T00:00:00Z'),
+ ('admin','s_override_1_b_a','s_override_1',9,0,'2026-06-12T00:00:00Z');
+`); err != nil {
+		t.Fatal(err)
+	}
+	type lastRead struct {
+		SeriesID  string `json:"seriesId"`
+		BookID    string `json:"bookId"`
+		Page      int    `json:"page"`
+		Completed bool   `json:"completed"`
+	}
+	for _, tc := range []struct {
+		query string
+		ids   []string
+		last  *lastRead
+	}{
+		{ids: wantOrder, last: &lastRead{SeriesID: "s_local_2", BookID: "s_local_2_b_b", Page: 4}},
+		{query: "?library_id=lib_local", ids: []string{"s_local_2"}},
+	} {
+		resp := doAuthGet("/admin/api/bookshelf/versions/s_local_2" + tc.query)
+		var body struct {
+			Versions []struct{ ID string }
+			LastRead *lastRead
+		}
+		err := json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || err != nil {
+			t.Fatalf("versions%s status = %d, decode error = %v", tc.query, resp.StatusCode, err)
+		}
+		ids := make([]string, 0, len(body.Versions))
+		for _, version := range body.Versions {
+			ids = append(ids, version.ID)
+		}
+		if !slices.Equal(ids, tc.ids) {
+			t.Errorf("versions%s = %v, want %v", tc.query, ids, tc.ids)
+		}
+		if (body.LastRead == nil) != (tc.last == nil) || body.LastRead != nil && *body.LastRead != *tc.last {
+			t.Errorf("versions%s lastRead = %+v, want %+v", tc.query, body.LastRead, tc.last)
+		}
+	}
+}
+
+func TestBookshelfVersionsQueryPlans(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "versions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var stats int
+	err = store.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_schema WHERE name='sqlite_stat1'").Scan(&stats)
+	if err != nil || stats != 0 {
+		t.Fatalf("expected a fresh database without sqlite_stat1, got %d, %v", stats, err)
+	}
+
+	explain := func(query string, args ...any) string {
+		t.Helper()
+		rows, err := store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(plan, "\n")
+	}
+	for _, plan := range []string{
+		explain(bookshelfVersionsQuery(1, false, false), 4242, "library-a"),
+		explain(bookshelfVersionsQuery(2, false, false), 4242, "library-a", "library-b"),
+		explain(bookshelfVersionsQuery(2, false, true), 4242, "library-a", "library-b", "library-a"),
+	} {
+		if !strings.Contains(plan, "idx_series_metadata_bgm_id (bgm_subject_id=?)") || strings.Contains(plan, "idx_series_metadata_nsfw") {
+			t.Errorf("unexpected version lookup plan:\n%s", plan)
+		}
+	}
+	plan := explain(bookshelfVersionsLastReadQuery, `["series-a","series-b"]`, "admin")
+	if !strings.Contains(plan, "idx_books_series_") || !strings.Contains(plan, "(user_id=? AND book_id=?)") ||
+		strings.Contains(plan, "idx_book_read_progress_updated") {
+		t.Errorf("unexpected lastRead plan:\n%s", plan)
 	}
 }

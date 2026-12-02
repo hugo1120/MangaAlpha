@@ -235,11 +235,7 @@ func (s *Store) BooksWithExternalCover(ctx context.Context, bookIDs []string, sh
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		rows, err := s.db.QueryContext(ctx, `
-SELECT DISTINCT book_id FROM book_cover_candidates
-WHERE (? OR (nsfw_known=1 AND is_nsfw=0))
- AND (cover_kind=? OR (cover_kind=? AND source_id<>'bangumi'))
- AND cover_ref<>'' AND book_id IN `+Placeholders(len(chunk)), args...)
+		rows, err := s.db.QueryContext(ctx, booksWithExternalCoverQuery(len(chunk)), args...)
 		if err != nil {
 			return nil, err
 		}
@@ -258,6 +254,14 @@ WHERE (? OR (nsfw_known=1 AND is_nsfw=0))
 		}
 	}
 	return result, nil
+}
+
+func booksWithExternalCoverQuery(bookCount int) string {
+	return `
+SELECT DISTINCT book_id FROM book_cover_candidates
+WHERE (? OR (nsfw_known=1 AND is_nsfw=0))
+ AND (+cover_kind=? OR (+cover_kind=? AND source_id<>'bangumi'))
+ AND cover_ref<>'' AND book_id IN ` + Placeholders(bookCount)
 }
 
 func (s *Store) UpsertBookCoverCandidates(ctx context.Context, rows []BookCoverCandidate) error {

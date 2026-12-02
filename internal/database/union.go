@@ -2483,7 +2483,7 @@ LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
 WHERE sm.bgm_subject_id=? AND ul.union_library_id IS NULL`
 	if !s.ShowNSFW(ctx) {
-		query += ` AND sm.is_nsfw=0`
+		query += ` AND +sm.is_nsfw=0`
 	}
 	query += `
 ORDER BY s.books_count DESC,

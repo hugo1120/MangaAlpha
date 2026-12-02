@@ -192,7 +192,7 @@ ELSE 'aardvark.cbz' END WHERE series_id='work'`)
 			index = "idx_books_series_eff_number"
 		}
 		for _, order := range []string{bookNumberOrder, reverseBookNumberOrder} {
-			requireR1APlan(t, explainR1A(t, store, bookPageSelect(" FROM books b", where, order, q.SeriesID != "")+" LIMIT 20 OFFSET 0", args...), index)
+			requireR1APlan(t, explainR1A(t, store, bookPageSelect(bookPageSource(q.SeriesID), where, order)+" LIMIT 20 OFFSET 0", args...), index)
 		}
 	}
 	requireR1APlan(t, explainR1A(t, store, firstBookIDQuery, "work"), "idx_books_series_eff_number")
@@ -221,7 +221,7 @@ ELSE 'aardvark.cbz' END WHERE series_id='work'`)
 	}
 	oneShot := true
 	where, args, _ := buildBookFilters(BookQuery{OneShot: &oneShot}, []string{"visible"}, false, "admin", false, false)
-	requireR1APlan(t, explainR1A(t, store, bookPageSelect(" FROM books b", where, bookNumberOrder, false)+" LIMIT 20", args...),
+	requireR1APlan(t, explainR1A(t, store, bookPageSelect(bookPageSource(""), where, bookNumberOrder)+" LIMIT 20", args...),
 		"idx_series_effective_oneshot", "library_id=?")
 	where, args, _ = buildSeriesFilters(SeriesQuery{OneShot: &oneShot, NSFWMode: "all"}, []string{"visible"}, "admin", false)
 	requireR1APlan(t, explainR1A(t, store, "SELECT s.id FROM series s"+where, args...), "idx_series_effective_oneshot")

@@ -74,27 +74,7 @@ func (s *Store) SeriesDetailSummary(ctx context.Context, seriesID string) (Serie
 	if err != nil {
 		return summary, err
 	}
-	err = s.db.QueryRowContext(ctx, `
-WITH scoped_books AS MATERIALIZED (
- SELECT b.id,b.name,b.size,b.effective_number_sort,p.completed,p.page,p.updated_at
- FROM books b
- LEFT JOIN book_read_progress p ON p.user_id=? AND p.book_id=b.id
- WHERE b.series_id=? AND b.library_id=?
-), target AS (
- SELECT id,coalesce(page,0) AS page,coalesce(completed,0) AS done,
-        coalesce(completed=0 AND page>0,0) AS active
- FROM scoped_books b
- ORDER BY active DESC,done ASC,CASE WHEN active THEN julianday(updated_at) END DESC,`+bookNumberOrder+`
- LIMIT 1
-), totals AS (
- SELECT coalesce(sum(size),0) AS size,count(*) AS books,
-        count(*) FILTER (WHERE completed=1) AS finished,
-        count(*) FILTER (WHERE completed=0) AS in_progress
- FROM scoped_books
-)
-SELECT totals.size,totals.books,totals.finished,totals.in_progress,
-       coalesce(target.id,''),coalesce(target.page,0),coalesce(target.active,0),coalesce(target.done,0)
-FROM totals LEFT JOIN target ON 1`,
+	err = s.db.QueryRowContext(ctx, seriesDetailSummaryQuery,
 		UserIDFromContext(ctx), series.ID, series.LibraryID).
 		Scan(&summary.Size, &summary.Progress.BooksCount, &summary.Progress.BooksReadCount,
 			&summary.Progress.BooksInProgressCount, &summary.BookID, &summary.Page, &summary.InProgress, &summary.Completed)
@@ -105,6 +85,29 @@ FROM totals LEFT JOIN target ON 1`,
 	}
 	return summary, err
 }
+
+// Unary + keeps the library check as a filter while SQLite seeks by series.
+const seriesDetailSummaryQuery = `
+WITH scoped_books AS MATERIALIZED (
+ SELECT b.id,b.name,b.size,b.effective_number_sort,p.completed,p.page,p.updated_at
+ FROM books b
+ LEFT JOIN book_read_progress p ON p.user_id=? AND p.book_id=b.id
+ WHERE b.series_id=? AND +b.library_id=?
+), target AS (
+ SELECT id,coalesce(page,0) AS page,coalesce(completed,0) AS done,
+        coalesce(completed=0 AND page>0,0) AS active
+ FROM scoped_books b
+ ORDER BY active DESC,done ASC,CASE WHEN active THEN julianday(updated_at) END DESC,` + bookNumberOrder + `
+ LIMIT 1
+), totals AS (
+ SELECT coalesce(sum(size),0) AS size,count(*) AS books,
+        count(*) FILTER (WHERE completed=1) AS finished,
+        count(*) FILTER (WHERE completed=0) AS in_progress
+ FROM scoped_books
+)
+SELECT totals.size,totals.books,totals.finished,totals.in_progress,
+       coalesce(target.id,''),coalesce(target.page,0),coalesce(target.active,0),coalesce(target.done,0)
+FROM totals LEFT JOIN target ON 1`
 
 func (s *Store) SeriesReadProgresses(
 	ctx context.Context,

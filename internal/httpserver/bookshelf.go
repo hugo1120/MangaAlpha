@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -41,24 +42,15 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"versions": []any{}})
 		return
 	}
-	where := " WHERE gm.bgm_subject_id=? AND NOT (s.one_shot = 1 OR (s.one_shot_override = 1 AND s.books_count = 1)) AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)"
 	args := []any{*meta.BgmSubjectID}
-	where += " AND s.library_id IN " + database.Placeholders(len(visibleLibs))
 	for _, lib := range visibleLibs {
 		args = append(args, lib.ID)
 	}
-	if !s.store.ShowNSFW(ctx) {
-		where += " AND gm.is_nsfw=0"
-	}
 	if scope != "" {
-		where += " AND s.library_id=?"
 		args = append(args, scope)
 	}
-	joins := " FROM series s JOIN series_metadata gm ON gm.series_id=s.id JOIN libraries l ON l.id=s.library_id"
-	rows, err := s.store.DB().QueryContext(ctx, "SELECT s.id,s.name,l.name,l.provider_type,s.books_count"+
-		joins+where+
-		" ORDER BY s.books_count DESC, CASE WHEN l.provider_type='union' THEN 0 ELSE 1 END ASC, l.name COLLATE NOCASE ASC, s.name COLLATE NOCASE ASC, s.id ASC",
-		args...)
+	query := bookshelfVersionsQuery(len(visibleLibs), s.store.ShowNSFW(ctx), scope != "")
+	rows, err := s.store.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		s.writeDBErrorMessage(w, r, err, "Could not load versions.")
 		return
@@ -86,21 +78,53 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 	result := map[string]any{"versions": versions}
-	var seriesID, bookID string
-	var page int
-	var done bool
 	if len(versions) > 1 {
-		userID := database.UserIDFromContext(ctx)
-		lastArgs := append([]any{userID}, args...)
-		err := s.store.DB().QueryRowContext(ctx, "SELECT s.id,b.id,coalesce(p.page,1),p.completed"+joins+
-			" JOIN books b ON b.series_id=s.id JOIN book_read_progress p ON p.book_id=b.id AND p.user_id=?"+
-			where+" ORDER BY p.updated_at DESC,b.id LIMIT 1", lastArgs...).Scan(&seriesID, &bookID, &page, &done)
+		seriesIDs := make([]string, 0, len(versions))
+		for _, version := range versions {
+			seriesIDs = append(seriesIDs, version.ID)
+		}
+		ids, _ := json.Marshal(seriesIDs)
+		var seriesID, bookID string
+		var page int
+		var done bool
+		err := s.store.DB().QueryRowContext(ctx, bookshelfVersionsLastReadQuery, string(ids), database.UserIDFromContext(ctx)).
+			Scan(&seriesID, &bookID, &page, &done)
 		if err == nil {
 			result["lastRead"] = map[string]any{"seriesId": seriesID, "bookId": bookID, "page": page, "completed": done}
 		}
 	}
 	writeJSON(w, 200, result)
 }
+
+func bookshelfVersionsQuery(libraryCount int, showNSFW, scoped bool) string {
+	query := `
+SELECT s.id,s.name,l.name,l.provider_type,s.books_count
+FROM series_metadata gm
+CROSS JOIN series s ON s.id=gm.series_id
+JOIN libraries l ON l.id=s.library_id
+WHERE gm.bgm_subject_id=?
+ AND NOT (s.one_shot=1 OR (s.one_shot_override=1 AND s.books_count=1))
+ AND l.enabled=1
+ AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+ AND s.library_id IN ` + database.Placeholders(libraryCount)
+	if !showNSFW {
+		query += " AND +gm.is_nsfw=0"
+	}
+	if scoped {
+		query += " AND s.library_id=?"
+	}
+	return query + `
+ORDER BY s.books_count DESC, CASE WHEN l.provider_type='union' THEN 0 ELSE 1 END ASC,
+ l.name COLLATE NOCASE ASC, s.name COLLATE NOCASE ASC, s.id ASC`
+}
+
+// Bind the version IDs as one JSON array and seek progress for each matching book.
+const bookshelfVersionsLastReadQuery = `
+SELECT b.series_id,b.id,coalesce(p.page,1),p.completed
+FROM books b
+CROSS JOIN book_read_progress p ON p.book_id=b.id
+WHERE b.series_id IN (SELECT value FROM json_each(?)) AND p.user_id=?
+ORDER BY p.updated_at DESC,b.id LIMIT 1`
 
 func (s *Server) bookshelfContinueReading(w http.ResponseWriter, r *http.Request) {
 	size := min(50, max(1, intQuery(r, "size", 8)))

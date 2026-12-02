@@ -685,7 +685,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 	bookSearchDriven := false
 	var bookCandSQL string
 	var bookCandArgs []any
-	source := " FROM books b"
+	source := bookPageSource(q.SeriesID)
 	var sourceArgs []any
 	if progMode == "" && q.SeriesID == "" && strings.TrimSpace(q.Search) != "" {
 		searchLibs, libEmpty := intersectLibraryIDs(q.LibraryIDs, enabledLibs)
@@ -711,7 +711,11 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 		return []Book{}, 0, nil
 	}
 	if progMode != "" {
-		source = " FROM book_read_progress p CROSS JOIN books b ON b.id=p.book_id"
+		if q.SeriesID != "" {
+			source += " CROSS JOIN book_read_progress p ON p.book_id=b.id"
+		} else {
+			source = " FROM book_read_progress p CROSS JOIN books b ON b.id=p.book_id"
+		}
 		where += " AND p.user_id=?"
 		args = append(args, userID)
 		switch progMode {
@@ -840,7 +844,7 @@ LEFT JOIN zip_indexes z ON z.book_id=p.id`
 	if total == 0 {
 		return []Book{}, 0, nil
 	}
-	query := bookPageSelect(source, where, order, q.SeriesID != "")
+	query := bookPageSelect(source, where, order)
 	queryArgs := make([]any, 0, len(sourceArgs)+len(args)+len(orderArgs)+2)
 	queryArgs = append(queryArgs, sourceArgs...)
 	queryArgs = append(queryArgs, args...)
@@ -862,15 +866,18 @@ LEFT JOIN zip_indexes z ON z.book_id=p.id`
 	return items, total, err
 }
 
-// Keep the page in reading order using the corresponding index. The separate
-// count query can use the most selective index for its filters.
-func bookPageSelect(source, where, order string, singleSeries bool) string {
+func bookPageSource(seriesID string) string {
+	if seriesID != "" {
+		// Keep counts and alternate sort orders bounded to this series as well.
+		return " FROM books b INDEXED BY idx_books_series_eff_number"
+	}
+	return " FROM books b"
+}
+
+// Keep the global page in reading order using the corresponding index.
+func bookPageSelect(source, where, order string) string {
 	if source == " FROM books b" && (order == bookNumberOrder || order == reverseBookNumberOrder) {
-		index := "idx_books_eff_number"
-		if singleSeries {
-			index = "idx_books_series_eff_number"
-		}
-		source += " INDEXED BY " + index
+		source += " INDEXED BY idx_books_eff_number"
 	}
 	return `
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
@@ -1432,16 +1439,26 @@ func buildBookFilters(q BookQuery, enabledLibs []string, excludeNSFW bool, userI
 	if empty {
 		return "", nil, true
 	}
-	clauses := []string{
-		"b.library_id IN " + Placeholders(len(libs)),
+	libraryColumn := "b.library_id"
+	if q.SeriesID != "" {
+		libraryColumn = "+b.library_id"
 	}
+	clauses := []string{libraryColumn + " IN " + Placeholders(len(libs))}
 	args := make([]any, 0, len(libs)+4)
 	for _, value := range libs {
 		args = append(args, value)
 	}
 	if excludeNSFW {
-		clauses = append(clauses,
-			"b.series_id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)")
+		if q.SeriesID != "" {
+			// Recheck the single series in this statement's snapshot, including
+			// when called by ReadListBooksPage without a prior SeriesByID lookup.
+			clauses = append(clauses,
+				"NOT EXISTS (SELECT 1 FROM series_metadata WHERE series_id=? AND +is_nsfw=1)")
+			args = append(args, q.SeriesID)
+		} else {
+			clauses = append(clauses,
+				"b.series_id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)")
+		}
 	}
 	if len(q.ReadListIDs) > 0 {
 		rids := cleanStringSliceCaseSensitive(q.ReadListIDs)

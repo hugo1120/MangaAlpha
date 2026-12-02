@@ -1,0 +1,95 @@
+package io.github.xjogger.fakekomga115.reader.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+
+@Composable
+internal fun ReaderPageJumpOverlay(
+    page: Int,
+    total: Int,
+    onDismiss: () -> Unit,
+    onSeek: (Int) -> Unit,
+) {
+    var input by remember(page, total) { mutableStateOf(page.toString()) }
+    val target = input.toIntOrNull()?.takeIf { it in 1..total }
+    val confirm = {
+        if (target != null) {
+            onDismiss()
+            onSeek(target)
+        }
+    }
+    BackHandler(onBack = onDismiss)
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier.matchParentSize().background(Color.White)
+                .clickable(interactionSource = null, indication = null, onClickLabel = "关闭跳页", onClick = onDismiss),
+        )
+        Box(
+            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime)).padding(12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().border(1.dp, Color.Black)
+                    .semantics { paneTitle = "跳转页码" },
+                color = Color.White,
+                contentColor = Color.Black,
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("跳转页码", style = MaterialTheme.typography.titleMedium)
+                    Text("请输入 1–$total 页", style = MaterialTheme.typography.labelMedium)
+                    BasicTextField(
+                        value = input,
+                        onValueChange = { input = it.filter { digit -> digit in '0'..'9' }.take(10) },
+                        modifier = Modifier.fillMaxWidth().border(1.dp, Color.Black).padding(6.dp)
+                            .semantics { contentDescription = "页码" },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color.Black),
+                        singleLine = true,
+                        cursorBrush = SolidColor(Color.Black),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { confirm() }),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
+                        EinkButton("取消", onClick = onDismiss)
+                        EinkButton("确认", enabled = target != null, onClick = confirm)
+                    }
+                }
+            }
+        }
+    }
+}

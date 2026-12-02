@@ -79,7 +79,11 @@ internal class ReaderPage(val number: Int, val initialSize: PageSize?, val sizeB
     val transfer = MutableStateFlow<PageTransfer?>(null)
 }
 
-internal class ReaderApi(val session: ReaderPreferences.Session, private val deviceId: String? = null) {
+internal class ReaderApi(
+    val session: ReaderPreferences.Session,
+    private val deviceId: String? = null,
+    private val foregroundClient: OkHttpClient = client,
+) {
     val origin: ServerOrigin = requireNotNull(session.origin)
     var userId: String? = null
         private set
@@ -242,7 +246,7 @@ internal class ReaderApi(val session: ReaderPreferences.Session, private val dev
         val transport = when {
             loadStatus -> loadStatusClient
             background -> backgroundClient
-            else -> client
+            else -> foregroundClient
         }
         val call = transport.newCall(request.method(method, body).build())
         if (method == "PATCH") call.timeout().timeout(6, TimeUnit.SECONDS)
@@ -282,7 +286,9 @@ internal class ReaderApi(val session: ReaderPreferences.Session, private val dev
 
     companion object {
         const val GLOBAL = "android.reader.global"
-        fun seriesKey(id: String) = "android.reader.series.$id"
+        fun globalKey(einkMode: Boolean) = if (einkMode) "android.reader.eink.global" else GLOBAL
+        fun seriesKey(id: String, einkMode: Boolean) =
+            if (einkMode) "android.reader.eink.series.$id" else "android.reader.series.$id"
         private const val PAGE_ACCEPT = "image/*, application/octet-stream"
         private const val ACCOUNT = "/admin/api/me"
         private const val SETTINGS = "/api/v1/client-settings/user"

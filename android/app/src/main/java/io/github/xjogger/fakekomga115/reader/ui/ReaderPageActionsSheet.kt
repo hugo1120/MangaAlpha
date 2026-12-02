@@ -4,6 +4,7 @@ package io.github.xjogger.fakekomga115.reader.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -43,26 +44,41 @@ internal fun ReaderPageActionsSheet(
 ) {
     var selected by remember(target) { mutableIntStateOf(target.primaryPage) }
 
-    ReaderModalSheet(onDismiss, title = "页面操作") {
-        val scroll = if (LocalReaderEinkMode.current) Modifier
-        else Modifier.verticalScroll(rememberScrollState()).padding(bottom = 12.dp)
-        Column(Modifier.fillMaxWidth().then(scroll)) {
-            val secondary = target.secondaryPage
-            if (secondary == null) {
-                Text(
-                    "第 ${selected} 页",
-                    Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                    style = MaterialTheme.typography.titleMedium,
-                )
-            } else {
-                Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(target.primaryPage, secondary).forEach { page ->
-                        ReaderFilterChip(selected == page, onClick = { selected = page }, label = { Text("第 ${page} 页") })
+    val secondary = target.secondaryPage
+    val actions = ReaderPageAction.entries.filter { it != ReaderPageAction.COVER || canSetCover }
+    val pageSelection: @Composable () -> Unit = {
+        if (secondary == null) {
+            Text(
+                "第 ${selected} 页",
+                Modifier.padding(vertical = 8.dp),
+                style = MaterialTheme.typography.titleMedium,
+            )
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(target.primaryPage, secondary).forEach { page ->
+                    if (LocalReaderEinkMode.current) {
+                        EinkButton("第 $page 页", selected = selected == page) { selected = page }
+                    } else {
+                        ReaderFilterChip(selected == page, onClick = { selected = page }, label = { Text("第 $page 页") })
                     }
                 }
             }
-            ReaderPageAction.entries.forEach { action ->
-                if (action != ReaderPageAction.COVER || canSetCover) {
+        }
+    }
+    if (LocalReaderEinkMode.current) {
+        val blocks = actions.map<ReaderPageAction, @Composable () -> Unit> { action ->
+            { EinkButton(action.label, Modifier.fillMaxWidth()) { onAction(action, selected) } }
+        }
+        EinkModalSheet(
+            onDismiss, "页面操作",
+            header = { Box(Modifier.padding(horizontal = 12.dp)) { pageSelection() } },
+            blocks = blocks,
+        )
+    } else {
+        ReaderModalSheet(onDismiss) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 12.dp)) {
+                Row(Modifier.padding(horizontal = 20.dp)) { pageSelection() }
+                actions.forEach { action ->
                     ListItem(
                         headlineContent = { Text(action.label) },
                         leadingContent = { Icon(action.icon, contentDescription = null) },

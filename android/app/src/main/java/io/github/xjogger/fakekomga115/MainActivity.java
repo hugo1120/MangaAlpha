@@ -94,6 +94,8 @@ public final class MainActivity extends Activity {
     private String mainFrameUrl;
     private int redirects;
     private Button retryButton;
+    private Button browserButton;
+    private ServerOrigin browserFallback;
     private final ReaderLaunchInterceptor reader = new ReaderLaunchInterceptor();
     private String readerReturnScript;
     private final ExecutorService preferencesIO = Executors.newSingleThreadExecutor();
@@ -158,9 +160,12 @@ public final class MainActivity extends Activity {
         status.setGravity(Gravity.CENTER);
         status.setTextColor(sysDark ? 0xFFEEF1F7 : 0xFF141923);
         statusPane.addView(status);
-        retryButton = actionButton("重试连接", this::retry);
+        retryButton = actionButton("重试", this::retry);
         statusPane.addView(retryButton);
         statusPane.addView(actionButton("打开手机端设置", this::openSettings));
+        browserButton = actionButton("在系统浏览器中打开", this::openBrowserFallback);
+        browserButton.setVisibility(View.GONE);
+        statusPane.addView(browserButton);
 
         frame = new FrameLayout(this);
         if (Build.VERSION.SDK_INT >= 30) {
@@ -174,8 +179,6 @@ public final class MainActivity extends Activity {
         }
         setContentView(frame);
         applySystemBarStyle(sysDark ? COLOR_DARK_BG : COLOR_LIGHT_BG, !sysDark);
-        // The shell loads online content itself. Disable any previously registered worker's network.
-        ServiceWorkerController.getInstance().getServiceWorkerWebSettings().setBlockNetworkLoads(true);
         bootstrap.listen(bootstrapListener);
         applyMode();
         handleSettingsShortcut(getIntent());
@@ -292,12 +295,32 @@ public final class MainActivity extends Activity {
     }
 
     private void showStatus(String message, boolean canRetry) {
+        browserFallback = null;
+        browserButton.setVisibility(View.GONE);
         status.setText(message);
         retryButton.setVisibility(canRetry ? View.VISIBLE : View.GONE);
         if (viewerPane != null && viewerPane.getParent() == frame) {
             if (statusPane.getParent() == null) frame.addView(statusPane, new FrameLayout.LayoutParams(-1, -1));
         } else {
             show(statusPane);
+        }
+    }
+
+    private void showWebViewUnavailable(ServerOrigin target) {
+        showStatus("当前设备缺少可用的 Android System WebView。请启用或安装系统支持的 WebView 组件，然后重试。", true);
+        if (mode == AppBootstrapPrefs.Mode.REMOTE) {
+            browserFallback = target;
+            browserButton.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void openBrowserFallback() {
+        if (browserFallback == null) return;
+        Uri address = Uri.parse(browserFallback.url + (einkMode ? "/eink" : "/"));
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, address));
+        } catch (ActivityNotFoundException | SecurityException ignored) {
+            Toast.makeText(this, "当前设备没有可用的系统浏览器。", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -463,10 +486,45 @@ public final class MainActivity extends Activity {
 
     private void openWeb(ServerOrigin target, String guard) {
         destroyWeb();
+        final boolean local = isLocal();
+        final WebView view;
+        final CookieManager cookies;
+        final String userAgent;
+        WebView initializing = null;
+        try {
+            if (WebView.getCurrentWebViewPackage() == null) {
+                showWebViewUnavailable(target);
+                return;
+            }
+            // The shell loads online content itself. Disable any previously registered worker's network.
+            ServiceWorkerController.getInstance().getServiceWorkerWebSettings().setBlockNetworkLoads(true);
+            initializing = new WebView(this);
+            view = initializing;
+            WebSettings settings = view.getSettings();
+            settings.setJavaScriptEnabled(true);
+            settings.setDomStorageEnabled(true);
+            settings.setAllowFileAccess(false);
+            settings.setAllowContentAccess(false);
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+            userAgent = settings.getUserAgentString()
+                    + (local ? " FK115Android/1 FK115AndroidLocal/1" : " FK115Android/1");
+            settings.setUserAgentString(userAgent);
+            view.addJavascriptInterface(new AndroidBridge(), "FK115AndroidBridge");
+            view.addJavascriptInterface(new MangaAlphaAndroid(), "MangaAlphaAndroid");
+            cookies = CookieManager.getInstance();
+            cookies.setAcceptCookie(true);
+            cookies.setAcceptThirdPartyCookies(view, false);
+        } catch (UnsatisfiedLinkError | Exception failure) {
+            // AndroidRuntimeException is also reported for missing or broken providers.
+            if (initializing != null) {
+                try { initializing.destroy(); } catch (UnsatisfiedLinkError | RuntimeException ignored) {}
+            }
+            showWebViewUnavailable(target);
+            return;
+        }
+
         origin = target;
         redirects = 0;
-        final boolean local = isLocal();
-        final WebView view = new WebView(this);
         web = view;
         if (einkMode) {
             view.setBackgroundColor(Color.WHITE);
@@ -475,16 +533,6 @@ public final class MainActivity extends Activity {
             boolean night = isSystemNightMode();
             applySystemBarStyle(night ? COLOR_DARK_BG : COLOR_LIGHT_BG, !night);
         }
-        web.getSettings().setJavaScriptEnabled(true);
-        web.getSettings().setDomStorageEnabled(true);
-        web.getSettings().setAllowFileAccess(false);
-        web.getSettings().setAllowContentAccess(false);
-        web.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        String userAgent = web.getSettings().getUserAgentString()
-                + (local ? " FK115Android/1 FK115AndroidLocal/1" : " FK115Android/1");
-        web.getSettings().setUserAgentString(userAgent);
-        web.addJavascriptInterface(new AndroidBridge(), "FK115AndroidBridge");
-        web.addJavascriptInterface(new MangaAlphaAndroid(), "MangaAlphaAndroid");
         attachViewer(view);
         showStatus(local ? "正在连接本机书库…" : "正在连接远端服务器…", false);
         OriginWebRequests requests = new OriginWebRequests(target, local, userAgent, bootstrap.deviceId(), new OriginWebRequests.Navigation() {
@@ -732,9 +780,6 @@ public final class MainActivity extends Activity {
                 return true;
             }
         });
-        CookieManager cookies = CookieManager.getInstance();
-        cookies.setAcceptCookie(true);
-        cookies.setAcceptThirdPartyCookies(view, false);
         Runnable load = () -> {
             if (web == view) {
                 // The previous remote device registration may still mark this device as e-ink.

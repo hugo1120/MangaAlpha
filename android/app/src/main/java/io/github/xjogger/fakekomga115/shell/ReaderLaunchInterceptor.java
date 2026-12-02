@@ -119,35 +119,39 @@ public final class ReaderLaunchInterceptor {
     }
 
     public static final String SPA_SCRIPT = """
-        (() => {
+        (function () {
           if (window.__mangaAlphaReaderBridge) return;
           window.__mangaAlphaReaderBridge = true;
-          const open = (target) => {
+          function open(target) {
             try {
-              const url = new URL(target, location.href);
-              const canonical = /^\\/reader\\/series\\/[^/]+\\/book\\/[^/]+\\/?$/.test(url.pathname);
-              const shortEink = window.MangaAlphaAndroid?.isEinkMode() &&
+              var url = new URL(target, location.href);
+              var canonical = /^\\/reader\\/series\\/[^/]+\\/book\\/[^/]+\\/?$/.test(url.pathname);
+              var bridge = window.MangaAlphaAndroid;
+              var shortEink = bridge && bridge.isEinkMode() &&
                 /^\\/reader\\/book\\/[^/]+\\/?$/.test(url.pathname);
               return url.origin === location.origin && (canonical || shortEink) &&
                 window.prompt('mangaalpha:open-reader', url.href) === 'handled';
             } catch (_) { return false; }
-          };
-          document.addEventListener('click', (event) => {
+          }
+          document.addEventListener('click', function (event) {
             if (event.defaultPrevented || event.button !== 0 || event.ctrlKey ||
                 event.metaKey || event.altKey || event.shiftKey) return;
-            const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+            var target = event.target;
+            var link = target instanceof Element ? target.closest('a[href]') : null;
             if (link && open(link.href)) {
               event.preventDefault();
               event.stopImmediatePropagation();
             }
           }, true);
-          for (const method of ['pushState', 'replaceState']) {
-            const original = history[method];
-            history[method] = function (...args) {
-              if (args[2] != null && open(args[2])) return;
-              return original.apply(this, args);
+          function intercept(method) {
+            var original = history[method];
+            history[method] = function () {
+              if (arguments[2] != null && open(arguments[2])) return;
+              return original.apply(this, arguments);
             };
           }
+          intercept('pushState');
+          intercept('replaceState');
         })();
         """;
 }

@@ -1,15 +1,22 @@
 package io.github.xjogger.fakekomga115;
 
+import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.net.Uri;
 import android.os.Looper;
+import android.util.AndroidRuntimeException;
+import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.ServiceWorkerClient;
 import android.webkit.ServiceWorkerController;
 import android.webkit.ServiceWorkerWebSettings;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
+import android.widget.TextView;
 
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
+import io.github.xjogger.fakekomga115.shell.ReaderLaunchInterceptor;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -19,19 +26,93 @@ import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
+import org.robolectric.shadows.ShadowWebView;
 
 import java.util.Collections;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 34, shadows = MainActivityEinkTest.ShadowServiceWorkerController.class)
+@Config(sdk = 34, shadows = {
+        MainActivityEinkTest.ShadowWebViewProvider.class, MainActivityEinkTest.ShadowServiceWorkerController.class
+})
 public class MainActivityEinkTest {
     private static final String SERVER = "https://manga.example.com";
+
+    @Before public void resetProvider() {
+        ShadowWebViewProvider.installed = true;
+        ShadowServiceWorkerController.attempts = 0;
+        ShadowServiceWorkerController.broken = false;
+    }
+
+    @Test public void missingWebViewShowsNativeFallbackWithoutInitializingTheProvider() {
+        einkPreferences();
+        ShadowWebViewProvider.installed = false;
+        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = controller.get();
+            assertWebViewFallback(activity);
+            assertEquals(0, ShadowServiceWorkerController.attempts);
+            findText(activity.findViewById(android.R.id.content), "在系统浏览器中打开").performClick();
+            Intent browser = shadowOf(activity).getNextStartedActivity();
+            assertEquals(Intent.ACTION_VIEW, browser.getAction());
+            assertEquals(SERVER + "/eink", browser.getDataString());
+            findText(activity.findViewById(android.R.id.content), "打开手机端设置").performClick();
+            assertEquals(SettingsActivity.class.getName(), shadowOf(activity).getNextStartedActivity().getComponent().getClassName());
+        }
+    }
+
+    @Test public void brokenProviderCanBeRetried() {
+        einkPreferences();
+        ShadowServiceWorkerController.broken = true;
+        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = controller.get();
+            assertWebViewFallback(activity);
+            assertEquals(1, ShadowServiceWorkerController.attempts);
+            ShadowServiceWorkerController.broken = false;
+            findText(activity.findViewById(android.R.id.content), "重试").performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(2, ShadowServiceWorkerController.attempts);
+            assertEquals(SERVER + "/eink", shadowOf(shelf(activity)).getLastLoadedUrl());
+        }
+    }
+
+    @Test public void readerBridgeUsesEs5Syntax() {
+        String script = ReaderLaunchInterceptor.SPA_SCRIPT;
+        Pattern newerSyntax = Pattern.compile("\\?\\.|\\?\\?|=>|\\.\\.\\.|\\b(?:const|let)\\s|`|\\s+of\\s+");
+        assertFalse(newerSyntax.matcher(script).find());
+        assertTrue(script.contains("bridge && bridge.isEinkMode()"));
+        assertTrue(script.contains("intercept('pushState')"));
+        assertTrue(script.contains("intercept('replaceState')"));
+    }
+
+    private static void assertWebViewFallback(MainActivity activity) {
+        View content = activity.findViewById(android.R.id.content);
+        assertNotNull(findText(content, "当前设备缺少可用的 Android System WebView"));
+        assertNotNull(findText(content, "重试"));
+        assertNotNull(findText(content, "打开手机端设置"));
+        assertNotNull(findText(content, "在系统浏览器中打开"));
+    }
+
+    private static TextView findText(View view, String text) {
+        if (view instanceof TextView node) {
+            String actual = node.getText().toString();
+            if (node instanceof android.widget.Button ? actual.equals(text) : actual.startsWith(text)) return node;
+        }
+        if (view instanceof ViewGroup parent) {
+            for (int i = 0; i < parent.getChildCount(); i++) {
+                TextView match = findText(parent.getChildAt(i), text);
+                if (match != null) return match;
+            }
+        }
+        return null;
+    }
 
     @Test public void switchingModesOnTheSameServerLoadsTheStandardShelfImmediately() {
         AppBootstrapPrefs prefs = einkPreferences();
@@ -83,10 +164,24 @@ public class MainActivityEinkTest {
         };
     }
 
+    @Implements(WebView.class)
+    public static class ShadowWebViewProvider extends ShadowWebView {
+        static boolean installed;
+
+        @Implementation
+        protected static PackageInfo getCurrentWebViewPackage() {
+            return installed ? new PackageInfo() : null;
+        }
+    }
+
     @Implements(ServiceWorkerController.class)
     public static class ShadowServiceWorkerController {
+        static int attempts;
+        static boolean broken;
         @Implementation
         protected static ServiceWorkerController getInstance() {
+            attempts++;
+            if (broken) throw new AndroidRuntimeException("Test provider failed to initialize");
             // Robolectric's WebView does not run a Chromium service worker.
             return new ServiceWorkerController() {
                 @Override public void setServiceWorkerClient(ServiceWorkerClient client) {}

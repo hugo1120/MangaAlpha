@@ -2,30 +2,19 @@
 // Reader settings sheet adapted from Mihon v0.21.3 (Mihon Open Source Project).
 package io.github.xjogger.fakekomga115.reader.ui
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.FlingBehavior
-import androidx.compose.foundation.gestures.ScrollScope
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -33,12 +22,10 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -52,18 +39,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
+import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.NavBarMode
 import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
@@ -112,29 +98,43 @@ internal fun ReaderSettingsSheet(
 ) {
     val einkMode = LocalReaderEinkMode.current
     val colorPreview = selectedTab == ReaderColorTab
-    val height = LocalConfiguration.current.screenHeightDp.dp * if (colorPreview) 0.55f else 0.82f
-    ReaderModalSheet(
-        onDismiss, scrim = if (colorPreview) Color.Transparent else Color.Black.copy(alpha = 0.48f),
-        title = "阅读设置", colorPreview = colorPreview, clearDim = true,
-    ) {
-        Column(if (einkMode) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(max = height)) {
-            ScopeControls(controls)
-            ReaderSettingsTabs(selectedTab, onTabChange)
-            key(selectedTab, controls.perSeries) {
-                val scroll = if (einkMode) Modifier else Modifier.verticalScroll(rememberScrollState())
-                Column(
-                    Modifier.fillMaxWidth().then(scroll).padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    when (selectedTab) {
-                        0 -> ReadingModePage(config, effectiveMode, fallbackMode, controls)
-                        1 -> {
-                            if (showLowBandwidth) {
-                                LowBandwidthToggle(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
-                            }
-                            GeneralSettingsPage(config, controls)
-                        }
-                        ReaderColorTab -> ColorFilterPage(config, controls)
+    val scrim = if (colorPreview) Color.Transparent else Color.Black.copy(alpha = 0.48f)
+    val blocks = SettingBlocks(einkMode).apply {
+        when (selectedTab) {
+            0 -> readingModePage(config, effectiveMode, fallbackMode, controls)
+            1 -> {
+                if (showLowBandwidth) {
+                    lowBandwidthBlocks(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
+                }
+                generalSettingsPage(config, controls)
+            }
+            ReaderColorTab -> colorFilterPage(config, controls)
+        }
+    }
+    if (einkMode) {
+        key(selectedTab, controls.perSeries) {
+            val scope = einkScopeBlocks(controls)
+            EinkModalSheet(
+                onDismiss, "阅读设置", scrim, colorPreview,
+                header = { ReaderSettingsTabs(selectedTab, onTabChange) },
+                blocks = scope + blocks.items,
+                pinnedCount = scope.size,
+                compactHeader = { ReaderSettingsTabs(selectedTab, onTabChange, onDismiss) },
+            )
+        }
+    } else {
+        val height = LocalConfiguration.current.screenHeightDp.dp * if (colorPreview) 0.55f else 0.82f
+        ReaderModalSheet(onDismiss, scrim, clearDim = true) {
+            Column(Modifier.fillMaxWidth().heightIn(max = height)) {
+                ScopeControls(controls)
+                ReaderSettingsTabs(selectedTab, onTabChange)
+                key(selectedTab, controls.perSeries) {
+                    Column(
+                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        blocks.items.forEach { it() }
                     }
                 }
             }
@@ -144,23 +144,38 @@ internal fun ReaderSettingsSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReaderSettingsTabs(selectedTab: Int, onTabChange: (Int) -> Unit) {
+private fun ReaderSettingsTabs(
+    selectedTab: Int,
+    onTabChange: (Int) -> Unit,
+    onDismiss: (() -> Unit)? = null,
+) {
     val labels = listOf("阅读模式", "常规", "色彩滤镜")
     if (LocalReaderEinkMode.current) {
-        Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 16.dp)) {
-            labels.forEachIndexed { index, label ->
-                val selected = selectedTab == index
-                Box(
-                    Modifier.weight(1f).heightIn(min = 48.dp)
-                        .background(if (selected) Color.Black else Color.White)
-                        .border(1.dp, Color.Black)
-                        .selectable(selected = selected, role = Role.Tab, onClick = { onTabChange(index) })
-                        .padding(4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(label, color = if (selected) Color.White else Color.Black, textAlign = TextAlign.Center)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = if (onDismiss == null) 16.dp else 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (onDismiss == null) 0.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(Modifier.weight(1f).selectableGroup()) {
+                labels.forEachIndexed { index, label ->
+                    val selected = selectedTab == index
+                    val weight = if (onDismiss == null) 1f else label.length + 1f
+                    Box(
+                        Modifier.weight(weight).heightIn(min = 32.dp)
+                            .background(if (selected) Color.Black else Color.White)
+                            .border(1.dp, Color.Black)
+                            .selectable(selected = selected, role = Role.Tab, onClick = { onTabChange(index) })
+                            .padding(4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label, color = if (selected) Color.White else Color.Black,
+                            style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
+                        )
+                    }
                 }
             }
+            if (onDismiss != null) EinkButton("关闭", onClick = onDismiss)
         }
     } else {
         PrimaryTabRow(
@@ -196,23 +211,34 @@ internal fun ReaderQuickSettingsSheet(
     val label = if (isMode) "阅读模式" else "屏幕旋转"
     val current = if (isMode) effectiveMode.label else effectiveOrientation.label
     val einkMode = LocalReaderEinkMode.current
-    ReaderModalSheet(onDismiss, title = label) {
-        val scroll = if (einkMode) Modifier else Modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp)
-        Column(Modifier.fillMaxWidth().then(scroll)) {
-            if (!einkMode) Text(label, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleLarge)
-            Text(
-                "当前：$current",
-                Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            ScopeControls(controls)
-            Column(Modifier.padding(horizontal = 16.dp)) {
-                if (isMode) {
-                    Choices(null, "mode", config.mode, ReadingMode.entries, { modeLabel(it, fallbackMode) }, controls, onDismiss)
-                } else {
-                    Choices(null, "orientation", config.orientation, ReaderOrientation.entries, { it.label }, controls, onDismiss)
+    val blocks = SettingBlocks(einkMode).apply {
+        if (isMode) {
+            choices(null, "mode", config.mode, ReadingMode.entries, { modeLabel(it, fallbackMode) }, controls, onDismiss)
+        } else {
+            choices(null, "orientation", config.orientation, ReaderOrientation.entries, { it.label }, controls, onDismiss)
+        }
+    }
+    val currentBlock: @Composable () -> Unit = {
+        Text(
+            "当前：$current",
+            Modifier.padding(vertical = 4.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    if (einkMode) {
+        key(controls.perSeries) {
+            EinkModalSheet(onDismiss, label, blocks = listOf(currentBlock) + einkScopeBlocks(controls) + blocks.items)
+        }
+    } else {
+        ReaderModalSheet(onDismiss) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
+                Column(Modifier.padding(horizontal = 16.dp)) {
+                    Text(label, style = MaterialTheme.typography.titleLarge)
+                    currentBlock()
                 }
+                ScopeControls(controls)
+                Column(Modifier.padding(horizontal = 16.dp)) { blocks.items.forEach { it() } }
             }
         }
     }
@@ -222,96 +248,29 @@ internal fun ReaderQuickSettingsSheet(
 @Composable
 internal fun ReaderModalSheet(
     onDismiss: () -> Unit,
-    title: String,
     scrim: Color = Color.Black.copy(alpha = 0.32f),
-    colorPreview: Boolean = false,
     clearDim: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    if (LocalReaderEinkMode.current) {
-        EinkModalSheet(onDismiss, title, scrim, colorPreview, content)
-    } else {
-        ModalBottomSheet(
-            onDismissRequest = onDismiss,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            scrimColor = scrim,
-        ) {
-            ReaderSheetSystemBars(clearDim)
-            content()
-        }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        scrimColor = scrim,
+    ) {
+        ReaderSheetSystemBars(clearDim)
+        content()
     }
 }
 
-private object EinkSheetFling : FlingBehavior {
-    override suspend fun ScrollScope.performFling(initialVelocity: Float): Float = initialVelocity
-}
-
-@Composable
-private fun EinkModalSheet(
-    onDismiss: () -> Unit,
-    title: String,
-    scrim: Color,
-    colorPreview: Boolean,
-    content: @Composable () -> Unit,
-) {
-    BackHandler(enabled = true, onBack = onDismiss)
-    val cutout = WindowInsets.displayCutout
-    val top = readerStatusBarInsets().union(cutout).only(WindowInsetsSides.Top)
-    val bottomAndSides = readerNavigationBarInsets().union(cutout)
-        .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-    val scrollState = rememberScrollState()
-    Box(Modifier.fillMaxSize()) {
-        Box(
-            Modifier.matchParentSize().background(scrim)
-                .clickable(interactionSource = null, indication = null, onClickLabel = "关闭菜单", onClick = onDismiss),
-        )
-        BoxWithConstraints(
-            Modifier.fillMaxSize().windowInsetsPadding(top.union(bottomAndSides)).padding(bottom = 8.dp),
-            contentAlignment = Alignment.BottomCenter,
-        ) {
-            val regularHeight = maxHeight * 0.85f
-            // On short screens, keep room for a touch target between the title and scroll hint.
-            val maximumHeight = if (colorPreview) maxOf(maxHeight * 0.55f, minOf(168.dp, regularHeight))
-            else regularHeight
-            Surface(
-                Modifier.fillMaxWidth().heightIn(max = maximumHeight)
-                    .semantics { paneTitle = title },
-                color = Color.White,
-                contentColor = Color.Black,
-            ) {
-                Column {
-                    HorizontalDivider(color = Color.Black)
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        Box(
-                            Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onDismiss)
-                                .padding(horizontal = 8.dp),
-                            contentAlignment = Alignment.Center,
-                        ) { Text("关闭") }
-                    }
-                    Column(
-                        Modifier.weight(1f, fill = false).fillMaxWidth()
-                            .verticalScroll(scrollState, flingBehavior = EinkSheetFling).padding(bottom = 24.dp),
-                    ) { content() }
-                    val more = scrollState.canScrollForward
-                    // Keep the scroll viewport the same height when the hint disappears at the end.
-                    Text(
-                        "↓ 向下滑动查看更多",
-                        Modifier.fillMaxWidth().then(if (more) Modifier else Modifier.alpha(0f).clearAndSetSemantics {})
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-            }
+private fun einkScopeBlocks(controls: ReaderSettingControls): List<@Composable () -> Unit> = buildList {
+    add {
+        EinkButton(if (controls.perSeries) "当前系列专属设置" else "全局默认设置") {
+            controls.onScope(!controls.perSeries)
         }
     }
+    if (controls.hasAnyOverride) add { EinkButton("重置本系列覆盖", onClick = controls.onReset) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -333,57 +292,81 @@ private fun ScopeControls(controls: ReaderSettingControls) {
     }
 }
 
-@Composable
-private fun ReadingModePage(
+private fun SettingBlocks.readingModePage(
     config: ReaderConfigSnapshot,
     effectiveMode: ReadingMode,
     fallbackMode: ReadingMode,
     controls: ReaderSettingControls,
 ) {
-    Choices("阅读模式", "mode", config.mode, ReadingMode.entries, { modeLabel(it, fallbackMode) }, controls)
-    Choices("屏幕旋转", "orientation", config.orientation, ReaderOrientation.entries, { it.label }, controls)
+    choices("阅读模式", "mode", config.mode, ReadingMode.entries, { modeLabel(it, fallbackMode) }, controls)
+    choices("屏幕旋转", "orientation", config.orientation, ReaderOrientation.entries, { it.label }, controls)
     if (effectiveMode.isWebtoonType) {
-        NumberSetting("侧边留白", "webtoonSidePadding", config.webtoonSidePadding, 0..25, controls, suffix = "%")
-        Toggle("双击缩放", "webtoonDoubleTapZoom", config.webtoonDoubleTapZoom, controls)
-        Toggle("禁止缩小至原宽以下", "webtoonDisableZoomOut", config.webtoonDisableZoomOut, controls)
-        Toggle("自动裁切白边", "cropBordersWebtoon", config.cropBordersWebtoon, controls)
-        Toggle("宽幅双页自动拆分", "webtoonDualPageSplit", config.webtoonDualPageSplit, controls)
+        numberSetting("侧边留白", "webtoonSidePadding", config.webtoonSidePadding, 0..25, controls, suffix = "%")
+        toggle("双击缩放", "webtoonDoubleTapZoom", config.webtoonDoubleTapZoom, controls)
+        toggle("禁止缩小至原宽以下", "webtoonDisableZoomOut", config.webtoonDisableZoomOut, controls)
+        toggle("自动裁切白边", "cropBordersWebtoon", config.cropBordersWebtoon, controls)
+        toggle("宽幅双页自动拆分", "webtoonDualPageSplit", config.webtoonDualPageSplit, controls)
         if (config.webtoonDualPageSplit) {
-            Toggle("反转拆分顺序", "webtoonDualPageInvert", config.webtoonDualPageInvert, controls)
+            toggle("反转拆分顺序", "webtoonDualPageInvert", config.webtoonDualPageInvert, controls)
         } else {
-            Toggle("旋转宽幅双页适配屏幕", "webtoonDualPageRotate", config.webtoonDualPageRotate, controls)
+            toggle("旋转宽幅双页适配屏幕", "webtoonDualPageRotate", config.webtoonDualPageRotate, controls)
             if (config.webtoonDualPageRotate) {
-                Toggle("反向旋转 180°", "webtoonDualPageRotateInvert", config.webtoonDualPageRotateInvert, controls)
+                toggle("反向旋转 180°", "webtoonDualPageRotateInvert", config.webtoonDualPageRotateInvert, controls)
             }
         }
-        Choices("点击区域方案", "webtoonTapLayout", config.webtoonTapLayout, TapLayout.entries, { it.label }, controls)
-        Choices("点击区翻转", "webtoonTapInvert", config.webtoonTapInvert, TapInvert.entries, { it.label }, controls)
+        choices("点击区域方案", "webtoonTapLayout", config.webtoonTapLayout, TapLayout.entries, { it.label }, controls)
+        choices("点击区翻转", "webtoonTapInvert", config.webtoonTapInvert, TapInvert.entries, { it.label }, controls)
     } else {
-        Choices("缩放类型", "scaleType", config.scaleType, ScaleType.entries, { it.label }, controls)
-        Choices("缩放起始位置", "zoomStart", config.zoomStart, ZoomStart.entries, { it.label }, controls)
-        Toggle("横屏自动缩放宽图", "landscapeZoom", config.landscapeZoom, controls)
-        Toggle("点击翻页优先平移宽图", "navigateToPan", config.navigateToPan, controls)
-        Toggle("自动裁切白边", "cropBordersPager", config.cropBordersPager, controls)
-        Toggle("宽幅双页自动拆分", "dualPageSplit", config.dualPageSplit, controls)
+        choices("缩放类型", "scaleType", config.scaleType, ScaleType.entries, { it.label }, controls)
+        choices("缩放起始位置", "zoomStart", config.zoomStart, ZoomStart.entries, { it.label }, controls)
+        toggle("横屏自动缩放宽图", "landscapeZoom", config.landscapeZoom, controls)
+        toggle("点击翻页优先平移宽图", "navigateToPan", config.navigateToPan, controls)
+        toggle("自动裁切白边", "cropBordersPager", config.cropBordersPager, controls)
+        toggle("宽幅双页自动拆分", "dualPageSplit", config.dualPageSplit, controls)
         if (config.dualPageSplit) {
-            Toggle("反转拆分顺序", "dualPageInvert", config.dualPageInvert, controls)
+            toggle("反转拆分顺序", "dualPageInvert", config.dualPageInvert, controls)
         } else {
-            Toggle("旋转宽幅双页适配屏幕", "dualPageRotateToFit", config.dualPageRotateToFit, controls)
+            toggle("旋转宽幅双页适配屏幕", "dualPageRotateToFit", config.dualPageRotateToFit, controls)
             if (config.dualPageRotateToFit) {
-                Toggle("反向旋转 180°", "dualPageRotateToFitInvert", config.dualPageRotateToFitInvert, controls)
+                toggle("反向旋转 180°", "dualPageRotateToFitInvert", config.dualPageRotateToFitInvert, controls)
             }
-            Choices("单页并排合并双页", "spreadCombine", config.spreadCombine, SpreadCombineMode.entries, { it.label }, controls)
+            choices("单页并排合并双页", "spreadCombine", config.spreadCombine, SpreadCombineMode.entries, { it.label }, controls)
             if (config.spreadCombine != SpreadCombineMode.NONE) {
-                Toggle("双页首页单放偏移", "shiftDoublePages", config.shiftDoublePages, controls)
+                toggle("双页首页单放偏移", "shiftDoublePages", config.shiftDoublePages, controls)
             }
         }
-        Choices("点击区域方案", "pagerTapLayout", config.pagerTapLayout, TapLayout.entries, { it.label }, controls)
-        Choices("点击区翻转", "pagerTapInvert", config.pagerTapInvert, TapInvert.entries, { it.label }, controls)
+        choices("点击区域方案", "pagerTapLayout", config.pagerTapLayout, TapLayout.entries, { it.label }, controls)
+        choices("点击区翻转", "pagerTapInvert", config.pagerTapInvert, TapInvert.entries, { it.label }, controls)
+    }
+}
+
+private const val LowBandwidthScope = "账号级同步，适用于两种模式"
+
+private fun SettingBlocks.lowBandwidthBlocks(
+    state: LowBandwidthState?,
+    saving: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    val detail = when {
+        state?.policy == "force_on" -> "管理员已全服强制开启"
+        state == null -> "当前服务器的省流设置不可用"
+        else -> null
+    }
+    val inlineDescriptions = if (einkMode) emptyList() else listOfNotNull(LowBandwidthScope, detail)
+    add { LowBandwidthToggle(state, saving, onChange, inlineDescriptions) }
+    if (einkMode) {
+        add { LowBandwidthDescription(LowBandwidthScope) }
+        if (detail != null) add { LowBandwidthDescription(detail) }
     }
 }
 
 @Composable
-private fun LowBandwidthToggle(state: LowBandwidthState?, saving: Boolean, onChange: (Boolean) -> Unit) {
+private fun LowBandwidthToggle(
+    state: LowBandwidthState?,
+    saving: Boolean,
+    onChange: (Boolean) -> Unit,
+    descriptions: List<String>,
+) {
     val forced = state?.policy == "force_on"
     val checked = forced || state?.effective == true
     val enabled = state != null && !forced && !saving
@@ -396,52 +379,53 @@ private fun LowBandwidthToggle(state: LowBandwidthState?, saving: Boolean, onCha
     ) {
         Column(Modifier.weight(1f)) {
             Text("省流模式（压缩至 1280px）", style = MaterialTheme.typography.bodyMedium)
-            val subtitle = when {
-                forced -> "管理员已全服强制开启"
-                state == null -> "当前服务器的省流设置不可用"
-                else -> null
-            }
-            if (subtitle != null) {
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            descriptions.forEach { LowBandwidthDescription(it) }
         }
         SettingSwitch(checked, enabled)
     }
 }
 
 @Composable
-private fun GeneralSettingsPage(config: ReaderConfigSnapshot, controls: ReaderSettingControls) {
-    val einkMode = LocalReaderEinkMode.current
-    if (!einkMode) Choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
-    Choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
-    Toggle("显示底部页码", "showPageNumber", config.showPageNumber, controls)
-    Toggle("全屏沉浸模式", "fullscreen", config.fullscreen, controls)
-    if (config.fullscreen) Toggle("延伸至刘海/挖孔区域", "drawUnderCutout", config.drawUnderCutout, controls)
-    Toggle("保持屏幕常亮", "keepScreenOn", config.keepScreenOn, controls)
-    if (!einkMode) Toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
-    Toggle("始终显示切卷过渡页", "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
-    Toggle(if (einkMode) "显示点击区引导" else "显示点击区彩色引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
-    Choices("进度滑块位置", "navBarMode", config.navBarMode, NavBarMode.entries, { it.label }, controls)
+private fun LowBandwidthDescription(text: String) {
+    Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+private fun SettingBlocks.generalSettingsPage(config: ReaderConfigSnapshot, controls: ReaderSettingControls) {
+    if (!einkMode) choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
+    choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
+    toggle("显示底部页码", "showPageNumber", config.showPageNumber, controls)
+    toggle("全屏沉浸模式", "fullscreen", config.fullscreen, controls)
+    if (config.fullscreen) toggle("延伸至刘海/挖孔区域", "drawUnderCutout", config.drawUnderCutout, controls)
+    toggle("保持屏幕常亮", "keepScreenOn", config.keepScreenOn, controls)
+    if (!einkMode) toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
+    toggle("始终显示切卷过渡页", "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
+    toggle(if (einkMode) "显示点击区引导" else "显示点击区彩色引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
+    choices(if (einkMode) "页码按钮位置" else "进度滑块位置", "navBarMode", config.navBarMode, NavBarMode.entries, { it.label }, controls)
     if (config.navBarMode != NavBarMode.BOTTOM) {
-        NumberSetting("侧面滑块高度", "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
+        numberSetting(if (einkMode) "侧栏高度" else "侧面滑块高度", "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
         if (config.navBarMode == NavBarMode.PORTRAIT_VERTICAL || config.navBarMode == NavBarMode.LANDSCAPE_VERTICAL) {
-            Toggle("侧面滑块靠右", "verticalNavSideRight", config.verticalNavSideRight, controls)
+            toggle(if (einkMode) "侧栏靠右" else "侧面滑块靠右", "verticalNavSideRight", config.verticalNavSideRight, controls)
         }
     }
-    if (!einkMode) Toggle("音量键翻页", "volumeKeys", config.volumeKeys, controls)
-    if (einkMode || config.volumeKeys) Toggle("反转音量键", "invertVolumeKeys", config.invertVolumeKeys, controls)
-    Toggle(if (einkMode) "自定义全刷间隔" else "墨水屏刷新消残影", "flashOnPageChange", config.flashOnPageChange, controls)
+    if (!einkMode) toggle("音量键翻页", "volumeKeys", config.volumeKeys, controls)
+    if (einkMode || config.volumeKeys) toggle("反转音量键", "invertVolumeKeys", config.invertVolumeKeys, controls)
+    toggle(if (einkMode) "自定义全刷间隔" else "墨水屏刷新消残影", "flashOnPageChange", config.flashOnPageChange, controls)
     if (config.flashOnPageChange) {
         if (!einkMode) {
-            Choices("闪屏颜色", "flashColor", config.flashColor, FlashColor.entries, { it.label }, controls)
-            NumberSetting("闪屏时长", "flashDurationMillis", config.flashDurationMillis, 100..1500, controls, step = 50, suffix = " ms")
+            choices("闪屏颜色", "flashColor", config.flashColor, FlashColor.entries, { it.label }, controls)
+            numberSetting("闪屏时长", "flashDurationMillis", config.flashDurationMillis, 100..1500, controls, step = 50, suffix = " ms")
         }
-        NumberSetting(if (einkMode) "全刷间隔" else "闪屏间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
+        numberSetting(if (einkMode) "全刷间隔" else "闪屏间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
     } else if (einkMode) {
-        Text("默认每 5 次翻页全刷一次。", style = MaterialTheme.typography.bodySmall)
+        add { Text("默认每 $EinkDefaultFlashInterval 次翻页全刷一次。", style = MaterialTheme.typography.bodySmall) }
     }
     if (einkMode) return
-    Text("默认阅读器", style = MaterialTheme.typography.titleSmall)
+    add { Text("默认阅读器", style = MaterialTheme.typography.titleSmall) }
+    add { DefaultReaderChoices(config, controls) }
+}
+
+@Composable
+private fun DefaultReaderChoices(config: ReaderConfigSnapshot, controls: ReaderSettingControls) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         ReaderFilterChip(
             !config.useWebReader,
@@ -456,30 +440,86 @@ private fun GeneralSettingsPage(config: ReaderConfigSnapshot, controls: ReaderSe
     }
 }
 
-@Composable
-private fun ColorFilterPage(config: ReaderConfigSnapshot, controls: ReaderSettingControls) {
-    Toggle("自定义亮度", "customBrightness", config.customBrightness, controls)
+private fun SettingBlocks.colorFilterPage(config: ReaderConfigSnapshot, controls: ReaderSettingControls) {
+    toggle("自定义亮度", "customBrightness", config.customBrightness, controls)
     if (config.customBrightness) {
-        NumberSetting("亮度", "customBrightnessValue", config.customBrightnessValue, -75..100, controls, suffix = "%", preview = true)
+        numberSetting("亮度", "customBrightnessValue", config.customBrightnessValue, -75..100, controls, suffix = "%", preview = true)
     }
-    Toggle("色彩滤镜叠加", "colorFilterEnabled", config.colorFilterEnabled, controls)
+    toggle("色彩滤镜叠加", "colorFilterEnabled", config.colorFilterEnabled, controls)
     if (config.colorFilterEnabled) {
-        NumberSetting("红色 R", "colorFilterR", config.colorFilterR, 0..255, controls, preview = true)
-        NumberSetting("绿色 G", "colorFilterG", config.colorFilterG, 0..255, controls, preview = true)
-        NumberSetting("蓝色 B", "colorFilterB", config.colorFilterB, 0..255, controls, preview = true)
-        NumberSetting("不透明度 A", "colorFilterA", config.colorFilterA, 0..255, controls, preview = true)
-        Choices("滤镜混合模式", "colorFilterBlendMode", config.colorFilterBlendMode, ColorFilterBlendMode.entries, { it.label }, controls)
+        numberSetting("红色 R", "colorFilterR", config.colorFilterR, 0..255, controls, preview = true)
+        numberSetting("绿色 G", "colorFilterG", config.colorFilterG, 0..255, controls, preview = true)
+        numberSetting("蓝色 B", "colorFilterB", config.colorFilterB, 0..255, controls, preview = true)
+        numberSetting("不透明度 A", "colorFilterA", config.colorFilterA, 0..255, controls, preview = true)
+        choices("滤镜混合模式", "colorFilterBlendMode", config.colorFilterBlendMode, ColorFilterBlendMode.entries, { it.label }, controls)
     }
-    Toggle("灰度模式", "grayscale", config.grayscale, controls)
-    Toggle("反色模式", "invertedColors", config.invertedColors, controls)
+    toggle("灰度模式", "grayscale", config.grayscale, controls)
+    toggle("反色模式", "invertedColors", config.invertedColors, controls)
 }
 
 private fun modeLabel(mode: ReadingMode, fallback: ReadingMode): String =
     if (mode == ReadingMode.DEFAULT) "默认（当前：${fallback.label}）" else mode.label
 
+private class SettingBlocks(val einkMode: Boolean) {
+    val items = mutableListOf<@Composable () -> Unit>()
+
+    fun add(block: @Composable () -> Unit) {
+        items += block
+    }
+
+    fun <T : Enum<T>> choices(
+        title: String?,
+        field: String,
+        selected: T,
+        options: List<T>,
+        label: (T) -> String,
+        controls: ReaderSettingControls,
+        onSelect: () -> Unit = {},
+    ) {
+        if (!einkMode) {
+            add { ChoiceGroup(title, field, selected, options, label, controls, onSelect) }
+            return
+        }
+        if (title != null) add { FieldHeading(title, field, controls) }
+        options.chunked(2).forEach { row ->
+            add {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    row.forEach { item ->
+                        EinkButton(label(item), Modifier.weight(1f), selected = item == selected) {
+                            controls.change(field, item.name)
+                            onSelect()
+                        }
+                    }
+                }
+            }
+        }
+        if (title == null && controls.perSeries && controls.hasOverride(field)) add { Inherit(field, controls) }
+    }
+
+    fun toggle(title: String, field: String, checked: Boolean, controls: ReaderSettingControls) {
+        add { ToggleSetting(title, field, checked, controls) }
+    }
+
+    fun numberSetting(
+        title: String,
+        field: String,
+        value: Int,
+        range: IntRange,
+        controls: ReaderSettingControls,
+        step: Int = 1,
+        suffix: String = "",
+        preview: Boolean = false,
+    ) {
+        add {
+            if (einkMode) EinkNumberSetting(title, field, value, range, controls, suffix)
+            else SliderSetting(title, field, value, range, controls, step, suffix, preview)
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun <T : Enum<T>> Choices(
+private fun <T : Enum<T>> ChoiceGroup(
     title: String?,
     field: String,
     selected: T,
@@ -507,10 +547,10 @@ private fun <T : Enum<T>> Choices(
 }
 
 @Composable
-private fun Toggle(title: String, field: String, checked: Boolean, controls: ReaderSettingControls) {
+private fun ToggleSetting(title: String, field: String, checked: Boolean, controls: ReaderSettingControls) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Row(
-            Modifier.weight(1f).heightIn(min = 48.dp).toggleable(
+            Modifier.weight(1f).heightIn(min = if (LocalReaderEinkMode.current) 36.dp else 48.dp).toggleable(
                 value = checked,
                 role = Role.Switch,
                 onValueChange = { controls.change(field, it) },
@@ -540,7 +580,42 @@ private fun SettingSwitch(checked: Boolean, enabled: Boolean = true) {
 }
 
 @Composable
-private fun NumberSetting(
+private fun EinkNumberSetting(
+    title: String,
+    field: String,
+    value: Int,
+    range: IntRange,
+    controls: ReaderSettingControls,
+    suffix: String,
+) {
+    val shown = value.coerceIn(range)
+    val largeRange = range.last - range.first >= 100
+    Column {
+        FieldHeading(title, field, controls)
+        Row(
+            Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (largeRange) StepButton(-10, shown, range) { controls.change(field, it) }
+            StepButton(-1, shown, range) { controls.change(field, it) }
+            Text(
+                "$shown$suffix", Modifier.weight(1f), textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            StepButton(1, shown, range) { controls.change(field, it) }
+            if (largeRange) StepButton(10, shown, range) { controls.change(field, it) }
+        }
+    }
+}
+
+@Composable
+private fun StepButton(delta: Int, value: Int, range: IntRange, onChange: (Int) -> Unit) {
+    val next = (value + delta).coerceIn(range)
+    EinkButton(if (delta > 0) "+$delta" else "$delta", enabled = next != value) { onChange(next) }
+}
+
+@Composable
+private fun SliderSetting(
     title: String,
     field: String,
     value: Int,
@@ -588,7 +663,8 @@ private fun FieldHeading(title: String, field: String, controls: ReaderSettingCo
 @Composable
 private fun Inherit(field: String, controls: ReaderSettingControls) {
     if (controls.perSeries && controls.hasOverride(field)) {
-        ReaderTextButton(onClick = { controls.onClear(field) }) { Text("沿用全局") }
+        if (LocalReaderEinkMode.current) EinkButton("沿用全局") { controls.onClear(field) }
+        else ReaderTextButton(onClick = { controls.onClear(field) }) { Text("沿用全局") }
     }
 }
 

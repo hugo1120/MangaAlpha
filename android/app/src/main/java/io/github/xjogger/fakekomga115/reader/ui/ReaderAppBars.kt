@@ -53,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -217,7 +219,9 @@ internal fun ChapterNavigator(
     onSeek: (Int) -> Unit,
     onVolume: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    onJump: () -> Unit = {},
 ) {
+    val einkMode = LocalReaderEinkMode.current
     PageNavigationState(page, total, onSeek) { shown, change, seek ->
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Row(
@@ -228,7 +232,7 @@ internal fun ChapterNavigator(
                 VolumeButton(rightToLeft, if (rightToLeft) canNext else canPrevious, onVolume, pointsForward = false)
                 Surface(
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(24.dp),
+                    shape = if (einkMode) RectangleShape else RoundedCornerShape(24.dp),
                     color = readerChromeBackgroundColor(),
                     contentColor = MaterialTheme.colorScheme.onSurface,
                 ) {
@@ -237,11 +241,18 @@ internal fun ChapterNavigator(
                     ) {
                         Row(
                             Modifier.padding(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (einkMode) 4.dp else 0.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            NavigatorNumber(shown, total)
-                            PageNavigationSlider(shown, total, change, seek, Modifier.weight(1f))
-                            NavigatorNumber(total, total)
+                            if (einkMode) {
+                                EinkPageStep(-1, page, total, onSeek)
+                                EinkButton("第 $page / $total 页", Modifier.weight(1f), onClick = onJump)
+                                EinkPageStep(1, page, total, onSeek)
+                            } else {
+                                NavigatorNumber(shown, total)
+                                PageNavigationSlider(shown, total, change, seek, Modifier.weight(1f))
+                                NavigatorNumber(total, total)
+                            }
                         }
                     }
                 }
@@ -260,7 +271,29 @@ internal fun VerticalChapterNavigator(
     onSeek: (Int) -> Unit,
     onVolume: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    onJump: () -> Unit = {},
 ) {
+    if (LocalReaderEinkMode.current) {
+        Column(
+            modifier, horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            VolumeButton(false, canPrevious, onVolume, size = 36.dp)
+            Surface(color = Color.White, contentColor = Color.Black) {
+                Column(
+                    Modifier.widthIn(min = 54.dp).padding(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    EinkPageStep(-1, page, total, onSeek)
+                    EinkButton("$page/$total", onClick = onJump)
+                    EinkPageStep(1, page, total, onSeek)
+                }
+            }
+            VolumeButton(true, canNext, onVolume, size = 36.dp)
+        }
+        return
+    }
     PageNavigationState(page, total, onSeek) { shown, change, seek ->
         Column(
             modifier,
@@ -298,6 +331,12 @@ internal fun VerticalChapterNavigator(
             VolumeButton(true, canNext, onVolume)
         }
     }
+}
+
+@Composable
+private fun EinkPageStep(delta: Int, page: Int, total: Int, onSeek: (Int) -> Unit) {
+    val target = page + delta
+    EinkButton(if (delta > 0) "+1" else "-1", enabled = target in 1..total) { onSeek(target) }
 }
 
 @Composable
@@ -365,6 +404,7 @@ private fun VolumeButton(
     enabled: Boolean,
     onVolume: (Boolean) -> Unit,
     pointsForward: Boolean = next,
+    size: Dp = 48.dp,
 ) {
     val colors = MaterialTheme.colorScheme
     val background = readerChromeBackgroundColor()
@@ -372,7 +412,7 @@ private fun VolumeButton(
     FilledIconButton(
         onClick = { onVolume(next) },
         enabled = enabled,
-        modifier = Modifier.size(48.dp).einkControlIndication(interactions),
+        modifier = Modifier.size(size).einkControlIndication(interactions),
         interactionSource = interactions,
         colors = IconButtonDefaults.filledIconButtonColors(
             containerColor = background,

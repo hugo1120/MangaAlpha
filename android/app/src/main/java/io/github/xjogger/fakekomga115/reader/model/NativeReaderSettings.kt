@@ -8,13 +8,17 @@ import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Locale
+
+internal const val EinkDefaultFlashInterval = 5
 
 internal data class ReaderConfigSnapshot(
     val mode: ReadingMode = ReadingMode.DEFAULT,
@@ -82,8 +86,15 @@ internal object ReaderWrites {
     val settings = Mutex()
 }
 
-internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String) {
-    private val seriesKey = ReaderApi.seriesKey(seriesId)
+internal class NativeReaderSettings(
+    private val api: ReaderApi,
+    seriesId: String,
+    private val einkMode: Boolean,
+) {
+    private val globalKey = ReaderApi.globalKey(einkMode)
+    private val seriesKey = ReaderApi.seriesKey(seriesId, einkMode)
+    private val defaults = if (einkMode) einkDefaults else standardDefaults
+    private var warnedUnsupported = false
     private val account = api.session.key to requireNotNull(api.userId)
     private var global = JSONObject()
     private var series = JSONObject()
@@ -94,7 +105,7 @@ internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String
         } catch (error: ReaderHttpError) {
             if (error.status == 400) JSONObject() else throw error
         }
-        global = unpack(all, ReaderApi.GLOBAL)
+        global = unpack(all, globalKey)
         series = unpack(all, seriesKey)
     }
 
@@ -151,7 +162,7 @@ internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String
             pagerTapInvert = choice(string("pagerTapInvert"), defaults.pagerTapInvert),
             webtoonTapLayout = TapLayout.fromStored(webtoonValue("webtoonTapLayout") as? String, defaults.webtoonTapLayout),
             webtoonTapInvert = choice(webtoonValue("webtoonTapInvert") as? String, defaults.webtoonTapInvert),
-            background = ReaderBackground.fromStored(string("background")),
+            background = string("background")?.let(ReaderBackground::fromStored) ?: defaults.background,
             fullscreen = bool("fullscreen", defaults.fullscreen),
             drawUnderCutout = bool("drawUnderCutout", defaults.drawUnderCutout),
             keepScreenOn = bool("keepScreenOn", defaults.keepScreenOn),
@@ -182,10 +193,10 @@ internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String
         )
     }
 
-    fun update(field: String, value: Any, perSeries: Boolean = false, onError: () -> Unit = {}) =
+    fun update(field: String, value: Any, perSeries: Boolean = false, onError: (Boolean) -> Unit = {}) =
         updateMany(mapOf(field to value), perSeries, onError)
 
-    fun updateMany(changes: Map<String, Any>, perSeries: Boolean = false, onError: () -> Unit = {}) {
+    fun updateMany(changes: Map<String, Any>, perSeries: Boolean = false, onError: (Boolean) -> Unit = {}) {
         val patch = linkedMapOf<String, Any>()
         changes.forEach { (field, raw) ->
             val value = if (raw is Enum<*>) raw.name else raw
@@ -204,7 +215,7 @@ internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String
         write(patch, perSeries, onError)
     }
 
-    fun clearSeriesOverride(field: String, onError: () -> Unit = {}) {
+    fun clearSeriesOverride(field: String, onError: (Boolean) -> Unit = {}) {
         val patch = linkedMapOf<String, Any>(field to JSONObject.NULL)
         legacyFields[field]?.let { legacy ->
             patch[legacy] = JSONObject.NULL
@@ -215,7 +226,7 @@ internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String
         write(patch, true, onError)
     }
 
-    fun clearAllSeriesOverrides(onError: () -> Unit = {}) {
+    fun clearAllSeriesOverrides(onError: (Boolean) -> Unit = {}) {
         write(series.keys().asSequence().associateWith { JSONObject.NULL }, true, onError)
     }
 
@@ -227,12 +238,13 @@ internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String
 
     fun hasAnySeriesOverride(): Boolean = series.keys().asSequence().any { !series.isNull(it) }
 
-    fun webDefault(): Boolean = stored(global, "useWebReader") as? Boolean
-        ?: ReaderPreferences.useWebReader(api.session)
+    fun webDefault(): Boolean = !einkMode && (
+        stored(global, "useWebReader") as? Boolean ?: ReaderPreferences.useWebReader(api.session)
+    )
 
-    private fun write(changes: Map<String, Any>, perSeries: Boolean, onError: () -> Unit) {
+    private fun write(changes: Map<String, Any>, perSeries: Boolean, onError: (Boolean) -> Unit) {
         if (changes.isEmpty()) return
-        val key = if (perSeries) seriesKey else ReaderApi.GLOBAL
+        val key = if (perSeries) seriesKey else globalKey
         val target = if (perSeries) series else global
         val cacheKey = account to key
         val pending = memory.getOrPut(cacheKey) { linkedMapOf() }
@@ -243,31 +255,69 @@ internal class NativeReaderSettings(private val api: ReaderApi, seriesId: String
         }
         while (memory.size > 64) memory.remove(memory.keys.first())
 
-        ReaderWrites.scope.launch {
-            ReaderWrites.settings.withLock {
-                val webDefault = if (perSeries) null else changes["useWebReader"] as? Boolean
-                try {
-                    api.changeSettings(key, JSONObject(changes))
-                    edits.forEach { (field, edit) ->
-                        if (pending[field] === edit) pending.remove(field)
-                    }
-                    if (webDefault != null) ReaderPreferences.noteWebReader(api.session, webDefault, false)
-                } catch (error: ReaderHttpError) {
-                    if (error.status == 400 && webDefault != null) {
-                        ReaderPreferences.noteWebReader(api.session, webDefault, true)
-                    }
-                    if (error.status != 400 || changes.size != 1 || webDefault == null) onError()
-                } catch (_: IOException) {
-                    onError()
-                }
+        if (!einkMode) {
+            ReaderWrites.scope.launch {
+                ReaderWrites.settings.withLock { sync(key, pending, edits, onError) }
             }
+            return
+        }
+
+        // Keep only the latest unsent value for each field. An in-flight write finishes first.
+        val batch = batches.getOrPut(cacheKey) { Batch() }
+        batch.edits.putAll(edits)
+        batch.job?.cancel()
+        batch.job = ReaderWrites.scope.launch {
+            delay(250)
+            ReaderWrites.settings.withLock {
+                batches.remove(cacheKey)
+                sync(key, pending, batch.edits, onError)
+            }
+        }
+    }
+
+    private suspend fun sync(
+        key: String,
+        pending: MutableMap<String, Edit>,
+        edits: Map<String, Edit>,
+        onError: (Boolean) -> Unit,
+    ) {
+        val changes = edits.mapValues { it.value.value }
+        val webDefault = if (key == ReaderApi.GLOBAL) changes["useWebReader"] as? Boolean else null
+        try {
+            api.changeSettings(key, JSONObject(changes))
+            edits.forEach { (field, edit) ->
+                if (pending[field] === edit) pending.remove(field)
+            }
+            if (webDefault != null) ReaderPreferences.noteWebReader(api.session, webDefault, false)
+        } catch (error: ReaderHttpError) {
+            if (einkMode && error.status in 400..499 && error.status !in setOf(401, 409, 429)) {
+                if (!warnedUnsupported) onError(true)
+                warnedUnsupported = true
+            } else {
+                if (error.status == 400 && webDefault != null) {
+                    ReaderPreferences.noteWebReader(api.session, webDefault, true)
+                }
+                if (error.status != 400 || changes.size != 1 || webDefault == null) onError(false)
+            }
+        } catch (_: IOException) {
+            onError(false)
         }
     }
 
     companion object {
         private class Edit(val value: Any)
-        private val defaults = ReaderConfigSnapshot()
+        private class Batch {
+            val edits = linkedMapOf<String, Edit>()
+            var job: Job? = null
+        }
+        private val standardDefaults = ReaderConfigSnapshot()
+        private val einkDefaults = ReaderConfigSnapshot(
+            background = ReaderBackground.WHITE,
+            pageTransitions = false,
+            flashEveryPages = EinkDefaultFlashInterval,
+        )
         private val memory = LinkedHashMap<Pair<Pair<String, String>, String>, MutableMap<String, Edit>>(16, .75f, true)
+        private val batches = mutableMapOf<Pair<Pair<String, String>, String>, Batch>()
         private val webtoonLegacyFields = mapOf(
             "cropBordersWebtoon" to "cropBorders",
             "webtoonTapLayout" to "tapLayout",

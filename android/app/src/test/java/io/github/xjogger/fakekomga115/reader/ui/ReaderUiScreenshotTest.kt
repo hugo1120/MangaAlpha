@@ -42,6 +42,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.assertIsDisplayed
@@ -53,8 +55,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -213,9 +214,11 @@ class ReaderUiScreenshotTest {
     }
 
     @Test
-    fun einkSettingsReachTheFinalSliderAndKeepTheColorPreviewTransparent() {
+    fun einkSettingsPaginateAtLargeFontAndKeepTheColorPreviewTransparent() {
         val tab = mutableIntStateOf(0)
         var change: Pair<String, Any>? = null
+        var edited by mutableStateOf(config.copy(flashOnPageChange = true, flashEveryPages = 1))
+        var perSeries by mutableStateOf(false)
         var open by mutableStateOf(true)
         var pageTaps = 0
         lateinit var view: View
@@ -227,24 +230,22 @@ class ReaderUiScreenshotTest {
                         Box(Modifier.matchParentSize().background(pageColor).clickable { pageTaps++ })
                         if (open) {
                             ReaderSettingsSheet(
-                                config.copy(flashOnPageChange = true), ReadingMode.RIGHT_TO_LEFT, ReadingMode.RIGHT_TO_LEFT,
-                                ReaderSettingControls(false, {}, { false }, false, {}, {}, { key, value, _ ->
+                                edited, ReadingMode.RIGHT_TO_LEFT, ReadingMode.RIGHT_TO_LEFT,
+                                ReaderSettingControls(perSeries, { perSeries = it }, { false }, false, {}, {}, { key, value, _ ->
                                     change = key to value
+                                    when (key) {
+                                        "flashEveryPages" -> edited = edited.copy(flashEveryPages = value as Int)
+                                        "customBrightnessValue" -> edited = edited.copy(customBrightnessValue = value as Int)
+                                    }
                                 }, { _, _ -> }),
                                 tab.intValue, { tab.intValue = it }, { open = false },
+                                showLowBandwidth = true, lowBandwidthState = LowBandwidthState(),
                             )
                         }
                     }
                 }
             }
         }
-        compose.onNodeWithText("常规").performScrollTo().performClick().assertIsSelected()
-        compose.onNodeWithText("↓ 向下滑动查看更多").assertIsDisplayed()
-        compose.onNodeWithText("反转音量键").performScrollTo().assertFullyDisplayed().performTouchInput { click(center) }
-        assertEquals("invertVolumeKeys" to true, change)
-        compose.onNodeWithContentDescription("全刷间隔").performScrollTo().assertFullyDisplayed()
-            .performSemanticsAction(SemanticsActions.SetProgress) { it(8f) }
-        assertEquals("flashEveryPages" to 8, change)
         compose.runOnIdle {
             view.dispatchApplyWindowInsets(
                 WindowInsets.Builder()
@@ -253,6 +254,27 @@ class ReaderUiScreenshotTest {
                     .build(),
             )
         }
+        compose.onNodeWithText("全局默认设置").performClick()
+        compose.onNodeWithText("当前系列专属设置").assertFullyDisplayed()
+        turnTo("双向翻转")
+        compose.onNodeWithText("下一页").assertIsNotEnabled()
+
+        compose.onNodeWithText("常规").performClick().assertIsSelected()
+        compose.onNodeWithText("上一页").assertIsNotEnabled()
+        turnTo("账号级同步，适用于两种模式")
+        turnTo("反转音量键").performTouchInput { click(center) }
+        assertEquals("invertVolumeKeys" to true, change)
+        turnTo("全刷间隔")
+        compose.onNodeWithText("下一页").assertIsNotEnabled()
+        compose.onNodeWithText("1 页").assertFullyDisplayed()
+        compose.onNodeWithText("-1").assertIsNotEnabled()
+        compose.onNodeWithText("+1").performClick()
+        compose.onNodeWithText("2 页").assertFullyDisplayed()
+        assertEquals("flashEveryPages" to 2, change)
+        compose.runOnIdle { edited = edited.copy(flashEveryPages = 10) }
+        compose.onNodeWithText("+1").assertIsNotEnabled()
+        assertStaticControls()
+
         val panel = compose.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "阅读设置"))
         val bounds = panel.fetchSemanticsNode().boundsInRoot
         assertTrue("sheet clears the bottom navigation bar", bounds.bottom <= 300f - 32f)
@@ -262,10 +284,16 @@ class ReaderUiScreenshotTest {
 
         compose.runOnIdle {
             tab.intValue = ReaderColorTab
+            edited = edited.copy(customBrightness = true, colorFilterEnabled = true)
             open = true
         }
-        compose.onNodeWithText("反色模式").performScrollTo().assertFullyDisplayed().performTouchInput { click(center) }
+        turnTo("亮度")
+        compose.onNodeWithText("-10").performClick()
+        compose.onNodeWithText("-10%").assertFullyDisplayed()
+        assertEquals("customBrightnessValue" to -10, change)
+        turnTo("反色模式").performTouchInput { click(center) }
         assertEquals("invertedColors" to true, change)
+        compose.onNodeWithText("下一页").assertIsNotEnabled()
         val file = screenshot("eink-color-preview")
         compose.onRoot().captureRoboImage(file)
         val preview = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
@@ -277,6 +305,58 @@ class ReaderUiScreenshotTest {
     }
 
     @Test
+    fun einkSettingsKeepAllTabsReachableAt220DpWithLargeTextAndInsets() {
+        var tab by mutableIntStateOf(0)
+        var flash by mutableStateOf(true)
+        var viewportHeight by mutableIntStateOf(220)
+        lateinit var view: View
+        compose.setContent {
+            ReaderTheme(einkMode = true) {
+                view = LocalView.current
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 1.6f)) {
+                    Box(Modifier.size(380.dp, viewportHeight.dp).background(pageColor)) {
+                        ReaderSettingsSheet(
+                            config.copy(flashOnPageChange = flash, customBrightness = true, colorFilterEnabled = true),
+                            ReadingMode.RIGHT_TO_LEFT, ReadingMode.RIGHT_TO_LEFT,
+                            ReaderSettingControls(true, {}, { true }, true, {}, {}, { _, _, _ -> }, { _, _ -> }),
+                            tab, { tab = it }, {},
+                            showLowBandwidth = true, lowBandwidthState = LowBandwidthState(policy = "force_on"),
+                        )
+                    }
+                }
+            }
+        }
+        compose.runOnIdle {
+            view.dispatchApplyWindowInsets(
+                WindowInsets.Builder()
+                    .setInsetsIgnoringVisibility(WindowInsets.Type.statusBars(), android.graphics.Insets.of(0, 22, 0, 0))
+                    .setInsetsIgnoringVisibility(WindowInsets.Type.navigationBars(), android.graphics.Insets.of(0, 0, 48, 32))
+                    .build(),
+            )
+        }
+
+        compose.onNodeWithText("双向翻转").assertDoesNotExist()
+        turnTo("双向翻转")
+        compose.onNodeWithText("常规").performClick()
+        turnTo("管理员已全服强制开启")
+        turnTo("全刷间隔")
+        compose.onNodeWithText("下一页").assertIsNotEnabled()
+        assertVisibleSettings()
+        compose.onRoot().captureRoboImage(screenshot("eink-short-general"))
+
+        compose.runOnIdle {
+            flash = false
+            viewportHeight = 300
+        }
+        assertVisibleSettings()
+        compose.onNodeWithText("下一页").assertIsNotEnabled()
+        compose.onNodeWithText("色彩滤镜").performClick()
+        compose.onNodeWithText("上一页").assertIsNotEnabled()
+        turnTo("反色模式")
+        compose.onNodeWithText("下一页").assertIsNotEnabled()
+    }
+
+    @Test
     fun einkQuickSettingsAndPageActionsCanActivateTheirLastItemsInAShortViewport() {
         val pageActions = mutableStateOf(false)
         var selected: Any? = null
@@ -284,7 +364,7 @@ class ReaderUiScreenshotTest {
             ReaderTheme(einkMode = true) {
                 Box(Modifier.size(380.dp, 220.dp)) {
                     if (pageActions.value) {
-                        ReaderPageActionsSheet(LongPressPageTarget(2, 3), true, {}, { action, _ -> selected = action })
+                        ReaderPageActionsSheet(LongPressPageTarget(2, 3), true, {}, { action, page -> selected = action to page })
                     } else {
                         ReaderQuickSettingsSheet(
                             ReaderQuickSetting.ORIENTATION, config, ReadingMode.RIGHT_TO_LEFT,
@@ -298,12 +378,112 @@ class ReaderUiScreenshotTest {
             }
         }
         val orientation = ReaderOrientation.entries.last()
-        compose.onNodeWithText(orientation.label).performScrollTo().assertFullyDisplayed().performTouchInput { click(center) }
+        turnTo(orientation.label).performClick()
         assertEquals(orientation.name, selected)
         compose.runOnIdle { pageActions.value = true }
-        compose.onNodeWithText(ReaderPageAction.COVER.label).performScrollTo().assertFullyDisplayed()
-            .performTouchInput { click(center) }
-        assertEquals(ReaderPageAction.COVER, selected)
+        compose.onNodeWithText("第 3 页").performClick()
+        val cover = turnTo(ReaderPageAction.COVER.label)
+        compose.onRoot().captureRoboImage(screenshot("eink-short-page-actions"))
+        cover.performClick()
+        assertEquals(ReaderPageAction.COVER to 3, selected)
+    }
+
+    @Test
+    fun einkNavigationStepsInReadingOrderAndJumpsInTheSameWindow() {
+        var page by mutableIntStateOf(3)
+        var total by mutableIntStateOf(25)
+        var rtl by mutableStateOf(true)
+        var side by mutableStateOf(false)
+        var jump by mutableStateOf(false)
+        var volume: Boolean? = null
+        lateinit var activity: ComponentActivity
+        compose.setContent {
+            ReaderTheme(einkMode = true) {
+                activity = LocalView.current.context as ComponentActivity
+                Box(Modifier.fillMaxSize()) {
+                    val step: (Int) -> Unit = { page = it }
+                    val changeVolume: (Boolean) -> Unit = { volume = it }
+                    if (side) {
+                        VerticalChapterNavigator(page, total, true, true, step, changeVolume,
+                            Modifier.align(Alignment.CenterEnd).height(330.dp), onJump = { jump = true })
+                    } else {
+                        ChapterNavigator(page, total, rtl, true, true, step, changeVolume,
+                            Modifier.align(Alignment.BottomCenter), onJump = { jump = true })
+                    }
+                    if (jump) ReaderPageJumpOverlay(page, total, { jump = false }, step)
+                }
+            }
+        }
+        val windows = WindowInspector.getGlobalWindowViews()
+        val previous = compose.onNodeWithText("-1")
+        val next = compose.onNodeWithText("+1")
+        assertTrue(next.getBoundsInRoot().left < previous.getBoundsInRoot().left)
+        next.performClick()
+        assertEquals(4, page)
+        compose.onNodeWithContentDescription("下一卷").performClick()
+        assertEquals(true, volume)
+        compose.runOnIdle { rtl = false }
+        assertTrue(previous.getBoundsInRoot().left < next.getBoundsInRoot().left)
+        assertStaticControls()
+        compose.onNodeWithText("第 4 / 25 页").performClick()
+        assertEquals(windows, WindowInspector.getGlobalWindowViews())
+        compose.onRoot().captureRoboImage(screenshot("eink-page-jump"))
+        val input = compose.onNodeWithContentDescription("页码")
+        val confirm = compose.onNodeWithText("确认")
+        input.performTextReplacement("26")
+        confirm.assertIsNotEnabled()
+        input.performTextReplacement("0")
+        confirm.assertIsNotEnabled()
+        input.performTextReplacement("12")
+        confirm.assertIsEnabled().performClick()
+        assertEquals(12, page)
+
+        compose.runOnIdle { side = true }
+        assertTrue(previous.getBoundsInRoot().top < next.getBoundsInRoot().top)
+        previous.performClick()
+        assertEquals(11, page)
+        assertStaticControls()
+        compose.onNodeWithText("11/25").performClick()
+        compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
+        confirm.assertDoesNotExist()
+        compose.onNodeWithText("11/25").performClick()
+        compose.onRoot().performTouchInput { click(Offset(8f, 8f)) }
+        confirm.assertDoesNotExist()
+
+        compose.runOnIdle {
+            page = 1
+            total = 1
+        }
+        previous.assertIsNotEnabled()
+        next.assertIsNotEnabled()
+        compose.onNodeWithText("1/1").performClick()
+        compose.onNodeWithText("取消").performClick()
+        confirm.assertDoesNotExist()
+    }
+
+    private fun turnTo(label: String): SemanticsNodeInteraction {
+        repeat(60) {
+            assertVisibleSettings()
+            val matches = compose.onAllNodesWithText(label)
+            if (matches.fetchSemanticsNodes().isNotEmpty()) return matches[0].assertFullyDisplayed()
+            compose.onNodeWithText("下一页").assertIsEnabled().performClick()
+        }
+        error("Setting did not appear: $label")
+    }
+
+    private fun assertVisibleSettings() {
+        assertStaticControls()
+        val text = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text))
+        text.fetchSemanticsNodes().indices.forEach { text[it].assertFullyDisplayed() }
+    }
+
+    private fun assertStaticControls() {
+        compose.onAllNodes(
+            SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress) or
+                SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy) or
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
+            useUnmergedTree = true,
+        ).assertCountEquals(0)
     }
 
     private fun checkChrome(theme: Theme) {

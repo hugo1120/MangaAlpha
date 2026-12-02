@@ -69,6 +69,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderSeries
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
 import io.github.xjogger.fakekomga115.reader.data.shouldOfferOneShotLowBandwidth
+import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.NativeReaderSettings
 import io.github.xjogger.fakekomga115.reader.model.NavBarMode
@@ -91,6 +92,7 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderFlashOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageAction
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageActionsSheet
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageIndicator
+import io.github.xjogger.fakekomga115.reader.ui.ReaderPageJumpOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSetting
 import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSettingsSheet
 import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingControls
@@ -205,6 +207,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var selectedTab by mutableIntStateOf(0)
     private var perSeries by mutableStateOf(false)
     private var settingsRevision by mutableIntStateOf(0)
+    private var pageJumpOpen by mutableStateOf(false)
     private var pageActionsTarget by mutableStateOf<LongPressPageTarget?>(null)
 
     private enum class Sheet { MODE, ORIENTATION, SETTINGS }
@@ -311,7 +314,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val total = pages.size
         val currentBook = book
         val colorTab = colorTabVisible
-        val visible = chromeVisible
+        val visible = chromeVisible && !pageJumpOpen
         val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
         val nav = snapshot?.navBarMode ?: NavBarMode.BOTTOM
         val verticalNav = when (nav) {
@@ -328,7 +331,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val crop = if (effectiveMode.isWebtoonType) snapshot?.cropBordersWebtoon == true
         else snapshot?.cropBordersPager == true
         val activeUnlock = pendingUnlock.takeIf { resumed }
-        val guideVisible = showGuide && sheet == null && pageActionsTarget == null && activeUnlock == null && status == null
+        val guideVisible = showGuide && sheet == null && pageActionsTarget == null &&
+            !pageJumpOpen && activeUnlock == null && status == null
         LaunchedEffect(guideVisible) {
             if (guideVisible) {
                 delay(5_000)
@@ -365,6 +369,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                                 Modifier.windowInsetsPadding(
                                     chromeInsets.only(WindowInsetsSides.Horizontal),
                                 ).padding(bottom = 8.dp),
+                                onJump = { pageJumpOpen = true },
                             )
                         }
                     }
@@ -393,6 +398,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                                 ::seek, ::transition,
                                 Modifier.fillMaxHeight(snapshot.verticalNavHeightPercent.coerceIn(65, 100) / 100f)
                                     .padding(horizontal = 8.dp, vertical = 4.dp),
+                                onJump = { pageJumpOpen = true },
                             )
                         }
                     }
@@ -420,6 +426,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             ReaderFlashOverlay(flashColor)
 
             ReaderMenus(snapshot, activeUnlock)
+            if (pageJumpOpen && total > 0) {
+                ReaderPageJumpOverlay(page, total, { pageJumpOpen = false }, ::seek)
+            }
         }
     }
 
@@ -471,6 +480,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         dismissUnlock()
         dismissSheet()
         pageActionsTarget = null
+        pageJumpOpen = false
         opening?.cancel()
         removeViewer()
         if (openingBookId != id) {
@@ -626,7 +636,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         seriesTitle = metadata.optString("title").ifBlank { series.data.optString("name") }
         readingDirection = SeriesReadingDirection.fromMetadata(metadata, series.explicitDirectionSupported)
 
-        val preferences = NativeReaderSettings(api, seriesId)
+        val preferences = NativeReaderSettings(api, seriesId, einkMode)
         try {
             preferences.load()
         } catch (cancel: CancellationException) {
@@ -980,6 +990,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         sheet = null
         colorPreview = null
         pageActionsTarget = null
+        pageJumpOpen = false
         viewport.visibility = View.INVISIBLE
         status = ReaderStatus(message, retry = retry)
         applyAppearance()
@@ -1098,8 +1109,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         toast(if (enabled) "已开启自动裁白边" else "已关闭自动裁白边")
     }
 
-    private fun settingsSyncError() {
-        toast("阅读设置暂未同步")
+    private fun settingsSyncError(unsupportedEinkSettings: Boolean) {
+        toast(if (unsupportedEinkSettings) "当前服务端版本不支持保存电纸书独立阅读设置" else "阅读设置暂未同步")
     }
 
     private fun previewSetting(field: String, value: Int) {
@@ -1139,7 +1150,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun flashOnTurn() {
         val snapshot = config ?: return
         if (!einkMode && !snapshot.flashOnPageChange) return
-        val interval = if (snapshot.flashOnPageChange) snapshot.flashEveryPages.coerceIn(1, 10) else 5
+        val interval = if (snapshot.flashOnPageChange) snapshot.flashEveryPages.coerceIn(1, 10) else EinkDefaultFlashInterval
         pageTurns++
         if (pageTurns < interval) return
         stopFlash()
@@ -1245,7 +1256,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val snapshot = config
         val current = viewer
         if (event.action == KeyEvent.ACTION_DOWN && current != null && snapshot != null && status == null &&
-            pendingUnlock == null && sheet == null && pageActionsTarget == null && !closing
+            pendingUnlock == null && sheet == null && pageActionsTarget == null && !pageJumpOpen && !closing
         ) {
             val forward = readerKeyDirection(
                 event.keyCode, effectiveMode, einkMode, snapshot.volumeKeys, snapshot.invertVolumeKeys,
@@ -1327,6 +1338,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         dismissUnlock()
         sheet = null
         pageActionsTarget = null
+        pageJumpOpen = false
         opening?.cancel()
         cancelPageBackground()
         neighbors?.cancel()

@@ -10,13 +10,35 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import okhttp3.OkHttpClient;
 
 public final class ServerHttp {
     public static final String DEVICE_ID_HEADER = "X-FK115-Device-Id";
     public static final String GUARD = "fk115_mobile_guard";
     public static final String LOOPBACK = "http://127.0.0.1";
 
+    private static volatile OkHttpClient sharedClient;
+
     private ServerHttp() {}
+
+    /** Shared process-wide OkHttpClient base with HTTP/2 multiplexing and HTTP/1.1 connection pooling. */
+    public static OkHttpClient client() {
+        OkHttpClient existing = sharedClient;
+        if (existing != null) return existing;
+        synchronized (ServerHttp.class) {
+            if (sharedClient == null) {
+                sharedClient = new OkHttpClient.Builder()
+                        .followRedirects(false)
+                        .followSslRedirects(false)
+                        .connectTimeout(10, TimeUnit.SECONDS)
+                        .readTimeout(20, TimeUnit.SECONDS)
+                        .build();
+            }
+            return sharedClient;
+        }
+    }
 
     public static HttpURLConnection open(String address) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(address).openConnection();

@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -252,8 +253,11 @@ func (s *Server) routes() chi.Router {
 
 	// Embedded Bookshelf + Auth + Admin SPA routes
 	r.Get("/", s.serveHome)
+	r.Head("/", s.serveHome)
 	r.Get("/setup", s.serveSPA)
+	r.Head("/setup", s.serveSPA)
 	r.Get("/login", s.serveLogin)
+	r.Head("/login", s.serveLogin)
 	r.Get("/libraries", s.serveSPA)
 	r.Get("/libraries/{libraryID}", s.serveLibraryPageOrSPA)
 	r.Get("/collections", s.serveSPA)
@@ -279,9 +283,12 @@ func (s *Server) routes() chi.Router {
 		http.Redirect(w, r, "/admin", http.StatusTemporaryRedirect)
 	})
 	r.Get("/ui/*", s.serveUIAsset)
+	r.Head("/ui/*", s.serveUIAsset)
 	r.Get("/assets/web.css", s.webStyles)
 	r.Get("/ui/eink-login.css", s.serveEinkCSS)
+	r.Head("/ui/eink-login.css", s.serveEinkCSS)
 	r.Get("/ui/eink-login.js", s.serveEinkJS)
+	r.Head("/ui/eink-login.js", s.serveEinkJS)
 	r.Get("/eink", s.serveEink)
 	r.Route("/eink", s.einkRoutes)
 
@@ -290,6 +297,7 @@ func (s *Server) routes() chi.Router {
 		http.Redirect(w, r, "/", http.StatusTemporaryRedirect)
 	})
 	r.Get("/reader/*", s.serveReader)
+	r.Head("/reader/*", s.serveReader)
 
 	// Admin & internal UI API
 	r.Route("/admin/api", s.adminRoutes)
@@ -441,25 +449,58 @@ func (s *Server) serveUIAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 type uiAsset struct {
-	data []byte
-	etag string
+	data     []byte
+	gzipData []byte
+	etag     string
 }
 
 const immutableStaticCache = "public, max-age=31536000, immutable"
 
 var (
-	embeddedUIAssets sync.Map
-	shelfAssetHashes = loadShelfAssetHashes()
-	shelfHTML        = loadShelfHTML()
-	readerHTML       = loadReaderHTML()
+	embeddedUIAssets     sync.Map
+	embeddedReaderAssets sync.Map
+	shelfAssetHashes     = loadShelfAssetHashes()
+	shelfHTML            = loadShelfHTML()
+	readerHTML           = loadReaderHTML()
 )
 
+func shortAssetHash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("%x", sum[:6])
+}
+
+func rewriteAppCSS(data []byte, fontHash string) []byte {
+	if fontHash == "" {
+		return data
+	}
+	return bytes.ReplaceAll(
+		data,
+		[]byte(`url("/ui/codename-subset.woff2")`),
+		[]byte(`url("/ui/codename-subset.woff2?v=`+fontHash+`")`),
+	)
+}
+
 func loadShelfAssetHashes() map[string]string {
-	hashes := make(map[string]string, 2)
-	for _, name := range []string{"app.css", "app.js"} {
-		data, _ := staticFiles.ReadFile("static/ui/" + name)
-		sum := sha256.Sum256(data)
-		hashes[name] = fmt.Sprintf("%x", sum[:6])
+	hashes := make(map[string]string, 7)
+	for _, name := range []string{
+		"codename-subset.woff2",
+		"mangaalpha-icon.png",
+		"mangaalpha-icon-dark.png",
+		"app.js",
+	} {
+		if data, err := staticFiles.ReadFile("static/ui/" + name); err == nil {
+			hashes[name] = shortAssetHash(data)
+		}
+	}
+	if data, err := staticFiles.ReadFile("static/ui/app.css"); err == nil {
+		data = rewriteAppCSS(data, hashes["codename-subset.woff2"])
+		hashes["app.css"] = shortAssetHash(data)
+	}
+	if asset, ok := einkAssets["eink.css"]; ok {
+		hashes["eink-login.css"] = asset.hash
+	}
+	if asset, ok := einkAssets["eink.js"]; ok {
+		hashes["eink-login.js"] = asset.hash
 	}
 	return hashes
 }
@@ -467,11 +508,21 @@ func loadShelfAssetHashes() map[string]string {
 func loadShelfHTML() uiAsset {
 	data, _ := staticFiles.ReadFile("static/ui/app.html")
 	html := string(data)
-	for name, hash := range shelfAssetHashes {
+	for _, name := range []string{
+		"app.css",
+		"app.js",
+		"mangaalpha-icon.png",
+		"mangaalpha-icon-dark.png",
+	} {
+		hash := shelfAssetHashes[name]
+		if hash == "" {
+			continue
+		}
 		url := "/ui/" + name
 		html = strings.ReplaceAll(html, url+`"`, url+"?v="+hash+`"`)
+		html = strings.ReplaceAll(html, url+`'`, url+"?v="+hash+`'`)
 	}
-	return newUIAsset([]byte(html))
+	return newUIAsset([]byte(html), "text/html; charset=utf-8")
 }
 
 func loadReaderHTML() uiAsset {
@@ -479,25 +530,75 @@ func loadReaderHTML() uiAsset {
 	if err != nil {
 		return uiAsset{}
 	}
-	return newUIAsset(data)
+	return newUIAsset(data, "text/html; charset=utf-8")
 }
 
-func newUIAsset(data []byte) uiAsset {
+func compressBestGzip(data []byte) []byte {
+	if len(data) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil
+	}
+	if _, err := gz.Write(data); err != nil {
+		return nil
+	}
+	if err := gz.Close(); err != nil {
+		return nil
+	}
+	if buf.Len() >= len(data) {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func newUIAsset(data []byte, contentType string) uiAsset {
 	sum := sha256.Sum256(data)
-	return uiAsset{data: data, etag: fmt.Sprintf(`"sha256-%x"`, sum[:8])}
+	var gzipData []byte
+	if isCompressibleContentType(contentType) {
+		gzipData = compressBestGzip(data)
+	}
+	return uiAsset{
+		data:     data,
+		gzipData: gzipData,
+		etag:     fmt.Sprintf(`"sha256-%x"`, sum[:8]),
+	}
 }
 
-func loadUIAsset(name string) (uiAsset, error) {
-	if cached, ok := embeddedUIAssets.Load(name); ok {
+func loadCachedStaticAsset(cache *sync.Map, cacheKey, embedPath, contentType string, transform func([]byte) []byte) (uiAsset, error) {
+	if cached, ok := cache.Load(cacheKey); ok {
 		return cached.(uiAsset), nil
 	}
-	data, err := staticFiles.ReadFile("static/ui/" + name)
+	data, err := staticFiles.ReadFile(embedPath)
 	if err != nil {
 		return uiAsset{}, err
 	}
-	asset := newUIAsset(data)
-	cached, _ := embeddedUIAssets.LoadOrStore(name, asset)
+	if transform != nil {
+		data = transform(data)
+	}
+	asset := newUIAsset(data, contentType)
+	cached, _ := cache.LoadOrStore(cacheKey, asset)
 	return cached.(uiAsset), nil
+}
+
+func loadUIAsset(name string) (uiAsset, error) {
+	var transform func([]byte) []byte
+	if name == "app.css" {
+		fontHash := shelfAssetHashes["codename-subset.woff2"]
+		transform = func(data []byte) []byte {
+			return rewriteAppCSS(data, fontHash)
+		}
+	}
+	return loadCachedStaticAsset(&embeddedUIAssets, name, "static/ui/"+name, staticContentType(name), transform)
+}
+
+func loadReaderAsset(rel string) (uiAsset, error) {
+	if !fs.ValidPath(rel) {
+		return uiAsset{}, fs.ErrInvalid
+	}
+	return loadCachedStaticAsset(&embeddedReaderAssets, rel, "static/reader_dist/"+rel, staticContentType(rel), nil)
 }
 
 func serveValidatedAsset(w http.ResponseWriter, r *http.Request, asset uiAsset, cacheControl string) {
@@ -509,6 +610,21 @@ func serveValidatedAsset(w http.ResponseWriter, r *http.Request, asset uiAsset, 
 	w.Header().Set("ETag", etag)
 	if matchesETag(r, etag, true) {
 		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if acceptsGzip(r) && len(asset.gzipData) > 0 {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(asset.gzipData)))
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write(asset.gzipData)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(asset.data)))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	_, _ = w.Write(asset.data)
@@ -531,11 +647,6 @@ func matchesETag(r *http.Request, etag string, allowGzipSuffix bool) bool {
 }
 
 func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
-	sub, err := fs.Sub(staticFiles, "static/reader_dist")
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
 	rel := strings.TrimPrefix(path.Clean(r.URL.Path), "/reader")
 	rel = strings.TrimPrefix(rel, "/")
 
@@ -612,14 +723,13 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if rel != "" && rel != "." && !strings.Contains(rel, "..") && rel != "placeholder.txt" && rel != "index.html" {
-		if data, err := fs.ReadFile(sub, rel); err == nil {
+		if asset, err := loadReaderAsset(rel); err == nil {
 			setStaticContentType(w, rel)
+			cacheControl := "no-cache"
 			if strings.HasPrefix(rel, "assets/") {
-				w.Header().Set("Cache-Control", immutableStaticCache)
-			} else {
-				w.Header().Set("Cache-Control", "no-cache")
+				cacheControl = immutableStaticCache
 			}
-			_, _ = w.Write(data)
+			serveValidatedAsset(w, r, asset, cacheControl)
 			return
 		}
 		// Missing asset files under /reader/assets/ must 404 rather than fall back to index.html
@@ -637,36 +747,44 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 	serveValidatedAsset(w, r, readerHTML, "no-cache")
 }
 
-func setStaticContentType(w http.ResponseWriter, rel string) {
+func staticContentType(rel string) string {
 	switch strings.ToLower(path.Ext(rel)) {
 	case ".html":
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		return "text/html; charset=utf-8"
 	case ".css":
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		return "text/css; charset=utf-8"
 	case ".js", ".mjs":
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		return "application/javascript; charset=utf-8"
 	case ".json":
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		return "application/json; charset=utf-8"
 	case ".svg":
-		w.Header().Set("Content-Type", "image/svg+xml")
+		return "image/svg+xml"
 	case ".png":
-		w.Header().Set("Content-Type", "image/png")
+		return "image/png"
 	case ".jpg", ".jpeg":
-		w.Header().Set("Content-Type", "image/jpeg")
+		return "image/jpeg"
 	case ".webp":
-		w.Header().Set("Content-Type", "image/webp")
+		return "image/webp"
 	case ".woff2":
-		w.Header().Set("Content-Type", "font/woff2")
+		return "font/woff2"
 	case ".woff":
-		w.Header().Set("Content-Type", "font/woff")
+		return "font/woff"
 	case ".ttf":
-		w.Header().Set("Content-Type", "font/ttf")
+		return "font/ttf"
 	case ".txt":
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		return "text/plain; charset=utf-8"
 	case ".ico":
-		w.Header().Set("Content-Type", "image/x-icon")
+		return "image/x-icon"
 	case ".webmanifest":
-		w.Header().Set("Content-Type", "application/manifest+json")
+		return "application/manifest+json"
+	default:
+		return ""
+	}
+}
+
+func setStaticContentType(w http.ResponseWriter, rel string) {
+	if ct := staticContentType(rel); ct != "" {
+		w.Header().Set("Content-Type", ct)
 	}
 }
 

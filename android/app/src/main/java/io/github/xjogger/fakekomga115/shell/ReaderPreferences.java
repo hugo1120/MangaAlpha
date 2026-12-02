@@ -7,7 +7,6 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -15,13 +14,33 @@ import java.security.NoSuchAlgorithmException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import okhttp3.CacheControl;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+
 /** Native requests share the WebView session and pin writes to the user shown in Settings. */
 public final class ReaderPreferences {
     private static final String REGISTER_DEVICE = "/admin/api/me/devices/register";
     private static final String SETTINGS = "/api/v1/client-settings/user";
     private static final String LIST = SETTINGS + "/list";
     private static final String KEY = "android.reader.global";
-    private static final Map<String, CachedPreference> sessionValues = new LinkedHashMap<>();
+    private static final int MAX_CACHED_SESSIONS = 32;
+    private static final MediaType JSON_MEDIA_TYPE = MediaType.get("application/json");
+    private static final Map<String, CachedPreference> sessionValues = new LinkedHashMap<>(32, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, CachedPreference> eldest) {
+            return size() > MAX_CACHED_SESSIONS;
+        }
+    };
+    private static final Map<String, String> sessionUserIds = new LinkedHashMap<>(32, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            return size() > MAX_CACHED_SESSIONS;
+        }
+    };
+    private static volatile OkHttpClient testClient;
 
     private record CachedPreference(boolean value, boolean fallback) {}
 
@@ -67,6 +86,24 @@ public final class ReaderPreferences {
     }
 
     private ReaderPreferences() {}
+
+    static void setHttpClientForTest(OkHttpClient client) {
+        testClient = client;
+    }
+
+    static void resetCachesForTest() {
+        synchronized (sessionValues) {
+            sessionValues.clear();
+        }
+        synchronized (sessionUserIds) {
+            sessionUserIds.clear();
+        }
+    }
+
+    private static OkHttpClient httpClient() {
+        OkHttpClient override = testClient;
+        return override != null ? override : ServerHttp.client();
+    }
 
     public static State load(Session session) {
         String userId = null;
@@ -116,14 +153,16 @@ public final class ReaderPreferences {
         if (session.current()) remember(session, value, fallback);
     }
 
-    private static synchronized CachedPreference remembered(Session session) {
-        return sessionValues.get(session.key);
+    private static CachedPreference remembered(Session session) {
+        synchronized (sessionValues) {
+            return sessionValues.get(session.key);
+        }
     }
 
-    private static synchronized void remember(Session session, boolean value, boolean fallback) {
-        sessionValues.remove(session.key);
-        sessionValues.put(session.key, new CachedPreference(value, fallback));
-        if (sessionValues.size() > 32) sessionValues.remove(sessionValues.keySet().iterator().next());
+    private static void remember(Session session, boolean value, boolean fallback) {
+        synchronized (sessionValues) {
+            sessionValues.put(session.key, new CachedPreference(value, fallback));
+        }
     }
 
     public static boolean registerDevice(Session session, String deviceId, String label, boolean einkMode) {
@@ -139,9 +178,28 @@ public final class ReaderPreferences {
     }
 
     private static String userId(Session session) throws Exception {
+        if (session.origin == null) throw new IOException("服务器尚未连接");
+        String cookie = session.cookie("/api/v1/users/me");
+        if (cookie.isEmpty() || !session.current()) throw new IOException("登录会话已更改");
+        String cached;
+        synchronized (sessionUserIds) {
+            cached = sessionUserIds.get(session.key);
+        }
+        if (cached != null && !cached.isEmpty()) return cached;
         String id = new JSONObject(request(session, "GET", "/api/v1/users/me", null, null)).getString("id");
         if (id.isEmpty()) throw new IOException("请先登录");
+        if (session.current()) {
+            synchronized (sessionUserIds) {
+                sessionUserIds.put(session.key, id);
+            }
+        }
         return id;
+    }
+
+    private static void evictUserId(String sessionKey) {
+        synchronized (sessionUserIds) {
+            sessionUserIds.remove(sessionKey);
+        }
     }
 
     private static String request(Session session, String method, String path, String body, String userId) throws IOException {
@@ -152,33 +210,35 @@ public final class ReaderPreferences {
             String deviceId) throws IOException {
         if (session.origin == null) throw new IOException("服务器尚未连接");
         String address = session.origin.url + path;
+        if (!session.origin.contains(address)) throw new IOException("服务器地址与当前连接不一致");
         String cookie = session.cookie(path);
         if (cookie.isEmpty() || !session.current()) throw new IOException("登录会话已更改");
-        HttpURLConnection conn = ServerHttp.open(session.origin, address);
-        try {
-            conn.setRequestMethod(method);
-            conn.setRequestProperty("Cookie", cookie);
-            conn.setRequestProperty("Accept", "application/json");
-            if (deviceId != null) conn.setRequestProperty(ServerHttp.DEVICE_ID_HEADER, deviceId);
-            if (userId != null) conn.setRequestProperty("X-FK115-User-Id", userId);
-            if (body != null) {
-                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-                conn.setRequestProperty("Origin", session.origin.url);
-                conn.setRequestProperty("Content-Type", "application/json");
-                conn.setDoOutput(true);
-                conn.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream out = conn.getOutputStream()) {
-                    out.write(bytes);
-                }
+        Request.Builder builder = new Request.Builder()
+                .url(address)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Cookie", cookie)
+                .header("Accept", "application/json");
+        if (deviceId != null) builder.header(ServerHttp.DEVICE_ID_HEADER, deviceId);
+        if (userId != null) builder.header("X-FK115-User-Id", userId);
+        RequestBody requestBody = null;
+        if (body != null) {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            builder.header("Origin", session.origin.url);
+            requestBody = RequestBody.create(bytes, JSON_MEDIA_TYPE);
+        }
+        builder.method(method, requestBody);
+        try (Response response = httpClient().newCall(builder.build()).execute()) {
+            int status = response.code();
+            if (status == 401 || status == 403) {
+                evictUserId(session.key);
             }
-            int status = conn.getResponseCode();
             if (status == HttpURLConnection.HTTP_NO_CONTENT) return "";
             if (REGISTER_DEVICE.equals(path) && ((status >= 200 && status < 300) || status == 404)) return "";
             if (status != HttpURLConnection.HTTP_OK) throw new IOException("HTTP " + status);
-            if (LIST.equals(path)) return readGlobal(conn.getInputStream());
-            return ServerHttp.readText(conn.getInputStream(), 64 * 1024);
-        } finally {
-            conn.disconnect();
+            ResponseBody responseBody = response.body();
+            if (responseBody == null) throw new IOException("服务器响应为空");
+            if (LIST.equals(path)) return readGlobal(responseBody.byteStream());
+            return ServerHttp.readText(responseBody.byteStream(), 64 * 1024);
         }
     }
 

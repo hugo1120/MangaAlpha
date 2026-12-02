@@ -16,11 +16,11 @@
     })();
   </script>
   {{else if eq .Mode "login"}}
-  <link rel="stylesheet" href="/ui/eink-login.css">
-  <script defer src="/ui/eink-login.js"></script>
+  <link rel="stylesheet" href="{{.LoginCSSURL}}">
+  <script defer src="{{.LoginJSURL}}"></script>
   {{else}}
-  <link rel="stylesheet" href="/eink/assets/eink.css">
-  <script defer src="/eink/assets/eink.js"></script>
+  <link rel="stylesheet" href="{{.EinkCSSURL}}">
+  <script defer src="{{.EinkJSURL}}"></script>
   {{end}}
 </head>
 <body data-mode="{{.Mode}}" data-user="{{.UserID}}" data-redirect="{{.Redirect}}">

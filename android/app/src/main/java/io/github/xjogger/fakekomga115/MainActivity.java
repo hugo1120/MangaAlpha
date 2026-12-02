@@ -19,6 +19,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -66,6 +67,7 @@ import mobile.Instance;
 public final class MainActivity extends Activity {
     public static final String ACTION_OPEN_SETTINGS = "io.github.xjogger.mangaalpha.OPEN_SETTINGS";
     private static final int FOLDER = 11;
+    private static final long PREFERENCE_FRESHNESS_MS = 15_000L;
     private static final int COLOR_LIGHT_BG = 0xFFF4F6FA;
     private static final int COLOR_DARK_BG = 0xFF0F1117;
     private static final int COLOR_READER_BG = 0xFF000000;
@@ -88,6 +90,9 @@ public final class MainActivity extends Activity {
     private boolean legacyShelf;
     private String registeredSession;
     private String registeringSession;
+    private String loadingPreferenceSession;
+    private String loadedPreferenceSession;
+    private long loadedPreferenceAtMs;
     private final Set<Integer> shelfKeys = new HashSet<>();
     private Uri retryUrl;
     private String failedUrl;
@@ -229,6 +234,15 @@ public final class MainActivity extends Activity {
         configuredRemote = remote;
         retryUrl = null;
         destroyWeb();
+        ServerOrigin nextOrigin = null;
+        if (mode == AppBootstrapPrefs.Mode.REMOTE) {
+            try {
+                nextOrigin = ServerOrigin.parse(remote);
+            } catch (IllegalArgumentException ignored) {}
+        }
+        if (nextOrigin == null || mode == AppBootstrapPrefs.Mode.LOCAL || WebView.getCurrentWebViewPackage() != null) {
+            OriginWebRequests.syncRemoteCacheOwner(this, nextOrigin, mode == AppBootstrapPrefs.Mode.LOCAL);
+        }
         switch (mode) {
             case UNSET:
                 showBootstrap();
@@ -535,7 +549,7 @@ public final class MainActivity extends Activity {
         }
         attachViewer(view);
         showStatus(local ? "正在连接本机书库…" : "正在连接远端服务器…", false);
-        OriginWebRequests requests = new OriginWebRequests(target, local, userAgent, bootstrap.deviceId(), new OriginWebRequests.Navigation() {
+        OriginWebRequests requests = new OriginWebRequests(this, target, local, userAgent, bootstrap.deviceId(), new OriginWebRequests.Navigation() {
             @Override public void redirect(Uri from, Uri to) {
                 runOnUiThread(() -> {
                     if (web != view || target == null || !target.contains(from)) return;
@@ -623,7 +637,12 @@ public final class MainActivity extends Activity {
             }
 
             @Override public void doUpdateVisitedHistory(WebView current, String url, boolean isReload) {
-                if (web != current || !target.contains(url) || url.equals(mainFrameUrl) || isAuthPage(url)) return;
+                if (web != current || !target.contains(url)) return;
+                if (isAuthPage(url)) {
+                    if (!local) OriginWebRequests.syncRemoteCacheOwner(MainActivity.this, target, false);
+                    return;
+                }
+                if (url.equals(mainFrameUrl)) return;
                 String path = Uri.parse(url).getPath();
                 // The login SPA replaces history in place, so /eink needs a document load after login.
                 if (einkMode && !legacyShelf && isAuthPage(mainFrameUrl) && ("/eink".equals(path) || "/".equals(path))) {
@@ -633,6 +652,9 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 registerDevice(current, target, local);
+                if (ReaderLaunchInterceptor.available() && !isWebReaderPage(url)) {
+                    refreshReaderPreference();
+                }
             }
 
             @Override public void onPageCommitVisible(WebView current, String url) {
@@ -646,9 +668,13 @@ public final class MainActivity extends Activity {
                     frame.removeView(statusPane);
                     showPickedFolder();
                     syncSystemBarsFromPage(current, url);
-                    if (!isAuthPage(url)) registerDevice(current, target, local);
+                    if (isAuthPage(url)) {
+                        if (!local) OriginWebRequests.syncRemoteCacheOwner(MainActivity.this, target, false);
+                    } else {
+                        registerDevice(current, target, local);
+                    }
                     if (ReaderLaunchInterceptor.available() && !isWebReaderPage(url)) {
-                        refreshReaderPreference();
+                        if (!isAuthPage(url)) refreshReaderPreference();
                         current.evaluateJavascript(ReaderLaunchInterceptor.SPA_SCRIPT, null);
                         if (readerReturnScript != null) current.evaluateJavascript(readerReturnScript, null);
                     }
@@ -856,8 +882,44 @@ public final class MainActivity extends Activity {
 
     private void refreshReaderPreference() {
         if (origin == null || !ReaderLaunchInterceptor.available()) return;
-        ReaderPreferences.Session session = new ReaderPreferences.Session(origin, isLocal());
-        preferencesIO.execute(() -> ReaderPreferences.load(session));
+        boolean local = isLocal();
+        ReaderPreferences.Session session = new ReaderPreferences.Session(origin, local);
+        if (!local && session.cookie("/api/v1/users/me").isEmpty()) {
+            loadingPreferenceSession = null;
+            loadedPreferenceSession = null;
+            loadedPreferenceAtMs = 0L;
+            return;
+        }
+        String sessionKey = session.key;
+        if (!sessionKey.equals(loadedPreferenceSession)) {
+            loadedPreferenceSession = null;
+            loadedPreferenceAtMs = 0L;
+        }
+        if (!sessionKey.equals(loadingPreferenceSession)) {
+            loadingPreferenceSession = null;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (sessionKey.equals(loadingPreferenceSession)) return;
+        if (sessionKey.equals(loadedPreferenceSession)
+                && now - loadedPreferenceAtMs < PREFERENCE_FRESHNESS_MS) {
+            return;
+        }
+        final WebView current = web;
+        loadingPreferenceSession = sessionKey;
+        preferencesIO.execute(() -> {
+            ReaderPreferences.State state = ReaderPreferences.load(session);
+            runOnUiThread(() -> {
+                if (web != current || !sessionKey.equals(loadingPreferenceSession)) return;
+                loadingPreferenceSession = null;
+                if (state != null && state.synced) {
+                    loadedPreferenceSession = sessionKey;
+                    loadedPreferenceAtMs = SystemClock.elapsedRealtime();
+                } else {
+                    loadedPreferenceSession = null;
+                    loadedPreferenceAtMs = 0L;
+                }
+            });
+        });
     }
 
     private static boolean isEinkShelf(String address) {
@@ -908,6 +970,9 @@ public final class MainActivity extends Activity {
         legacyShelf = false;
         registeredSession = null;
         registeringSession = null;
+        loadingPreferenceSession = null;
+        loadedPreferenceSession = null;
+        loadedPreferenceAtMs = 0L;
         failedUrl = null;
         mainFrameUrl = null;
         pendingFolder = null;

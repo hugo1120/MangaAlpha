@@ -259,6 +259,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
 	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService)
+	if err := handler.CleanupMetadataUploads(); err != nil {
+		options.Logger.Warn("clean up stale metadata uploads", "code", diagnostics.ClassifyError(err))
+	}
 
 	rawHandler := handler.Handler()
 	var routes http.Handler = rawHandler

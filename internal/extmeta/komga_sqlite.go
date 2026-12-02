@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/database"
 	_ "modernc.org/sqlite"
 )
 
@@ -164,19 +165,15 @@ func openReadOnlySQLiteWithMode(path string, immutable bool) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	uriPath := filepath.ToSlash(abs)
-	uriPath = strings.ReplaceAll(uriPath, "%", "%25")
-	uriPath = strings.ReplaceAll(uriPath, "?", "%3F")
-	uriPath = strings.ReplaceAll(uriPath, "#", "%23")
-	dsn := "file:" + uriPath + "?mode=ro"
+	query := "mode=ro"
 	if immutable {
-		dsn += "&immutable=1"
+		query += "&immutable=1"
 	} else {
 		// SQLite must open the existing WAL index read-only as well.
-		dsn += "&readonly_shm=1"
+		query += "&readonly_shm=1"
 	}
-	dsn += "&_pragma=query_only(1)"
-	db, err := sql.Open("sqlite", dsn)
+	query += "&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", database.SQLiteFileURI(abs, query))
 	if err != nil {
 		return nil, err
 	}

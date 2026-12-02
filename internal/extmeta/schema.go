@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xJogger/fake-komga-115/internal/database"
 	_ "modernc.org/sqlite"
 )
 
@@ -122,11 +123,7 @@ func openReadOnlySQLite(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	uriPath := filepath.ToSlash(abs)
-	uriPath = strings.ReplaceAll(uriPath, "?", "%3F")
-	uriPath = strings.ReplaceAll(uriPath, "#", "%23")
-	dsn := "file:" + uriPath + "?mode=ro&immutable=1&_pragma=query_only(1)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", database.SQLiteFileURI(abs, "mode=ro&immutable=1&_pragma=query_only(1)"))
 	if err != nil {
 		return nil, err
 	}

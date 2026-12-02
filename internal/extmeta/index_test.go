@@ -2,12 +2,57 @@ package extmeta
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
+
+func TestSQLiteSidecarSpecialPaths(t *testing.T) {
+	dirName := "漫画 #1 %20 100%"
+	if runtime.GOOS != "windows" {
+		dirName += "?"
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, dirName)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	upstream := filepath.Join(dir, "source.db")
+	fixture := filepath.Join(root, "fixture.db")
+	createManagerGallery(t, fixture, "Silver River")
+	if err := os.Rename(fixture, upstream); err != nil {
+		t.Fatal(err)
+	}
+	sidecar := filepath.Join(dir, "sidecar.db")
+	ctx := t.Context()
+	if err := BuildSidecarIndex(ctx, upstream, sidecar, SchemaGalleryV1, nil); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenSidecarStore("fixture", upstream, sidecar, SchemaGalleryV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	hits, err := store.SearchByTitle(ctx, "Silver River", 1)
+	if err != nil || len(hits) != 1 || hits[0].EntryID != "101" {
+		t.Fatalf("sidecar hits = %+v, err = %v", hits, err)
+	}
+	entry, err := store.GetEntry(ctx, "101")
+	if err != nil || entry.Title != "Silver River" {
+		t.Fatalf("upstream entry = %+v, err = %v", entry, err)
+	}
+	for name, db := range map[string]*sql.DB{"sidecar": store.sidecarDB, "upstream": store.upstreamDB} {
+		var queryOnly int
+		if err := db.QueryRowContext(ctx, "PRAGMA query_only").Scan(&queryOnly); err != nil || queryOnly != 1 {
+			t.Errorf("%s query_only = %d, err = %v", name, queryOnly, err)
+		}
+	}
+}
 
 func TestGalleryCoreTitleAndEditionMatching(t *testing.T) {
 	ctx := t.Context()

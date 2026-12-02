@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -24,7 +25,42 @@ const (
 	maxMetadataUploadFileBytes int64 = 10 << 30
 	maxHTTPMetadataUploadBytes int64 = maxMetadataUploadFileBytes + (2 << 20) // 10 GiB upload + multipart framing
 	maxUploadFormFieldBytes    int64 = 64 << 10
+	metadataUploadTempPrefix         = ".fk115-upload-part-"
 )
+
+func (s *Server) metadataUploadTempDir() string {
+	return filepath.Join(s.runtime.DataDir, "extmeta", "tmp")
+}
+
+// CleanupMetadataUploads removes upload files left by an interrupted server.
+// Call it during startup, before accepting requests.
+func (s *Server) CleanupMetadataUploads() error {
+	dir := s.metadataUploadTempDir()
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var cleanupErr error
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), metadataUploadTempPrefix) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
+	}
+	return cleanupErr
+}
 
 func (s *Server) metadataRoutes(r chi.Router) {
 	r.Group(func(r chi.Router) {
@@ -251,7 +287,12 @@ func (s *Server) uploadMetadataSource(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			uploadFilename = sanitizeUploadFilename(part.FileName())
-			tmp, err := os.CreateTemp("", ".fk115-upload-part-*")
+			tempDir := s.metadataUploadTempDir()
+			if err := os.MkdirAll(tempDir, 0o700); err != nil {
+				s.metadataError(w, err)
+				return
+			}
+			tmp, err := os.CreateTemp(tempDir, metadataUploadTempPrefix+"*")
 			if err != nil {
 				s.metadataError(w, err)
 				return

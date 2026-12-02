@@ -17,6 +17,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/cjk"
+	"github.com/xJogger/fake-komga-115/internal/database"
 	_ "modernc.org/sqlite"
 )
 
@@ -100,7 +101,7 @@ func BuildSidecarIndex(
 	_ = os.Remove(stagingPath)
 	defer os.Remove(stagingPath)
 
-	sideDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(stagingPath))
+	sideDB, err := sql.Open("sqlite", database.SQLiteFileURI(stagingPath, ""))
 	if err != nil {
 		return fmt.Errorf("create sidecar sqlite: %w", err)
 	}

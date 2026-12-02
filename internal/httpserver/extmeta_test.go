@@ -461,7 +461,101 @@ INSERT INTO entries(id,title,cover_url,is_nsfw) VALUES
 	}
 }
 
-func TestMetadataSourcesListUploadWALAndBlobCoverHTTP(t *testing.T) {
+func TestExtMetaUploadStaging(t *testing.T) {
+	dataDir, systemTemp := t.TempDir(), t.TempDir()
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, systemTemp)
+	}
+	srv := &Server{runtime: RuntimeInfo{DataDir: dataDir}}
+	tempDir := filepath.Join(dataDir, "extmeta", "tmp")
+
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("file", "fixture.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headerLen := body.Len()
+	if _, err := io.WriteString(part, "upload fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.WriteField("unknown", "reject the request after staging"); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.NewReader(body.Bytes()[headerLen:])
+	checked := false
+	checkStaging := metadataUploadReadFunc(func(p []byte) (int, error) {
+		if !checked {
+			checked = true
+			entries, err := os.ReadDir(tempDir)
+			if err != nil || len(entries) != 1 || !entries[0].Type().IsRegular() {
+				t.Fatalf("upload staging entries = %v, err = %v", entries, err)
+			}
+			entries, err = os.ReadDir(systemTemp)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("system temporary directory entries = %v, err = %v", entries, err)
+			}
+		}
+		return payload.Read(p)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/metadata/sources/upload",
+		io.MultiReader(bytes.NewReader(body.Bytes()[:headerLen]), checkStaging))
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	res := httptest.NewRecorder()
+	srv.uploadMetadataSource(res, req)
+	if !checked || res.Code != http.StatusBadRequest {
+		t.Fatalf("checked staging = %t, status = %d, body = %s", checked, res.Code, res.Body)
+	}
+	if entries, err := os.ReadDir(tempDir); err != nil || len(entries) != 0 {
+		t.Fatalf("staging entries after rejected upload = %v, err = %v", entries, err)
+	}
+}
+
+type metadataUploadReadFunc func([]byte) (int, error)
+
+func (f metadataUploadReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestExtMetaStartupUploadCleanup(t *testing.T) {
+	dataDir := t.TempDir()
+	srv := &Server{runtime: RuntimeInfo{DataDir: dataDir}}
+	if err := srv.CleanupMetadataUploads(); err != nil {
+		t.Fatal(err)
+	}
+	extDir := filepath.Join(dataDir, "extmeta")
+	tempDir := filepath.Join(extDir, "tmp")
+	nestedDir := filepath.Join(tempDir, ".fk115-upload-part-123")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(tempDir, ".fk115-upload-part-456")
+	protected := []string{
+		filepath.Join(extDir, "managed.sqlite"),
+		filepath.Join(extDir, ".fk115-upload-part-789"),
+		filepath.Join(tempDir, "keep.txt"),
+		filepath.Join(nestedDir, ".fk115-upload-part-999"),
+	}
+	for _, file := range append([]string{stale}, protected...) {
+		if err := os.WriteFile(file, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := srv.CleanupMetadataUploads(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stat of stale upload after cleanup = %v", err)
+	}
+	for _, file := range protected {
+		if got, err := os.ReadFile(file); err != nil || string(got) != "fixture" {
+			t.Fatalf("protected file %q = %q, err = %v", filepath.Base(file), got, err)
+		}
+	}
+}
+
+func TestExtMetaSourcesListUploadWALAndBlobCoverHTTP(t *testing.T) {
 	srv, store, bgm := newV27TestServer(t, "")
 	ctx := t.Context()
 	if _, err := store.ClaimAdmin(ctx, "fixture-owner", "FixturePassword123!"); err != nil {
@@ -601,6 +695,9 @@ INSERT INTO entries VALUES ('oe1','Open Entry','','[]','','[]','Manga','',9,0,1,
 	})
 	if upResp.Code != http.StatusCreated {
 		t.Fatalf("komga upload status = %d, want 201: %s", upResp.Code, upResp.Body.String())
+	}
+	if entries, err := os.ReadDir(filepath.Join(srv.runtime.DataDir, "extmeta", "tmp")); err != nil || len(entries) != 0 {
+		t.Fatalf("staging entries after successful upload = %v, err = %v", entries, err)
 	}
 	createdView := decodeMetadataFixture[extmeta.SourceView](t, upResp)
 	if createdView.ID == "" || createdView.SchemaFormat != extmeta.FormatKomgaSQLite || !createdView.Ready || !createdView.ImportCovers || createdView.EntryCount != 1 {

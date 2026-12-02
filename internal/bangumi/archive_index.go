@@ -661,7 +661,7 @@ func (a *ArchiveIndex) ImportFromZipFileWithDigest(
 	_ = os.Remove(stagingPath)
 	defer os.Remove(stagingPath)
 
-	buildDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(stagingPath))
+	buildDB, err := sql.Open("sqlite", database.SQLiteFileURI(stagingPath, ""))
 	if err != nil {
 		return err
 	}
@@ -670,6 +670,7 @@ func (a *ArchiveIndex) ImportFromZipFileWithDigest(
 	if _, err := buildDB.ExecContext(ctx, `
 PRAGMA journal_mode = MEMORY;
 PRAGMA synchronous = OFF;
+PRAGMA temp_store = MEMORY;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE bgm_subjects (
   id INTEGER PRIMARY KEY,
@@ -926,7 +927,7 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 	if _, err := os.Stat(a.dbPath); err != nil {
 		return
 	}
-	checkDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(a.dbPath)+"?mode=ro&_pragma=query_only(1)")
+	checkDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		return
 	}
@@ -939,7 +940,7 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 		return
 	}
 
-	rwDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(a.dbPath))
+	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, ""))
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Warn("open Bangumi archive index for local upgrade", "error", err)
@@ -1108,7 +1109,7 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 		return
 	}
 	a.upgradeExistingIndexIfNeeded()
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(a.dbPath)+"?mode=ro&_pragma=query_only(1)")
+	db, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Warn("open Bangumi archive index", "error", err)

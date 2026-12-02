@@ -2206,7 +2206,7 @@ test('admin overview and account recommend the Android app and share addresses w
       const download = card.querySelector(`a[href="${releaseURL}"]`);
       assert.match(download.textContent, /MangaAlpha 官方 Android 客户端/);
       assert.equal(download.getAttribute('rel'), 'noopener noreferrer');
-      assert.match(card.innerHTML, /Android 首选[\s\S]*连接远端服务器[\s\S]*消残影闪屏/);
+      assert.match(card.innerHTML, /Android 首选[\s\S]*电纸书模式（连接远程服务器）[\s\S]*阅读器模式（连接远程服务器）[\s\S]*服务器 \+ 阅读器模式（本机内嵌服务）/);
       assert.match(card.innerHTML, /Koharia.*Komga 扩展.*Mihon/);
       assert.match(card.innerHTML, /封闭式墨水屏阅读器.*opdsforcomic\.koplugin/);
       assert.deepEqual(card.querySelectorAll('.code-box').map((el) => el.textContent.trim()), addresses);

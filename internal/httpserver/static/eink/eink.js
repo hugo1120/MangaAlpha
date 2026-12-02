@@ -408,18 +408,19 @@
   }
 
   function sizeTiles() {
-    var width = tileWidth - 4;
-    var height = tileHeight - 4;
-    var compact = height < 84;
-    // Reserve the tile border, padding, title margin, title lines, and status line.
-    var frameWidth = Math.max(2, Math.min(width - 12, Math.floor((height - (compact ? 50 : 68)) * 5 / 7)));
-    var frameHeight = Math.round(frameWidth * 7 / 5);
+    var width = tileWidth - 8;
+    var height = tileHeight - 6;
+    var compact = window.innerHeight <= 370 || height < 84;
+    var statusHeight = kind === 'series' || kind === 'book' ? 15 : 0;
+    // Reserve vertical padding, the title margin and lines, and any status line.
+    var frameWidth = width - 8;
+    var frameHeight = height - 8 - 3 - (compact ? 18 : 36) - statusHeight;
     grid.className = compact ? 'compact-tiles' : '';
     for (var i = 0; i < tiles.length; i++) {
       var tileStyle = tiles[i].link.style;
       tileStyle.width = width + 'px';
       tileStyle.height = height + 'px';
-      tileStyle.margin = '0 4px 4px 0';
+      tileStyle.margin = '3px 4px';
       tiles[i].frame.style.width = frameWidth + 'px';
       tiles[i].frame.style.height = frameHeight + 'px';
     }
@@ -498,8 +499,8 @@
     var width = grid.clientWidth;
     var height = grid.clientHeight;
     if (width < 16 || height < 59) return;
-    var cols = Math.min(5, Math.max(width >= 280 ? 2 : 1, Math.floor(width / 160)));
-    var rows = Math.min(4, Math.max(1, Math.floor(height / 165)));
+    var cols = Math.min(5, Math.max(width >= 280 ? 2 : 1, Math.floor(width / 185)));
+    var rows = Math.min(4, Math.max(1, Math.floor(height / 210)));
     tileWidth = Math.floor(width / cols);
     tileHeight = Math.floor(height / rows);
     var size = cols * rows;

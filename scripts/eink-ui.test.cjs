@@ -15,16 +15,19 @@ test('e-ink uses legacy syntax, XHR, and black-and-white styling', () => {
   assert.match(eink, /new XMLHttpRequest\(\)/);
   assert.match(eink, /window\.__fk115EinkKey = function/);
   assert.doesNotMatch(eink, /\b(?:fetch|URLSearchParams)\s*\(/);
-  assert.doesNotMatch(css, /\b(?:transition|animation|box-shadow|backdrop-filter|opacity|gap)\s*:/);
+  assert.doesNotMatch(css, /\b(?:transition|animation|box-shadow|backdrop-filter|opacity|gap)\s*:|position\s*:\s*(?:fixed|sticky)/);
   const colors = [...css.matchAll(/#[0-9a-f]{6}\b/gi)].map(([color]) => color);
   assert.deepEqual([...new Set(colors)].sort(), ['#000000', '#FFFFFF']);
   assert.match(css, /html, body\s*{[^}]*overflow:\s*hidden/);
-  assert.match(css, /\.tile-cover img\s*{[^}]*max-width: 100%;[^}]*max-height: 100%;[^}]*width: auto;[^}]*height: auto;[^}]*display: block;/);
+  assert.match(css, /\.tile\s*{[^}]*border: 0;[^}]*background: #FFFFFF;/);
+  assert.match(css, /\.tile:focus\s*{[^}]*outline-offset:/);
+  assert.match(css, /\.tile-cover img\s*{[^}]*box-sizing: border-box;[^}]*max-width: 100%;[^}]*max-height: 100%;[^}]*width: auto;[^}]*height: auto;[^}]*display: block;[^}]*border: 1px solid #000000;/);
   assert.match(css, /\.tile-cover\s*{[^}]*align-items: center;[^}]*justify-content: center;/);
+  assert.doesNotMatch(css, /\.tile-cover\s*{[^}]*border\s*:/);
   assert.doesNotMatch(css, /grayscale\(/);
 });
 
-function shell(url, { width = 1200, height = 680, bridge, agent = '', savedMerge = '0' } = {}) {
+function shell(url, { width = 1200, height = 680, viewportHeight = height + 127, bridge, agent = '', savedMerge = '0' } = {}) {
   class Element {
     constructor(tagName = 'div') {
       this.tagName = tagName.toUpperCase();
@@ -75,7 +78,7 @@ function shell(url, { width = 1200, height = 680, bridge, agent = '', savedMerge
     set href(value) { locationURL = new URL(value, locationURL); },
   };
   const window = {
-    location, MangaAlphaAndroid: bridge, innerWidth: width,
+    location, MangaAlphaAndroid: bridge, innerWidth: width, innerHeight: viewportHeight,
     localStorage: {
       getItem: () => savedMerge,
       setItem: (...args) => stored.push(args),
@@ -116,6 +119,24 @@ function shell(url, { width = 1200, height = 680, bridge, agent = '', savedMerge
 
 const series = { id: 's/1', name: '首卷作品', booksCount: 3 };
 const book = { id: 'b1', name: '第一卷', seriesTitle: series.name, media: { pagesCount: 0 } };
+
+test('primary navigation follows the pager and preserves the five destinations', () => {
+  assert.match(html, /<header id="header">[\s\S]*id="recent"[\s\S]*id="continuing"[\s\S]*id="search"[\s\S]*id="standard"[\s\S]*<\/header>\s*<main id="grid"[\s\S]*<footer id="pager"[\s\S]*<\/footer>\s*<nav aria-label="主导航">/);
+  const nav = html.match(/<nav aria-label="主导航">([\s\S]*?)<\/nav>/)[1];
+  const links = [...nav.matchAll(/<a href="([^"]+)" id="([^"]+)">([^<]+)<\/a>/g)];
+  assert.deepEqual(links.map((link) => link.slice(1)), [
+    ['/eink', 'nav-home', '首页'],
+    ['/eink/libraries', 'nav-libraries', '书库'],
+    ['/eink/collections', 'nav-collections', '收藏'],
+    ['/eink/readlists', 'nav-readlists', '列表'],
+    ['/eink/history', 'nav-history', '历史'],
+  ]);
+  for (const [, path, id] of links) {
+    assert.equal(shell(path).elements[id].getAttribute('aria-current'), 'page');
+  }
+  assert.equal(shell('/eink').elements.recent.getAttribute('aria-current'), 'true');
+  assert.equal(shell('/eink?view=continue').elements.continuing.getAttribute('aria-current'), 'true');
+});
 
 function thumbnail(view, item, resource, deferred) {
   view.list.respond({ totalElements: 90, content: [item] });
@@ -206,7 +227,7 @@ test('library controls drive the series API and preserve filters through search 
   const view = shell('/eink/libraries?page=3&sort=bgmRank,asc&merge=0&search=Fixture', { savedMerge: '1' });
   const { elements, window } = view;
   assert.equal(view.list.url.pathname, '/admin/api/bookshelf/series');
-  assert.deepEqual(Object.fromEntries(view.list.url.searchParams), { sort: 'bgmRank,asc', page: '2', size: '20', search: 'Fixture' });
+  assert.deepEqual(Object.fromEntries(view.list.url.searchParams), { sort: 'bgmRank,asc', page: '2', size: '15', search: 'Fixture' });
   assert.equal(elements['search-sort'].value, 'bgmRank,asc');
   assert.equal(elements['search-merge'].value, '0');
   assert.equal(elements.search.action, '/eink/libraries');
@@ -232,7 +253,7 @@ test('library controls drive the series API and preserve filters through search 
   assert.deepEqual(Object.fromEntries(window.location.searchParams), { sort: 'bgmRank,asc', merge: '1', search: 'Fixture' });
 
   const scoped = shell('/eink/libraries/local?page=2', { width: 360, savedMerge: '1' });
-  assert.deepEqual(Object.fromEntries(scoped.list.url.searchParams), { sort: 'lastModifiedDate,desc', library_id: 'local', merge_bangumi: '1', page: '1', size: '8' });
+  assert.deepEqual(Object.fromEntries(scoped.list.url.searchParams), { sort: 'lastModifiedDate,desc', library_id: 'local', merge_bangumi: '1', page: '1', size: '6' });
   scoped.requests[0].respond([{ id: 'local', name: '本地' }]);
   assert.equal(scoped.elements['view-title'].textContent, '本地');
   assert.equal(scoped.elements['library-links'].hidden, true);
@@ -249,11 +270,11 @@ test('library controls drive the series API and preserve filters through search 
 });
 
 test('series details link accessible versions and recalculate capacity after the bar appears', () => {
-  const view = shell('/eink/series/s1?sort=bgmRank,asc&merge=1', { height: 500 });
+  const view = shell('/eink/series/s1?sort=bgmRank,asc&merge=1', { height: 650 });
   assert.equal(view.list.url.searchParams.get('size'), '15');
   assert.equal(view.requests[1].url.pathname, '/admin/api/bookshelf/versions/s1');
   const firstRequest = view.list;
-  view.elements.grid.clientHeight = 470;
+  view.elements.grid.clientHeight = 620;
   view.requests[1].respond({ versions: [
     { id: 's1', library: '本地', booksCount: 3 },
     { id: 's2', library: 'WebDAV', booksCount: 2 },
@@ -267,16 +288,26 @@ test('series details link accessible versions and recalculate capacity after the
   assert.equal(view.elements['search-merge'].value, '1');
 });
 
-test('capacity fits the measured grid in desktop, mobile, and short landscape layouts', () => {
-  for (const [width, height, cols, rows] of [[1184, 680, 5, 4], [344, 670, 2, 4], [624, 105, 3, 1], [624, 65, 3, 1]]) {
-    const view = shell('/eink', { width, height });
+test('capacity and full-width cover slots fit the measured grid', () => {
+  for (const [width, height, viewportHeight, cols, rows] of [
+    [344, 673, 800, 2, 3],
+    [584, 673, 800, 3, 3],
+    [752, 897, 1024, 4, 4],
+    [1184, 673, 800, 5, 3],
+    [564, 161, 270, 3, 1],
+    [564, 127, 270, 3, 1],
+  ]) {
+    const view = shell('/eink', { width, height, viewportHeight });
     assert.equal(Number(view.list.url.searchParams.get('size')), cols * rows);
     const { frame } = thumbnail(view, series, 'series', true);
-    assert.ok((parseInt(view.card.style.width) + 4) * cols <= width);
-    assert.ok((parseInt(view.card.style.height) + 4) * rows <= height);
-    assert.ok(Math.abs(parseInt(frame.style.width) * 7 / 5 - parseInt(frame.style.height)) <= 0.5);
-    const reserved = height < 84 ? 50 : 68;
-    assert.ok(parseInt(frame.style.height) + reserved <= parseInt(view.card.style.height));
+    const cardWidth = parseInt(view.card.style.width);
+    const cardHeight = parseInt(view.card.style.height);
+    assert.equal(view.card.style.margin, '3px 4px');
+    assert.ok((cardWidth + 8) * cols <= width);
+    assert.ok((cardHeight + 6) * rows <= height);
+    assert.equal(parseInt(frame.style.width), cardWidth - 8);
+    assert.equal(view.elements.grid.className, viewportHeight <= 370 ? 'compact-tiles' : '');
+    assert.equal(parseInt(frame.style.height), cardHeight - (viewportHeight <= 370 ? 44 : 62));
   }
 });
 

@@ -40,18 +40,10 @@
   </main>
   {{else}}
   <header id="header">
-    <nav aria-label="主导航">
-      <a href="/eink" id="nav-home">首页</a>
-      <a href="/eink/libraries" id="nav-libraries">书库</a>
-      <a href="/eink/collections" id="nav-collections">收藏夹</a>
-      <a href="/eink/readlists" id="nav-readlists">阅读列表</a>
-      <a href="/eink/history" id="nav-history">历史</a>
-      <a href="/?standard=1" id="standard">标准版</a>
-    </nav>
     <div id="view-bar">
       <div id="home-views" hidden>
-        <a href="/eink?view=continue" id="continuing">继续阅读</a>
         <a href="/eink" id="recent">最近添加</a>
+        <a href="/eink?view=continue" id="continuing">继续阅读</a>
       </div>
       <h1 id="view-title" hidden></h1>
       <form id="search" role="search">
@@ -60,6 +52,7 @@
         <input id="search-merge" name="merge" type="hidden" disabled>
         <button type="submit">搜索</button>
       </form>
+      <a href="/?standard=1" id="standard">标准版</a>
     </div>
     <div id="library-controls" hidden>
       <div class="switcher">
@@ -93,6 +86,13 @@
     </form>
     <button id="next" type="button" disabled>下一页</button>
   </footer>
+  <nav aria-label="主导航">
+    <a href="/eink" id="nav-home">首页</a>
+    <a href="/eink/libraries" id="nav-libraries">书库</a>
+    <a href="/eink/collections" id="nav-collections">收藏</a>
+    <a href="/eink/readlists" id="nav-readlists">列表</a>
+    <a href="/eink/history" id="nav-history">历史</a>
+  </nav>
   <div id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-message" hidden>
     <div class="dialog">
       <p id="modal-message">网页阅读器未做电纸书适配，推荐安装官方 Android 客户端；仍要继续可打开常规网页阅读器</p>

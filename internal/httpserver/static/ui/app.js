@@ -142,6 +142,9 @@
       try { state.shelfAbort.abort(); } catch (_) {}
       state.shelfAbort = null;
     }
+    state.shelfRefreshAbort?.abort();
+    state.shelfRefreshAbort = null;
+    state.shelfView = null;
   }
 
   // AbortController errors are expected control flow (route/filter changed), not
@@ -544,6 +547,7 @@
   }
 
   function bytesToMiBInput(rawBytes, fallbackMiB) {
+    if (rawBytes == null || (typeof rawBytes === 'string' && !rawBytes.trim())) return String(fallbackMiB);
     const n = Number(rawBytes);
     if (!Number.isFinite(n) || n < 0) return String(fallbackMiB);
     const mib = n / (1024 * 1024);
@@ -1111,7 +1115,10 @@
   window.addEventListener('resize', positionActionMenu);
   window.addEventListener('scroll', positionActionMenu, { capture: true, passive: true });
 
-  function navigate(target, replace = false) {
+  function navigate(target, replace = false, seriesCard = null) {
+    const fromShelf = /^\/libraries(?:\/|$)/.test(location.pathname);
+    const scrollTop = fromShelf || /^\/(?:libraries|series|books?)(?:[/?]|$)/.test(target);
+    if (fromShelf && !replace) recordShelfAnchor(seriesCard);
     stopPolling();
     closeConfirmModal(false);
     closeModal();
@@ -1119,8 +1126,9 @@
       history.replaceState(null, '', target);
     } else {
       history.pushState(null, '', target);
+      if ('scrollRestoration' in history) history.scrollRestoration = 'auto';
     }
-    route({ reuseAuth: true });
+    return route({ reuseAuth: true, scrollTop });
   }
 
   document.addEventListener('click', (e) => {
@@ -1130,14 +1138,14 @@
     const href = a.getAttribute('href');
     if (!href || href.startsWith('/reader/') || href.startsWith('http')) return;
     e.preventDefault();
-    navigate(href);
+    navigate(href, false, a.closest('[data-series-id]'));
   });
 
-  window.addEventListener('popstate', () => {
+  window.addEventListener('popstate', (event) => {
     stopPolling();
     closeConfirmModal(false);
     closeModal();
-    route();
+    route({ shelfAnchor: event.state?.shelfAnchor });
   });
 
   function renderShell(activeNav, innerHTML, searchVal = '') {
@@ -1200,9 +1208,8 @@
 
   const mergedWorks = () => localStorage.getItem('fk115_merge_bangumi') === '1';
 
-  function seriesVersionURL(seriesID, libraryID = '') {
-    const scope = libraryID ? '&library_id=' + encodeURIComponent(libraryID) : '';
-    return `/series/${encodeURIComponent(seriesID)}?versions=1${scope}`;
+  function seriesVersionURL(seriesID) {
+    return `/series/${encodeURIComponent(seriesID)}?versions=1`;
   }
 
   function seriesCardHTML(s, libraryID = '') {
@@ -1223,7 +1230,7 @@
       ? subText
       : (origDiff && total > 0 ? `${origDiff} · 共 ${total} 册` : subText);
     const href = mergedWorks() && s.bgmSubjectId && !isOneShot
-      ? seriesVersionURL(s.id, libraryID)
+      ? seriesVersionURL(s.id)
       : `/series/${encodeURIComponent(s.id)}`;
     return `
       <a href="${href}" data-nav class="poster-card" data-series-id="${esc(s.id)}"${isOneShot ? ' data-oneshot="1"' : ''}>
@@ -1611,14 +1618,16 @@
 
   // --- Libraries Browse View ---
 
-  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null } = {}) {
+  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null, scrollTop = false, shelfAnchor = null } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.shelfReqSeq = (state.shelfReqSeq || 0) + 1);
     const startPathname = location.pathname || '';
     let startSearch = location.search || '';
+    const previousView = state.shelfView;
+    let renderedView = null;
     const shelfUserId = (state.auth && state.auth.userId) || '';
     const isStillCurrent = () => seq === routeSeq
-      && reqSeq === state.shelfReqSeq
+      && (renderedView ? state.shelfView === renderedView : reqSeq === state.shelfReqSeq)
       && ((state.auth && state.auth.userId) || '') === shelfUserId
       && (!silent || ((location.pathname || '') === startPathname && (location.search || '') === startSearch));
     const prevScrollX = silent && typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
@@ -1632,10 +1641,7 @@
           prevSelectSnapshots.set(id, { html: el.innerHTML, value: el.value });
         }
       });
-      if (state.shelfAbort) {
-        try { state.shelfAbort.abort(); } catch (_) {}
-        state.shelfAbort = null;
-      }
+      state.shelfRefreshAbort?.abort();
     } else {
       teardownShelfObserver();
     }
@@ -1698,7 +1704,8 @@
     // cannot land on a newer view (or trip the global 401 redirect) after the
     // user has already navigated away.
     const shelfAbort = typeof AbortController === 'function' ? new AbortController() : null;
-    if (shelfAbort) state.shelfAbort = shelfAbort;
+    if (silent) state.shelfRefreshAbort = shelfAbort;
+    else state.shelfAbort = shelfAbort;
     // Always build the opts object (even without AbortController) so every shelf
     // read carries the current user id. auth.go rejects a stale X-FK115-User-Id
     // with 409 USER_CONTEXT_MISMATCH after a cross-tab account switch instead of
@@ -1725,6 +1732,14 @@
 
       const seriesPath = mergedWorks() ? '/admin/api/bookshelf/series' : '/api/v1/series';
       if (mergedWorks()) apiParams.set('merge_bangumi', '1');
+      const queryKey = `${infinite ? 'infinite' : 'paged'}:${apiParams.toString()}`;
+      const matchingView = (view) => Boolean(shelfUserId && view?.userId === shelfUserId && view.key === queryKey);
+      const anchor = matchingView(shelfAnchor) ? shelfAnchor : null;
+      const readPage = (pageIndex) => {
+        const params = new URLSearchParams(apiParams);
+        params.set('page', String(pageIndex));
+        return api(`${seriesPath}?${params.toString()}`, apiOpts);
+      };
       const filterSpecs = [
         ['f-genre', '/api/v1/genres', genre],
         ['f-tag', '/api/v1/tags', tag],
@@ -1735,24 +1750,58 @@
         : api('/api/v1/libraries', apiOpts);
       const resPromise = silent && prefetchedRes
         ? Promise.resolve(prefetchedRes)
-        : api(`${seriesPath}?${apiParams.toString()}`, apiOpts);
+        : readPage(page);
       const [libs, res] = await Promise.all([libsPromise, resPromise]);
       if (!isStillCurrent()) return false;
-      if (infinite && sp.has('page') && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-        history.replaceState(null, '', buildURL({}));
-        startSearch = location.search || '';
+      const items = [...((res && res.content) || [])];
+      let totalElements = Number((res && res.totalElements) || 0);
+      let totalPages = Number((res && res.totalPages) || 0);
+      let loadedPages = 1;
+      if (infinite) {
+        // History replay is bounded. A silent refresh keeps the loaded range
+        // and only replaces the grid after all of its pages have been fetched.
+        const historyPages = anchor ? Math.min(5, anchor.loadedPages) : 1;
+        const refreshView = silent && matchingView(previousView) ? previousView : null;
+        const seen = new Set(items.map((item) => item.id));
+        while (loadedPages < totalPages && loadedPages < (refreshView?.loadedPages || historyPages)) {
+          let extra;
+          try {
+            extra = await readPage(loadedPages);
+          } catch (err) {
+            if (silent) throw err;
+            break;
+          }
+          if (!isStillCurrent()) return false;
+          totalElements = Number(extra?.totalElements ?? totalElements);
+          totalPages = Number(extra?.totalPages ?? totalPages);
+          if (!extra?.content?.length) {
+            totalPages = Math.min(totalPages, loadedPages);
+            break;
+          }
+          loadedPages += 1;
+          for (const item of extra.content) {
+            if (seen.has(item.id)) continue;
+            seen.add(item.id);
+            items.push(item);
+          }
+        }
       }
-      if (silent && state.shelfObserver) {
-        try { state.shelfObserver.disconnect(); } catch (_) {}
-        state.shelfObserver = null;
-      }
-      state.libraries = libs || [];
-      const items = (res && res.content) || [];
-      const totalElements = Number((res && res.totalElements) || 0);
-      const totalPages = Number((res && res.totalPages) || 0);
 
       const content = document.getElementById('page-content');
       if (!content) return false;
+      if (infinite && sp.has('page') && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+        history.replaceState(history.state, '', buildURL({}));
+        startSearch = location.search || '';
+      }
+      if (silent) {
+        state.shelfObserver?.disconnect();
+        state.shelfObserver = null;
+        state.shelfAbort?.abort();
+        state.shelfAbort = shelfAbort;
+      }
+      renderedView = { userId: shelfUserId, key: queryKey, loadedPages, pathname: startPathname, search: startSearch };
+      state.shelfView = renderedView;
+      state.libraries = libs || [];
       const activeLib = state.libraries.find((l) => l.id === libraryID);
       const allAuthorizedHidden = state.libraries.length === 0 && Boolean(
         state.auth && (state.auth.hasHiddenLibraries || Number(state.auth.authorizedLibrariesCount || 0) > 0),
@@ -1769,6 +1818,7 @@
         author,
       ].filter((v) => String(v || '').trim() !== '').length;
       const outOfRangePage = !infinite && items.length === 0 && totalElements > 0 && page > 0;
+      const showPager = !infinite && items.length > 0 && totalPages > 1;
       const libraryTitle = activeLib ? activeLib.name : '浏览书库';
       const modeLabel = infinite
         ? '无限滚动'
@@ -1778,7 +1828,6 @@
           <div class="browse-heading">
             <div class="browse-title-row">
               <h1 class="browse-title">${esc(libraryTitle)}</h1>
-              <span class="browse-count" id="shelf-count">共 <strong>${totalElements.toLocaleString()}</strong> 部作品</span>
             </div>
             <p class="browse-sub">${chipsHTML ? (activeLib ? '当前书库筛选结果' : '全部书库筛选结果') : (activeLib ? '当前书库内的全部作品' : '全部已启用书库')} · 每页 ${size} 部 · ${modeLabel}</p>
           </div>
@@ -1897,16 +1946,15 @@
           ${chipsHTML ? `<div class="filter-foot"><div class="filter-chips" id="f-active">${chipsHTML}</div></div>` : '<div class="filter-chips" id="f-active"></div>'}
         </form>
 
+        <div class="shelf-toolbar">
+          <span class="browse-count" id="shelf-count">共 <strong>${totalElements.toLocaleString()}</strong> 部作品</span>
+          ${showPager ? shelfPagerHTML(page, totalPages, true) : ''}
+        </div>
         ${items.length > 0
           ? `<div class="poster-grid" id="library-cards" data-user-id="${esc(shelfUserId)}">${items.map((item) => seriesCardHTML(item, libraryID)).join('')}</div>
              ${infinite
                ? '<div class="shelf-status" id="shelf-load-status" role="status" aria-live="polite"></div><div class="shelf-sentinel" id="shelf-sentinel" aria-hidden="true"></div>'
-               : (totalPages > 1 ? `
-                  <nav class="pagination" aria-label="分页">
-                    <button type="button" class="btn" id="pg-prev" ${page <= 0 ? 'disabled' : ''}>← 上一页</button>
-                    <span class="pagination-info">第 <strong>${page + 1}</strong> / ${totalPages} 页</span>
-                    <button type="button" class="btn" id="pg-next" ${page + 1 >= totalPages ? 'disabled' : ''}>下一页 →</button>
-                  </nav>` : '')}`
+               : (showPager ? shelfPagerHTML(page, totalPages) : '')}`
           : (allAuthorizedHidden && !outOfRangePage
               ? `<div class="card" style="text-align:center;padding:38px 20px">
                   <h2>当前已隐藏全部已授权书库</h2>
@@ -2017,13 +2065,32 @@
       if (emptyReset) {
         emptyReset.onclick = () => navigate(outOfRangePage ? buildURL({}) : (libraryID ? `/libraries/${encodeURIComponent(libraryID)}` : '/libraries'));
       }
-      // Out-of-range pages render the empty box instead of the pager, so the
-      // buttons may legitimately be absent here.
-      if (!infinite && totalPages > 1) {
-        const prevBtn = document.getElementById('pg-prev');
-        const nextBtn = document.getElementById('pg-next');
-        if (prevBtn) prevBtn.onclick = () => navigate(buildURL({ page: page - 1 }));
-        if (nextBtn) nextBtn.onclick = () => navigate(buildURL({ page: page + 1 }));
+      if (showPager) {
+        for (const suffix of ['', '-top']) {
+          document.getElementById(`pg-prev${suffix}`).onclick = () => navigate(buildURL({ page: page - 1 }));
+          document.getElementById(`pg-next${suffix}`).onclick = () => navigate(buildURL({ page: page + 1 }));
+          const form = document.getElementById(`pg-jump${suffix}`);
+          const input = document.getElementById(`pg-input${suffix}`);
+          input.oninput = () => input.setCustomValidity('');
+          form.onsubmit = (event) => {
+            event.preventDefault();
+            const target = shelfJumpPage(input.value, totalPages);
+            if (target === null) {
+              input.setCustomValidity('请输入正整数页码。');
+              input.reportValidity();
+              return;
+            }
+            navigate(buildURL({ page: target }));
+          };
+        }
+      }
+
+      if (anchor) {
+        restoreShelfAnchor(anchor);
+      } else if (scrollTop) {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      } else if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
       }
 
       // Infinite scroll mode: keep the address bar on the first page and append
@@ -2033,7 +2100,7 @@
         const seenIDs = new Set(items.map((item) => item && item.id).filter(Boolean));
         let loadedCount = items.length;
         let currentTotal = totalElements;
-        let nextPage = page + 1;
+        let nextPage = loadedPages;
         let loading = false;
         // Set while the error banner is showing so a stray intersection cannot
         // silently re-fire the failing request behind the "重试" button.
@@ -2045,6 +2112,8 @@
         const grid = document.getElementById('library-cards');
         const sentinel = document.getElementById('shelf-sentinel');
         let observer = null;
+        const restoredScrollY = window.scrollY;
+        let waitingForScroll = Boolean(anchor);
 
         const updateCountChip = () => {
           if (countChip) {
@@ -2114,9 +2183,7 @@
             status.innerHTML = '<span class="shelf-status-pill shelf-status-loading"><span class="spinner spinner-sm" aria-hidden="true"></span> 正在加载更多…</span>';
           }
           try {
-            const moreParams = new URLSearchParams(apiParams);
-            moreParams.set('page', String(nextPage));
-            const more = await api(`${seriesPath}?${moreParams.toString()}`, apiOpts);
+            const more = await readPage(nextPage);
             if (!isStillCurrent()) return;
             const moreItems = (more && more.content) || [];
             if (more && typeof more.totalElements === 'number' && Number.isFinite(more.totalElements)) {
@@ -2135,6 +2202,7 @@
             }
             const morePages = more && typeof more.totalPages === 'number' ? more.totalPages : totalPages;
             nextPage += 1;
+            if (moreItems.length > 0) renderedView.loadedPages = nextPage;
             done = moreItems.length === 0 || nextPage >= morePages;
             if (done) stopObserver();
             showLoaded();
@@ -2174,15 +2242,28 @@
               stopObserver();
               return;
             }
-            if (paused) return;
+            // The restored viewport can already intersect the sentinel. Wait
+            // for scrolling before resuming normal automatic appends.
+            if (paused || waitingForScroll) return;
             if (entries.some((entry) => entry.isIntersecting)) loadMore();
           }, { rootMargin: '800px 0px' });
           observer.observe(sentinel);
           state.shelfObserver = observer;
+          if (anchor) {
+            const resumeAppends = (event) => {
+              if (window.scrollY === restoredScrollY && !(event?.deltaY > 0) && event?.type !== 'touchmove') return;
+              waitingForScroll = false;
+              window.removeEventListener('scroll', resumeAppends);
+              window.removeEventListener('wheel', resumeAppends);
+              window.removeEventListener('touchmove', resumeAppends);
+              if (isStillCurrent() && !paused && sentinelNearViewport()) loadMore();
+            };
+            const scrollOptions = { passive: true, signal: shelfAbort?.signal };
+            window.addEventListener('scroll', resumeAppends, scrollOptions);
+            window.addEventListener('wheel', resumeAppends, scrollOptions);
+            window.addEventListener('touchmove', resumeAppends, scrollOptions);
+          }
         }
-      }
-      if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
-        window.scrollTo(prevScrollX, prevScrollY);
       }
       return true;
     } catch (err) {
@@ -2195,10 +2276,61 @@
         const isInitial = !document.getElementById('library-updating');
         status.className = isInitial ? 'empty-box shelf-empty-box' : 'list-status list-status-error';
         status.innerHTML = `<p>列表加载失败：${esc(err.message)}</p><button type="button" class="btn btn-sm btn-primary">重试</button>`;
-        status.querySelector('button').onclick = () => renderLibraries(libraryID);
+        status.querySelector('button').onclick = () => renderLibraries(libraryID, { scrollTop, shelfAnchor });
       }
+      if (scrollTop) window.scrollTo({ top: 0, behavior: 'auto' });
       return false;
+    } finally {
+      if (silent && state.shelfRefreshAbort === shelfAbort) state.shelfRefreshAbort = null;
     }
+  }
+
+  function shelfPagerHTML(page, totalPages, top = false) {
+    const suffix = top ? '-top' : '';
+    const btn = top ? 'btn btn-sm' : 'btn';
+    return `
+      <nav class="${top ? 'shelf-pager-top' : 'pagination'}" aria-label="${top ? '顶部分页' : '底部分页'}">
+        <button type="button" class="${btn}" id="pg-prev${suffix}" ${page <= 0 ? 'disabled' : ''}>← 上一页</button>
+        <form class="shelf-page-jump" id="pg-jump${suffix}">
+          <input type="text" inputmode="numeric" id="pg-input${suffix}" aria-label="页码" value="${page + 1}">
+          <span class="pagination-info">/ 共 ${totalPages} 页</span>
+          <button type="submit" class="${btn}">跳转</button>
+        </form>
+        <button type="button" class="${btn}" id="pg-next${suffix}" ${page + 1 >= totalPages ? 'disabled' : ''}>下一页 →</button>
+      </nav>`;
+  }
+
+  function shelfJumpPage(value, totalPages) {
+    const digits = value.trim().replace(/^0+/, '');
+    return /^\d+$/.test(digits) ? Math.min(Number(digits), totalPages) - 1 : null;
+  }
+
+  function shelfCards() {
+    return Array.from(document.getElementById('library-cards')?.querySelectorAll('[data-series-id]') || []);
+  }
+
+  function recordShelfAnchor(seriesCard) {
+    const view = state.shelfView;
+    if (!view?.userId || view.userId !== state.auth?.userId || view.pathname !== location.pathname || view.search !== location.search) return;
+    const cards = shelfCards();
+    const selected = cards.includes(seriesCard)
+      ? seriesCard
+      : cards.find((card) => card.getBoundingClientRect().bottom > 0) || cards[cards.length - 1];
+    const shelfAnchor = {
+      userId: view.userId, key: view.key, loadedPages: view.loadedPages,
+      seriesId: selected?.getAttribute('data-series-id'), index: Math.max(0, cards.indexOf(selected)),
+      offset: selected?.getBoundingClientRect().top || 0, scrollY: window.scrollY,
+    };
+    history.replaceState({ ...history.state, shelfAnchor }, '');
+    if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  }
+
+  function restoreShelfAnchor(anchor) {
+    const cards = shelfCards();
+    const selected = cards.find((card) => card.getAttribute('data-series-id') === anchor.seriesId)
+      || cards[Math.min(anchor.index, cards.length - 1)];
+    const top = selected ? window.scrollY + selected.getBoundingClientRect().top - anchor.offset : anchor.scrollY;
+    window.scrollTo({ top: Math.max(0, top || 0), behavior: 'auto' });
   }
 
   // --- Series Detail View (/series/:id) ---
@@ -3733,18 +3865,16 @@
   function loadSeriesVersions(seriesID, bgmID) {
     if (!bgmID || Number(bgmID) <= 0) return;
     const qs = new URLSearchParams(location.search);
-    const scope = qs.get('library_id') || '';
     const keepVersionsFlag = qs.get('versions') === '1';
     const seq = routeSeq;
     const box = document.getElementById('series-versions');
     const targetURL = (id) => {
       const params = new URLSearchParams();
       if (keepVersionsFlag) params.set('versions', '1');
-      if (scope) params.set('library_id', scope);
       const q = params.toString();
       return `/series/${encodeURIComponent(id)}${q ? '?' + q : ''}`;
     };
-    api(`/admin/api/bookshelf/versions/${encodeURIComponent(seriesID)}?library_id=${encodeURIComponent(scope)}`)
+    api(`/admin/api/bookshelf/versions/${encodeURIComponent(seriesID)}`)
       .then(({ versions, lastRead }) => {
         if (seq !== routeSeq || !box?.isConnected || (versions || []).length < 2) return;
         const currentVer = versions.find((v) => v.id === seriesID) || versions[0];
@@ -8147,7 +8277,7 @@
       const nsfwNote = includeNsfw
         ? '本次请同时包含 NSFW 作品（使用 nsfw=all）。'
         : '本次仅处理非 NSFW 作品（默认 nsfw=exclude）。';
-      return `请帮我把 MangaAlpha（${base}）中规则未命中的漫画精确匹配并绑定 Bangumi 条目。\n请先读取公开内置指引：${guideUrl}\n然后严格按指引完成两步：\n1. 如尚未授权，先发起一键授权请求并把「授权确认链接」和「核对码」发给我，待我点击批准后自动领取 API Key；\n2. 领取授权后按内置防幻觉 SOP 逐条核实候选并批量绑定。${nsfwNote}`;
+      return `请帮我把 MangaAlpha（${base}）中规则未命中的漫画精确匹配并绑定 Bangumi 条目。\n请先读取公开内置指引：${guideUrl}\n然后严格按指引完成两步：\n1. 如尚未授权，先发起一键授权请求并把「授权确认链接」和「核对码」发给我，待我点击批准后自动领取 API Key；\n2. 领取授权后按内置防幻觉 SOP 逐条核实候选并批量绑定。${nsfwNote}\n遇到 Agent API 能力缺口或疑似 Bug 时，按内置指引生成脱敏 Markdown 草稿和 GitHub Issue 模板链接，交由我审阅后自行提交。勿代发或泄露隐私。`;
     };
     const agentPromptText = buildAgentPrompt(agentIncludeNsfw);
     const srcForm = document.getElementById('bgm-arch-source-form');
@@ -9984,11 +10114,11 @@
       <form class="card" id="sys-settings-form">
         <h3>运行参数与缓存策略</h3>
         <div class="grid-2">
-          <div class="field"><label>115 API 限速 (req/s)</label><input type="text" name="api_rate_per_second" value="${esc(settings.api_rate_per_second || '3')}"></div>
-          <div class="field"><label>下载直链缓存秒数 (downurl_ttl_seconds)</label><input type="number" name="downurl_ttl_seconds" value="${esc(settings.downurl_ttl_seconds || '1800')}"></div>
-          <div class="field"><label>Range 分块大小 (MiB)</label><input type="number" step="0.25" min="0.25" name="range_block_size_mib" value="${esc(bytesToMiBInput(settings.range_block_size, 2))}"></div>
-          <div class="field"><label>Range 缓存上限 (MiB)</label><input type="number" step="1" min="0" name="range_cache_max_mib" value="${esc(bytesToMiBInput(settings.range_cache_max_bytes, 2048))}"></div>
-          <div class="field"><label>页面缓存上限 (MiB)</label><input type="number" step="1" min="0" name="page_cache_max_mib" value="${esc(bytesToMiBInput(settings.page_cache_max_bytes, 1024))}"></div>
+          <div class="field"><label>115 API 限速 (req/s)</label><input type="text" name="api_rate_per_second" value="${esc(settings.api_rate_per_second || '1')}"></div>
+          <div class="field"><label>下载直链缓存秒数 (downurl_ttl_seconds)</label><input type="number" name="downurl_ttl_seconds" value="${esc(settings.downurl_ttl_seconds || '1200')}"></div>
+          <div class="field"><label>Range 分块大小 (MiB)</label><input type="number" step="0.25" min="0.25" name="range_block_size_mib" value="${esc(bytesToMiBInput(settings.range_block_size, 1))}"></div>
+          <div class="field"><label>Range 缓存上限 (MiB)</label><input type="number" step="1" min="0" name="range_cache_max_mib" value="${esc(bytesToMiBInput(settings.range_cache_max_bytes, 10240))}"></div>
+          <div class="field"><label>页面缓存上限 (MiB)</label><input type="number" step="1" min="0" name="page_cache_max_mib" value="${esc(bytesToMiBInput(settings.page_cache_max_bytes, 5120))}"></div>
           <div class="field"><label for="low-bandwidth-policy">省流模式策略</label>
             <select id="low-bandwidth-policy" name="low_bandwidth_policy">
               <option value="off" ${!settings.low_bandwidth_policy || settings.low_bandwidth_policy === 'off' ? 'selected' : ''}>关闭（默认）</option>
@@ -9997,7 +10127,7 @@
             </select>
           </div>
           <div class="field"><label>向后预读页数 (page_prefetch_count)</label><input type="number" name="page_prefetch_count" value="${esc(settings.page_prefetch_count || '2')}"></div>
-          <div class="field"><label>单页最大允许体积 (MiB)</label><input type="number" step="1" min="1" name="max_page_size_mib" value="${esc(bytesToMiBInput(settings.max_page_size, 50))}"></div>
+          <div class="field"><label>单页最大允许体积 (MiB)</label><input type="number" step="1" min="1" name="max_page_size_mib" value="${esc(bytesToMiBInput(settings.max_page_size, 100))}"></div>
           <div class="field"><label>下一卷索引预热阈值（剩余页数 1-100）</label><input type="number" name="volume_index_prefetch_remaining_pages" value="${esc(settings.volume_index_prefetch_remaining_pages || '10')}"></div>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:18px;margin:10px 0 16px">
@@ -13275,7 +13405,7 @@
   }
 
   let routeSeq = 0;
-  async function route({ reuseAuth = false } = {}) {
+  async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = null } = {}) {
     const seq = ++routeSeq;
     closeActionMenu();
     if (state.pollFn) stopPolling();
@@ -13384,12 +13514,12 @@
       return;
     }
     if (p === '/libraries') {
-      await renderLibraries('');
+      await renderLibraries('', { scrollTop, shelfAnchor });
       return;
     }
     if (p.startsWith('/libraries/')) {
       const libID = decodeURIComponent(p.slice('/libraries/'.length));
-      await renderLibraries(libID);
+      await renderLibraries(libID, { scrollTop, shelfAnchor });
       return;
     }
     if (p === '/collections') {
@@ -13417,16 +13547,19 @@
     if (p.startsWith('/series/')) {
       const sid = decodeURIComponent(p.slice('/series/'.length));
       await renderSeriesDetail(sid);
+      if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
       return;
     }
     if (p.startsWith('/book/')) {
       const bid = decodeURIComponent(p.slice('/book/'.length));
       await renderBookDetail(bid);
+      if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
       return;
     }
     if (p.startsWith('/books/')) {
       const bid = decodeURIComponent(p.slice('/books/'.length));
       await renderBookDetail(bid);
+      if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
       return;
     }
     if (p.startsWith('/agent-auth/')) {

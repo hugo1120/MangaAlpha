@@ -3,8 +3,11 @@ package database
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -353,4 +356,195 @@ func TestShelfCacheContinueReadingInvalidatedOnCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	count(0)
+}
+
+func TestGroupedShelfPagesMatchLiveQueries(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "grouped.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, id := range []string{"lib-a", "lib-b"} {
+		if err := s.UpsertLibrary(ctx, Library{ID: id, Name: id, RootCID: id, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execV33(t, s, `WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n<230)
+INSERT INTO series(id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id,sort_created_at,sort_modified_at)
+SELECT printf('s%03d',n), CASE WHEN n%5=0 THEN 'lib-b' ELSE 'lib-a' END, printf('c%03d',n),
+ printf('%s %03d',CASE WHEN n%2=0 THEN 'alpha' ELSE 'Bravo' END,n%15), '', n%13=0, n%7,
+ '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','fixture',
+ printf('2026-01-%02d',1+n%25), printf('2026-02-%02d',1+n%17) FROM nums`)
+	execV33(t, s, `INSERT INTO series_metadata(series_id,bgm_subject_id,bgm_rank,bgm_score,title_sort,is_nsfw,updated_at)
+SELECT id, CASE WHEN substr(id,2)%5=0 THEN substr(id,2)-1 ELSE substr(id,2) END,
+ CASE WHEN substr(id,2)%3=0 THEN NULL ELSE substr(id,2)%11 END, substr(id,2)%9,
+ CASE WHEN substr(id,2)%7=0 THEN 'bravo' WHEN substr(id,2)%7=1 THEN 'Alpha' ELSE '' END, substr(id,2)%9=0,''
+FROM series WHERE substr(id,2)%4<>0`)
+	for _, field := range []string{"lastModifiedDate", "createdDate", "bgmRank", "bgmScore", "metadata.titleSort"} {
+		for _, direction := range []string{"asc", "desc"} {
+			q := SeriesQuery{GroupBangumi: true, Sort: field + "," + direction}
+			for _, libs := range [][]string{nil, {"lib-a"}} {
+				q.LibraryIDs = libs
+				for _, size := range []int{24, 48, 60, 96} {
+					q.Size = size
+					for _, page := range []int{0, 1, 2, 100} {
+						q.Page = page
+						got, total, err := s.SeriesPage(ctx, q)
+						want, wantTotal, sqlErr := s.querySeriesPage(ctx, q)
+						if err != nil || sqlErr != nil || total != wantTotal || !reflect.DeepEqual(got, want) {
+							t.Fatalf("sort=%s library=%v size=%d page=%d: cached len/total %d/%d (%v), live %d/%d (%v); identical rows=%v",
+								q.Sort, libs, size, page, len(got), total, err, len(want), wantTotal, sqlErr, reflect.DeepEqual(got, want))
+						}
+					}
+				}
+			}
+		}
+	}
+	q := SeriesQuery{GroupBangumi: true, Sort: "bgmRank,desc", Search: "Bravo", LibraryIDs: []string{"lib-a"}, Size: 24}
+	if rows, total, err := s.SeriesPage(ctx, q); err != nil || len(rows) != 24 || total <= 24 {
+		t.Fatalf("filtered first page len/total %d/%d, err=%v", len(rows), total, err)
+	} else {
+		q.Page = 100
+		if rows, n, err := s.SeriesPage(ctx, q); err != nil || len(rows) != 0 || n != total {
+			t.Fatalf("filtered out-of-range len/total %d/%d, err=%v, want total %d", len(rows), n, err, total)
+		}
+	}
+}
+
+func TestGroupedShelfVisibilityAndSingleLibraryCounts(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "visibility.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, id := range []string{"a", "b"} {
+		if err := s.UpsertLibrary(ctx, Library{ID: id, Name: id, RootCID: id, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		insertCatalogSeries(t, s, id, id+"-safe", id+"-safe", []catalogBookTime{{}})
+		insertCatalogSeries(t, s, id, id+"-adult", id+"-adult", []catalogBookTime{{}})
+	}
+	execV33(t, s, `INSERT INTO series_metadata(series_id,bgm_subject_id,is_nsfw,updated_at)
+VALUES('a-safe',23,0,''),('b-safe',23,0,''),('a-adult',24,1,''),('b-adult',25,1,'')`)
+	limited := WithUserScope(ctx, UserScope{UserID: "limited", AllowedLibraryIDs: []string{"b"}})
+	hidden := WithUserScope(ctx, UserScope{UserID: "hidden", AllLibraries: true, HiddenLibraries: map[string]struct{}{"a": {}}})
+	adult := WithUserScope(ctx, UserScope{UserID: "adult", AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+	noAccess := WithUserScope(ctx, UserScope{UserID: "none", AllowNSFW: true, ShowNSFW: true})
+	deniedNSFW := WithUserScope(ctx, UserScope{UserID: "denied", AllLibraries: true, ShowNSFW: true})
+	ratingOff := WithUserScope(ctx, UserScope{UserID: "off", AllLibraries: true, AllowNSFW: true})
+	q := SeriesQuery{GroupBangumi: true, Size: 24, Sort: "metadata.titleSort,asc"}
+	check := func(ctx context.Context, q SeriesQuery, want ...string) {
+		t.Helper()
+		rows, total, err := s.SeriesPage(ctx, q)
+		var ids []string
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		if err != nil || !reflect.DeepEqual(ids, want) || total != int64(len(want)) {
+			t.Fatalf("scope %s query %+v got %v/%d (%v), want %v", UserIDFromContext(ctx), q, ids, total, err, want)
+		}
+	}
+	for range 2 {
+		check(adult, q, "a-adult", "a-safe", "b-adult")
+		check(hidden, q, "b-safe")
+		check(limited, q, "b-safe")
+		check(noAccess, q)
+		check(deniedNSFW, q, "a-safe")
+		check(ratingOff, q, "a-safe")
+	}
+	q.LibraryIDs = []string{"a"}
+	check(limited, q)
+	check(hidden, q, "a-safe") // Explicit access uses authorization even for a personally hidden library.
+	q.GroupBangumi = false
+	check(adult, q, "a-adult", "a-safe")
+	check(deniedNSFW, q, "a-safe")
+	q.NSFWMode = "only"
+	check(adult, q, "a-adult")
+	q.NSFWMode = ""
+	q.Page = 1
+	for _, tc := range []struct {
+		ctx  context.Context
+		want int64
+	}{{adult, 2}, {deniedNSFW, 1}, {limited, 0}} {
+		rows, total, err := s.SeriesPage(tc.ctx, q)
+		if err != nil || len(rows) != 0 || total != tc.want {
+			t.Fatalf("unmerged scope %s len/total %d/%d (%v), want total %d", UserIDFromContext(tc.ctx), len(rows), total, err, tc.want)
+		}
+	}
+	key := `library-series-count:["all:0","a","exclude"]`
+	entry, ok := s.shelf.items[key]
+	if !ok || entry.value != int64(1) {
+		t.Fatalf("single-library count cache entry = %+v, exists=%v", entry, ok)
+	}
+	insertCatalogSeries(t, s, "a", "a-new", "a-new", []catalogBookTime{{}})
+	q.Page = 0
+	check(deniedNSFW, q, "a-new", "a-safe")
+	if updated := s.shelf.items[key]; updated.revision == entry.revision || updated.value != int64(2) {
+		t.Fatalf("single-library count was not refreshed: %+v", updated)
+	}
+	q.GroupBangumi = true
+	check(deniedNSFW, q, "a-new", "a-safe")
+}
+
+func TestGroupedShelfLRULimits(t *testing.T) {
+	c := groupedShelfCache{}
+	rev := shelfRevision{catalog: 1}
+	for n := range groupedShelfMaxItems {
+		c.put(strconv.Itoa(n), rev, []string{"series"})
+	}
+	if _, ok := c.get("0", rev); !ok {
+		t.Fatal("expected oldest entry to remain at the 32-entry limit")
+	}
+	c.put("extra", rev, nil)
+	if c.order.Len() != groupedShelfMaxItems || c.items["1"] != nil || c.items["0"] == nil {
+		t.Fatal("entry limit did not evict the least recently used entry")
+	}
+	if _, ok := c.get("0", shelfRevision{catalog: 2}); ok {
+		t.Fatal("stale revision hit")
+	}
+	c = groupedShelfCache{}
+	big := []string{strings.Repeat("x", groupedShelfMaxBytes/2)}
+	c.put("first", rev, big)
+	c.put("second", rev, big)
+	if c.order.Len() != 1 || c.items["first"] != nil || c.items["second"] == nil || c.bytes > groupedShelfMaxBytes {
+		t.Fatalf("byte limit len=%d bytes=%d", c.order.Len(), c.bytes)
+	}
+	c.put("oversized", rev, []string{strings.Repeat("z", groupedShelfMaxBytes)})
+	if c.items["oversized"] != nil || c.items["second"] == nil {
+		t.Fatal("oversized entry should leave the bounded cache intact")
+	}
+}
+
+func TestWarmShelfPreloadsFirst16TopLevelLibraries(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "warm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for n := range 18 {
+		id := fmt.Sprintf("lib-%02d", n)
+		name := fmt.Sprintf("Library %02d", 17-n)
+		if err := s.UpsertLibrary(ctx, Library{ID: id, Name: name, RootCID: id, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.warmShelfQueries(ctx, true)
+	rev, err := s.shelfRevision(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := range 18 {
+		id := fmt.Sprintf("lib-%02d", n)
+		_, groupHit := s.shelf.grouped.get(fmt.Sprintf(`grouped-series:["all:0",%q,"lastmodifieddate,desc"]`, id), rev)
+		count, countHit := s.shelf.items[fmt.Sprintf(`library-series-count:["all:0",%q,"exclude"]`, id)]
+		if groupHit != (n >= 2) || countHit != (n >= 2) || (countHit && count.revision != rev) {
+			t.Fatalf("library %s: grouped=%v, count=%+v/%v", id, groupHit, count, countHit)
+		}
+	}
+	if _, ok := s.shelf.grouped.get(`grouped-series:["all:0","","lastmodifieddate,desc"]`, rev); !ok {
+		t.Fatal("all-library grouped browsing was not warmed")
+	}
 }

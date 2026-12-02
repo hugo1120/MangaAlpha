@@ -8,6 +8,7 @@ body:
     attributes:
       value: |
         感谢为 MangaAlpha 提交功能建议！清晰的使用场景描述能帮助评估优先级与设计方案。
+        如果需求涉及 AI Agent API，请说明 manifest 中缺少的端点、方法或参数，以及期望的操作流程。
 
   - type: dropdown
     id: category
@@ -50,3 +51,11 @@ body:
       description: 可附上你考虑过的替代做法或参考体验（请勿贴入真实 Token、密码或私人路径）。
     validations:
       required: false
+
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: 隐私脱敏确认
+      options:
+        - label: 我已移除真实域名、内网 IP、Token、API Key、Cookie、密码、真实下载链接、本地路径和私密书名。如果草稿由 AI Agent 协助起草，我已人工核对。
+          required: true

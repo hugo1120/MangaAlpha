@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -64,13 +65,28 @@ func (s *Store) largeUnpagedThreshold() int64 {
 	return defaultLargeUnpagedBooksThreshold
 }
 
-func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
+func (q SeriesQuery) normalizedPage() SeriesQuery {
 	if q.Page < 0 {
 		q.Page = 0
 	}
 	if q.Size <= 0 || q.Size > 500 {
 		q.Size = 20
 	}
+	return q
+}
+
+func (q SeriesQuery) offset() int {
+	return min(q.Page, math.MaxInt/q.Size) * q.Size
+}
+
+func (q SeriesQuery) hasSeriesFilters() bool {
+	return strings.TrimSpace(q.Search) != "" || strings.TrimSpace(q.ScrapeStatus) != "" ||
+		q.OneShot != nil || len(q.CollectionIDs)+len(q.ReadStatus)+len(q.Tags)+len(q.Genres)+
+		len(q.Statuses)+len(q.Publishers)+len(q.Authors)+len(q.Languages) != 0
+}
+
+func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
+	q = q.normalizedPage()
 	if q.Empty {
 		return nil, 0, nil
 	}
@@ -160,7 +176,7 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 	}
 	sortValue := strings.ToLower(strings.TrimSpace(q.Sort))
 	dir := sortDirection(sortValue)
-	primary := `COALESCE(NULLIF((SELECT sm.title_sort FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name) COLLATE NOCASE`
+	primary := seriesTitleSort
 	ties := " " + dir + ",s.id " + dir
 	var orderArgs []any
 	// Search CTE path uses a single LEFT JOIN series_metadata sm instead of repeated correlated subqueries.
@@ -222,45 +238,22 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 
 	var total int64
 	if q.GroupBangumi {
-		// Apply visibility and other filters before grouping/pagination. Pick the
-		// edition with the most volumes (books_count DESC, then union library,
-		// library name, series name, id) as the representative anchor while keeping
-		// group-level date/rank/score rollups from all eligible versions.
-		groupKey := "CASE WHEN NOT " + effectiveOneShotSQL + " AND gm.bgm_subject_id>0 THEN 'bgm:'||gm.bgm_subject_id ELSE 'series:'||s.id END"
-		baseFrom := " FROM series s JOIN libraries gl ON gl.id=s.library_id LEFT JOIN series_metadata gm ON gm.series_id=s.id" + where
-		groupCount := "SELECT count(*) FROM (SELECT 1" + baseFrom + " GROUP BY " + groupKey + ")"
-		if err := s.db.QueryRowContext(ctx, groupCount, args...).Scan(&total); err != nil {
+		grouped, primary := groupedSeriesSQL(where, sortValue, primary)
+		// Materialize the representatives once. The count supplies a row even
+		// when the requested page is empty, including for out-of-range offsets.
+		query := grouped + `, _page AS MATERIALIZED (
+SELECT ` + seriesRowColumns + `, ` + primary + ` AS _sort` + groupedSeriesFrom +
+			` ORDER BY _sort` + ties + ` LIMIT ? OFFSET ?
+), _total AS (SELECT COUNT(*) AS n FROM grouped)
+SELECT ` + seriesRowColumns + `, _total.n FROM _total LEFT JOIN _page s ON true
+ORDER BY s._sort` + ties
+		queryArgs := append(append(append([]any(nil), args...), orderArgs...), q.Size, q.offset())
+		rows, err := s.db.QueryContext(ctx, query, queryArgs...)
+		if err != nil {
 			return nil, 0, err
 		}
-		if total == 0 {
-			return []Series{}, 0, nil
-		}
-		sortExpr := ""
-		switch {
-		case strings.HasPrefix(sortValue, "lastmodifieddate"):
-			sortExpr = ", MAX(s.sort_modified_at) OVER (PARTITION BY " + groupKey + ") AS sort_value"
-			primary = "grouped.sort_value"
-		case strings.HasPrefix(sortValue, "createddate"):
-			sortExpr = ", MAX(s.sort_created_at) OVER (PARTITION BY " + groupKey + ") AS sort_value"
-			primary = "grouped.sort_value"
-		case strings.HasPrefix(sortValue, "bgmrank"):
-			sortExpr = ", MIN(CASE WHEN gm.bgm_rank>0 THEN gm.bgm_rank END) OVER (PARTITION BY " + groupKey + ") AS sort_value"
-			primary = "grouped.sort_value"
-		case strings.HasPrefix(sortValue, "bgmscore"):
-			sortExpr = ", COALESCE(MAX(gm.bgm_score), -1) OVER (PARTITION BY " + groupKey + ") AS sort_value"
-			primary = "grouped.sort_value"
-		}
-		rankedSelect := "SELECT s.id AS id, ROW_NUMBER() OVER (" +
-			"PARTITION BY " + groupKey +
-			" ORDER BY s.books_count DESC, CASE WHEN gl.provider_type='union' THEN 0 ELSE 1 END ASC, gl.name COLLATE NOCASE ASC, s.name COLLATE NOCASE ASC, s.id ASC" +
-			") AS _rn" + sortExpr + baseFrom
-		groupedCols := "id"
-		if sortExpr != "" {
-			groupedCols += ", sort_value"
-		}
-		source = " FROM series s JOIN (SELECT " + groupedCols + " FROM (" + rankedSelect + ") WHERE _rn=1) grouped ON grouped.id=s.id"
-		sourceArgs = nil
-		where = ""
+		defer rows.Close()
+		return scanSeriesRowsWithTotal(rows)
 	} else if strings.TrimSpace(q.Search) != "" {
 		// Single-pass query via MATERIALIZED candidate ID CTE: avoids executing search twice
 		// while preserving SQLite's bounded top-N heap for ORDER BY ... LIMIT (unlike COUNT(*) OVER()).
@@ -292,7 +285,7 @@ CROSS JOIN series s ON s.id=_c.series_id` + smJoin + ` ORDER BY ` + searchPrimar
 		queryArgs := make([]any, 0, len(candQueryArgs)+len(orderArgs)+2)
 		queryArgs = append(queryArgs, candQueryArgs...)
 		queryArgs = append(queryArgs, orderArgs...)
-		queryArgs = append(queryArgs, q.Size, q.Page*q.Size)
+		queryArgs = append(queryArgs, q.Size, q.offset())
 		rows, err := s.db.QueryContext(ctx, query, queryArgs...)
 		if err != nil {
 			return nil, 0, err
@@ -321,7 +314,27 @@ CROSS JOIN series s ON s.id=_c.series_id` + smJoin + ` ORDER BY ` + searchPrimar
 		}
 		if !countDone {
 			countArgs := append(append([]any(nil), sourceArgs...), args...)
-			if err := s.db.QueryRowContext(ctx, "SELECT count(*)"+source+where, countArgs...).Scan(&total); err != nil {
+			countSQL := "SELECT count(*)" + source + where
+			cacheCount := noExtraFilters && !q.IncludeHidden && len(q.LibraryIDs) == 1
+			if cacheCount {
+				// Recheck top-level visibility within the cache load's revision.
+				// The enabled library IDs above may have been read before a write.
+				countSQL += ` AND EXISTS (SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
+ AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id))`
+				countArgs = append(countArgs, strings.TrimSpace(q.LibraryIDs[0]))
+			}
+			count := func(ctx context.Context) (int64, error) {
+				var n int64
+				err := s.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&n)
+				return n, err
+			}
+			var err error
+			if cacheCount {
+				total, err = s.cachedLibrarySeriesCount(ctx, q.LibraryIDs[0], q.NSFWMode, count)
+			} else {
+				total, err = count(ctx)
+			}
+			if err != nil {
 				return nil, 0, err
 			}
 		}
@@ -345,7 +358,7 @@ SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_over
 	queryArgs = append(queryArgs, sourceArgs...)
 	queryArgs = append(queryArgs, args...)
 	queryArgs = append(queryArgs, orderArgs...)
-	queryArgs = append(queryArgs, q.Size, q.Page*q.Size)
+	queryArgs = append(queryArgs, q.Size, q.offset())
 	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, err
@@ -353,6 +366,76 @@ SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_over
 	defer rows.Close()
 	items, err := scanSeriesRows(rows)
 	return items, total, err
+}
+
+const seriesRowColumns = "s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count"
+const groupedSeriesFrom = " FROM grouped CROSS JOIN series s ON s.id=grouped.id"
+
+func groupedSeriesSQL(where, sortValue, primary string) (string, string) {
+	// Filter versions before choosing the representative and computing group rollups.
+	groupKey := "CASE WHEN NOT " + effectiveOneShotSQL + " AND gm.bgm_subject_id>0 THEN 'bgm:'||gm.bgm_subject_id ELSE 'series:'||s.id END"
+	sortExpr := ""
+	switch {
+	case strings.HasPrefix(sortValue, "lastmodifieddate"):
+		sortExpr = "MAX(s.sort_modified_at)"
+	case strings.HasPrefix(sortValue, "createddate"):
+		sortExpr = "MAX(s.sort_created_at)"
+	case strings.HasPrefix(sortValue, "bgmrank"):
+		sortExpr = "MIN(CASE WHEN gm.bgm_rank>0 THEN gm.bgm_rank END)"
+	case strings.HasPrefix(sortValue, "bgmscore"):
+		sortExpr = "MAX(gm.bgm_score)"
+	}
+	columns, rollup := "id", ""
+	if sortExpr != "" {
+		rollup = ", " + sortExpr + " OVER (PARTITION BY " + groupKey + ") AS sort_value"
+		columns += ", sort_value"
+		primary = "grouped.sort_value"
+		if strings.HasPrefix(sortValue, "bgmscore") {
+			primary = "COALESCE(grouped.sort_value, -1)"
+		}
+	}
+	return "WITH grouped AS MATERIALIZED (SELECT " + columns + " FROM (" +
+		"SELECT s.id, ROW_NUMBER() OVER (PARTITION BY " + groupKey +
+		" ORDER BY s.books_count DESC, CASE WHEN gl.provider_type='union' THEN 0 ELSE 1 END ASC," +
+		" gl.name COLLATE NOCASE ASC, s.name COLLATE NOCASE ASC, s.id ASC) AS _rn" + rollup +
+		" FROM series s JOIN libraries gl ON gl.id=s.library_id LEFT JOIN series_metadata gm ON gm.series_id=s.id" +
+		where + ") WHERE _rn=1)", primary
+}
+
+const seriesTitleSort = `COALESCE(NULLIF((SELECT sm.title_sort FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name) COLLATE NOCASE`
+
+func (s *Store) queryGroupedShelfIDs(ctx context.Context, q SeriesQuery) ([]string, error) {
+	libraries, err := s.catalogLibraryIDs(ctx, q.LibraryIDs)
+	if err != nil || len(libraries) == 0 {
+		return nil, err
+	}
+	where, args, empty := buildSeriesFilters(q, libraries, UserIDFromContext(ctx), false)
+	if empty {
+		return nil, nil
+	}
+	dir := sortDirection(q.Sort)
+	grouped, primary := groupedSeriesSQL(where, q.Sort, seriesTitleSort)
+	ties := " " + dir + ",s.name COLLATE NOCASE ASC,s.id ASC"
+	switch {
+	case primary == seriesTitleSort:
+		ties = " " + dir + ",s.id " + dir
+	case strings.HasPrefix(q.Sort, "bgmrank"):
+		ties = " " + dir + " NULLS LAST,s.name COLLATE NOCASE ASC,s.id ASC"
+	}
+	rows, err := s.db.QueryContext(ctx, grouped+" SELECT s.id"+groupedSeriesFrom+" ORDER BY "+primary+ties, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func selectiveSeriesDriver(q SeriesQuery, userID string, useFTS bool) (string, []any, string) {
@@ -1532,17 +1615,22 @@ func scanSeriesRowsWithTotal(rows *sql.Rows) ([]Series, int64, error) {
 	var total int64
 	for rows.Next() {
 		var item Series
-		var modified sql.NullString
-		var created, updated string
-		if err := rows.Scan(
-			&item.ID, &item.LibraryID, &item.CID, &item.Name, &item.RelativePath, &item.OneShot, &item.OneShotOverride,
-			&modified, &created, &updated, &item.BooksCount, &total,
-		); err != nil {
+		var id, library, cid, name, path, modified, created, updated sql.NullString
+		var oneShot, override sql.NullBool
+		var booksCount sql.NullInt64
+		if err := rows.Scan(&id, &library, &cid, &name, &path, &oneShot, &override,
+			&modified, &created, &updated, &booksCount, &total); err != nil {
 			return nil, 0, err
 		}
+		if !id.Valid {
+			continue // The count row when a grouped query has no page results.
+		}
+		item.ID, item.LibraryID, item.CID, item.Name, item.RelativePath = id.String, library.String, cid.String, name.String, path.String
+		item.OneShot, item.OneShotOverride = oneShot.Bool, override.Bool
+		item.BooksCount = int(booksCount.Int64)
 		item.FileModifiedAt = parseNullableTime(modified)
-		item.CreatedAt = parseTime(created)
-		item.UpdatedAt = parseTime(updated)
+		item.CreatedAt = parseTime(created.String)
+		item.UpdatedAt = parseTime(updated.String)
 		out = append(out, item)
 	}
 	return out, total, rows.Err()

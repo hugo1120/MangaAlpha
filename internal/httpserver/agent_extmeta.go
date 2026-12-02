@@ -799,9 +799,39 @@ func buildAgentExtMetaGuideSection(origin string) string {
 	return replacer.Replace(raw)
 }
 
+func buildAgentFeedbackGuideSection() string {
+	return `
+
+## 遇到能力缺口或疑似 Bug 时如何引导用户反馈
+
+- **能力缺口**。如果 manifest 没有对应端点、方法或参数，如实告知用户。严禁探测未文档化的内部接口或谎称任务已完成。整理脱敏功能需求草稿，并提供[功能需求模板](` + agentFeatureURL + `)。
+- **合法调用异常**。遇到 5xx、数据不一致、响应与契约不符或死循环时，停止危险重试，通过已文档化的只读接口核对状态，整理脱敏 Bug 草稿，并提供 [Bug 反馈模板](` + agentBugURL + `)。疑似安全漏洞应遵循仓库 [SECURITY.md](https://github.com/xJogger/MangaAlpha/blob/main/SECURITY.md)，使用[私下报告安全漏洞](` + agentSecurityURL + `)渠道。
+- **只出草稿**。同时给出模板链接和可一键复制的脱敏 Markdown 代码块，避免用超长 URL 参数预填。严禁 Agent 代为提交。用户审阅草稿后自行发布。其他反馈可从 [GitHub Issue 入口](` + agentIssueURL + `)选择模板。
+- **隐私脱敏**。禁止写入 status.dir、真实域名、内网 IP、Token、API Key、Cookie、115 账号、本地绝对路径、私密书名或原始未脱敏错误。需要诊断时，只从 GET ` + agentDiagnosticsEndpoint + ` 摘取相关事件的 component、stage、status、code，并再次检查脱敏。
+
+~~~markdown
+## 使用场景或异常现象
+<脱敏描述及期望行为>
+
+## 环境与调用
+- appVersion: <从 manifest 获取>
+- apiVersion: <从 manifest 获取>
+- HTTP 方法与路径模板: <例如 GET /api/agent/v1/series/{seriesID}>
+- HTTP 状态码与稳定错误码: <无调用时填不适用>
+
+## 脱敏复现步骤
+1. <使用占位数据描述操作>
+2. <说明实际结果或缺少的能力>
+
+## 相关诊断（可选）
+- component / stage / status / code: <仅摘取脱敏字段>
+~~~
+`
+}
+
 func (s *Server) agentGuideWithExtMeta(w http.ResponseWriter, r *http.Request) {
 	origin := s.requestOrigin(r)
-	md := s.buildAgentGuideMarkdown(origin) + buildAgentExtMetaGuideSection(origin)
+	md := s.buildAgentGuideMarkdown(origin) + buildAgentExtMetaGuideSection(origin) + buildAgentFeedbackGuideSection()
 	wantJSON := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "json") ||
 		(strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
 			!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/markdown"))
@@ -821,6 +851,7 @@ func (s *Server) agentGuideWithExtMeta(w http.ResponseWriter, r *http.Request) {
 			"bangumiMatchPlaybook": origin + "/api/agent/v1/playbooks/bangumi-match",
 			"defaultNsfwFilter":    "exclude",
 			"guideMarkdown":        md,
+			"feedback":             agentFeedback(),
 		})
 		return
 	}

@@ -70,13 +70,26 @@ function createFakeElement(id = '', ownerDoc = null) {
       this._html += html;
     },
     getBoundingClientRect() {
-      return { top: this._rectTop };
+      return { top: this._rectTop, bottom: this._rectTop + 150 };
     },
     querySelector(sel) {
       if (sel === 'button') return this._buttons[0] || null;
       return null;
     },
-    querySelectorAll() { return []; },
+    querySelectorAll(sel) {
+      if (sel !== '[data-series-id]') return [];
+      if (this._cardsHTML !== this.innerHTML) {
+        this._cardsHTML = this.innerHTML;
+        this._cards = Array.from(this.innerHTML.matchAll(/data-series-id="([^"]+)"/g), (m, index) => ({
+          getAttribute: () => m[1],
+          getBoundingClientRect: () => {
+            const top = 100 + index * 180 - (this._ownerDoc._window?.scrollY || 0);
+            return { top, bottom: top + 150 };
+          },
+        }));
+      }
+      return this._cards;
+    },
   };
   Object.defineProperty(el, 'innerHTML', {
     get() { return this._html; },
@@ -113,6 +126,8 @@ function createFakeElement(id = '', ownerDoc = null) {
           const cid = m[3];
           if (tagName.toLowerCase() === 'button') continue;
           const child = createFakeElement(cid, this._ownerDoc);
+          const value = m[2].match(/\bvalue="([^"]*)"/i);
+          if (value) child.value = value[1];
           const clsMatch = m[2].match(/\bclass="([^"]*)"/i);
           if (clsMatch) child.className = clsMatch[1];
           for (const am of m[2].matchAll(/\b(data-[a-z0-9-]+)="([^"]*)"/gi)) {
@@ -173,11 +188,20 @@ function createShelfHarness({
   const localStore = new Map();
   const win = {
     innerHeight: 900,
+    scrollX: 0,
+    scrollY: 0,
     scrollToCalls: [],
-    scrollTo(opts) { this.scrollToCalls.push(opts); },
+    events: new Map(),
+    addEventListener(type, listener) { this.events.set(type, listener); },
+    removeEventListener(type, listener) { if (this.events.get(type) === listener) this.events.delete(type); },
+    scrollTo(opts, y) {
+      this.scrollToCalls.push(opts);
+      this.scrollY = typeof opts === 'object' ? opts.top : y;
+    },
     requestAnimationFrame(fn) { return setTimeout(fn, 0); },
     matchMedia() { return { matches: false }; },
   };
+  doc._window = win;
   if (withObserver) win.IntersectionObserver = FakeIntersectionObserver;
 
   const ctx = vm.createContext({
@@ -191,9 +215,12 @@ function createShelfHarness({
     setTimeout,
     document: doc,
     window: win,
-    location: { search },
+    location: { pathname: '/libraries/lib1', search },
     history: {
-      replaceState(_s, _t, url) {
+      state: null,
+      replaceState(nextState, _title, url) {
+        this.state = nextState;
+        if (url === undefined) return;
         replacedURLs.push(url);
         const qIdx = url.indexOf('?');
         ctx.location.search = qIdx >= 0 ? url.slice(qIdx) : '';
@@ -240,7 +267,7 @@ function createShelfHarness({
     },
     seriesCardHTML(s, libraryID) {
       const src = !libraryID ? ctx.librarySourceText(s.libraryId) : '';
-      return `<a class="poster-card" data-id="${s.id}">${s.name}${src ? `<div class="poster-source">${src}</div>` : ''}</a>`;
+      return `<a class="poster-card" data-id="${s.id}" data-series-id="${s.id}">${s.name}${src ? `<div class="poster-source">${src}</div>` : ''}</a>`;
     },
     renderShell(_nav, html) {
       rootEl.innerHTML = `<main id="page-content">${html}</main>`;
@@ -838,4 +865,174 @@ test('inline merge toggle keeps a transparent hover background and compact label
   const posterSource = css.match(/\.poster-source\s*\{([^}]*)\}/);
   assert.ok(posterSource);
   assert.doesNotMatch(posterSource[1], /margin-top/, '.poster-body gap already spaces the source line');
+});
+
+test('top and bottom shelf pagers share submit logic and stay outside the filter form', async () => {
+  const h = createShelfHarness({
+    infinite: false,
+    apiHandler: async (path) => path.startsWith('/api/v1/series?')
+      ? { content: [{ id: 's1', name: 'Series' }], totalElements: 18, totalPages: 9 }
+      : [],
+  });
+  await h.ctx.renderLibraries('lib1');
+  const html = h.doc.getElementById('page-content').innerHTML;
+  const toolbar = html.indexOf('class="shelf-toolbar"');
+  assert.ok(html.indexOf('</form>', html.indexOf('id="filter-form"')) < toolbar);
+  assert.ok(toolbar < html.indexOf('id="library-cards"'));
+  assert.equal((html.match(/id="shelf-count"/g) || []).length, 1);
+  assert.match(html, /class="shelf-pager-top"/);
+  assert.match(html, /class="pagination"/);
+  assert.match(html, /\/ 共 9 页/);
+
+  const submit = (suffix, value) => {
+    const input = h.doc.getElementById('pg-input' + suffix);
+    input.value = value;
+    input.setCustomValidity = (message) => { input.error = message; };
+    input.reportValidity = () => {};
+    input.oninput();
+    let prevented = false;
+    h.doc.getElementById('pg-jump' + suffix).onsubmit({ preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    return input.error;
+  };
+  for (const value of ['', '0', '-2', '1.5', '1e2', 'words']) {
+    assert.match(submit('-top', value), /正整数/);
+  }
+  assert.deepEqual(h.navigated, []);
+  assert.equal(submit('', ' 003 '), '');
+  assert.equal(submit('-top', '99999999999999999999'), '');
+  h.doc.getElementById('pg-next-top').onclick();
+  assert.deepEqual(h.navigated, ['/libraries/lib1?page=2', '/libraries/lib1?page=8', '/libraries/lib1?page=1']);
+});
+
+test('pagination and library navigation scroll to the top after painting the grid', async () => {
+  const h = createShelfHarness({
+    infinite: false,
+    apiHandler: async (path) => path.startsWith('/api/v1/series?')
+      ? { content: [{ id: 's1', name: 'Series' }], totalElements: 5, totalPages: 3 }
+      : [{ id: 'lib2', name: 'Another' }],
+  });
+  const { ctx, win, doc } = h;
+  ctx.stopPolling = ctx.closeConfirmModal = ctx.closeModal = () => {};
+  ctx.history.pushState = (entry, title, target) => {
+    const [pathname, qs] = target.split('?');
+    ctx.location.pathname = pathname;
+    ctx.history.replaceState(entry, title, target);
+    assert.equal(ctx.location.search, qs ? '?' + qs : '');
+  };
+  let rendering;
+  ctx.route = (opts) => {
+    assert.equal(opts.scrollTop, true);
+    rendering = ctx.renderLibraries(ctx.location.pathname.split('/')[2], opts);
+    return rendering;
+  };
+  vm.runInContext(extractSlice('  function navigate(', "  document.addEventListener('click', (e) =>"), ctx);
+  await ctx.renderLibraries('lib1');
+  win.scrollY = 400;
+  doc.getElementById('pg-next').onclick();
+  assert.equal(win.scrollY, 400, 'the navigation waits for rendering');
+  await rendering;
+  assert.equal(win.scrollY, 0);
+  win.scrollY = 300;
+  assert.match(doc.getElementById('page-content').innerHTML, /href="\/libraries\/lib2" data-nav class="lib-pill/);
+  await ctx.navigate('/libraries/lib2');
+  assert.equal(win.scrollY, 0);
+  assert.equal(win.scrollToCalls.length, 2);
+});
+
+test('infinite append does not scroll and back restores at most five pages per history entry', async () => {
+  const pages = [];
+  const h = createShelfHarness({
+    pageSize: 1,
+    apiHandler: async (path) => {
+      if (!path.startsWith('/api/v1/series?')) return [];
+      const page = Number(new URLSearchParams(path.split('?')[1]).get('page'));
+      pages.push(page);
+      return { content: [{ id: 's' + page, name: 'Series ' + page }], totalElements: 10, totalPages: 10 };
+    },
+  });
+  await h.ctx.renderLibraries('lib1');
+  for (const suffix of ['', '-top']) {
+    assert.equal(h.doc.getElementById('pg-jump' + suffix), null);
+  }
+  h.doc.getElementById('shelf-sentinel')._rectTop = 3000;
+  for (let i = 0; i < 6; i += 1) {
+    h.observers[0].trigger();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const grid = h.doc.getElementById('library-cards');
+  const cards = grid.querySelectorAll('[data-series-id]');
+  assert.equal(cards.length, 7);
+  assert.equal(h.win.scrollToCalls.length, 0);
+  h.win.scrollY = 1130;
+  h.ctx.recordShelfAnchor(cards[6]);
+  const anchor = h.ctx.history.state.shelfAnchor;
+  assert.equal(anchor.seriesId, 's6');
+  assert.equal(anchor.loadedPages, 7);
+  assert.equal(anchor.offset, 50);
+
+  h.win.scrollY = 0;
+  pages.length = 0;
+  await h.ctx.renderLibraries('lib1', { shelfAnchor: anchor });
+  assert.deepEqual(pages, [0, 1, 2, 3, 4]);
+  assert.equal(h.win.scrollY, 770, 'the closest loaded card uses the original viewport offset');
+  h.observers.at(-1).trigger();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(pages, [0, 1, 2, 3, 4], 'restoration does not immediately trigger an extra page');
+  h.win.scrollY += 25;
+  h.win.events.get('scroll')();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(pages, [0, 1, 2, 3, 4, 5]);
+
+  const other = { ...anchor, userId: 'different-user' };
+  pages.length = 0;
+  await h.ctx.renderLibraries('lib1', { shelfAnchor: other });
+  assert.deepEqual(pages, [0]);
+});
+
+test('single-library merged cards and legacy detail bookmarks request all visible editions', async () => {
+  const requests = [];
+  const box = { isConnected: true, innerHTML: '', querySelectorAll: () => [] };
+  const ctx = vm.createContext({
+    localStorage: { getItem: (key) => key === 'fk115_merge_bangumi' ? '1' : null },
+    coverThumbURL: () => '/fixture-cover',
+    librarySourceText: () => '',
+    esc: String,
+    providerLabel: String,
+    URLSearchParams,
+    location: { search: '?versions=1&library_id=legacy-lib' },
+    routeSeq: 1,
+    document: { getElementById: () => box },
+    api: async (path) => {
+      requests.push(path);
+      return { versions: [
+        { id: 'group/a', name: 'Edition A', library: 'Library A', booksCount: 2 },
+        { id: 'group/b', name: 'Edition B', library: 'Library B', booksCount: 1 },
+      ] };
+    },
+  });
+  vm.runInContext([
+    extractSlice('  const mergedWorks =', '  function posterSkeletonHTML('),
+    extractSlice('  function loadSeriesVersions(', '  async function pollSeriesMaint('),
+  ].join('\n'), ctx);
+  const card = ctx.seriesCardHTML({ id: 'group/a', name: 'Edition A', bgmSubjectId: 42 }, 'legacy-lib');
+  assert.match(card, /href="\/series\/group%2Fa\?versions=1"/);
+  assert.doesNotMatch(card, /library_id/);
+  ctx.loadSeriesVersions('group/a', 42);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, ['/admin/api/bookshelf/versions/group%2Fa']);
+  assert.match(box.innerHTML, /href="\/series\/group%2Fb\?versions=1"/);
+  assert.doesNotMatch(box.innerHTML, /library_id/);
+});
+
+test('MiB settings use defaults for empty values and preserve explicit zero', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extractSlice('  function bytesToMiBInput(', '  function mibInputToBytes('), ctx);
+  for (const value of [null, undefined, '', '  ', -1, 'invalid']) {
+    assert.equal(ctx.bytesToMiBInput(value, 10240), '10240');
+  }
+  for (const value of [0, '0', ' 0 ']) {
+    assert.equal(ctx.bytesToMiBInput(value, 10240), '0');
+  }
+  assert.equal(ctx.bytesToMiBInput(1572864, 1), '1.5');
 });

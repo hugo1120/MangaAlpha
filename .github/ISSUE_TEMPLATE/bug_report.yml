@@ -47,6 +47,7 @@ body:
         - 本地磁盘 / SMB 挂载
         - WebDAV (CloudDrive2 / OpenList / NAS)
         - 联合库 (OverlayFS)
+        - AI Agent API
         - 内置网页书架 / 管理后台
         - 内置网页阅读器 (/reader)
         - Bangumi 刮削 / 进度追踪 / 油猴脚本
@@ -91,9 +92,9 @@ body:
       required: false
 
   - type: checkboxes
-    id: security_check
+    id: privacy_check
     attributes:
-      label: 提交前安全确认
+      label: 隐私脱敏确认
       options:
-        - label: 我已确认提交内容与日志中不包含真实 Token、密码、API Key、Cookie 或真实 downurl
+        - label: 我已移除真实域名、内网 IP、Token、API Key、Cookie、密码、真实下载链接、本地路径和私密书名。如果草稿由 AI Agent 协助起草，我已人工核对。
           required: true

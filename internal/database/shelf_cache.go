@@ -1,6 +1,7 @@
 package database
 
 import (
+	"container/list"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -23,12 +25,73 @@ type shelfCacheEntry struct {
 	value    any
 }
 
+const (
+	groupedShelfMaxBytes = 32 << 20
+	groupedShelfMaxItems = 32
+)
+
+type groupedShelfEntry struct {
+	key      string
+	revision shelfRevision
+	ids      []string
+	bytes    int64
+}
+
+// groupedShelfCache is protected by shelfCache.mu. Callers treat IDs as immutable.
+type groupedShelfCache struct {
+	items map[string]*list.Element
+	order list.List
+	bytes int64
+}
+
+func (c *groupedShelfCache) get(key string, revision shelfRevision) ([]string, bool) {
+	if element := c.items[key]; element != nil {
+		entry := element.Value.(groupedShelfEntry)
+		if entry.revision == revision {
+			c.order.MoveToFront(element)
+			return entry.ids, true
+		}
+	}
+	return nil, false
+}
+
+func (c *groupedShelfCache) remove(element *list.Element) {
+	entry := c.order.Remove(element).(groupedShelfEntry)
+	delete(c.items, entry.key)
+	c.bytes -= entry.bytes
+}
+
+func (c *groupedShelfCache) put(key string, revision shelfRevision, ids []string) {
+	entry := groupedShelfEntry{key: key, revision: revision, ids: ids}
+	entry.bytes = int64(unsafe.Sizeof(entry)+unsafe.Sizeof(list.Element{})+unsafe.Sizeof(key)+unsafe.Sizeof((*list.Element)(nil))) +
+		int64(len(key)) + int64(cap(ids))*int64(unsafe.Sizeof(""))
+	for _, id := range ids {
+		entry.bytes += int64(len(id))
+	}
+	if entry.bytes > groupedShelfMaxBytes {
+		return
+	}
+	if old := c.items[key]; old != nil {
+		if old.Value.(groupedShelfEntry).revision.catalog > revision.catalog {
+			return
+		}
+		c.remove(old)
+	}
+	for c.order.Len() >= groupedShelfMaxItems || c.bytes+entry.bytes > groupedShelfMaxBytes {
+		c.remove(c.order.Back())
+	}
+	if c.items == nil {
+		c.items = make(map[string]*list.Element)
+	}
+	c.items[key] = c.order.PushFront(entry)
+	c.bytes += entry.bytes
+}
+
 type shelfCache struct {
-	mu           sync.Mutex
-	items        map[string]shelfCacheEntry
-	load         singleflight.Group
-	groupSeen    bool
-	hotLibraries []string
+	mu      sync.Mutex
+	items   map[string]shelfCacheEntry
+	grouped groupedShelfCache
+	load    singleflight.Group
 }
 
 func ensureShelfRevisionTable(db *sql.DB) error {
@@ -182,14 +245,30 @@ func shelfCached[T any](ctx context.Context, s *Store, key string, progress bool
 }
 
 func shelfCachedByKey[T any](ctx context.Context, s *Store, key string, progress bool, fn func(context.Context) (T, error)) (T, error) {
+	return loadShelfCached(ctx, s, key, progress, fn, func(rev shelfRevision) (T, bool) {
+		if hit, ok := s.shelf.items[key]; ok && hit.revision == rev {
+			return hit.value.(T), true
+		}
+		var zero T
+		return zero, false
+	}, func(rev shelfRevision, val T) {
+		if len(s.shelf.items) >= 96 {
+			clear(s.shelf.items)
+		}
+		if s.shelf.items == nil {
+			s.shelf.items = make(map[string]shelfCacheEntry)
+		}
+		s.shelf.items[key] = shelfCacheEntry{rev, val}
+	})
+}
+
+func loadShelfCached[T any](ctx context.Context, s *Store, key string, progress bool, fn func(context.Context) (T, error),
+	get func(shelfRevision) (T, bool), put func(shelfRevision, T)) (T, error) {
 	var zero T
 	lookup := func(rev shelfRevision) (T, bool) {
 		s.shelf.mu.Lock()
 		defer s.shelf.mu.Unlock()
-		if hit, ok := s.shelf.items[key]; ok && hit.revision == rev {
-			return hit.value.(T), true
-		}
-		return zero, false
+		return get(rev)
 	}
 	for tries := 0; tries < 3; tries++ {
 		rev, err := s.shelfRevision(ctx, progress)
@@ -218,13 +297,7 @@ func shelfCachedByKey[T any](ctx context.Context, s *Store, key string, progress
 			}
 			if rev == end {
 				s.shelf.mu.Lock()
-				if len(s.shelf.items) >= 96 {
-					clear(s.shelf.items)
-				}
-				if s.shelf.items == nil {
-					s.shelf.items = make(map[string]shelfCacheEntry)
-				}
-				s.shelf.items[key] = shelfCacheEntry{rev, val}
+				put(rev, val)
 				s.shelf.mu.Unlock()
 			}
 			return val, nil
@@ -261,38 +334,110 @@ type bookPageResult struct {
 	total int64
 }
 
+func (s *Store) cachedLibrarySeriesCount(ctx context.Context, library, nsfwMode string, count func(context.Context) (int64, error)) (int64, error) {
+	key, _ := json.Marshal([]string{s.VisibilityCacheKey(ctx), library, nsfwMode})
+	return shelfCachedByKey(ctx, s, "library-series-count:"+string(key), false, count)
+}
+
+func (s *Store) groupedShelfIDs(ctx context.Context, q SeriesQuery, library string) ([]string, error) {
+	if _, scoped := UserScopeFromContext(ctx); !scoped {
+		ctx = WithUserScope(ctx, UserScope{IsAdmin: true, AllowNSFW: true, ShowNSFW: s.ShowNSFW(ctx)})
+	}
+	visibility := s.VisibilityCacheKey(ctx)
+	q.NSFWMode = "exclude"
+	if s.ShowNSFW(ctx) {
+		q.NSFWMode = "all"
+	}
+	encoded, _ := json.Marshal([]string{visibility, library, q.Sort})
+	key := "grouped-series:" + string(encoded)
+	return loadShelfCached(ctx, s, key, false, func(ctx context.Context) ([]string, error) {
+		return s.queryGroupedShelfIDs(ctx, q)
+	}, func(rev shelfRevision) ([]string, bool) {
+		return s.shelf.grouped.get(key, rev)
+	}, func(rev shelfRevision, ids []string) {
+		s.shelf.grouped.put(key, rev, ids)
+	})
+}
+
+func groupedShelfSort(sort string) (string, bool) {
+	sort = strings.ToLower(strings.TrimSpace(sort))
+	if sort == "" {
+		return "metadata.titlesort,asc", true
+	}
+	field, direction, _ := strings.Cut(sort, ",")
+	switch field {
+	case "lastmodifieddate", "createddate", "bgmrank", "bgmscore", "metadata.titlesort":
+		if direction == "" || direction == "asc" {
+			return field + ",asc", true
+		}
+		if direction == "desc" {
+			return field + ",desc", true
+		}
+	}
+	return "", false
+}
+
+func (s *Store) groupedShelfPage(ctx context.Context, q SeriesQuery, library string) ([]Series, int64, error) {
+	q = q.normalizedPage()
+	for range 2 {
+		revision, err := s.shelfRevision(ctx, false)
+		if err != nil {
+			return nil, 0, err
+		}
+		if revision.bulk {
+			break
+		}
+		ids, err := s.groupedShelfIDs(ctx, q, library)
+		if err != nil {
+			return nil, 0, err
+		}
+		start := min(q.offset(), len(ids))
+		pageIDs := ids[start:min(start+q.Size, len(ids))]
+		byID, err := s.SeriesByIDs(ctx, pageIDs)
+		if err != nil {
+			return nil, 0, err
+		}
+		end, err := s.shelfRevision(ctx, false)
+		if err != nil {
+			return nil, 0, err
+		}
+		if revision != end || len(byID) != len(pageIDs) {
+			continue
+		}
+		items := make([]Series, 0, len(pageIDs))
+		for _, id := range pageIDs {
+			items = append(items, byID[id])
+		}
+		return items, int64(len(ids)), nil
+	}
+	return s.querySeriesPage(ctx, q)
+}
+
 func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
-	fresh := func(ctx context.Context) (seriesPageResult, error) {
+	common := !q.IncludeHidden && q.NSFWMode == "" && !q.Empty && !q.hasSeriesFilters() && len(q.LibraryIDs) <= 1
+	library := ""
+	if common && len(q.LibraryIDs) == 1 {
+		library = q.LibraryIDs[0]
+		common = s.IsLibraryAccessible(ctx, library)
+	}
+	if common && q.GroupBangumi {
+		if sort, ok := groupedShelfSort(q.Sort); ok {
+			q.Sort = sort
+			return s.groupedShelfPage(ctx, q, library)
+		}
+	}
+	sort := strings.ToLower(strings.TrimSpace(q.Sort))
+	commonSort := sort == "" || sort == "lastmodifieddate,desc" || sort == "createddate,desc" ||
+		sort == "bgmrank,asc" || sort == "metadata.titlesort,asc"
+	commonSize := q.Size == 12 || q.Size == 18 || q.Size == 20 || q.Size == 25 || q.Size == 36 || q.Size == 50
+	if !common || q.GroupBangumi || !commonSort || q.Page != 0 || !commonSize {
+		return s.querySeriesPage(ctx, q)
+	}
+	key, _ := json.Marshal([]any{sort, library, q.Size})
+	r, err := shelfCached(ctx, s, "series:"+string(key), false, func(ctx context.Context) (seriesPageResult, error) {
 		items, total, err := s.querySeriesPage(ctx, q)
 		return seriesPageResult{items, total}, err
-	}
-	sortNorm := strings.TrimSpace(q.Sort)
-	commonSort := sortNorm == "" ||
-		strings.EqualFold(sortNorm, "lastModifiedDate,desc") ||
-		strings.EqualFold(sortNorm, "createdDate,desc") ||
-		strings.EqualFold(sortNorm, "bgmRank,asc") ||
-		strings.EqualFold(sortNorm, "metadata.titleSort,asc")
-	commonSize := q.Size == 12 || q.Size == 18 || q.Size == 20 || q.Size == 25 || q.Size == 36 || q.Size == 50
-	common := commonSort && q.Page == 0 && commonSize &&
-		!q.IncludeHidden && q.NSFWMode == "" && q.Search == "" && !q.Empty &&
-		len(q.LibraryIDs) <= 1 && len(q.CollectionIDs)+len(q.ReadStatus)+len(q.Tags)+len(q.Genres)+len(q.Statuses)+
-		len(q.Publishers)+len(q.Authors)+len(q.Languages) == 0 && q.OneShot == nil && q.ScrapeStatus == ""
-	if common && len(q.LibraryIDs) == 1 && !s.IsLibraryAccessible(ctx, q.LibraryIDs[0]) {
-		common = false
-	}
-	var r seriesPageResult
-	var err error
-	if common {
-		library := ""
-		if len(q.LibraryIDs) == 1 {
-			library = q.LibraryIDs[0]
-		}
-		s.shelf.noteSeriesQuery(library, q.GroupBangumi)
-		key, _ := json.Marshal([]any{strings.ToLower(q.Sort), library, q.Size, q.GroupBangumi})
-		r, err = shelfCached(ctx, s, "series:"+string(key), false, fresh)
-	} else {
-		r, err = fresh(ctx)
-	}
+	})
 	return r.items, r.total, err
 }
 
@@ -323,7 +468,7 @@ func (s *Store) WarmShelf(ctx context.Context) {
 				previous = rev
 				dirtySince = time.Now()
 			}
-			if !started || (warmed != rev && time.Since(dirtySince) >= time.Second) {
+			if !rev.bulk && (!started || (warmed != rev && time.Since(dirtySince) >= time.Second)) {
 				catalog := !started || warmed.catalog != rev.catalog
 				started, warmed = true, rev
 				s.warmShelfQueries(ctx, catalog)
@@ -338,18 +483,41 @@ func (s *Store) WarmShelf(ctx context.Context) {
 }
 
 func (s *Store) warmShelfQueries(ctx context.Context, catalog bool) {
+	var libraries []Library
+	if catalog {
+		libraries, _ = s.LibrariesBasic(ctx, true)
+	}
+	if _, scoped := UserScopeFromContext(ctx); !scoped {
+		if admin, err := s.UserByID(ctx, PrimaryAdminUserID); err == nil {
+			ctx = WithUserScope(ctx, admin.Scope())
+		}
+	}
 	_, _, _ = s.BooksPage(ctx, BookQuery{ReadStatus: []string{"IN_PROGRESS"}, Size: 8, Sort: "readProgress.readDate,desc"})
 	if !catalog || ctx.Err() != nil {
 		return
 	}
-	s.shelf.mu.Lock()
-	groupSeen, libraries := s.shelf.groupSeen, slices.Clone(s.shelf.hotLibraries)
-	s.shelf.mu.Unlock()
-	var sorts = []SeriesQuery{
+	_, _, _ = s.SeriesPage(ctx, SeriesQuery{Size: 36, Sort: "lastModifiedDate,desc", GroupBangumi: true})
+	for _, library := range libraries[:min(len(libraries), 16)] {
+		if ctx.Err() != nil {
+			return
+		}
+		q := SeriesQuery{LibraryIDs: []string{library.ID}, Size: 36, Sort: "lastModifiedDate,desc", GroupBangumi: true}
+		_, _, _ = s.SeriesPage(ctx, q)
+		q.GroupBangumi = false
+		_, _, _ = s.SeriesPage(ctx, q)
+	}
+	for _, q := range []SeriesQuery{
 		{Size: 18, Sort: "lastModifiedDate,desc"},
 		{Size: 12, Sort: "createdDate,desc"},
 		{Size: 36, Sort: "lastModifiedDate,desc"},
 		{Size: 36, Sort: "bgmRank,asc"},
+	} {
+		if ctx.Err() != nil {
+			return
+		}
+		_, _, _ = s.SeriesPage(ctx, q)
+		q.GroupBangumi = true
+		_, _, _ = s.SeriesPage(ctx, q)
 	}
 	_, _, _, _, _ = s.Counts(ctx)
 	_, _, _, _ = s.ScrapeSummary(ctx)
@@ -357,40 +525,4 @@ func (s *Store) warmShelfQueries(ctx context.Context, catalog bool) {
 	_, _ = s.Tags(ctx, nil)
 	_, _ = s.Publishers(ctx, nil)
 	_, _ = s.Authors(ctx, nil, "", "")
-	for _, group := range []bool{false, true} {
-		if group && !groupSeen {
-			continue
-		}
-		for _, q := range sorts {
-			if ctx.Err() != nil {
-				return
-			}
-			q.GroupBangumi = group
-			_, _, _ = s.SeriesPage(ctx, q)
-		}
-		for i := len(libraries) - 1; i >= 0; i-- {
-			if ctx.Err() != nil {
-				return
-			}
-			_, _, _ = s.SeriesPage(ctx, SeriesQuery{
-				LibraryIDs: []string{libraries[i]}, Size: 36, Sort: "lastModifiedDate,desc", GroupBangumi: group,
-			})
-		}
-	}
-}
-
-func (c *shelfCache) noteSeriesQuery(library string, grouped bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.groupSeen = c.groupSeen || grouped
-	if library == "" || (len(c.hotLibraries) != 0 && c.hotLibraries[0] == library) {
-		return
-	}
-	if i := slices.Index(c.hotLibraries, library); i >= 0 {
-		c.hotLibraries = slices.Delete(c.hotLibraries, i, i+1)
-	}
-	c.hotLibraries = slices.Insert(c.hotLibraries, 0, library)
-	if len(c.hotLibraries) > 3 {
-		c.hotLibraries = c.hotLibraries[:3]
-	}
 }

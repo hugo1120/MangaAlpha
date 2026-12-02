@@ -2014,7 +2014,7 @@ test('v3.6.0 Review-1 P2-2: detail silent refresh rejects out-of-order stale res
   await b1;
   assert.match(pageContent.innerHTML, /继续阅读（第 33 页）/);
 
-  // 3. Infinite scroll with ?read_status=UNREAD after loading multiple pages: reader-return tears down old observer and resets cleanly without page skipping
+  // 3. Infinite scroll with ?read_status=UNREAD after loading multiple pages: reader-return refreshes the already loaded range
   curPath = '/libraries';
   curSearch = '?read_status=UNREAD';
   infiniteEnabled = true;
@@ -2040,21 +2040,18 @@ test('v3.6.0 Review-1 P2-2: detail silent refresh rejects out-of-order stale res
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(doc.getElementById('library-cards').querySelectorAll('[data-series-id]').length, 4);
 
-  // Now return from reader after reading s1 -> silently redraws infinite browse view with fresh observer starting at nextPage=1
+  // Now return from reader after reading s1 -> silently redraws both loaded pages and removes the work that no longer matches
   phase = 'after-read';
   renderShellCalls = 0;
   libraryRequests.length = 0;
   await ctx.handleReaderReturn({ userId: 'u1', seriesId: 's1', progress: [{ bookId: 'b1', page: 40, total: 40 }] });
   assert.equal(renderShellCalls, 0, 'silent browse redraw must not call renderShell');
   assert.equal(firstObserver.disconnected, true, 'previous infinite scroll observer must be disconnected');
-  assert.equal(observers.length, 2, 'must bind a fresh infinite scroll observer');
-  assert.equal(doc.getElementById('library-cards').querySelectorAll('[data-series-id]').length, 2);
+  assert.equal(observers.length, 1, 'all remaining pages are already loaded');
   assert.match(pageContent.innerHTML, /id="shelf-count">共 <strong>3<\/strong> 部作品/);
-  // Triggering the new observer MUST request page=1 (NOT skip to page=2!)
-  observers[1].trigger();
-  await new Promise((r) => setTimeout(r, 10));
-  assert.ok(libraryRequests.some((u) => u.includes('page=1')), `expected next page=1 after silent reset, got ${JSON.stringify(libraryRequests)}`);
+  assert.deepEqual(libraryRequests.map((url) => new URLSearchParams(url.split('?')[1]).get('page')), ['0', '1']);
   assert.equal(doc.getElementById('library-cards').querySelectorAll('[data-series-id]').length, 3);
+  assert.doesNotMatch(doc.getElementById('library-cards').innerHTML, /data-series-id="s1"/);
 
   // 4. Empty result after reader-return renders proper empty-state box instead of blank grid
   phase = 'empty';

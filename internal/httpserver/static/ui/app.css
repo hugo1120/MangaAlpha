@@ -1295,6 +1295,46 @@ button, input, select, textarea {
   color: var(--text);
 }
 
+.shelf-toolbar,
+.shelf-pager-top,
+.shelf-page-jump {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.shelf-toolbar {
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin: 0 0 12px;
+}
+
+.shelf-pager-top {
+  gap: 6px;
+}
+
+.shelf-page-jump {
+  gap: 4px;
+  margin: 0;
+}
+
+.shelf-page-jump input {
+  width: 3.5em;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+  color: var(--text);
+  text-align: center;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.shelf-page-jump .pagination-info {
+  white-space: nowrap;
+  padding: 0 2px;
+}
+
 /* Shelf loading status (infinite scroll) */
 .shelf-status {
   margin-top: 24px;
@@ -2826,6 +2866,9 @@ table.data-table .btn {
   }
   .pagination .btn {
     flex: 1 1 120px;
+  }
+  .shelf-page-jump .btn {
+    flex: none;
   }
   .volume-row {
     flex-direction: column;

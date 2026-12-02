@@ -69,12 +69,32 @@ func (s *Server) agentRoutes(r chi.Router) {
 	})
 }
 
+const (
+	agentIssueURL            = "https://github.com/xJogger/MangaAlpha/issues/new"
+	agentBugURL              = agentIssueURL + "?template=bug_report.yml"
+	agentFeatureURL          = agentIssueURL + "?template=feature_request.yml"
+	agentSecurityURL         = "https://github.com/xJogger/MangaAlpha/security/advisories/new"
+	agentDiagnosticsEndpoint = "/api/agent/v1/diagnostics"
+)
+
+func agentFeedback() map[string]any {
+	return map[string]any{
+		"newIssueUrl":         agentIssueURL,
+		"bugUrl":              agentBugURL,
+		"featureUrl":          agentFeatureURL,
+		"securityUrl":         agentSecurityURL,
+		"draftOnly":           true,
+		"diagnosticsEndpoint": agentDiagnosticsEndpoint,
+	}
+}
+
 func (s *Server) agentManifest(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":       "MangaAlpha Agent API",
 		"apiVersion": "v1",
 		"appVersion": buildinfo.Version,
 		"basePath":   "/api/agent/v1",
+		"feedback":   agentFeedback(),
 		"auth": map[string]any{
 			"headers": []string{
 				"Authorization: Bearer <api-key>",

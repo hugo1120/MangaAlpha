@@ -1632,7 +1632,7 @@
 
   // --- Libraries Browse View ---
 
-  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null, scrollTop = false, shelfAnchor = null } = {}) {
+  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null, scrollTop = false, shelfAnchor = null, throwOnAccessError = false } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.shelfReqSeq = (state.shelfReqSeq || 0) + 1);
     const startPathname = location.pathname || '';
@@ -2282,6 +2282,7 @@
       return true;
     } catch (err) {
       if (!isStillCurrent() || (typeof isAbortError === 'function' && isAbortError(err))) return false;
+      if (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err)) throw err;
       if (silent) return false;
       const skeleton = document.getElementById('library-skeleton');
       if (skeleton) skeleton.remove();
@@ -2693,7 +2694,7 @@
     };
   }
 
-  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, booksLimit } = {}) {
+  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, throwOnAccessError = false, booksLimit } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
     const uid = currentUserId();
@@ -2742,7 +2743,15 @@
         navigate('/libraries');
         return false;
       }
-      if (!silent) toast(err.message, 'error');
+      if (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err)) throw err;
+      if (!silent) {
+        const content = document.getElementById('page-content');
+        if (content) {
+          content.innerHTML = `<section class="section"><div class="empty-box">无法加载该作品：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+        } else {
+          toast(err.message, 'error');
+        }
+      }
       return false;
     }
   }
@@ -5365,7 +5374,7 @@
     });
   }
 
-  async function renderBookDetail(bookID, { boundNSFW = false, silent = false } = {}) {
+  async function renderBookDetail(bookID, { boundNSFW = false, silent = false, throwOnAccessError = false } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.bookDetailReqSeq = (state.bookDetailReqSeq || 0) + 1);
     const uid = state.auth.userId || '';
@@ -5406,7 +5415,15 @@
         navigate('/libraries');
         return false;
       }
-      if (!silent) toast(err.message, 'error');
+      if (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err)) throw err;
+      if (!silent) {
+        const content = document.getElementById('page-content');
+        if (content) {
+          content.innerHTML = `<section class="section"><div class="empty-box">无法加载该单册：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+        } else {
+          toast(err.message, 'error');
+        }
+      }
       return false;
     }
   }
@@ -11177,7 +11194,7 @@
     }
   }
 
-  async function renderCollectionDetail(collectionID) {
+  async function renderCollectionDetail(collectionID, { throwOnAccessError = false } = {}) {
     const seq = routeSeq;
     renderShell('collections', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载收藏夹…</p></div>`);
     try {
@@ -11307,7 +11324,13 @@
       });
     } catch (err) {
       if (seq !== routeSeq) return;
-      toast(err.message, 'error');
+      if (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err)) throw err;
+      const content = document.getElementById('page-content');
+      if (content) {
+        content.innerHTML = `<section class="section"><div class="empty-box">无法加载该收藏夹：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+      } else {
+        toast(err.message, 'error');
+      }
     }
   }
 
@@ -11376,8 +11399,12 @@
     }
   }
 
-  async function renderReadListDetail(readListID, { silent = false } = {}) {
+  let readListRenderSeq = 0;
+  async function renderReadListDetail(readListID, { silent = false, throwOnAccessError = false } = {}) {
     const seq = routeSeq;
+    const rlSeq = ++readListRenderSeq;
+    const startPath = location.pathname;
+    const isCurrent = () => seq === routeSeq && rlSeq === readListRenderSeq && location.pathname === startPath;
     const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
     const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
     if (!silent) renderShell('readlists', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读列表…</p></div>`);
@@ -11387,11 +11414,11 @@
         api(`/api/v1/readlists/${encodeURIComponent(readListID)}/books?unpaged=true`),
         ensureLibrariesLoaded(),
       ]);
-      if (seq !== routeSeq) return;
+      if (!isCurrent()) return false;
       const books = (booksPage && booksPage.content) || [];
       document.title = `${rl.name} · 阅读列表 · MangaAlpha`;
       const content = document.getElementById('page-content');
-      if (!content) return;
+      if (!content) return false;
       content.innerHTML = `
         <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted)">
           <a href="/readlists" data-nav data-nav-back style="color:var(--accent)">← 返回阅读列表</a>
@@ -11504,9 +11531,19 @@
       if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
         window.scrollTo(prevScrollX, prevScrollY);
       }
+      return true;
     } catch (err) {
-      if (seq !== routeSeq) return;
-      if (!silent) toast(err.message, 'error');
+      if (!isCurrent()) return false;
+      if (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err)) throw err;
+      if (!silent) {
+        const content = document.getElementById('page-content');
+        if (content) {
+          content.innerHTML = `<section class="section"><div class="empty-box">无法加载该阅读列表：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+        } else {
+          toast(err.message, 'error');
+        }
+      }
+      return false;
     }
   }
 
@@ -11647,7 +11684,7 @@
 
   let historyRenderSeq = 0;
 
-  async function renderHistory({ silent = false } = {}) {
+  async function renderHistory({ silent = false, throwOnAccessError = false } = {}) {
     const seq = routeSeq;
     const hSeq = ++historyRenderSeq;
     const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
@@ -11663,6 +11700,19 @@
     document.title = '阅读历史 · MangaAlpha';
     const sp = new URLSearchParams(location.search);
     const search = (sp.get('search') || '').trim();
+    const historyViewKey = `${search}|${mergedWorks() ? 1 : 0}`;
+    if (!silent || !state.historyView || state.historyView.key !== historyViewKey) {
+      state.historyView = { key: historyViewKey, pages: 1 };
+    }
+    const targetPages = silent
+      ? Math.max(1, Math.min(10, Number(state.historyView && state.historyView.pages) || 1))
+      : 1;
+    const expandedKeys = silent && typeof document !== 'undefined' &&
+      typeof document.querySelectorAll === 'function'
+      ? Array.from(document.querySelectorAll('[data-hist-toggle][aria-expanded="true"]'))
+        .map((el) => el.getAttribute('data-hist-toggle'))
+        .filter(Boolean)
+      : [];
     if (!silent) renderShell('history', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读历史…</p></div>`);
 
     const PAGE_SIZE = 30;
@@ -11781,6 +11831,9 @@
             const ok = await fetchBatch();
             if (!ok || seq !== routeSeq || hSeq !== historyRenderSeq) return;
             loadingMore = false;
+            if (state.historyView && state.historyView.key === historyViewKey) {
+              state.historyView.pages = Math.min(10, Math.max(1, nextPage));
+            }
             paint();
           } catch (err) {
             loadingMore = false;
@@ -11789,16 +11842,47 @@
           }
         };
       }
+      if (expandedKeys.length) {
+        expandedKeys.forEach((key) => {
+          const btn = typeof content.querySelector === 'function'
+            ? content.querySelector(`button[data-hist-toggle="${CSS.escape(key)}"]`) : null;
+          const list = typeof content.querySelector === 'function'
+            ? content.querySelector(`[data-hist-children="${CSS.escape(key)}"]`) : null;
+          if (!btn || !list) return;
+          list.removeAttribute('hidden');
+          btn.setAttribute('aria-expanded', 'true');
+          btn.textContent = `▾ 收起当天其余 ${btn.getAttribute('data-hist-count') || '0'} 卷`;
+        });
+      }
       restoreScroll();
     };
 
     try {
-      await Promise.all([ensureLibrariesLoaded(), fetchBatch()]);
+      // Start the first page immediately (matching the legacy parallel fetch) so a
+      // non-silent render paints without waiting for library metadata.
+      const librariesReady = ensureLibrariesLoaded();
+      librariesReady.catch(() => {});
+      while (nextPage < targetPages) {
+        const before = nextPage;
+        const ok = await fetchBatch();
+        if (!ok || seq !== routeSeq || hSeq !== historyRenderSeq) return;
+        if (nextPage === before) break;
+      }
+      await librariesReady;
       if (seq !== routeSeq || hSeq !== historyRenderSeq) return;
+      state.historyView = { key: historyViewKey, pages: Math.min(10, Math.max(1, nextPage)) };
       paint();
     } catch (err) {
       if (seq !== routeSeq || hSeq !== historyRenderSeq) return;
-      if (!silent) toast(err.message, 'error');
+      if (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err)) throw err;
+      if (!silent) {
+        const content = document.getElementById('page-content');
+        if (content) {
+          content.innerHTML = `<section class="section"><div class="empty-box">无法加载阅读历史：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+        } else {
+          toast(err.message, 'error');
+        }
+      }
     }
   }
 
@@ -13220,6 +13304,21 @@
   // --- Reader Return Silent Refresh ---
 
   let readerReturnSeq = 0;
+  let readerReturnRecheckTimer = null;
+
+  function isAccessRevokedError(err) {
+    return Boolean(err && (err.status === 403 || err.status === 404 ||
+      err.code === 'FORBIDDEN' || err.code === 'NOT_FOUND'));
+  }
+
+  function libraryIdSetChanged(previous, next) {
+    const prev = Array.isArray(previous)
+      ? previous.map((lib) => String(lib && lib.id)).sort() : [];
+    const curr = Array.isArray(next)
+      ? next.map((lib) => String(lib && lib.id)).sort() : [];
+    if (prev.length !== curr.length) return true;
+    return curr.some((id, index) => id !== prev[index]);
+  }
 
   function patchSeriesCardProgress(cardEl, seriesObj) {
     if (!cardEl || !seriesObj) return;
@@ -13300,7 +13399,7 @@
     }
   }
 
-  async function handleReaderReturn(detail) {
+  async function handleReaderReturn(detail, { failOnAccessError = false } = {}) {
     const uid = currentUserId();
     if (!uid) return;
     const payload = detail && typeof detail === 'object' ? detail : {};
@@ -13330,14 +13429,39 @@
       try {
         const book = await api(`/api/v1/books/${encodeURIComponent(bookId)}`, opts);
         return book && book.seriesId ? String(book.seriesId) : '';
-      } catch (_) {
+      } catch (err) {
+        if (isAccessRevokedError(err)) throw err;
         return '';
       }
+    };
+    const scheduleSyncRecheck = () => {
+      if (payload.syncPending !== true) return;
+      if (readerReturnRecheckTimer !== null) clearTimeout(readerReturnRecheckTimer);
+      const expectedSeq = routeSeq;
+      const expectedPath = location.pathname;
+      const expectedSearch = location.search;
+      const expectedUid = currentUserId();
+      readerReturnRecheckTimer = setTimeout(() => {
+        readerReturnRecheckTimer = null;
+        if (routeSeq !== expectedSeq || currentUserId() !== expectedUid) return;
+        if (location.pathname !== expectedPath || location.search !== expectedSearch) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        void handleReaderReturn({ ...payload, syncPending: false }, { failOnAccessError });
+      }, 450);
     };
 
     try {
       // 1. Home (/): silently refresh Continue Reading + matching poster cards without resetting scroll
       if (pathname === '/' || pathname === '') {
+        if (failOnAccessError) {
+          const libs = await api('/api/v1/libraries', opts);
+          if (!isStillCurrent()) return;
+          if (libraryIdSetChanged(state.libraries, libs)) {
+            await renderHome();
+            return;
+          }
+          state.libraries = Array.isArray(libs) ? libs : [];
+        }
         const tasks = [];
         const continueSize = displayPref('homeContinueSize');
         const contEl = document.getElementById('home-continue');
@@ -13360,7 +13484,9 @@
             const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
             if (!isStillCurrent() || !updatedSeries) return;
             findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
-          }).catch(() => {}),
+          }).catch((err) => {
+            if (isAccessRevokedError(err)) throw err;
+          }),
         );
         await Promise.all(tasks);
         if (isStillCurrent()) restoreScroll();
@@ -13372,8 +13498,8 @@
       if (seriesMatch) {
         const currentSeriesID = decodeURIComponent(seriesMatch[1]);
         const expectedReqSeq = (state.seriesDetailReqSeq || 0) + 1;
-        const refreshed = await renderSeriesDetail(currentSeriesID, { silent: true });
-        if (!refreshed && isStillCurrent() && state.seriesDetailReqSeq === expectedReqSeq) {
+        const refreshed = await renderSeriesDetail(currentSeriesID, { silent: true, throwOnAccessError: true });
+        if (!refreshed && isStillCurrent() && state.seriesDetailReqSeq === expectedReqSeq && !failOnAccessError) {
           applyOptimisticOneShotProgress(payload);
           restoreScroll();
         }
@@ -13384,7 +13510,7 @@
       const bookMatch = pathname.match(/^\/books?\/([^/]+)$/);
       if (bookMatch) {
         const currentBookID = decodeURIComponent(bookMatch[1]);
-        await renderBookDetail(currentBookID, { silent: true });
+        await renderBookDetail(currentBookID, { silent: true, throwOnAccessError: true });
         return;
       }
 
@@ -13395,6 +13521,22 @@
         const hasReadStatusFilter = Boolean((sp.get('read_status') || '').trim());
         const targetSid = await resolveTargetSeriesId();
         if (!isStillCurrent()) return;
+        if (failOnAccessError) {
+          const libs = await api('/api/v1/libraries', opts);
+          if (!isStillCurrent()) return;
+          const nextLibraries = Array.isArray(libs) ? libs : [];
+          if (libraryID && !nextLibraries.some((lib) => String(lib && lib.id) === libraryID)) {
+            clearProtectedDom();
+            await route();
+            return;
+          }
+          const changed = libraryIdSetChanged(state.libraries, nextLibraries);
+          state.libraries = nextLibraries;
+          if (changed || (pathname === '/libraries' && !targetSid)) {
+            await renderLibraries(libraryID, { silent: true, throwOnAccessError: true });
+            return;
+          }
+        }
         const matchedCards = targetSid ? findSeriesCards(targetSid) : [];
         if (!hasReadStatusFilter && matchedCards.length > 0) {
           const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
@@ -13410,7 +13552,7 @@
         const isRandomSort = sort.trim().toLowerCase().includes('random');
         const infinite = Boolean(displayPref('shelfInfiniteScroll')) && !isRandomSort;
         if (typeof renderLibraries === 'function' && infinite) {
-          await renderLibraries(libraryID, { silent: true });
+          await renderLibraries(libraryID, { silent: true, throwOnAccessError: true });
           return;
         }
         const rawPage = Math.max(0, parseInt(sp.get('page') || '0', 10) || 0);
@@ -13436,7 +13578,7 @@
         if (!isStillCurrent()) return;
         const items = (res && res.content) || [];
         if (typeof renderLibraries === 'function') {
-          await renderLibraries(libraryID, { silent: true, prefetchedRes: res });
+          await renderLibraries(libraryID, { silent: true, prefetchedRes: res, throwOnAccessError: true });
           return;
         }
         const liveGrid = document.getElementById('library-cards');
@@ -13453,6 +13595,28 @@
 
       // 5. Collection Detail (/collections/:id): patch matching series cards in-place
       if (pathname.startsWith('/collections/')) {
+        const cid = decodeURIComponent(pathname.slice('/collections/'.length));
+        if (failOnAccessError) {
+          const seriesPage = await api(`/api/v1/collections/${encodeURIComponent(cid)}/series?unpaged=true`, opts);
+          if (!isStillCurrent()) return;
+          const visibleIds = new Set(
+            ((seriesPage && seriesPage.content) || [])
+              .map((item) => (item && item.id != null ? String(item.id) : ''))
+              .filter(Boolean),
+          );
+          const renderedCards = typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
+            ? Array.from(document.querySelectorAll('[data-series-id]'))
+            : [];
+          const hasStaleCard = renderedCards.some((card) => {
+            const sid = card && typeof card.getAttribute === 'function' ? card.getAttribute('data-series-id') : '';
+            return Boolean(sid) && !visibleIds.has(sid);
+          });
+          if (hasStaleCard && typeof renderCollectionDetail === 'function') {
+            await renderCollectionDetail(cid, { throwOnAccessError: true });
+            restoreScroll();
+            return;
+          }
+        }
         const targetSid = await resolveTargetSeriesId();
         if (!targetSid || !isStillCurrent()) return;
         if (findSeriesCards(targetSid).length === 0) return;
@@ -13466,17 +13630,24 @@
       // 6. ReadList Detail (/readlists/:id): silently refresh progress and keep scroll
       const readListMatch = pathname.match(/^\/readlists\/([^/]+)$/);
       if (readListMatch) {
-        await renderReadListDetail(decodeURIComponent(readListMatch[1]), { silent: true });
+        await renderReadListDetail(decodeURIComponent(readListMatch[1]), { silent: true, throwOnAccessError: true });
         return;
       }
 
       // 7. Reading History (/history): silently refresh the timeline and keep scroll
       if (pathname === '/history') {
-        await renderHistory({ silent: true });
+        await renderHistory({ silent: true, throwOnAccessError: true });
         return;
       }
-    } catch (_) {
+    } catch (err) {
+      if (isAccessRevokedError(err) && isStillCurrent()) {
+        clearProtectedDom();
+        await route();
+        return;
+      }
       // Silent refresh must never disrupt reading flow with error toasts.
+    } finally {
+      if (isStillCurrent()) scheduleSyncRecheck();
     }
   }
 
@@ -13490,9 +13661,54 @@
       const ts = Number(parsed.ts);
       if (!Number.isFinite(ts) || Date.now() - ts > 10 * 60 * 1000) return null;
       if (String(parsed.userId || '') !== String(expectedUserId || '')) return null;
+      if (parsed.entryPathname !== undefined &&
+          (typeof parsed.entryPathname !== 'string' || (parsed.entryPathname && !parsed.entryPathname.startsWith('/')))) {
+        return null;
+      }
       return parsed;
     } catch (_) {
       return null;
+    }
+  }
+
+  function maskApp() {
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (!appEl) return;
+    if (appEl.style) appEl.style.visibility = 'hidden';
+    if (typeof appEl.setAttribute === 'function') appEl.setAttribute('inert', '');
+  }
+
+  function unmaskApp() {
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (!appEl) return;
+    if (appEl.style) appEl.style.visibility = '';
+    if (typeof appEl.removeAttribute === 'function') appEl.removeAttribute('inert');
+  }
+
+  function clearProtectedDom() {
+    try {
+      const modalRoot = typeof document !== 'undefined' ? document.getElementById('modal-root') : null;
+      if (modalRoot && modalRoot.firstElementChild && typeof closeModal === 'function') closeModal();
+    } catch (_) { /* modal teardown must never block the fail-closed path */ }
+    if (typeof closeConfirmModal === 'function') {
+      try { closeConfirmModal(false); } catch (_) { /* ignore */ }
+    }
+    if (typeof stopPolling === 'function') {
+      try { stopPolling(); } catch (_) { /* ignore */ }
+    }
+    if (typeof teardownShelfObserver === 'function') {
+      try { teardownShelfObserver(); } catch (_) { /* ignore */ }
+    }
+    state.seriesBooks = null;
+    state.libraries = [];
+    state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
+    state.historyView = null;
+    state.shelfView = null;
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (appEl) {
+      appEl.innerHTML = '';
+      if (appEl.style) appEl.style.visibility = '';
+      if (typeof appEl.removeAttribute === 'function') appEl.removeAttribute('inert');
     }
   }
 
@@ -13504,24 +13720,47 @@
     const returnHint = prevUid ? consumeWebReaderReturnHint(prevUid) : null;
     state.authCheckedAt = 0;
     if (!prevAuth) {
+      clearProtectedDom();
       await route();
       return;
     }
+    // Synchronously hide the old bfcache DOM until the account and permissions are
+    // re-verified. The scroll height is preserved so a legitimate restore does not jump.
+    maskApp();
     let st;
     try {
       st = await api('/admin/api/auth/status', { allow401: true });
     } catch (_) {
+      clearProtectedDom();
+      state.authCheckedAt = 0;
+      // Keep `claimed` so a transient 503 does not bounce a configured server to /setup.
+      state.auth = {
+        claimed: Boolean(state.auth && state.auth.claimed),
+        authenticated: false,
+        userId: '',
+        username: '',
+      };
+      await route();
       return;
     }
-    if (seq !== routeSeq) return;
+    if (seq !== routeSeq) {
+      // A newer route is already painting; only restore visibility, never hide it.
+      unmaskApp();
+      return;
+    }
     if (!st || !st.claimed || !st.authenticated ||
         String(st.userId || '') !== prevUid || Boolean(st.showNsfw) !== prevShowNsfw) {
+      clearProtectedDom();
       await route();
       return;
     }
     state.auth = st;
     state.authCheckedAt = Date.now();
-    await handleReaderReturn(returnHint || {});
+    try {
+      await handleReaderReturn(returnHint || {}, { failOnAccessError: true });
+    } finally {
+      if (seq === routeSeq) unmaskApp();
+    }
   }
 
   if (typeof window !== 'undefined') {
@@ -13626,6 +13865,25 @@
       }
     }
     updateFooterVersion(state.auth);
+    if (state.auth.authenticated && nextUserId && typeof consumeWebReaderReturnHint === 'function') {
+      let pendingReturnHint = null;
+      try {
+        pendingReturnHint = consumeWebReaderReturnHint(nextUserId);
+      } catch (_) {
+        pendingReturnHint = null;
+      }
+      if (pendingReturnHint && pendingReturnHint.syncPending === true &&
+          typeof handleReaderReturn === 'function' && typeof setTimeout === 'function') {
+        const hint = { ...pendingReturnHint, syncPending: false };
+        const hintSeq = seq;
+        setTimeout(() => {
+          if (hintSeq !== routeSeq) return;
+          if (String((state.auth && state.auth.userId) || '') !== nextUserId) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          void handleReaderReturn(hint);
+        }, 450);
+      }
+    }
     if (state.seriesBooks && !isSeriesPath(state.seriesBooks.seriesId)) state.seriesBooks = null;
     if (!state.auth.claimed) {
       state.seriesBooksViewOverride = { seriesId: '', mode: '' };

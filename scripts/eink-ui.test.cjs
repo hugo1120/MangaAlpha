@@ -58,6 +58,7 @@ function shell(url, { width = 1192, height = 681, viewportHeight = height + 119,
     insertBefore(child, before) { this.childNodes.splice(this.childNodes.indexOf(before), 0, child); }
     getAttribute(name) { return this.attributes[name]; }
     setAttribute(name, value) { this.attributes[name] = value; }
+    removeAttribute(name) { delete this.attributes[name]; }
     set value(value) {
       this.inputValue = this.tagName === 'SELECT' && !this.options.some((option) => option.value === value) ? '' : value;
     }
@@ -416,6 +417,28 @@ test('single-line metadata retains full accessible progress and dates across res
     assert.equal(view.card.title, fullTitle);
     assert.equal(view.card.getAttribute('aria-label'), fullTitle);
   }
+});
+
+test('bfcache return dismisses the book dialog, clears the reader link and reloads the grid', () => {
+  const view = shell('/eink?view=continue');
+  thumbnail(view, book, 'books', true);
+  const link = view.card;
+  link.setAttribute('href', link.href);
+  link.onclick({ preventDefault() {} });
+  assert.equal(view.elements.modal.hidden, false);
+  const readerLink = view.elements['reader-link'];
+  assert.equal(readerLink.getAttribute('href'), link.href);
+  const requestsBefore = view.requests.length;
+
+  view.events.pagehide();
+  assert.equal(view.elements.modal.hidden, true, 'pagehide hides the dialog before bfcache freezes it');
+  assert.equal(readerLink.getAttribute('href'), undefined, 'no stale reader target survives in the frozen DOM');
+  assert.equal(view.requests.length, requestsBefore);
+
+  view.events.pageshow({ persisted: true });
+  assert.equal(view.elements.modal.hidden, true, 'the restored page never shows a confirmed dialog');
+  assert.equal(readerLink.getAttribute('href'), undefined);
+  assert.equal(view.requests.length, requestsBefore + 1, 'the restored grid refreshes');
 });
 
 test('account re-registers the browser without overwriting its saved profile', async () => {

@@ -131,6 +131,7 @@ const SERIES_META_SETTING_PREFIX = 'webui.reader.series.';
 interface ReaderEntryOrigin {
     pathname: string;
     href: string;
+    canGoBack: boolean;
 }
 
 function isReaderEntryPath(pathname: string): boolean {
@@ -153,6 +154,7 @@ interface ProgressWrite {
     timer?: ReturnType<typeof setTimeout>;
     inFlight?: { entry: ProgressEntry; controller: AbortController; promise: Promise<void> };
     ready: boolean;
+    drainWaiters?: Set<() => void>;
 }
 
 function readStoredProgress(key: string): ProgressEntry | undefined {
@@ -439,6 +441,19 @@ class KomgaBridgeImpl {
 
     private exitInFlight = false;
 
+    private pendingExit: {
+        fallbackUrl: string;
+        allowReplaceFallback: boolean;
+        beforeunloadFired?: boolean;
+        timer?: ReturnType<typeof setTimeout>;
+    } | null = null;
+
+    private isUnloading = false;
+
+    private returnHintWritten = false;
+
+    private hashDepth = 0;
+
     private loadSeriesMapForCurrentUser(): void {
         const uid = this.currentUserId;
         if (!uid) return;
@@ -619,6 +634,8 @@ class KomgaBridgeImpl {
                 return {
                     pathname: saved.pathname,
                     href: typeof saved.href === 'string' && saved.href.startsWith('/') ? saved.href : saved.pathname,
+                    // Origins cached before canGoBack existed are treated as usable.
+                    canGoBack: saved.canGoBack !== false,
                 };
             }
         } catch {
@@ -627,11 +644,21 @@ class KomgaBridgeImpl {
         return null;
     }
 
+    private persistEntryOrigin(entry: ReaderEntryOrigin): void {
+        try {
+            sessionStorage.setItem(READER_ENTRY_ORIGIN_KEY, JSON.stringify(entry));
+        } catch {
+            // Storage can be disabled; the in-memory origin still works for this document.
+        }
+    }
+
     private captureEntryOrigin(): void {
         const origin = window.location?.origin;
         const navType = typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
             ? (performance.getEntriesByType('navigation')[0] as { type?: string } | undefined)?.type
             : undefined;
+        const restoring = navType === 'reload' || navType === 'back_forward';
+        const stored = restoring ? this.readStoredEntryOrigin() : null;
         let entry: ReaderEntryOrigin | null = null;
         const referrer = typeof document !== 'undefined' ? document.referrer || '' : '';
         if (referrer) {
@@ -641,6 +668,7 @@ class KomgaBridgeImpl {
                     entry = {
                         pathname: refUrl.pathname,
                         href: refUrl.pathname + refUrl.search + refUrl.hash,
+                        canGoBack: false,
                     };
                 }
             } catch {
@@ -648,13 +676,15 @@ class KomgaBridgeImpl {
             }
         }
         if (entry) {
-            try {
-                sessionStorage.setItem(READER_ENTRY_ORIGIN_KEY, JSON.stringify(entry));
-            } catch {
-                // Storage can be disabled; the in-memory origin still works for this document.
-            }
-        } else if (navType === 'reload' || navType === 'back_forward') {
-            entry = this.readStoredEntryOrigin();
+            // A brand-new tab opened from a shelf page starts with history.length 1.
+            // Remember that, so a later in-reader navigation to settings cannot make
+            // the reader believe a real shelf page sits in front of it.
+            entry.canGoBack = restoring && stored && this.matchesPathname(stored.pathname, entry.pathname)
+                ? stored.canGoBack
+                : (window.history?.length ?? 0) > 1;
+            this.persistEntryOrigin(entry);
+        } else if (restoring) {
+            entry = stored;
             if (!entry) {
                 try {
                     sessionStorage.removeItem(READER_ENTRY_ORIGIN_KEY);
@@ -663,6 +693,8 @@ class KomgaBridgeImpl {
                 }
             }
         } else {
+            // A fresh navigation without a referrer (for example a URL pasted into the
+            // address bar) must never inherit the previous tab's stale origin.
             try {
                 sessionStorage.removeItem(READER_ENTRY_ORIGIN_KEY);
             } catch {
@@ -681,13 +713,107 @@ class KomgaBridgeImpl {
         return typeof idx === 'number' && Number.isSafeInteger(idx) && idx >= 0 ? idx : 0;
     }
 
+    private tagHistoryDepth(): void {
+        try {
+            const history = window.history;
+            if (!history || typeof history.replaceState !== 'function') return;
+            const state = history.state;
+            const base = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+            history.replaceState({ ...base, __fk115HashDepth: this.hashDepth }, '');
+        } catch {
+            // Depth tagging is only a fallback for browsers without the Navigation API.
+        }
+    }
+
+    private syncHashDepthFromHistory(): void {
+        const state = window.history?.state;
+        const depth = state?.__fk115HashDepth;
+        if (typeof depth === 'number' && Number.isSafeInteger(depth) && depth >= 0) {
+            this.hashDepth = depth;
+        } else if (state && typeof state.idx === 'number' && !window.location?.hash) {
+            // Returning via browser Back to a React Router entry without our hash tag
+            // lands back on the base reader document with zero open hash fragments.
+            this.hashDepth = 0;
+        }
+    }
+
+    private onHashChange(): void {
+        this.syncHashDepthFromHistory();
+        const marked = this.hashDepth;
+        const state = window.history?.state;
+        if (state && typeof state.idx === 'number' && !window.location?.hash && typeof state.__fk115HashDepth !== 'number') {
+            this.hashDepth = 0;
+            this.tagHistoryDepth();
+            return;
+        }
+        // An entry we have not tagged yet is a new same-document push (for example a
+        // chapter anchor or a settings sheet): account for it as one more step back.
+        if (!state || typeof state.__fk115HashDepth !== 'number') {
+            this.hashDepth = marked + 1;
+            this.tagHistoryDepth();
+        }
+    }
+
     private stepsToEntryOrigin(): number {
-        return this.readerHistoryDepth() + 1;
+        return this.readerHistoryDepth() + 1 + this.hashDepth;
     }
 
     private canGoBackToEntryOrigin(stepsBack: number): boolean {
-        return Boolean(this.entryOrigin) && typeof window.history?.go === 'function' &&
-            (window.history?.length ?? 0) > stepsBack;
+        return Boolean(this.entryOrigin) && this.entryOrigin!.canGoBack !== false &&
+            typeof window.history?.go === 'function' && (window.history?.length ?? 0) > stepsBack;
+    }
+
+    private navigationIndex(): number | null {
+        const navigation = (window as unknown as {
+            navigation?: { currentEntry?: { index?: number } };
+        }).navigation;
+        const index = navigation?.currentEntry?.index;
+        return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 ? index : null;
+    }
+
+    private findEntryBackTarget(): { stepsBack: number; pathname: string } | null {
+        if (!this.entryOrigin) return null;
+        const navigation = (window as unknown as {
+            navigation?: {
+                entries?: () => Array<{ url?: string | null } | null | undefined>;
+            };
+        }).navigation;
+        const index = this.navigationIndex();
+        if (index === null || !navigation || typeof navigation.entries !== 'function') return null;
+        let entries: Array<{ url?: string | null } | null | undefined>;
+        try {
+            entries = navigation.entries();
+        } catch {
+            return null;
+        }
+        const origin = window.location?.origin;
+        for (let i = index - 1; i >= 0; i--) {
+            const candidate = entries[i];
+            if (!candidate || candidate.url == null) return null;
+            let url: URL;
+            try {
+                url = new URL(candidate.url, origin);
+            } catch {
+                return null;
+            }
+            if (origin && url.origin !== origin) return null;
+            const pathname = url.pathname;
+            // Skip every reader entry, including #hash chapter/settings snapshots, so
+            // a single traversal lands on the real shelf page behind them.
+            if (pathname === '/reader' || pathname.startsWith('/reader/')) continue;
+            if (!isReaderEntryPath(pathname)) return null;
+            return { stepsBack: index - i, pathname };
+        }
+        return null;
+    }
+
+    private resolveBackTarget(): { stepsBack: number; pathname: string; viaNavigation: boolean } | null {
+        if (this.navigationIndex() !== null) {
+            const target = this.findEntryBackTarget();
+            return target ? { ...target, viaNavigation: true } : null;
+        }
+        if (!this.entryOrigin) return null;
+        return { stepsBack: this.stepsToEntryOrigin(), pathname: this.entryOrigin.pathname, viaNavigation: false };
     }
 
     private matchesPathname(a: string, b: string): boolean {
@@ -704,8 +830,17 @@ class KomgaBridgeImpl {
         return normalize(a) === normalize(b);
     }
 
-    public writeReaderReturnHint(fallbackSeriesId?: string): void {
+    public writeReaderReturnHint(fallbackSeriesId?: string, syncPending = false): void {
         if (!this.currentUserId || this.identityMismatch) return;
+        if (this.incognito) {
+            // Incognito readers must not leak the book, series or page into session storage.
+            try {
+                sessionStorage.removeItem(WEB_READER_RETURN_KEY);
+            } catch {
+                // Nothing to clear when storage is unavailable.
+            }
+            return;
+        }
         const seriesId = fallbackSeriesId || this.activeSeriesId || '';
         const bookId = this.activeBookId || '';
         const chapter = this.activeChapterId !== null ? this.chaptersById.get(this.activeChapterId) : undefined;
@@ -714,12 +849,16 @@ class KomgaBridgeImpl {
             seriesId: string;
             bookId: string;
             ts: number;
+            entryPathname: string;
+            syncPending: boolean;
             progress?: { bookId: string; page: number; total: number; completed: boolean }[];
         } = {
             userId: this.currentUserId,
             seriesId,
             bookId,
             ts: Date.now(),
+            entryPathname: this.entryOrigin?.pathname || '',
+            syncPending: Boolean(syncPending),
         };
         if (chapter && chapter.pageCount > 0) {
             hint.progress = [{
@@ -734,45 +873,136 @@ class KomgaBridgeImpl {
         } catch {
             // Returning without the hint still refreshes the shelf on its own.
         }
+        this.returnHintWritten = true;
     }
 
-    public async flushAllProgressAndWait(timeoutMs = 400): Promise<void> {
-        this.flushAllProgress(false);
-        const pending: Promise<void>[] = [];
-        this.progressWrites.forEach(({ inFlight }) => {
-            if (inFlight?.promise) pending.push(inFlight.promise);
-        });
-        if (pending.length === 0) return;
-        await Promise.race([
-            Promise.allSettled(pending).then(() => undefined),
-            new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-        ]);
-    }
-
-    private navigateBackOrReplace(stepsBack: number, canGoBack: boolean, fallbackUrl: string): void {
-        if (canGoBack) {
+    private notifyProgressDrained(write: ProgressWrite): void {
+        const waiters = write.drainWaiters;
+        write.drainWaiters = undefined;
+        if (!waiters) return;
+        waiters.forEach((resolve) => {
             try {
-                window.history.go(-stepsBack);
-                return;
+                resolve();
             } catch {
-                // Fall back to replacing the current reader entry when history traversal fails.
+                // A broken waiter must never interrupt the progress queue.
+            }
+        });
+    }
+
+    public async flushAllProgressAndWait(timeoutMs = 400): Promise<boolean> {
+        this.flushAllProgress(false);
+        const registrations: Array<{ write: ProgressWrite; resolve: () => void }> = [];
+        const waits: Promise<void>[] = [];
+        this.progressWrites.forEach((write) => {
+            if (!write.inFlight && (!write.pending || !write.ready)) return;
+            waits.push(new Promise<void>((resolve) => {
+                const wrapped = () => resolve();
+                if (!write.drainWaiters) write.drainWaiters = new Set();
+                write.drainWaiters.add(wrapped);
+                registrations.push({ write, resolve: wrapped });
+            }));
+        });
+        if (waits.length === 0) return false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timedOut = await Promise.race([
+            Promise.allSettled(waits).then(() => false),
+            new Promise<boolean>((resolve) => {
+                timer = setTimeout(() => resolve(true), timeoutMs);
+            }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (timedOut) {
+            registrations.forEach(({ write, resolve }) => {
+                write.drainWaiters?.delete(resolve);
+            });
+        }
+        return timedOut;
+    }
+
+    private startExitWatchdog(delayMs = 700): void {
+        const pending = this.pendingExit;
+        if (!pending) return;
+        if (pending.timer) clearTimeout(pending.timer);
+        pending.timer = setTimeout(() => this.onExitWatchdog(), delayMs);
+    }
+
+    private onExitWatchdog(): void {
+        const pending = this.pendingExit;
+        if (!pending || this.isUnloading) return;
+        const beforeunloadFired = pending.beforeunloadFired === true;
+        const { fallbackUrl, allowReplaceFallback } = pending;
+        this.pendingExit = null;
+        this.exitInFlight = false;
+        if (!beforeunloadFired && allowReplaceFallback) {
+            this.replaceFallback(fallbackUrl);
+        }
+    }
+
+    private replaceFallback(url: string): void {
+        this.exitInFlight = true;
+        try {
+            window.location.replace(url);
+        } catch {
+            this.exitInFlight = false;
+            return;
+        }
+        // A replace can still be cancelled by beforeunload; keep a watchdog that
+        // only unlocks in that case instead of retrying forever.
+        this.pendingExit = { fallbackUrl: url, allowReplaceFallback: false };
+        this.startExitWatchdog(300);
+    }
+
+    private clearPendingExit(): void {
+        if (this.pendingExit?.timer) clearTimeout(this.pendingExit.timer);
+        this.pendingExit = null;
+        this.exitInFlight = false;
+        this.returnHintWritten = false;
+    }
+
+    private onPopState(): void {
+        this.syncHashDepthFromHistory();
+        const pending = this.pendingExit;
+        if (!pending) return;
+        const pathname = window.location?.pathname || '';
+        // The traversal only consumed in-document #hash entries and never left the
+        // reader. Drop the pending state and replace straight to the shelf instead.
+        if (pathname !== '/reader' && !pathname.startsWith('/reader/')) return;
+        if (pending.timer) clearTimeout(pending.timer);
+        this.pendingExit = null;
+        this.exitInFlight = false;
+        this.replaceFallback(pending.fallbackUrl);
+    }
+
+    private navigateExit(fallbackUrl: string, matchPathname?: string): void {
+        const resolved = this.resolveBackTarget();
+        let useHistory = false;
+        if (resolved) {
+            useHistory = resolved.viaNavigation || this.canGoBackToEntryOrigin(resolved.stepsBack);
+            if (matchPathname !== undefined && !this.matchesPathname(resolved.pathname, matchPathname)) {
+                useHistory = false;
             }
         }
-        window.location.replace(fallbackUrl);
+        if (resolved && useHistory) {
+            this.pendingExit = { fallbackUrl, allowReplaceFallback: true };
+            this.startExitWatchdog();
+            try {
+                window.history.go(-resolved.stepsBack);
+                return;
+            } catch {
+                if (this.pendingExit?.timer) clearTimeout(this.pendingExit.timer);
+                this.pendingExit = null;
+            }
+        }
+        this.replaceFallback(fallbackUrl);
     }
 
     public async exitToPrevious(fallbackSeriesId?: string): Promise<void> {
         if (this.exitInFlight) return;
         this.exitInFlight = true;
         const sid = fallbackSeriesId || this.activeSeriesId || undefined;
-        this.writeReaderReturnHint(sid);
-        await this.flushAllProgressAndWait(400);
-        const stepsBack = this.stepsToEntryOrigin();
-        this.navigateBackOrReplace(
-            stepsBack,
-            this.canGoBackToEntryOrigin(stepsBack),
-            sid ? `/series/${encodeURIComponent(sid)}` : '/',
-        );
+        const timedOut = await this.flushAllProgressAndWait(400);
+        this.writeReaderReturnHint(sid, timedOut);
+        this.navigateExit(sid ? `/series/${encodeURIComponent(sid)}` : '/');
     }
 
     public async exitToSeries(seriesId?: string): Promise<void> {
@@ -780,34 +1010,54 @@ class KomgaBridgeImpl {
         this.exitInFlight = true;
         const sid = seriesId || this.activeSeriesId || undefined;
         const target = sid ? `/series/${encodeURIComponent(sid)}` : '/';
-        this.writeReaderReturnHint(sid);
-        await this.flushAllProgressAndWait(400);
-        const stepsBack = this.stepsToEntryOrigin();
-        const canReturnToSeries = this.canGoBackToEntryOrigin(stepsBack) && Boolean(this.entryOrigin) &&
-            this.matchesPathname(this.entryOrigin!.pathname, target);
-        this.navigateBackOrReplace(stepsBack, canReturnToSeries, target);
+        const timedOut = await this.flushAllProgressAndWait(400);
+        this.writeReaderReturnHint(sid, timedOut);
+        this.navigateExit(target, target);
     }
 
     public exitFromStandaloneSettings(fallbackPath: string): void {
         if (this.exitInFlight) return;
         this.exitInFlight = true;
         const target = fallbackPath || '/';
-        const stepsBack = this.stepsToEntryOrigin();
-        const canReturn = this.canGoBackToEntryOrigin(stepsBack) && Boolean(this.entryOrigin) &&
-            this.matchesPathname(this.entryOrigin!.pathname, target);
-        this.navigateBackOrReplace(stepsBack, canReturn, target);
+        this.navigateExit(target, target);
     }
 
     constructor() {
         this.captureEntryOrigin();
+        try {
+            const depth = window.history?.state?.__fk115HashDepth;
+            this.hashDepth = typeof depth === 'number' && Number.isSafeInteger(depth) && depth >= 0 ? depth : 0;
+            this.tagHistoryDepth();
+        } catch {
+            // History state may be unavailable in restricted contexts.
+        }
         void this.refreshLowBandwidth();
+        window.addEventListener('hashchange', () => this.onHashChange());
+        window.addEventListener('popstate', () => this.onPopState());
         window.addEventListener('pagehide', () => {
-            this.writeReaderReturnHint();
+            this.isUnloading = true;
+            if (this.pendingExit?.timer) clearTimeout(this.pendingExit.timer);
+            if (!this.returnHintWritten) this.writeReaderReturnHint();
             this.flushAllProgress(true);
         });
-        window.addEventListener('beforeunload', () => this.flushAllProgress(true));
+        window.addEventListener('beforeunload', () => {
+            if (this.pendingExit) {
+                this.pendingExit.beforeunloadFired = true;
+                if (this.pendingExit.timer) clearTimeout(this.pendingExit.timer);
+                // A synchronous confirm dialog blocks the event loop; once it is
+                // dismissed, unlock shortly after unless the real unload starts.
+                this.pendingExit.timer = setTimeout(() => {
+                    if (!this.isUnloading) {
+                        this.pendingExit = null;
+                        this.exitInFlight = false;
+                    }
+                }, 150);
+            }
+            this.flushAllProgress(true);
+        });
         window.addEventListener('pageshow', (e) => {
-            this.exitInFlight = false;
+            this.isUnloading = false;
+            this.clearPendingExit();
             if (e.persisted) {
                 void this.refreshLowBandwidth();
                 void this.refreshReaderMetadata();
@@ -1410,8 +1660,14 @@ class KomgaBridgeImpl {
             write.inFlight = undefined;
             if (!write.pending) {
                 this.progressWrites.delete(bookId);
+                this.notifyProgressDrained(write);
             } else if (write.ready) {
+                // Stay registered until the queued, newer position is confirmed too;
+                // otherwise an exit can read the previous page from the server.
                 void this.sendProgressWrite(bookId);
+            } else {
+                // The queued write needs a reconnect/timer; do not hold the exit for it.
+                this.notifyProgressDrained(write);
             }
         }
         settle();

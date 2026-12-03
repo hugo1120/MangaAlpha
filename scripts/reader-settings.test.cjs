@@ -375,3 +375,262 @@ test('reader metadata mutation results preserve unrelated fields refreshed durin
   });
   assert.equal(series.updatedMeta.metas.find(({ key }) => key === 'other')?.value, 'remote series edit');
 });
+
+function readerNavHarness(options = {}) {
+  const storage = new Map();
+  if (options.storedEntry !== undefined) {
+    storage.set('fk115_reader_entry_origin_v1', JSON.stringify(options.storedEntry));
+  }
+  const historyCalls = [];
+  const assigned = [];
+  const replaced = [];
+  const location = {
+    origin: 'https://alpha.test',
+    pathname: options.pathname || '/reader/manga/1/chapter/1',
+    search: '',
+    hash: '',
+    assign: (url) => assigned.push(url),
+    replace: (url) => replaced.push(url),
+  };
+  const history = {
+    state: options.historyState === undefined ? null : options.historyState,
+    length: options.historyLength === undefined ? 2 : options.historyLength,
+    go: (delta) => historyCalls.push(delta),
+  };
+  const window = new EventTarget();
+  window.location = location;
+  window.history = history;
+  const document = new EventTarget();
+  document.referrer = options.referrer || '';
+  const sessionStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => storage.set(key, String(value)),
+    removeItem: (key) => storage.delete(key),
+  };
+  const navigationEntries = options.navType ? [{ type: options.navType }] : [];
+  const performance = { getEntriesByType: (type) => (type === 'navigation' ? navigationEntries : []) };
+  const fetchUrls = [];
+  const fetchImpl = options.fetch || (async (url) => {
+    fetchUrls.push(url);
+    return new Response(null, { status: 503 });
+  });
+  const context = vm.createContext({
+    window,
+    document,
+    sessionStorage,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {}, key: () => null, length: 0 },
+    performance,
+    crypto: globalThis.crypto,
+    Headers,
+    URL,
+    URLSearchParams,
+    Response,
+    fetch: fetchImpl,
+    Promise,
+    Date,
+    Number,
+    String,
+    Boolean,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Map,
+    Set,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    console,
+  });
+  bridgeScript.runInContext(context);
+  return {
+    bridge: context.bridge,
+    assigned,
+    replaced,
+    historyCalls,
+    storage,
+    window,
+    document,
+    fetchUrls,
+  };
+}
+
+function readerWithActiveBook(options = {}) {
+  const harness = readerNavHarness(options);
+  harness.bridge.currentUserId = 'reader';
+  harness.bridge.activeSeriesId = 'S1';
+  harness.bridge.activeBookId = 'B1';
+  harness.bridge.chaptersById.set(7, {
+    chapterId: 7,
+    mangaId: 1,
+    seriesId: 'S1',
+    bookId: 'B1',
+    sourceOrder: 1,
+    chapterNumber: 1,
+    name: 'Vol 1',
+    uploadDate: '0',
+    pageCount: 10,
+    sizeBytes: 1024,
+    isRead: false,
+    lastPageRead: 0,
+    isBookmarked: false,
+  });
+  harness.bridge.activeChapterId = 7;
+  return harness;
+}
+
+test('reader exit returns to the entry origin with a single history go', async () => {
+  for (const origin of ['/series/S1', '/eink/series/S1', '/', '/history', '/book/B1']) {
+    const exitPrevious = readerNavHarness({
+      referrer: `https://alpha.test${origin}`,
+      historyLength: 3,
+    });
+    exitPrevious.bridge.currentUserId = 'reader';
+    exitPrevious.bridge.activeSeriesId = 'S1';
+    await exitPrevious.bridge.exitToPrevious('S1');
+    assert.deepEqual(exitPrevious.historyCalls, [-1], origin);
+    assert.deepEqual(exitPrevious.replaced, [], origin);
+    assert.deepEqual(exitPrevious.assigned, [], origin);
+  }
+
+  const sameSeries = readerNavHarness({ referrer: 'https://alpha.test/series/S1', historyLength: 3 });
+  sameSeries.bridge.currentUserId = 'reader';
+  await sameSeries.bridge.exitToSeries('S1');
+  assert.deepEqual(sameSeries.historyCalls, [-1]);
+  assert.deepEqual(sameSeries.replaced, []);
+
+  for (const origin of ['/eink/series/S1', '/', '/history', '/book/B1']) {
+    const otherEntry = readerNavHarness({ referrer: `https://alpha.test${origin}`, historyLength: 3 });
+    otherEntry.bridge.currentUserId = 'reader';
+    await otherEntry.bridge.exitToSeries('S1');
+    assert.deepEqual(otherEntry.historyCalls, [], origin);
+    assert.deepEqual(otherEntry.replaced, ['/series/S1'], origin);
+    assert.deepEqual(otherEntry.assigned, [], origin);
+  }
+});
+
+test('reader exit falls back to replace for new tabs, direct entries and external referrers', async () => {
+  const newTab = readerNavHarness({ referrer: 'https://alpha.test/series/S1', historyLength: 1 });
+  newTab.bridge.currentUserId = 'reader';
+  await newTab.bridge.exitToPrevious('S1');
+  assert.deepEqual(newTab.historyCalls, []);
+  assert.deepEqual(newTab.replaced, ['/series/S1']);
+
+  for (const referrer of ['', 'https://other.example/x']) {
+    const direct = readerNavHarness({
+      referrer,
+      historyLength: 3,
+      storedEntry: { pathname: '/series/OLD', href: '/series/OLD' },
+    });
+    direct.bridge.currentUserId = 'reader';
+    assert.equal(direct.bridge.getEntryOrigin(), null);
+    assert.equal(direct.storage.has('fk115_reader_entry_origin_v1'), false);
+    await direct.bridge.exitToPrevious('S1');
+    assert.deepEqual(direct.historyCalls, []);
+    assert.deepEqual(direct.replaced, ['/series/S1']);
+  }
+});
+
+test('reader reload restores the stored entry origin and nested reader routes step back twice', async () => {
+  const reload = readerNavHarness({
+    navType: 'reload',
+    historyLength: 3,
+    storedEntry: { pathname: '/series/S1', href: '/series/S1?page=2' },
+  });
+  reload.bridge.currentUserId = 'reader';
+  const restoredOrigin = reload.bridge.getEntryOrigin();
+  assert.equal(restoredOrigin.pathname, '/series/S1');
+  assert.equal(restoredOrigin.href, '/series/S1?page=2');
+  await reload.bridge.exitToPrevious('S1');
+  assert.deepEqual(reload.historyCalls, [-1]);
+
+  const nested = readerNavHarness({
+    referrer: 'https://alpha.test/series/S1',
+    historyLength: 4,
+    historyState: { idx: 1 },
+  });
+  nested.bridge.currentUserId = 'reader';
+  await nested.bridge.exitToPrevious('S1');
+  assert.deepEqual(nested.historyCalls, [-2]);
+  assert.deepEqual(nested.replaced, []);
+});
+
+test('reader exit ignores repeated clicks until pageshow unlocks it', async () => {
+  const harness = readerNavHarness({ referrer: 'https://alpha.test/series/S1', historyLength: 3 });
+  harness.bridge.currentUserId = 'reader';
+  const first = harness.bridge.exitToPrevious('S1');
+  const second = harness.bridge.exitToPrevious('S1');
+  await Promise.all([first, second]);
+  assert.deepEqual(harness.historyCalls, [-1]);
+  harness.window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+  await harness.bridge.exitToPrevious('S1');
+  assert.deepEqual(harness.historyCalls, [-1, -1]);
+});
+
+test('reader exit waits for the in-flight progress write and records the return hint', async () => {
+  let releaseProgress;
+  let progressStarted;
+  const started = new Promise((resolve) => { progressStarted = resolve; });
+  const harness = readerWithActiveBook({
+    referrer: 'https://alpha.test/series/S1',
+    historyLength: 3,
+    fetch: (url) => {
+      if (url === '/admin/api/me') return Promise.resolve(new Response(null, { status: 503 }));
+      progressStarted();
+      return new Promise((resolve) => {
+        releaseProgress = () => resolve(new Response(null, { status: 204 }));
+      });
+    },
+  });
+  harness.bridge.recordViewportPage(7, 2, false);
+  const exiting = harness.bridge.exitToPrevious('S1');
+  await started;
+  assert.deepEqual(harness.historyCalls, [], 'navigation waits for progress');
+  assert.ok(harness.storage.has('fk115_web_reader_return_v1'));
+  releaseProgress();
+  await exiting;
+  assert.deepEqual(harness.historyCalls, [-1]);
+  const hint = JSON.parse(harness.storage.get('fk115_web_reader_return_v1'));
+  assert.equal(hint.userId, 'reader');
+  assert.equal(hint.seriesId, 'S1');
+  assert.equal(hint.bookId, 'B1');
+  assert.deepEqual(hint.progress, [{ bookId: 'B1', page: 3, total: 10, completed: false }]);
+});
+
+test('progress flush waits at most the configured timeout', async () => {
+  const harness = readerWithActiveBook({
+    fetch: (url) => (url === '/admin/api/me'
+      ? Promise.resolve(new Response(null, { status: 503 }))
+      : new Promise(() => {})),
+  });
+  harness.bridge.recordViewportPage(7, 1, false);
+  const startedAt = Date.now();
+  await harness.bridge.flushAllProgressAndWait(25);
+  assert.ok(Date.now() - startedAt < 1000);
+});
+
+test('standalone settings exit reuses the entry history only for the matching page', () => {
+  const fromAccount = readerNavHarness({ referrer: 'https://alpha.test/account', historyLength: 2 });
+  fromAccount.bridge.currentUserId = 'reader';
+  fromAccount.bridge.exitFromStandaloneSettings('/account');
+  assert.deepEqual(fromAccount.historyCalls, [-1]);
+  assert.deepEqual(fromAccount.replaced, []);
+
+  const direct = readerNavHarness({ historyLength: 1 });
+  direct.bridge.currentUserId = 'reader';
+  direct.bridge.exitFromStandaloneSettings('/account');
+  assert.deepEqual(direct.historyCalls, []);
+  assert.deepEqual(direct.replaced, ['/account']);
+});
+
+test('reader source avoids assign-based exits and patches every upstream exit surface', () => {
+  const applyHost = fs.readFileSync(path.join(repo, 'web/reader/apply-host.py'), 'utf8');
+  assert.doesNotMatch(readerApp, /window\.location\.assign\(/);
+  assert.doesNotMatch(applyHost, /window\.location\.assign\(/);
+  assert.match(applyHost, /ReaderNavBarDesktopMetadata\.tsx/);
+  assert.match(applyHost, /ReaderOverlayHeaderMobile\.tsx/);
+  assert.match(applyHost, /ReaderTransitionPage\.tsx/);
+  assert.match(applyHost, /const handleBack = ReaderService\.useExit\(\);/);
+  assert.match(applyHost, /void KomgaHostBridge\.exitToPrevious\(seriesId\);/);
+  assert.match(applyHost, /void KomgaHostBridge\.exitToSeries\(seriesId\);/);
+});

@@ -1232,3 +1232,225 @@ test('MiB settings use defaults for empty values and preserve explicit zero', ()
   }
   assert.equal(ctx.bytesToMiBInput(1572864, 1), '1.5');
 });
+
+const bfcacheSource = [
+  extractSlice('  function consumeWebReaderReturnHint(', '  async function handleBfcacheReturn('),
+  extractSlice('  async function handleBfcacheReturn(', "  if (typeof window !== 'undefined') {"),
+].join('\n');
+
+function bfcacheHarness(options = {}) {
+  const storage = new Map();
+  if (options.hint !== undefined) {
+    storage.set('fk115_web_reader_return_v1', JSON.stringify(options.hint));
+  }
+  const auth = { authenticated: true, userId: 'u1', showNsfw: false, ...(options.auth || {}) };
+  const calls = { route: 0, api: [], returns: [] };
+  const ctx = vm.createContext({
+    sessionStorage: {
+      getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, value) => storage.set(key, String(value)),
+      removeItem: (key) => storage.delete(key),
+    },
+    Date,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    routeSeq: 1,
+    state: { auth, authCheckedAt: 99 },
+    currentUserId: () => (auth.authenticated ? auth.userId || '' : ''),
+    route: async () => { calls.route += 1; },
+    api: async (url, opts) => {
+      calls.api.push({ url, opts });
+      if (options.apiError) throw new Error('offline');
+      if (options.onApi) options.onApi(ctx);
+      return options.status;
+    },
+    handleReaderReturn: async (detail) => { calls.returns.push(detail); },
+  });
+  vm.runInContext(bfcacheSource, ctx);
+  return { ctx, calls, storage, auth };
+}
+
+test('bfcache pageshow silently refreshes the same account and consumes the reader return hint', async () => {
+  const hint = { userId: 'u1', seriesId: 's1', bookId: 'b1', ts: Date.now(), progress: [{ bookId: 'b1', page: 9, total: 20 }] };
+  const h = bfcacheHarness({
+    hint,
+    status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
+  });
+  await h.ctx.handleBfcacheReturn();
+  assert.equal(h.calls.route, 0);
+  assert.equal(h.calls.api.length, 1);
+  assert.equal(h.calls.api[0].url, '/admin/api/auth/status');
+  assert.equal(h.calls.api[0].opts.allow401, true);
+  assert.equal(h.calls.returns.length, 1);
+  assert.equal(h.calls.returns[0].seriesId, 's1');
+  assert.equal(h.storage.has('fk115_web_reader_return_v1'), false);
+  assert.ok(h.ctx.state.authCheckedAt > 99);
+});
+
+test('bfcache return hints from another account are discarded before any refresh', async () => {
+  const h = bfcacheHarness({
+    hint: { userId: 'u2', seriesId: 'secret', ts: Date.now() },
+    status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
+  });
+  await h.ctx.handleBfcacheReturn();
+  assert.equal(h.calls.route, 0);
+  assert.equal(h.calls.returns.length, 1);
+  assert.equal(Object.keys(h.calls.returns[0]).length, 0);
+  assert.equal(h.storage.has('fk115_web_reader_return_v1'), false);
+});
+
+test('bfcache pageshow fails closed on account, auth or NSFW changes', async () => {
+  const cases = [
+    { status: { claimed: true, authenticated: true, userId: 'u2', showNsfw: false } },
+    { status: { claimed: true, authenticated: false, userId: 'u1', showNsfw: false } },
+    { status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: true } },
+    { status: { claimed: false, authenticated: false, userId: 'u1', showNsfw: false } },
+  ];
+  for (const scenario of cases) {
+    const h = bfcacheHarness({
+      hint: { userId: 'u1', seriesId: 's1', ts: Date.now() },
+      status: scenario.status,
+    });
+    await h.ctx.handleBfcacheReturn();
+    assert.equal(h.calls.route, 1, JSON.stringify(scenario.status));
+    assert.equal(h.calls.returns.length, 0, JSON.stringify(scenario.status));
+  }
+});
+
+test('bfcache pageshow stays silent when auth status cannot be verified or the route moved on', async () => {
+  const offline = bfcacheHarness({ apiError: true });
+  await offline.ctx.handleBfcacheReturn();
+  assert.equal(offline.calls.route, 0);
+  assert.equal(offline.calls.returns.length, 0);
+
+  const stale = bfcacheHarness({
+    status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
+    onApi: (ctx) => { ctx.routeSeq += 1; },
+  });
+  await stale.ctx.handleBfcacheReturn();
+  assert.equal(stale.calls.route, 0);
+  assert.equal(stale.calls.returns.length, 0);
+
+  const loggedOut = bfcacheHarness({ auth: { authenticated: false, userId: '' } });
+  await loggedOut.ctx.handleBfcacheReturn();
+  assert.equal(loggedOut.calls.route, 1);
+  assert.equal(loggedOut.calls.api.length, 0);
+  assert.equal(loggedOut.calls.returns.length, 0);
+});
+
+test('shelf cold start lets route read the stored history anchor', () => {
+  assert.match(source, /shelfAnchor = undefined/);
+  assert.match(source, /shelfAnchor === undefined[\s\S]{0,200}history\.state[\s\S]{0,120}history\.state\.shelfAnchor/);
+});
+
+test('shelf navigate records the source path so explicit back links can use history.back', async () => {
+  const pushed = [];
+  const ctx = vm.createContext({
+    location: { pathname: '/libraries/lib1', search: '' },
+    history: {
+      state: null,
+      pushState: (state, title, url) => pushed.push({ state, title, url }),
+      replaceState: () => {},
+    },
+    recordShelfAnchor: () => {},
+    stopPolling: () => {},
+    closeConfirmModal: () => {},
+    closeModal: () => {},
+    route: async () => {},
+  });
+  vm.runInContext(extractSlice('  function navigate(', "  document.addEventListener('click', (e) =>"), ctx);
+  await ctx.navigate('/series/s1');
+  assert.equal(pushed.length, 1);
+  assert.equal(pushed[0].url, '/series/s1');
+  assert.equal(pushed[0].state.fromPath, '/libraries/lib1');
+});
+
+test('explicit data-nav-back links reuse history when fromPath matches and navigate otherwise', () => {
+  const navCalls = [];
+  const backCalls = [];
+  let clickHandler = null;
+  const history = {
+    state: { fromPath: '/series/S1' },
+    length: 2,
+    back: () => backCalls.push(true),
+    pushState: () => {},
+    replaceState: () => {},
+  };
+  const ctx = vm.createContext({
+    location: { pathname: '/book/B1', search: '', origin: 'http://alpha.test' },
+    history,
+    URL,
+    URLSearchParams,
+    document: { addEventListener: (type, fn) => { if (type === 'click') clickHandler = fn; } },
+    recordShelfAnchor: () => {},
+    stopPolling: () => {},
+    closeConfirmModal: () => {},
+    closeModal: () => {},
+    route: async () => {},
+  });
+  vm.runInContext([
+    extractSlice('  function navigate(', "  document.addEventListener('click', (e) =>"),
+    extractSlice("  document.addEventListener('click', (e) => {", "  window.addEventListener('popstate'"),
+  ].join('\n'), ctx);
+  ctx.navigate = (url) => navCalls.push(url);
+
+  function click(href, state, length) {
+    history.state = state;
+    history.length = length;
+    let prevented = false;
+    const link = {
+      getAttribute: (name) => (name === 'href' ? href : null),
+      hasAttribute: (name) => name === 'data-nav-back',
+      closest: (selector) => (selector === 'a[data-nav]' ? link : null),
+    };
+    clickHandler({
+      target: { closest: (selector) => (selector === 'a[data-nav]' ? link : null) },
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      button: 0,
+      preventDefault: () => { prevented = true; },
+    });
+    return prevented;
+  }
+
+  assert.equal(click('/series/S1', { fromPath: '/series/S1' }, 2), true);
+  assert.deepEqual(backCalls, [true]);
+  assert.deepEqual(navCalls, []);
+
+  assert.equal(click('/series/S2', { fromPath: '/series/S1' }, 2), true);
+  assert.deepEqual(navCalls, ['/series/S2']);
+
+  assert.equal(click('/series/S1', { fromPath: '/series/S1' }, 1), true);
+  assert.deepEqual(navCalls, ['/series/S2', '/series/S1']);
+});
+
+test('reader return silently refreshes readlist and history views without resetting scroll', async () => {
+  const calls = { readlist: [], history: [] };
+  const ctx = vm.createContext({
+    document: { querySelectorAll: () => [], querySelector: () => null, getElementById: () => null },
+    URLSearchParams,
+    CSS: { escape: (value) => String(value) },
+    localStorage: { getItem: () => null, setItem: () => {}, key: () => null, length: 0 },
+    location: { pathname: '/readlists/rl1', search: '', origin: 'http://alpha.test' },
+    window: { scrollX: 0, scrollY: 0, scrollTo: () => {}, addEventListener: () => {} },
+    routeSeq: 1,
+    state: { auth: { authenticated: true, userId: 'u1' }, coverVer: 1, libraries: [] },
+    currentUserId: () => 'u1',
+    esc: (value) => String(value ?? ''),
+    api: async () => ({}),
+    renderReadListDetail: async (id, opts) => { calls.readlist.push([id, opts]); },
+    renderHistory: async (opts) => { calls.history.push(opts); },
+  });
+  vm.runInContext(extractSlice('  // --- Reader Return Silent Refresh ---', '  // --- Router ---'), ctx);
+  await ctx.handleReaderReturn({ seriesId: 's1' });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.readlist)), [['rl1', { silent: true }]]);
+  assert.deepEqual(calls.history, []);
+
+  ctx.location.pathname = '/history';
+  await ctx.handleReaderReturn({ seriesId: 's1' });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.history)), [{ silent: true }]);
+});

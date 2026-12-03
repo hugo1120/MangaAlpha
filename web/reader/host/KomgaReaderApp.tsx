@@ -139,7 +139,11 @@ const GlobalReaderSettingsPage = () => {
                                     返回阅读
                                 </Button>
                             ) : (
-                                <Button color="inherit" href={fromAccount ? '/account' : '/'} startIcon={<ArrowBackIcon />}>
+                                <Button color="inherit" href={fromAccount ? '/account' : '/'} startIcon={<ArrowBackIcon />} onClick={(e) => {
+                                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                                    e.preventDefault();
+                                    KomgaHostBridge.exitFromStandaloneSettings(fromAccount ? '/account' : '/');
+                                }}>
                                     {fromAccount ? '返回账号设置' : '返回书架'}
                                 </Button>
                             )}
@@ -206,7 +210,7 @@ const KomgaEntryRedirect: React.FC = () => {
                 <Typography variant="body2" sx={{ color: 'rgba(255,255,255,0.7)' }}>
                     {errText}
                 </Typography>
-                <Button variant="contained" onClick={() => window.location.assign(seriesId ? `/series/${encodeURIComponent(seriesId)}` : '/')}>
+                <Button variant="contained" onClick={() => void KomgaHostBridge.exitToPrevious(seriesId || undefined)}>
                     返回书架
                 </Button>
             </Stack>
@@ -223,18 +227,16 @@ const KomgaEntryRedirect: React.FC = () => {
 const ExitToSeriesPage: React.FC = () => {
     const { id } = useParams<{ id: string }>();
     useEffect(() => {
-        KomgaHostBridge.flushAllProgress();
         const mangaId = Number(id);
         const seriesId = !Number.isNaN(mangaId) ? KomgaHostBridge.getSeriesIdForManga(mangaId) : undefined;
-        window.location.replace(seriesId ? `/series/${encodeURIComponent(seriesId)}` : '/');
+        void KomgaHostBridge.exitToSeries(seriesId);
     }, [id]);
     return null;
 };
 
 const ExitToHome: React.FC = () => {
     useEffect(() => {
-        KomgaHostBridge.flushAllProgress();
-        window.location.replace('/');
+        void KomgaHostBridge.exitToPrevious();
     }, []);
     return null;
 };
@@ -271,9 +273,7 @@ const ArchivePasswordPromptHost: React.FC = () => {
         resolverRef.current = null;
         setReq(null);
         resolve?.(false);
-        if (currentReq?.seriesId) {
-            window.location.assign(`/series/${encodeURIComponent(currentReq.seriesId)}`);
-        }
+        void KomgaHostBridge.exitToPrevious(currentReq?.seriesId);
     };
 
     const handleSubmit = async (e: React.FormEvent) => {

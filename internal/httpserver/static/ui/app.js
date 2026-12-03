@@ -1125,7 +1125,8 @@
     if (replace) {
       history.replaceState(null, '', target);
     } else {
-      history.pushState(null, '', target);
+      const fromPath = location.pathname;
+      history.pushState({ fromPath }, '', target);
       if ('scrollRestoration' in history) history.scrollRestoration = 'auto';
     }
     return route({ reuseAuth: true, scrollTop });
@@ -1137,6 +1138,20 @@
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     const href = a.getAttribute('href');
     if (!href || href.startsWith('/reader/') || href.startsWith('http')) return;
+    if (a.hasAttribute('data-nav-back')) {
+      let targetPathname = href;
+      try {
+        targetPathname = new URL(href, location.origin || 'http://localhost').pathname;
+      } catch (_) {
+        targetPathname = href.split(/[?#]/)[0] || '/';
+      }
+      if (typeof history !== 'undefined' && history.state && history.state.fromPath === targetPathname &&
+          history.length > 1 && typeof history.back === 'function') {
+        e.preventDefault();
+        history.back();
+        return;
+      }
+    }
     e.preventDefault();
     navigate(href, false, a.closest('[data-series-id]'));
   });
@@ -5421,7 +5436,7 @@
 
     content.innerHTML = `
       <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted);overflow-wrap:anywhere;word-break:break-word">
-        <a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav style="color:var(--accent)">← ${b.oneshot ? '返回作品' : '返回系列'}：${esc(detail.seriesTitle || detail.originalSeries)}</a>
+        <a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav data-nav-back style="color:var(--accent)">← ${b.oneshot ? '返回作品' : '返回系列'}：${esc(detail.seriesTitle || detail.originalSeries)}</a>
       </div>
 
       <section class="detail-hero">
@@ -11178,7 +11193,7 @@
       if (!content) return;
       content.innerHTML = `
         <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted)">
-          <a href="/collections" data-nav style="color:var(--accent)">← 返回收藏夹列表</a>
+          <a href="/collections" data-nav data-nav-back style="color:var(--accent)">← 返回收藏夹列表</a>
           <span> / </span>
           <span>${esc(col.name)}</span>
         </div>
@@ -11361,9 +11376,11 @@
     }
   }
 
-  async function renderReadListDetail(readListID) {
+  async function renderReadListDetail(readListID, { silent = false } = {}) {
     const seq = routeSeq;
-    renderShell('readlists', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读列表…</p></div>`);
+    const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    if (!silent) renderShell('readlists', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读列表…</p></div>`);
     try {
       const [rl, booksPage] = await Promise.all([
         api(`/api/v1/readlists/${encodeURIComponent(readListID)}`),
@@ -11377,7 +11394,7 @@
       if (!content) return;
       content.innerHTML = `
         <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted)">
-          <a href="/readlists" data-nav style="color:var(--accent)">← 返回阅读列表</a>
+          <a href="/readlists" data-nav data-nav-back style="color:var(--accent)">← 返回阅读列表</a>
           <span> / </span>
           <span>${esc(rl.name)}</span>
         </div>
@@ -11484,9 +11501,12 @@
           saveBookOrder(visibleIDs.filter((id) => id !== bid));
         };
       });
+      if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
+      }
     } catch (err) {
       if (seq !== routeSeq) return;
-      toast(err.message, 'error');
+      if (!silent) toast(err.message, 'error');
     }
   }
 
@@ -11627,13 +11647,23 @@
 
   let historyRenderSeq = 0;
 
-  async function renderHistory() {
+  async function renderHistory({ silent = false } = {}) {
     const seq = routeSeq;
     const hSeq = ++historyRenderSeq;
+    const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    let restoredScroll = false;
+    const restoreScroll = () => {
+      if (!silent || restoredScroll) return;
+      restoredScroll = true;
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
+      }
+    };
     document.title = '阅读历史 · MangaAlpha';
     const sp = new URLSearchParams(location.search);
     const search = (sp.get('search') || '').trim();
-    renderShell('history', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读历史…</p></div>`);
+    if (!silent) renderShell('history', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读历史…</p></div>`);
 
     const PAGE_SIZE = 30;
     const loadedGroups = [];
@@ -11759,6 +11789,7 @@
           }
         };
       }
+      restoreScroll();
     };
 
     try {
@@ -11767,7 +11798,7 @@
       paint();
     } catch (err) {
       if (seq !== routeSeq || hSeq !== historyRenderSeq) return;
-      toast(err.message, 'error');
+      if (!silent) toast(err.message, 'error');
     }
   }
 
@@ -13429,16 +13460,77 @@
         if (!isStillCurrent() || !updatedSeries) return;
         findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
         restoreScroll();
+        return;
+      }
+
+      // 6. ReadList Detail (/readlists/:id): silently refresh progress and keep scroll
+      const readListMatch = pathname.match(/^\/readlists\/([^/]+)$/);
+      if (readListMatch) {
+        await renderReadListDetail(decodeURIComponent(readListMatch[1]), { silent: true });
+        return;
+      }
+
+      // 7. Reading History (/history): silently refresh the timeline and keep scroll
+      if (pathname === '/history') {
+        await renderHistory({ silent: true });
+        return;
       }
     } catch (_) {
       // Silent refresh must never disrupt reading flow with error toasts.
     }
   }
 
+  function consumeWebReaderReturnHint(expectedUserId) {
+    try {
+      const raw = sessionStorage.getItem('fk115_web_reader_return_v1');
+      if (!raw) return null;
+      sessionStorage.removeItem('fk115_web_reader_return_v1');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const ts = Number(parsed.ts);
+      if (!Number.isFinite(ts) || Date.now() - ts > 10 * 60 * 1000) return null;
+      if (String(parsed.userId || '') !== String(expectedUserId || '')) return null;
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function handleBfcacheReturn() {
+    const seq = routeSeq;
+    const prevUid = currentUserId();
+    const prevAuth = Boolean(state.auth && state.auth.authenticated);
+    const prevShowNsfw = Boolean(state.auth && state.auth.showNsfw);
+    const returnHint = prevUid ? consumeWebReaderReturnHint(prevUid) : null;
+    state.authCheckedAt = 0;
+    if (!prevAuth) {
+      await route();
+      return;
+    }
+    let st;
+    try {
+      st = await api('/admin/api/auth/status', { allow401: true });
+    } catch (_) {
+      return;
+    }
+    if (seq !== routeSeq) return;
+    if (!st || !st.claimed || !st.authenticated ||
+        String(st.userId || '') !== prevUid || Boolean(st.showNsfw) !== prevShowNsfw) {
+      await route();
+      return;
+    }
+    state.auth = st;
+    state.authCheckedAt = Date.now();
+    await handleReaderReturn(returnHint || {});
+  }
+
   if (typeof window !== 'undefined') {
     if (typeof window.addEventListener === 'function') {
       window.addEventListener('mangaalpha:reader-return', (event) => {
         handleReaderReturn(event && event.detail ? event.detail : {});
+      });
+      window.addEventListener('pageshow', (event) => {
+        if (event && event.persisted) void handleBfcacheReturn();
       });
     }
     window.__mangaalphaOnReaderReturn = (detail) => handleReaderReturn(detail || {});
@@ -13477,7 +13569,14 @@
   }
 
   let routeSeq = 0;
-  async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = null } = {}) {
+  async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = undefined } = {}) {
+    if (shelfAnchor === undefined) {
+      try {
+        shelfAnchor = (typeof history !== 'undefined' && history.state) ? (history.state.shelfAnchor ?? null) : null;
+      } catch (_) {
+        shelfAnchor = null;
+      }
+    }
     const seq = ++routeSeq;
     closeActionMenu();
     if (state.pollFn) stopPolling();

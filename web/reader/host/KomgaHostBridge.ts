@@ -123,8 +123,21 @@ const LEGACY_SERIES_META_PREFIX = 'fk115_reader_series_meta_v2:';
 const PENDING_META_KEY = 'fk115_reader_pending_meta_v1';
 const PENDING_PROGRESS_PREFIX = 'fk115_reader_pending_progress_v1:';
 const PROGRESS_WRITER_PREFIX = 'fk115_reader_progress_writer_v1:';
+const READER_ENTRY_ORIGIN_KEY = 'fk115_reader_entry_origin_v1';
+const WEB_READER_RETURN_KEY = 'fk115_web_reader_return_v1';
 const GLOBAL_META_SETTING_KEY = 'webui.reader.globalMeta';
 const SERIES_META_SETTING_PREFIX = 'webui.reader.series.';
+
+interface ReaderEntryOrigin {
+    pathname: string;
+    href: string;
+}
+
+function isReaderEntryPath(pathname: string): boolean {
+    return pathname !== '/reader' && !pathname.startsWith('/reader/') &&
+        pathname !== '/login' && !pathname.startsWith('/login/') &&
+        pathname !== '/setup' && !pathname.startsWith('/setup/');
+}
 
 type MetaChanges = Record<string, string | null>;
 type PendingMeta = Record<string, MetaChanges>;
@@ -138,7 +151,7 @@ interface ProgressEntry {
 interface ProgressWrite {
     pending?: ProgressEntry;
     timer?: ReturnType<typeof setTimeout>;
-    inFlight?: { entry: ProgressEntry; controller: AbortController };
+    inFlight?: { entry: ProgressEntry; controller: AbortController; promise: Promise<void> };
     ready: boolean;
 }
 
@@ -416,6 +429,16 @@ class KomgaBridgeImpl {
 
     private identityMismatch = false;
 
+    private entryOrigin: ReaderEntryOrigin | null = null;
+
+    private activeSeriesId: string | null = null;
+
+    private activeBookId: string | null = null;
+
+    private activeChapterId: number | null = null;
+
+    private exitInFlight = false;
+
     private loadSeriesMapForCurrentUser(): void {
         const uid = this.currentUserId;
         if (!uid) return;
@@ -587,11 +610,204 @@ class KomgaBridgeImpl {
         return this.averagePageSizes.get(bookId) ?? 0;
     }
 
+    private readStoredEntryOrigin(): ReaderEntryOrigin | null {
+        try {
+            const saved = JSON.parse(sessionStorage.getItem(READER_ENTRY_ORIGIN_KEY) ?? 'null') as
+                Partial<ReaderEntryOrigin> | null;
+            if (saved && typeof saved.pathname === 'string' && saved.pathname.startsWith('/') &&
+                isReaderEntryPath(saved.pathname)) {
+                return {
+                    pathname: saved.pathname,
+                    href: typeof saved.href === 'string' && saved.href.startsWith('/') ? saved.href : saved.pathname,
+                };
+            }
+        } catch {
+            // Storage may be disabled or contain malformed data.
+        }
+        return null;
+    }
+
+    private captureEntryOrigin(): void {
+        const origin = window.location?.origin;
+        const navType = typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
+            ? (performance.getEntriesByType('navigation')[0] as { type?: string } | undefined)?.type
+            : undefined;
+        let entry: ReaderEntryOrigin | null = null;
+        const referrer = typeof document !== 'undefined' ? document.referrer || '' : '';
+        if (referrer) {
+            try {
+                const refUrl = new URL(referrer, origin);
+                if (origin && refUrl.origin === origin && isReaderEntryPath(refUrl.pathname)) {
+                    entry = {
+                        pathname: refUrl.pathname,
+                        href: refUrl.pathname + refUrl.search + refUrl.hash,
+                    };
+                }
+            } catch {
+                // An unparsable referrer is treated as an external entry.
+            }
+        }
+        if (entry) {
+            try {
+                sessionStorage.setItem(READER_ENTRY_ORIGIN_KEY, JSON.stringify(entry));
+            } catch {
+                // Storage can be disabled; the in-memory origin still works for this document.
+            }
+        } else if (navType === 'reload' || navType === 'back_forward') {
+            entry = this.readStoredEntryOrigin();
+            if (!entry) {
+                try {
+                    sessionStorage.removeItem(READER_ENTRY_ORIGIN_KEY);
+                } catch {
+                    // Nothing to clear when storage is unavailable.
+                }
+            }
+        } else {
+            try {
+                sessionStorage.removeItem(READER_ENTRY_ORIGIN_KEY);
+            } catch {
+                // Nothing to clear when storage is unavailable.
+            }
+        }
+        this.entryOrigin = entry;
+    }
+
+    public getEntryOrigin(): ReaderEntryOrigin | null {
+        return this.entryOrigin;
+    }
+
+    private readerHistoryDepth(): number {
+        const idx = window.history?.state?.idx;
+        return typeof idx === 'number' && Number.isSafeInteger(idx) && idx >= 0 ? idx : 0;
+    }
+
+    private stepsToEntryOrigin(): number {
+        return this.readerHistoryDepth() + 1;
+    }
+
+    private canGoBackToEntryOrigin(stepsBack: number): boolean {
+        return Boolean(this.entryOrigin) && typeof window.history?.go === 'function' &&
+            (window.history?.length ?? 0) > stepsBack;
+    }
+
+    private matchesPathname(a: string, b: string): boolean {
+        const normalize = (value: string): string => {
+            let decoded = value;
+            try {
+                decoded = decodeURI(value);
+            } catch {
+                decoded = value;
+            }
+            if (decoded.length > 1) decoded = decoded.replace(/\/+$/, '');
+            return decoded || '/';
+        };
+        return normalize(a) === normalize(b);
+    }
+
+    public writeReaderReturnHint(fallbackSeriesId?: string): void {
+        if (!this.currentUserId || this.identityMismatch) return;
+        const seriesId = fallbackSeriesId || this.activeSeriesId || '';
+        const bookId = this.activeBookId || '';
+        const chapter = this.activeChapterId !== null ? this.chaptersById.get(this.activeChapterId) : undefined;
+        const hint: {
+            userId: string;
+            seriesId: string;
+            bookId: string;
+            ts: number;
+            progress?: { bookId: string; page: number; total: number; completed: boolean }[];
+        } = {
+            userId: this.currentUserId,
+            seriesId,
+            bookId,
+            ts: Date.now(),
+        };
+        if (chapter && chapter.pageCount > 0) {
+            hint.progress = [{
+                bookId: chapter.bookId,
+                page: chapter.lastPageRead + 1,
+                total: chapter.pageCount,
+                completed: chapter.isRead,
+            }];
+        }
+        try {
+            sessionStorage.setItem(WEB_READER_RETURN_KEY, JSON.stringify(hint));
+        } catch {
+            // Returning without the hint still refreshes the shelf on its own.
+        }
+    }
+
+    public async flushAllProgressAndWait(timeoutMs = 400): Promise<void> {
+        this.flushAllProgress(false);
+        const pending: Promise<void>[] = [];
+        this.progressWrites.forEach(({ inFlight }) => {
+            if (inFlight?.promise) pending.push(inFlight.promise);
+        });
+        if (pending.length === 0) return;
+        await Promise.race([
+            Promise.allSettled(pending).then(() => undefined),
+            new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+        ]);
+    }
+
+    private navigateBackOrReplace(stepsBack: number, canGoBack: boolean, fallbackUrl: string): void {
+        if (canGoBack) {
+            try {
+                window.history.go(-stepsBack);
+                return;
+            } catch {
+                // Fall back to replacing the current reader entry when history traversal fails.
+            }
+        }
+        window.location.replace(fallbackUrl);
+    }
+
+    public async exitToPrevious(fallbackSeriesId?: string): Promise<void> {
+        if (this.exitInFlight) return;
+        this.exitInFlight = true;
+        const sid = fallbackSeriesId || this.activeSeriesId || undefined;
+        this.writeReaderReturnHint(sid);
+        await this.flushAllProgressAndWait(400);
+        const stepsBack = this.stepsToEntryOrigin();
+        this.navigateBackOrReplace(
+            stepsBack,
+            this.canGoBackToEntryOrigin(stepsBack),
+            sid ? `/series/${encodeURIComponent(sid)}` : '/',
+        );
+    }
+
+    public async exitToSeries(seriesId?: string): Promise<void> {
+        if (this.exitInFlight) return;
+        this.exitInFlight = true;
+        const sid = seriesId || this.activeSeriesId || undefined;
+        const target = sid ? `/series/${encodeURIComponent(sid)}` : '/';
+        this.writeReaderReturnHint(sid);
+        await this.flushAllProgressAndWait(400);
+        const stepsBack = this.stepsToEntryOrigin();
+        const canReturnToSeries = this.canGoBackToEntryOrigin(stepsBack) && Boolean(this.entryOrigin) &&
+            this.matchesPathname(this.entryOrigin!.pathname, target);
+        this.navigateBackOrReplace(stepsBack, canReturnToSeries, target);
+    }
+
+    public exitFromStandaloneSettings(fallbackPath: string): void {
+        if (this.exitInFlight) return;
+        this.exitInFlight = true;
+        const target = fallbackPath || '/';
+        const stepsBack = this.stepsToEntryOrigin();
+        const canReturn = this.canGoBackToEntryOrigin(stepsBack) && Boolean(this.entryOrigin) &&
+            this.matchesPathname(this.entryOrigin!.pathname, target);
+        this.navigateBackOrReplace(stepsBack, canReturn, target);
+    }
+
     constructor() {
+        this.captureEntryOrigin();
         void this.refreshLowBandwidth();
-        window.addEventListener('pagehide', () => this.flushAllProgress(true));
+        window.addEventListener('pagehide', () => {
+            this.writeReaderReturnHint();
+            this.flushAllProgress(true);
+        });
         window.addEventListener('beforeunload', () => this.flushAllProgress(true));
         window.addEventListener('pageshow', (e) => {
+            this.exitInFlight = false;
             if (e.persisted) {
                 void this.refreshLowBandwidth();
                 void this.refreshReaderMetadata();
@@ -901,6 +1117,9 @@ class KomgaBridgeImpl {
         const order = initialBook.readerSourceOrder ?? startIndex + 1;
         const bundle = this.buildSeriesBundle(series, books, order - startIndex);
         const found = bundle.chaptersDesc.find((chapter) => chapter.bookId === bookId)!;
+        this.activeSeriesId = seriesId;
+        this.activeBookId = bookId;
+        this.activeChapterId = found.chapterId;
         if (pageOneBased !== undefined && Number.isSafeInteger(pageOneBased) && pageOneBased >= 1) {
             found.lastPageRead = pageOneBased - 1;
             this.livePages.delete(found.chapterId);
@@ -1035,6 +1254,12 @@ class KomgaBridgeImpl {
 
     public setLivePage(chapterId: number, pageIndex: number): void {
         this.livePages.set(chapterId, pageIndex);
+        const chapter = this.chaptersById.get(chapterId);
+        if (chapter) {
+            this.activeSeriesId = chapter.seriesId;
+            this.activeBookId = chapter.bookId;
+            this.activeChapterId = chapter.chapterId;
+        }
     }
 
     public recordViewportPage(chapterId: number, pageIndex: number, endReached: boolean): void {
@@ -1147,7 +1372,11 @@ class KomgaBridgeImpl {
         const entry = write.pending;
         const { payload } = entry;
         const controller = new AbortController();
-        const request = { entry, controller };
+        let settle: () => void = () => {};
+        const promise = new Promise<void>((resolve) => {
+            settle = resolve;
+        });
+        const request = { entry, controller, promise };
         const storageKey = this.pendingProgressKey(bookId);
         write.pending = undefined;
         write.ready = false;
@@ -1177,13 +1406,15 @@ class KomgaBridgeImpl {
                 write.pending = entry;
             }
         }
-        if (write.inFlight !== request || this.progressWrites.get(bookId) !== write) return;
-        write.inFlight = undefined;
-        if (!write.pending) {
-            this.progressWrites.delete(bookId);
-        } else if (write.ready) {
-            void this.sendProgressWrite(bookId);
+        if (write.inFlight === request && this.progressWrites.get(bookId) === write) {
+            write.inFlight = undefined;
+            if (!write.pending) {
+                this.progressWrites.delete(bookId);
+            } else if (write.ready) {
+                void this.sendProgressWrite(bookId);
+            }
         }
+        settle();
     }
 
     public flushAllProgress(unloading = false): void {

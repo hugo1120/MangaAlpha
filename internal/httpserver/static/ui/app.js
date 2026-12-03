@@ -783,9 +783,18 @@
   function recoverUserContext() {
     state.authCheckedAt = 0;
     closeModal();
+    if (typeof clearProtectedDom === 'function') {
+      clearProtectedDom();
+    } else {
+      const app = typeof document !== 'undefined' ? document.getElementById('app') : null;
+      if (app) {
+        app.innerHTML = '';
+        if (app.style) app.style.visibility = '';
+        if (typeof app.removeAttribute === 'function') app.removeAttribute('inert');
+      }
+      if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+    }
     if (!state.authRecovering) {
-      const app = document.getElementById('app');
-      if (app) app.innerHTML = '';
       state.authRecovering = true;
       void Promise.resolve(route()).catch(() => {}).finally(() => { state.authRecovering = false; });
     }
@@ -798,6 +807,17 @@
   function recoverUnauthorized(data) {
     state.authCheckedAt = 0;
     closeModal();
+    if (typeof clearProtectedDom === 'function') {
+      clearProtectedDom();
+    } else {
+      const app = typeof document !== 'undefined' ? document.getElementById('app') : null;
+      if (app) {
+        app.innerHTML = '';
+        if (app.style) app.style.visibility = '';
+        if (typeof app.removeAttribute === 'function') app.removeAttribute('inert');
+      }
+      if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+    }
     if (data?.error === 'SETUP_REQUIRED') {
       navigate('/setup', true);
     } else if (location.pathname !== '/login') {
@@ -1125,7 +1145,8 @@
     if (replace) {
       history.replaceState(null, '', target);
     } else {
-      history.pushState(null, '', target);
+      const fromPath = location.pathname;
+      history.pushState({ fromPath }, '', target);
       if ('scrollRestoration' in history) history.scrollRestoration = 'auto';
     }
     return route({ reuseAuth: true, scrollTop });
@@ -1137,6 +1158,20 @@
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     const href = a.getAttribute('href');
     if (!href || href.startsWith('/reader/') || href.startsWith('http')) return;
+    if (a.hasAttribute('data-nav-back')) {
+      let targetPathname = href;
+      try {
+        targetPathname = new URL(href, location.origin || 'http://localhost').pathname;
+      } catch (_) {
+        targetPathname = href.split(/[?#]/)[0] || '/';
+      }
+      if (typeof history !== 'undefined' && history.state && history.state.fromPath === targetPathname &&
+          history.length > 1 && typeof history.back === 'function') {
+        e.preventDefault();
+        history.back();
+        return;
+      }
+    }
     e.preventDefault();
     navigate(href, false, a.closest('[data-series-id]'));
   });
@@ -1150,6 +1185,7 @@
 
   function renderShell(activeNav, innerHTML, searchVal = '') {
     const app = document.getElementById('app');
+    if (typeof unmaskApp === 'function') unmaskApp();
     const admin = isAdminUser();
     const accountLink = '/account';
     app.innerHTML = `
@@ -1307,6 +1343,7 @@
   function renderSetup() {
     document.title = '初始化管理员 · MangaAlpha';
     const app = document.getElementById('app');
+    if (typeof unmaskApp === 'function') unmaskApp();
     app.innerHTML = `
       <div class="auth-screen">
         <form class="auth-card" id="setup-form">
@@ -1382,6 +1419,7 @@
     const params = new URLSearchParams(location.search);
     const redirect = params.get('redirect') || '/';
     const app = document.getElementById('app');
+    if (typeof unmaskApp === 'function') unmaskApp();
     app.innerHTML = `
       <div class="auth-screen">
         <form class="auth-card" id="login-form">
@@ -1617,7 +1655,7 @@
 
   // --- Libraries Browse View ---
 
-  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null, scrollTop = false, shelfAnchor = null } = {}) {
+  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null, scrollTop = false, shelfAnchor = null, throwOnAccessError = false, throwOnError = false } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.shelfReqSeq = (state.shelfReqSeq || 0) + 1);
     const startPathname = location.pathname || '';
@@ -2267,6 +2305,7 @@
       return true;
     } catch (err) {
       if (!isStillCurrent() || (typeof isAbortError === 'function' && isAbortError(err))) return false;
+      if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
       if (silent) return false;
       const skeleton = document.getElementById('library-skeleton');
       if (skeleton) skeleton.remove();
@@ -2678,7 +2717,7 @@
     };
   }
 
-  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, booksLimit } = {}) {
+  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, throwOnAccessError = false, throwOnError = false, booksLimit } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
     const uid = currentUserId();
@@ -2727,7 +2766,16 @@
         navigate('/libraries');
         return false;
       }
-      if (!silent) toast(err.message, 'error');
+      if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
+      if (!silent) {
+        document.title = 'MangaAlpha';
+        const content = document.getElementById('page-content');
+        if (content) {
+          content.innerHTML = `<section class="section"><div class="empty-box">无法加载该作品：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+        } else {
+          toast(err.message, 'error');
+        }
+      }
       return false;
     }
   }
@@ -5350,7 +5398,7 @@
     });
   }
 
-  async function renderBookDetail(bookID, { boundNSFW = false, silent = false } = {}) {
+  async function renderBookDetail(bookID, { boundNSFW = false, silent = false, throwOnAccessError = false, throwOnError = false } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.bookDetailReqSeq = (state.bookDetailReqSeq || 0) + 1);
     const uid = state.auth.userId || '';
@@ -5391,7 +5439,16 @@
         navigate('/libraries');
         return false;
       }
-      if (!silent) toast(err.message, 'error');
+      if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
+      if (!silent) {
+        document.title = 'MangaAlpha';
+        const content = document.getElementById('page-content');
+        if (content) {
+          content.innerHTML = `<section class="section"><div class="empty-box">无法加载该单册：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+        } else {
+          toast(err.message, 'error');
+        }
+      }
       return false;
     }
   }
@@ -5421,7 +5478,7 @@
 
     content.innerHTML = `
       <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted);overflow-wrap:anywhere;word-break:break-word">
-        <a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav style="color:var(--accent)">← ${b.oneshot ? '返回作品' : '返回系列'}：${esc(detail.seriesTitle || detail.originalSeries)}</a>
+        <a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav data-nav-back style="color:var(--accent)">← ${b.oneshot ? '返回作品' : '返回系列'}：${esc(detail.seriesTitle || detail.originalSeries)}</a>
       </div>
 
       <section class="detail-hero">
@@ -11162,7 +11219,7 @@
     }
   }
 
-  async function renderCollectionDetail(collectionID) {
+  async function renderCollectionDetail(collectionID, { throwOnAccessError = false, throwOnError = false } = {}) {
     const seq = routeSeq;
     renderShell('collections', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载收藏夹…</p></div>`);
     try {
@@ -11178,7 +11235,7 @@
       if (!content) return;
       content.innerHTML = `
         <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted)">
-          <a href="/collections" data-nav style="color:var(--accent)">← 返回收藏夹列表</a>
+          <a href="/collections" data-nav data-nav-back style="color:var(--accent)">← 返回收藏夹列表</a>
           <span> / </span>
           <span>${esc(col.name)}</span>
         </div>
@@ -11292,7 +11349,14 @@
       });
     } catch (err) {
       if (seq !== routeSeq) return;
-      toast(err.message, 'error');
+      if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
+      document.title = 'MangaAlpha';
+      const content = document.getElementById('page-content');
+      if (content) {
+        content.innerHTML = `<section class="section"><div class="empty-box">无法加载该收藏夹：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+      } else {
+        toast(err.message, 'error');
+      }
     }
   }
 
@@ -11361,23 +11425,29 @@
     }
   }
 
-  async function renderReadListDetail(readListID) {
+  let readListRenderSeq = 0;
+  async function renderReadListDetail(readListID, { silent = false, throwOnAccessError = false, throwOnError = false } = {}) {
     const seq = routeSeq;
-    renderShell('readlists', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读列表…</p></div>`);
+    const rlSeq = ++readListRenderSeq;
+    const startPath = location.pathname;
+    const isCurrent = () => seq === routeSeq && rlSeq === readListRenderSeq && location.pathname === startPath;
+    const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    if (!silent) renderShell('readlists', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读列表…</p></div>`);
     try {
       const [rl, booksPage] = await Promise.all([
         api(`/api/v1/readlists/${encodeURIComponent(readListID)}`),
         api(`/api/v1/readlists/${encodeURIComponent(readListID)}/books?unpaged=true`),
         ensureLibrariesLoaded(),
       ]);
-      if (seq !== routeSeq) return;
+      if (!isCurrent()) return false;
       const books = (booksPage && booksPage.content) || [];
       document.title = `${rl.name} · 阅读列表 · MangaAlpha`;
       const content = document.getElementById('page-content');
-      if (!content) return;
+      if (!content) return false;
       content.innerHTML = `
         <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted)">
-          <a href="/readlists" data-nav style="color:var(--accent)">← 返回阅读列表</a>
+          <a href="/readlists" data-nav data-nav-back style="color:var(--accent)">← 返回阅读列表</a>
           <span> / </span>
           <span>${esc(rl.name)}</span>
         </div>
@@ -11484,9 +11554,23 @@
           saveBookOrder(visibleIDs.filter((id) => id !== bid));
         };
       });
+      if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
+      }
+      return true;
     } catch (err) {
-      if (seq !== routeSeq) return;
-      toast(err.message, 'error');
+      if (!isCurrent()) return false;
+      if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
+      if (!silent) {
+        document.title = 'MangaAlpha';
+        const content = document.getElementById('page-content');
+        if (content) {
+          content.innerHTML = `<section class="section"><div class="empty-box">无法加载该阅读列表：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+        } else {
+          toast(err.message, 'error');
+        }
+      }
+      return false;
     }
   }
 
@@ -11627,13 +11711,36 @@
 
   let historyRenderSeq = 0;
 
-  async function renderHistory() {
+  async function renderHistory({ silent = false, throwOnAccessError = false, throwOnError = false } = {}) {
     const seq = routeSeq;
     const hSeq = ++historyRenderSeq;
+    const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    let restoredScroll = false;
+    const restoreScroll = () => {
+      if (!silent || restoredScroll) return;
+      restoredScroll = true;
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
+      }
+    };
     document.title = '阅读历史 · MangaAlpha';
     const sp = new URLSearchParams(location.search);
     const search = (sp.get('search') || '').trim();
-    renderShell('history', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读历史…</p></div>`);
+    const historyViewKey = `${search}|${mergedWorks() ? 1 : 0}`;
+    if (!silent || !state.historyView || state.historyView.key !== historyViewKey) {
+      state.historyView = { key: historyViewKey, pages: 1 };
+    }
+    const targetPages = silent
+      ? Math.max(1, Number(state.historyView && state.historyView.pages) || 1)
+      : 1;
+    const expandedKeys = silent && typeof document !== 'undefined' &&
+      typeof document.querySelectorAll === 'function'
+      ? Array.from(document.querySelectorAll('[data-hist-toggle][aria-expanded="true"]'))
+        .map((el) => el.getAttribute('data-hist-toggle'))
+        .filter(Boolean)
+      : [];
+    if (!silent) renderShell('history', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读历史…</p></div>`);
 
     const PAGE_SIZE = 30;
     const loadedGroups = [];
@@ -11751,6 +11858,9 @@
             const ok = await fetchBatch();
             if (!ok || seq !== routeSeq || hSeq !== historyRenderSeq) return;
             loadingMore = false;
+            if (state.historyView && state.historyView.key === historyViewKey) {
+              state.historyView.pages = Math.max(1, nextPage);
+            }
             paint();
           } catch (err) {
             loadingMore = false;
@@ -11759,15 +11869,48 @@
           }
         };
       }
+      if (expandedKeys.length) {
+        expandedKeys.forEach((key) => {
+          const btn = typeof content.querySelector === 'function'
+            ? content.querySelector(`button[data-hist-toggle="${CSS.escape(key)}"]`) : null;
+          const list = typeof content.querySelector === 'function'
+            ? content.querySelector(`[data-hist-children="${CSS.escape(key)}"]`) : null;
+          if (!btn || !list) return;
+          list.removeAttribute('hidden');
+          btn.setAttribute('aria-expanded', 'true');
+          btn.textContent = `▾ 收起当天其余 ${btn.getAttribute('data-hist-count') || '0'} 卷`;
+        });
+      }
+      restoreScroll();
     };
 
     try {
-      await Promise.all([ensureLibrariesLoaded(), fetchBatch()]);
+      // Start the first page immediately (matching the legacy parallel fetch) so a
+      // non-silent render paints without waiting for library metadata.
+      const librariesReady = ensureLibrariesLoaded();
+      librariesReady.catch(() => {});
+      while (nextPage < targetPages) {
+        const before = nextPage;
+        const ok = await fetchBatch();
+        if (!ok || seq !== routeSeq || hSeq !== historyRenderSeq) return;
+        if (nextPage === before) break;
+      }
+      await librariesReady;
       if (seq !== routeSeq || hSeq !== historyRenderSeq) return;
+      state.historyView = { key: historyViewKey, pages: Math.max(1, nextPage) };
       paint();
     } catch (err) {
       if (seq !== routeSeq || hSeq !== historyRenderSeq) return;
-      toast(err.message, 'error');
+      if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
+      if (!silent) {
+        document.title = 'MangaAlpha';
+        const content = document.getElementById('page-content');
+        if (content) {
+          content.innerHTML = `<section class="section"><div class="empty-box">无法加载阅读历史：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+        } else {
+          toast(err.message, 'error');
+        }
+      }
     }
   }
 
@@ -13189,6 +13332,21 @@
   // --- Reader Return Silent Refresh ---
 
   let readerReturnSeq = 0;
+  let readerReturnRecheckTimer = null;
+
+  function isAccessRevokedError(err) {
+    return Boolean(err && (err.status === 403 || err.status === 404 ||
+      err.code === 'FORBIDDEN' || err.code === 'NOT_FOUND'));
+  }
+
+  function libraryIdSetChanged(previous, next) {
+    const prev = Array.isArray(previous)
+      ? previous.map((lib) => String(lib && lib.id)).sort() : [];
+    const curr = Array.isArray(next)
+      ? next.map((lib) => String(lib && lib.id)).sort() : [];
+    if (prev.length !== curr.length) return true;
+    return curr.some((id, index) => id !== prev[index]);
+  }
 
   function patchSeriesCardProgress(cardEl, seriesObj) {
     if (!cardEl || !seriesObj) return;
@@ -13269,7 +13427,7 @@
     }
   }
 
-  async function handleReaderReturn(detail) {
+  async function handleReaderReturn(detail, { failOnAccessError = false } = {}) {
     const uid = currentUserId();
     if (!uid) return;
     const payload = detail && typeof detail === 'object' ? detail : {};
@@ -13299,14 +13457,43 @@
       try {
         const book = await api(`/api/v1/books/${encodeURIComponent(bookId)}`, opts);
         return book && book.seriesId ? String(book.seriesId) : '';
-      } catch (_) {
+      } catch (err) {
+        if (failOnAccessError || isAccessRevokedError(err)) throw err;
         return '';
       }
+    };
+    const silentOpts = failOnAccessError
+      ? { silent: true, throwOnAccessError: true, throwOnError: true }
+      : { silent: true, throwOnAccessError: true };
+    let failedClosed = false;
+    const scheduleSyncRecheck = () => {
+      if (payload.syncPending !== true) return;
+      if (readerReturnRecheckTimer !== null) clearTimeout(readerReturnRecheckTimer);
+      const expectedSeq = routeSeq;
+      const expectedPath = location.pathname;
+      const expectedSearch = location.search;
+      const expectedUid = currentUserId();
+      readerReturnRecheckTimer = setTimeout(() => {
+        readerReturnRecheckTimer = null;
+        if (routeSeq !== expectedSeq || currentUserId() !== expectedUid) return;
+        if (location.pathname !== expectedPath || location.search !== expectedSearch) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        void handleReaderReturn({ ...payload, syncPending: false }, { failOnAccessError });
+      }, 450);
     };
 
     try {
       // 1. Home (/): silently refresh Continue Reading + matching poster cards without resetting scroll
       if (pathname === '/' || pathname === '') {
+        if (failOnAccessError) {
+          const libs = await api('/api/v1/libraries', opts);
+          if (!isStillCurrent()) return;
+          if (libraryIdSetChanged(state.libraries, libs)) {
+            await renderHome();
+            return;
+          }
+          state.libraries = Array.isArray(libs) ? libs : [];
+        }
         const tasks = [];
         const continueSize = displayPref('homeContinueSize');
         const contEl = document.getElementById('home-continue');
@@ -13318,7 +13505,9 @@
                 const slot = document.getElementById('home-continue');
                 if (slot) slot.innerHTML = renderHomeContinueHTML(res);
               })
-              .catch(() => {}),
+              .catch((err) => {
+                if (failOnAccessError) throw err;
+              }),
           );
         }
         tasks.push(
@@ -13329,7 +13518,9 @@
             const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
             if (!isStillCurrent() || !updatedSeries) return;
             findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
-          }).catch(() => {}),
+          }).catch((err) => {
+            if (failOnAccessError || isAccessRevokedError(err)) throw err;
+          }),
         );
         await Promise.all(tasks);
         if (isStillCurrent()) restoreScroll();
@@ -13341,8 +13532,8 @@
       if (seriesMatch) {
         const currentSeriesID = decodeURIComponent(seriesMatch[1]);
         const expectedReqSeq = (state.seriesDetailReqSeq || 0) + 1;
-        const refreshed = await renderSeriesDetail(currentSeriesID, { silent: true });
-        if (!refreshed && isStillCurrent() && state.seriesDetailReqSeq === expectedReqSeq) {
+        const refreshed = await renderSeriesDetail(currentSeriesID, silentOpts);
+        if (!refreshed && isStillCurrent() && state.seriesDetailReqSeq === expectedReqSeq && !failOnAccessError) {
           applyOptimisticOneShotProgress(payload);
           restoreScroll();
         }
@@ -13353,7 +13544,7 @@
       const bookMatch = pathname.match(/^\/books?\/([^/]+)$/);
       if (bookMatch) {
         const currentBookID = decodeURIComponent(bookMatch[1]);
-        await renderBookDetail(currentBookID, { silent: true });
+        await renderBookDetail(currentBookID, silentOpts);
         return;
       }
 
@@ -13364,6 +13555,23 @@
         const hasReadStatusFilter = Boolean((sp.get('read_status') || '').trim());
         const targetSid = await resolveTargetSeriesId();
         if (!isStillCurrent()) return;
+        if (failOnAccessError) {
+          const libs = await api('/api/v1/libraries', opts);
+          if (!isStillCurrent()) return;
+          const nextLibraries = Array.isArray(libs) ? libs : [];
+          if (libraryID && !nextLibraries.some((lib) => String(lib && lib.id) === libraryID)) {
+            failedClosed = true;
+            clearProtectedDom();
+            await route();
+            return;
+          }
+          const changed = libraryIdSetChanged(state.libraries, nextLibraries);
+          state.libraries = nextLibraries;
+          if (changed || (!targetSid && (pathname === '/libraries' || libraryID))) {
+            await renderLibraries(libraryID, silentOpts);
+            return;
+          }
+        }
         const matchedCards = targetSid ? findSeriesCards(targetSid) : [];
         if (!hasReadStatusFilter && matchedCards.length > 0) {
           const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
@@ -13379,7 +13587,7 @@
         const isRandomSort = sort.trim().toLowerCase().includes('random');
         const infinite = Boolean(displayPref('shelfInfiniteScroll')) && !isRandomSort;
         if (typeof renderLibraries === 'function' && infinite) {
-          await renderLibraries(libraryID, { silent: true });
+          await renderLibraries(libraryID, silentOpts);
           return;
         }
         const rawPage = Math.max(0, parseInt(sp.get('page') || '0', 10) || 0);
@@ -13405,7 +13613,7 @@
         if (!isStillCurrent()) return;
         const items = (res && res.content) || [];
         if (typeof renderLibraries === 'function') {
-          await renderLibraries(libraryID, { silent: true, prefetchedRes: res });
+          await renderLibraries(libraryID, { ...silentOpts, prefetchedRes: res });
           return;
         }
         const liveGrid = document.getElementById('library-cards');
@@ -13422,6 +13630,28 @@
 
       // 5. Collection Detail (/collections/:id): patch matching series cards in-place
       if (pathname.startsWith('/collections/')) {
+        const cid = decodeURIComponent(pathname.slice('/collections/'.length));
+        if (failOnAccessError) {
+          const seriesPage = await api(`/api/v1/collections/${encodeURIComponent(cid)}/series?unpaged=true`, opts);
+          if (!isStillCurrent()) return;
+          const visibleIds = new Set(
+            ((seriesPage && seriesPage.content) || [])
+              .map((item) => (item && item.id != null ? String(item.id) : ''))
+              .filter(Boolean),
+          );
+          const renderedCards = typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
+            ? Array.from(document.querySelectorAll('[data-series-id]'))
+            : [];
+          const hasStaleCard = renderedCards.some((card) => {
+            const sid = card && typeof card.getAttribute === 'function' ? card.getAttribute('data-series-id') : '';
+            return Boolean(sid) && !visibleIds.has(sid);
+          });
+          if (hasStaleCard && typeof renderCollectionDetail === 'function') {
+            await renderCollectionDetail(cid, { throwOnAccessError: true, throwOnError: true });
+            restoreScroll();
+            return;
+          }
+        }
         const targetSid = await resolveTargetSeriesId();
         if (!targetSid || !isStillCurrent()) return;
         if (findSeriesCards(targetSid).length === 0) return;
@@ -13429,9 +13659,273 @@
         if (!isStillCurrent() || !updatedSeries) return;
         findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
         restoreScroll();
+        return;
       }
-    } catch (_) {
+
+      // 6. ReadList Detail (/readlists/:id): silently refresh progress and keep scroll
+      const readListMatch = pathname.match(/^\/readlists\/([^/]+)$/);
+      if (readListMatch) {
+        await renderReadListDetail(decodeURIComponent(readListMatch[1]), silentOpts);
+        return;
+      }
+
+      // 7. Reading History (/history): silently refresh the timeline and keep scroll
+      if (pathname === '/history') {
+        await renderHistory(silentOpts);
+        return;
+      }
+    } catch (err) {
+      if (!isStillCurrent()) return;
+      if (err && (err.status === 401 || err.status === 409)) return;
+      if (isAccessRevokedError(err)) {
+        failedClosed = true;
+        clearProtectedDom();
+        await route();
+        return;
+      }
+      if (failOnAccessError) {
+        failedClosed = true;
+        clearProtectedDom();
+        renderBfcacheVisibilityRetry(err);
+        return;
+      }
       // Silent refresh must never disrupt reading flow with error toasts.
+    } finally {
+      if (!failedClosed && isStillCurrent()) scheduleSyncRecheck();
+    }
+  }
+
+  function consumeWebReaderReturnHint(expectedUserId) {
+    try {
+      const raw = sessionStorage.getItem('fk115_web_reader_return_v1');
+      if (!raw) return null;
+      sessionStorage.removeItem('fk115_web_reader_return_v1');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const ts = Number(parsed.ts);
+      if (!Number.isFinite(ts) || Date.now() - ts > 10 * 60 * 1000) return null;
+      if (String(parsed.userId || '') !== String(expectedUserId || '')) return null;
+      if (parsed.entryPathname !== undefined &&
+          (typeof parsed.entryPathname !== 'string' || (parsed.entryPathname && !parsed.entryPathname.startsWith('/')))) {
+        return null;
+      }
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function maskApp() {
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (!appEl) return;
+    if (appEl.style) appEl.style.visibility = 'hidden';
+    if (typeof appEl.setAttribute === 'function') appEl.setAttribute('inert', '');
+  }
+
+  function unmaskApp() {
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (!appEl) return;
+    if (appEl.style) appEl.style.visibility = '';
+    if (typeof appEl.removeAttribute === 'function') appEl.removeAttribute('inert');
+  }
+
+  function clearProtectedDom() {
+    try {
+      const modalRoot = typeof document !== 'undefined' ? document.getElementById('modal-root') : null;
+      if (modalRoot && modalRoot.firstElementChild && typeof closeModal === 'function') closeModal();
+    } catch (_) { /* modal teardown must never block the fail-closed path */ }
+    if (typeof closeConfirmModal === 'function') {
+      try { closeConfirmModal(false); } catch (_) { /* ignore */ }
+    }
+    if (typeof stopPolling === 'function') {
+      try { stopPolling(); } catch (_) { /* ignore */ }
+    }
+    if (typeof teardownShelfObserver === 'function') {
+      try { teardownShelfObserver(); } catch (_) { /* ignore */ }
+    }
+    state.seriesBooks = null;
+    state.libraries = [];
+    state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
+    state.historyView = null;
+    state.shelfView = null;
+    if (typeof resetDisplayPrefs === 'function') {
+      try { resetDisplayPrefs(); } catch (_) { /* ignore */ }
+    }
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (appEl) {
+      appEl.innerHTML = '';
+      if (appEl.style) appEl.style.visibility = '';
+      if (typeof appEl.removeAttribute === 'function') appEl.removeAttribute('inert');
+    }
+    if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+  }
+
+  let bfcacheMaskSeq = 0;
+
+  async function fetchBfcacheAuthStatus(authTimeoutMs) {
+    const ms = Number(authTimeoutMs) > 0 ? Number(authTimeoutMs) : 8000;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const reqOpts = controller ? { allow401: true, signal: controller.signal } : { allow401: true };
+    if (typeof setTimeout !== 'function') {
+      return api('/admin/api/auth/status', reqOpts);
+    }
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if (controller) {
+          try { controller.abort(); } catch (_) { /* ignore */ }
+        }
+        const err = new Error('auth status check timed out');
+        err.code = 'AUTH_STATUS_TIMEOUT';
+        err.isTimeout = true;
+        reject(err);
+      }, ms);
+    });
+    try {
+      return await Promise.race([api('/admin/api/auth/status', reqOpts), timeoutPromise]);
+    } finally {
+      if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+    }
+  }
+
+  function renderBfcacheVisibilityRetry(err) {
+    const rawMsg = (err && err.message) ? String(err.message) : '网络异常';
+    const safeMsg = typeof esc === 'function' ? esc(rawMsg) : rawMsg;
+    const body = `
+      <section class="section">
+        <div class="empty-box">
+          <p style="margin:0 0 12px">暂时无法验证当前页面的最新内容与访问权限：${safeMsg}</p>
+          <div style="display:flex;justify-content:center;flex-wrap:wrap;gap:8px">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-bfcache-retry">重试</button>
+            <a href="/" data-nav class="btn btn-sm">返回书架首页</a>
+          </div>
+        </div>
+      </section>`;
+    if (typeof renderShell === 'function' && state.auth && state.auth.authenticated) {
+      renderShell('', body);
+    } else {
+      const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+      if (appEl) {
+        appEl.innerHTML = `<div class="auth-screen"><div class="auth-card">${body}</div></div>`;
+      }
+      unmaskApp();
+    }
+    if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+    const retryBtn = typeof document !== 'undefined' ? document.getElementById('btn-bfcache-retry') : null;
+    if (retryBtn) {
+      retryBtn.disabled = false;
+      retryBtn.textContent = '重试';
+      retryBtn.onclick = () => route();
+    }
+  }
+
+  function renderBfcacheAuthRetry(err, authTimeoutMs, expectedSeq) {
+    const isTimeout = Boolean(err && (err.isTimeout || err.code === 'AUTH_STATUS_TIMEOUT'));
+    const msg = isTimeout
+      ? '登录状态复核超时，请稍后重试。'
+      : '暂时无法验证登录状态，请检查网络或稍后重试。';
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (appEl) {
+      appEl.innerHTML = `
+        <div class="auth-screen">
+          <div class="auth-card">
+            <h2 style="margin:0 0 8px">登录状态复核失败</h2>
+            <p style="margin:0 0 16px;color:var(--text-secondary)">${msg}</p>
+            <div style="display:flex;flex-wrap:wrap;gap:8px">
+              <button type="button" class="btn btn-primary" id="btn-bfcache-retry">重试</button>
+              <a href="/login" data-nav class="btn">前往登录</a>
+            </div>
+          </div>
+        </div>`;
+    }
+    unmaskApp();
+    if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+    const retryBtn = typeof document !== 'undefined' ? document.getElementById('btn-bfcache-retry') : null;
+    if (retryBtn) {
+      retryBtn.disabled = false;
+      retryBtn.textContent = '重试';
+      retryBtn.onclick = async () => {
+        if (retryBtn.disabled) return;
+        retryBtn.disabled = true;
+        retryBtn.textContent = '复核中…';
+        try {
+          const st = await fetchBfcacheAuthStatus(authTimeoutMs);
+          if (expectedSeq !== routeSeq) return;
+          if (st && typeof st === 'object') {
+            state.auth = st;
+            state.authCheckedAt = Date.now();
+          }
+          clearProtectedDom();
+          await route();
+        } catch (retryErr) {
+          if (expectedSeq !== routeSeq) return;
+          state.authCheckedAt = 0;
+          state.auth = {
+            claimed: Boolean(state.auth && state.auth.claimed),
+            authenticated: false,
+            userId: '',
+            username: '',
+          };
+          clearProtectedDom();
+          renderBfcacheAuthRetry(retryErr, authTimeoutMs, expectedSeq);
+        }
+      };
+    }
+  }
+
+  async function handleBfcacheReturn({ authTimeoutMs = 8000 } = {}) {
+    const seq = routeSeq;
+    const prevUid = currentUserId();
+    const prevAuth = Boolean(state.auth && state.auth.authenticated);
+    const prevShowNsfw = Boolean(state.auth && state.auth.showNsfw);
+    const returnHint = prevUid ? consumeWebReaderReturnHint(prevUid) : null;
+    state.authCheckedAt = 0;
+    if (!prevAuth) {
+      clearProtectedDom();
+      await route();
+      return;
+    }
+    const maskToken = ++bfcacheMaskSeq;
+    // Synchronously hide the old bfcache DOM until the account and permissions are
+    // re-verified. The scroll height is preserved so a legitimate restore does not jump.
+    maskApp();
+    let st;
+    try {
+      st = await fetchBfcacheAuthStatus(authTimeoutMs);
+    } catch (err) {
+      if (seq !== routeSeq || maskToken !== bfcacheMaskSeq) {
+        if (maskToken === bfcacheMaskSeq) unmaskApp();
+        return;
+      }
+      clearProtectedDom();
+      state.authCheckedAt = 0;
+      // Keep `claimed` so a transient 503 or timeout does not bounce a configured server to /setup.
+      state.auth = {
+        claimed: Boolean(state.auth && state.auth.claimed),
+        authenticated: false,
+        userId: '',
+        username: '',
+      };
+      renderBfcacheAuthRetry(err, authTimeoutMs, seq);
+      return;
+    }
+    if (seq !== routeSeq || maskToken !== bfcacheMaskSeq) {
+      // A newer route is already painting; only restore visibility if no newer mask owns #app.
+      if (maskToken === bfcacheMaskSeq) unmaskApp();
+      return;
+    }
+    if (!st || !st.claimed || !st.authenticated ||
+        String(st.userId || '') !== prevUid || Boolean(st.showNsfw) !== prevShowNsfw) {
+      clearProtectedDom();
+      await route();
+      return;
+    }
+    state.auth = st;
+    state.authCheckedAt = Date.now();
+    try {
+      await handleReaderReturn(returnHint || {}, { failOnAccessError: true });
+    } finally {
+      if (maskToken === bfcacheMaskSeq) unmaskApp();
     }
   }
 
@@ -13439,6 +13933,9 @@
     if (typeof window.addEventListener === 'function') {
       window.addEventListener('mangaalpha:reader-return', (event) => {
         handleReaderReturn(event && event.detail ? event.detail : {});
+      });
+      window.addEventListener('pageshow', (event) => {
+        if (event && event.persisted) void handleBfcacheReturn();
       });
     }
     window.__mangaalphaOnReaderReturn = (detail) => handleReaderReturn(detail || {});
@@ -13477,8 +13974,27 @@
   }
 
   let routeSeq = 0;
-  async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = null } = {}) {
+  async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = undefined } = {}) {
+    if (shelfAnchor === undefined) {
+      try {
+        shelfAnchor = (typeof history !== 'undefined' && history.state) ? (history.state.shelfAnchor ?? null) : null;
+      } catch (_) {
+        shelfAnchor = null;
+      }
+    }
     const seq = ++routeSeq;
+    const maskedApp = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (maskedApp && ((maskedApp.style && maskedApp.style.visibility === 'hidden') ||
+        (typeof maskedApp.hasAttribute === 'function' && maskedApp.hasAttribute('inert')))) {
+      if (typeof clearProtectedDom === 'function') {
+        clearProtectedDom();
+      } else {
+        maskedApp.innerHTML = '';
+        if (maskedApp.style) maskedApp.style.visibility = '';
+        if (typeof maskedApp.removeAttribute === 'function') maskedApp.removeAttribute('inert');
+        if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+      }
+    }
     closeActionMenu();
     if (state.pollFn) stopPolling();
     teardownShelfObserver();
@@ -13527,6 +14043,25 @@
       }
     }
     updateFooterVersion(state.auth);
+    if (state.auth.authenticated && nextUserId && typeof consumeWebReaderReturnHint === 'function') {
+      let pendingReturnHint = null;
+      try {
+        pendingReturnHint = consumeWebReaderReturnHint(nextUserId);
+      } catch (_) {
+        pendingReturnHint = null;
+      }
+      if (pendingReturnHint && pendingReturnHint.syncPending === true &&
+          typeof handleReaderReturn === 'function' && typeof setTimeout === 'function') {
+        const hint = { ...pendingReturnHint, syncPending: false };
+        const hintSeq = seq;
+        setTimeout(() => {
+          if (hintSeq !== routeSeq) return;
+          if (String((state.auth && state.auth.userId) || '') !== nextUserId) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          void handleReaderReturn(hint);
+        }, 450);
+      }
+    }
     if (state.seriesBooks && !isSeriesPath(state.seriesBooks.seriesId)) state.seriesBooks = null;
     if (!state.auth.claimed) {
       state.seriesBooksViewOverride = { seriesId: '', mode: '' };

@@ -304,14 +304,34 @@
     if (window.MangaAlphaAndroid) return;
     event.preventDefault();
     bookTrigger = this;
-    byId('reader-link').href = this.getAttribute('href');
+    var readerLink = byId('reader-link');
+    if (readerLink && typeof readerLink.setAttribute === 'function') {
+      readerLink.setAttribute('href', this.getAttribute('href'));
+    } else if (readerLink) {
+      readerLink.href = this.getAttribute('href');
+    }
     modal.hidden = false;
-    byId('cancel').focus();
+    var cancelButton = byId('cancel');
+    if (cancelButton && typeof cancelButton.focus === 'function') cancelButton.focus();
   }
 
   function closeModal() {
     modal.hidden = true;
-    if (bookTrigger) bookTrigger.focus();
+    if (bookTrigger && typeof bookTrigger.focus === 'function') bookTrigger.focus();
+    bookTrigger = null;
+  }
+
+  function dismissBookModal(restoreFocus) {
+    if (modal.hidden) return;
+    modal.hidden = true;
+    if (restoreFocus && bookTrigger && typeof bookTrigger.focus === 'function') {
+      bookTrigger.focus();
+    }
+    bookTrigger = null;
+    var readerLink = byId('reader-link');
+    if (readerLink && typeof readerLink.removeAttribute === 'function') {
+      readerLink.removeAttribute('href');
+    }
   }
 
   function cancelCovers() {
@@ -642,8 +662,10 @@
   window.addEventListener('pagehide', function () {
     window.clearTimeout(resizeTimer);
     cancelCovers();
+    dismissBookModal(false);
   });
   window.addEventListener('pageshow', function (event) {
+    dismissBookModal(true);
     if (event.persisted && pageSize) load();
   });
   layout();

@@ -1437,12 +1437,142 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     }""",
         """    static useExit(): () => void {
         return useCallback(() => {
-            KomgaHostBridge.flushAllProgress();
             const { manga } = getReaderStore();
             const seriesId = manga ? KomgaHostBridge.getSeriesIdForManga(manga.id) : undefined;
-            window.location.assign(seriesId ? `/series/${encodeURIComponent(seriesId)}` : '/');
+            void KomgaHostBridge.exitToPrevious(seriesId);
         }, []);
     }""",
+    )
+
+    # 9b. Route every in-reader exit/title/link through the history-aware host bridge.
+    desktop_metadata = reader_overlay / "navigation/desktop/components/ReaderNavBarDesktopMetadata.tsx"
+    replace_exact(
+        desktop_metadata,
+        "import { Link as RouterLink } from 'react-router-dom';\n",
+        "import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';\n",
+    )
+    replace_exact(desktop_metadata, "import { AppRoutes } from '@/base/AppRoute.constants.ts';\n", "")
+    replace_exact(
+        desktop_metadata,
+        "    }) => (\n        <Stack>",
+        """    }) => {
+        const seriesId = KomgaHostBridge.getSeriesIdForManga(mangaId);
+        const seriesHref = seriesId ? `/series/${encodeURIComponent(seriesId)}` : '/';
+        return (
+        <Stack>""",
+    )
+    replace_exact(
+        desktop_metadata,
+        "        </Stack>\n    ),\n);",
+        "        </Stack>\n        );\n    },\n);",
+    )
+    replace_exact(
+        desktop_metadata,
+        """                    <Link
+                        component={RouterLink}
+                        to={AppRoutes.manga.path(mangaId)}
+                        sx={{ textDecoration: 'none', color: 'inherit' }}
+                    >
+                        {mangaTitle}
+                    </Link>""",
+        """                    <Link
+                        href={seriesHref}
+                        onClick={(e) => {
+                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                            e.preventDefault();
+                            void KomgaHostBridge.exitToSeries(seriesId);
+                        }}
+                        sx={{ textDecoration: 'none', color: 'inherit' }}
+                    >
+                        {mangaTitle}
+                    </Link>""",
+    )
+
+    replace_exact(
+        mobile_header,
+        "import { Link as RouterLink } from 'react-router-dom';\n",
+        "import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';\n",
+    )
+    replace_exact(mobile_header, "import { AppRoutes } from '@/base/AppRoute.constants.ts';\n", "")
+    replace_exact(
+        mobile_header,
+        "    const { id: mangaId, title } = manga ?? DEFAULT_MANGA;",
+        """    const { id: mangaId, title } = manga ?? DEFAULT_MANGA;
+    const seriesId = KomgaHostBridge.getSeriesIdForManga(mangaId);
+    const seriesHref = seriesId ? `/series/${encodeURIComponent(seriesId)}` : '/';""",
+    )
+    replace_exact(
+        mobile_header,
+        """                                    <Link
+                                        component={RouterLink}
+                                        to={AppRoutes.manga.path(mangaId)}
+                                        sx={{ textDecoration: 'none', color: 'inherit' }}
+                                    >
+                                        {title}
+                                    </Link>""",
+        """                                    <Link
+                                        href={seriesHref}
+                                        onClick={(e) => {
+                                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                                            e.preventDefault();
+                                            void KomgaHostBridge.exitToSeries(seriesId);
+                                        }}
+                                        sx={{ textDecoration: 'none', color: 'inherit' }}
+                                    >
+                                        {title}
+                                    </Link>""",
+    )
+
+    transition_page = root / "src/features/reader/viewer/components/ReaderTransitionPage.tsx"
+    replace_exact(
+        transition_page,
+        "import { Link } from 'react-router-dom';\n",
+        "import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';\n",
+    )
+    replace_exact(
+        transition_page,
+        "import { useBackButton } from '@/base/hooks/useBackButton.ts';\n",
+        "import { ReaderService } from '@/features/reader/services/ReaderService.ts';\n",
+    )
+    replace_exact(transition_page, "import { AppRoutes } from '@/base/AppRoute.constants.ts';\n", "")
+    replace_exact(
+        transition_page,
+        "    const manga = useReaderStore('manga');",
+        """    const manga = useReaderStore('manga');
+    const seriesId = manga ? KomgaHostBridge.getSeriesIdForManga(manga.id) : undefined;
+    const seriesHref = seriesId ? `/series/${encodeURIComponent(seriesId)}` : '/';""",
+    )
+    replace_exact(
+        transition_page,
+        "            const handleBack = useBackButton();",
+        "            const handleBack = ReaderService.useExit();",
+    )
+    replace_exact(
+        transition_page,
+        """                        <Button
+                            sx={{ flexGrow: 1 }}
+                            component={Link}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                            }}
+                            variant="contained"
+                            to={AppRoutes.manga.path(manga?.id ?? -1)}
+                        >
+                            {t`Exit to manga page`}
+                        </Button>""",
+        """                        <Button
+                            sx={{ flexGrow: 1 }}
+                            href={seriesHref}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                                e.preventDefault();
+                                void KomgaHostBridge.exitToSeries(seriesId);
+                            }}
+                            variant="contained"
+                        >
+                            {t`Exit to manga page`}
+                        </Button>""",
     )
 
     # 10. Streaming loading progress indicators & auto-webtoon front-5-page aspect-ratio probe

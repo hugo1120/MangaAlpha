@@ -28,18 +28,46 @@
 # 仅在修改了 web/reader/ 时需要重新编译阅读器检查
 bash scripts/build-reader.sh
 
-# 前端 JS 语法与脚本单测
+# 前端 JS 语法、脚本单测与性能脚手架单测
 node --check internal/httpserver/static/ui/app.js
 node --test scripts/*.test.cjs
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v
 
-# Go 格式化、竞态单测、静态检查与跨平台编译校验
+# Go 格式化、竞态单测（含第 1 层查询计划与零拆包结构门禁 TestPerf）、静态检查与跨平台编译校验
 gofmt -w cmd internal
 test -z "$(gofmt -l cmd internal)"
 go test -count=1 -race ./...
 go vet ./...
 GOOS=windows GOARCH=amd64 go vet ./...
 CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
+CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
 ```
+
+涉及 SQL 查询、书架列表、作品/单卷详情、归档流式读取或阅读器热路径的大改动，建议额外运行纯合成大库性能回归（无需任何真实数据库，见 [scripts/perf/README.md](./scripts/perf/README.md)）：
+
+```bash
+# 第 1 层定向复核（几秒内完成）
+go test -v ./internal/database -run TestPerf
+go test -v ./internal/httpserver -run TestPerf
+
+# 第 2 层纯合成大库（smoke / medium / c1 50 万卷）HTTP 分位数基准
+/tmp/perfseed --scale medium --seed 20261203 --out-dir /tmp/perf-medium --run-http-bench --http-rounds 3 --out-md /tmp/perf-medium.md
+```
+
+## 本地缺少工具链？直接用自己 Fork 的 GitHub Actions 跑全套检查
+
+如果本机没有安装 Go、Node.js、Playwright/Chromium 或 Android JDK/SDK，**完全可以直接在你自己 Fork 的仓库里免费运行 GitHub Actions**（无需任何仓库 Secrets，也无需等待主仓对首次贡献者的 PR 审批）：
+
+1. **在自己的 Fork 开启 Actions**：打开你 Fork 仓库的 **Actions** 页签，点击 **`I understand my workflows, go ahead and enable them`**。
+2. **推送分支自动跑全套 CI**：将提交推到你 Fork 的特性分支，GitHub Actions 会自动触发：
+   - **`CI`（`.github/workflows/test.yml`）**：完整执行前端 JS 检查、Node 单测、内置阅读器编译、`gofmt`、`go test -race ./...`（含第 1 层 `TestPerf` 查询计划与零拆包门禁）、`go vet`、`mangaalpha` 与 `perfseed` 纯 Go 编译及 `scripts/perf` 单测；
+   - **`Android`（`.github/workflows/android.yml`）**：改动 `android/` 或 `mobile/` 时自动运行 Android 单元测试与构建检查。
+3. **手动按需跑合成大库与弱网浏览器基准**：如果改动涉及 SQL、书架、详情、归档或阅读器性能，打开你 Fork 的 **Actions → `Performance Benchmark`（`.github/workflows/perf-bench.yml`）→ `Run workflow`**：
+   - 选择你的 PR 分支、`scale`（推荐先选 `smoke` 或 `medium`，大改可选 `c1` 50 万卷）；
+   - 如需前后对比，在 `baseline_ref` 填入基线分支/标签（如 `main` 或 `v3.7.0`；请确保你的 Fork 已同步该分支或标签）；
+   - 跑完后直接在运行页的 **Summary** 查看汇总表，或在底部下载 `perf-report-*` Artifact，将链接或结果摘要附到 PR 描述中即可。
+
+> 提示：仅正式发版签名（`release.yml` / `android-package.yml`）与 Docker Hub 推送需要仓库 Secrets；日常开发验证涉及的 `CI`、`Android` 与 `Performance Benchmark` 工作流均为**零 Secret 依赖**，在任意个人 Fork 上都能直接完整运行。
 
 ## 审查与合并说明
 

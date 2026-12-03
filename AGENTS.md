@@ -34,18 +34,23 @@
 bash scripts/build-reader.sh
 node --check internal/httpserver/static/ui/app.js
 node --test scripts/*.test.cjs
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v
 gofmt -w cmd internal
 go test -count=1 -race ./...
 go vet ./...
 GOOS=windows GOARCH=amd64 go vet ./...
 CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
+CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
 ```
+
+提示：若本地缺少 Go / Node / Playwright / Android 工具链，可直接在个人 Fork 开启 GitHub Actions 运行零 Secret 依赖的 `CI`、`Android` 与手动触发的 `Performance Benchmark` 工作流（详见 `CONTRIBUTING.md` 与 `scripts/perf/README.md`）。
 
 注意：`internal/httpserver/static/reader_dist/` 的编译产物已被 `.gitignore` 忽略（仅保留 `placeholder.txt` 使无前端产物的纯 Go 单测可直接编译）。改动 `web/reader/` 或正式打包二进制/镜像前必须先运行 `bash scripts/build-reader.sh`（或 `make build`）。
 
 ## 目录职责
 
 - `cmd/server`：CLI 参数、Windows 系统托盘（`tray_windows.go`）、信号处理和进程生命周期。
+- `cmd/perfseed` + `internal/perfbench` + `scripts/perf`：纯合成大库性能回归测试套件（`smoke`/`medium`/`c1` 50 万卷合成生成器、Go HTTP 分位数基准、回环 Mock WebDAV/Range 与 Playwright LAN/WAN 跨版本交错对比；详见 `scripts/perf/README.md`）。
 - `internal/app`：组装数据库、115、WebDAV、Bangumi、扫描器、流水线、缓存、归档、缩略图、维护与 HTTP 服务，暴露 `Start()` / `ListenAddr()` / `Shutdown()` / `Close()`。
 - `internal/buildinfo`：版本号与 3.x 大版本代号元信息。
 - `internal/database`：SQLite schema、幂等升级迁移、多用户与权限表（`users.go`）、鉴权哈希（`argon2id` + `SHA-256`）、多存储源、联合库（`union.go`）、目录搜索与无内容 FTS5 索引（`catalog.go` / `search.go`）、多源元数据配置与顺延链表（`metadata_sources.go`）、已落库分卷元数据的系列聚合（`series_books_metadata.go`）、收藏夹与阅读列表（`collections.go`）、阅读进度与历史墓碑（`progress.go`）、OPDS 映射（`opds.go`）、书架缓存（`shelf_cache.go`）。

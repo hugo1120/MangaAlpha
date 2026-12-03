@@ -223,7 +223,9 @@ systemctl --user start fake-komga-115
 - [docs/METADATA_SOURCES.md](docs/METADATA_SOURCES.md)：开放元数据市场（`repo.json`）、离线索引规范、标签翻译词典、脱敏映射包与 SSRF 防护规范
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构、鉴权、多源流式读取、多源元数据中心与内置阅读器原理
 - [docs/REVERSE_PROXY.md](docs/REVERSE_PROXY.md)：公网部署安全清单与 Caddy / Nginx / NPM / Cloudflare Tunnel HTTPS 反向代理示例
-- [docs/RELEASING.md](docs/RELEASING.md)：维护者的发版、产物验证与 Docker `latest` 切换流程
+- [docs/RELEASING.md](docs/RELEASING.md)：维护者的发版、性能回归校验、产物验证与 Docker `latest` 切换流程
+- [scripts/perf/README.md](scripts/perf/README.md)：纯合成大库（最高 50 万卷）三层性能回归测试套件与弱网跨版本对比说明
+- [CONTRIBUTING.md](CONTRIBUTING.md)：PR 贡献规范、本地自检命令及免配环境的个人 Fork GitHub Actions 指南
 - [AGENTS.md](AGENTS.md)：面向开发者与 AI 编程助手的仓库规范与构建指引
 - [SECURITY.md](SECURITY.md)：安全模型与敏感信息保护边界
 

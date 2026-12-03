@@ -31,9 +31,9 @@ SERIES = {"big": "bigSeriesId", "median": "medianSeriesId",
 BOOKS = {"first": "firstBookId", "mid": "midBookId",
          "last": "lastBookId", "union": "unionBookId"}
 ASSETS = {
-    "local": ("local", 50, ".cbz", ("localCbzBookId", "localReaderBookId", "cbzBookId")),
-    "pdf": ("local", 12, ".pdf", ("localPdfBookId", "pdfReaderBookId", "pdfBookId")),
-    "webdav": ("webdav", 50, ".cbz", ("webdavCbzBookId", "webdavReaderBookId", "webdavBookId")),
+    "local": ("local", 50, ".cbz", ("syntheticCbzBookId", "localCbzBookId", "localReaderBookId", "cbzBookId")),
+    "pdf": ("local", 12, ".pdf", ("syntheticPdfBookId", "localPdfBookId", "pdfReaderBookId", "pdfBookId")),
+    "webdav": ("webdav", 50, ".cbz", ("syntheticWebdavCbzBookId", "webdavCbzBookId", "webdavReaderBookId", "webdavBookId")),
 }
 DATABASE = "fake-komga-115.db"
 API = ("/api/", "/admin/api/")
@@ -314,18 +314,22 @@ def tables_in(db):
     return {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
-def relocate_root(path, archives):
+def relocate_root(path, fixture):
+    fixture = fixture.resolve()
+    archives = (fixture / "archives").resolve()
     original = Path(path)
+    parts = original.parts
     if not original.is_absolute():
-        parts = original.parts
-        if parts and parts[0] == "archives":
-            parts = parts[1:]
-    elif "archives" in original.parts:
-        parts = original.parts[max(i for i, p in enumerate(original.parts) if p == "archives") + 1:]
+        if parts and parts[0] in {"archives", "catalog"}:
+            target = fixture.joinpath(*parts).resolve()
+        else:
+            target = archives.joinpath(*parts).resolve()
     else:
-        raise BenchError("local_root_outside_fixture")
-    target = archives.joinpath(*parts).resolve()
-    if not target.is_relative_to(archives):
+        matched = [i for i, p in enumerate(parts) if p in {"archives", "catalog"}]
+        if not matched:
+            raise BenchError("local_root_outside_fixture")
+        target = fixture.joinpath(*parts[matched[-1]:]).resolve()
+    if not target.is_relative_to(fixture):
         raise BenchError("local_root_outside_fixture")
     return str(target)
 
@@ -345,9 +349,8 @@ def cold_copy(fixture, run, dav_url):
                 db.execute(f"UPDATE webdav_accounts SET {column} = ?", (dav_url,))
         for name in tables & {"zip_indexes", "cache_entries", "downurl_cache"}:
             db.execute(f"DELETE FROM {name}")
-        archives = (fixture / "archives").resolve()
         for library, path in db.execute("SELECT id, root_path FROM libraries WHERE provider_type='local'").fetchall():
-            db.execute("UPDATE libraries SET root_path=? WHERE id=?", (relocate_root(path, archives), library))
+            db.execute("UPDATE libraries SET root_path=? WHERE id=?", (relocate_root(path, fixture), library))
         db.execute("""INSERT INTO settings(key,value,updated_at) VALUES('update_check_enabled','false','')
                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""")
     return data
@@ -587,7 +590,7 @@ class Session:
 
     def login(self, slots):
         if self.call("/admin/api/auth/status")["claimed"]:
-            auth = slots.get("auth", {})
+            auth = slots.get("auth") or slots.get("credentials", {}).get("admin") or {}
             username = auth.get("username") or slots.get("adminUsername")
             password = auth.get("password") or slots.get("adminPassword")
             if not username or not password:

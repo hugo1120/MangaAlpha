@@ -68,11 +68,11 @@ SELECT printf('%s-%04d',s.sid,v),s.sid,s.lib,
  1048576+(ordinal*8797+v*104729)%84000000,'',s.created,s.modified,v,s.created,s.modified,'perfseed'
 FROM perf_series s CROSS JOIN numbers WHERE v<=s.n`},
 	{"series metadata", `INSERT INTO series_metadata
-(series_id,bgm_subject_id,scrape_status,scrape_confidence,scrape_synced_at,bgm_score,
+(series_id,bgm_subject_id,scrape_status,scrape_confidence,scrape_synced_at,cover_source,bgm_score,
  bgm_rank,status,title,title_sort,summary,reading_direction,publisher,age_rating,language,
  total_book_count,release_date,genres_json,tags_json,authors_json,alternate_titles_json,is_nsfw,match_origin,updated_at)
 SELECT sid,nullif(subject,0),CASE WHEN subject>0 THEN 'matched' ELSE 'unmatched' END,
- CASE WHEN subject>0 THEN 0.80+(ordinal%20)/100.0 ELSE 0 END,modified,
+ CASE WHEN subject>0 THEN 0.80+(ordinal%20)/100.0 ELSE 0 END,modified,'book',
  CASE WHEN subject>0 THEN 5.0+(ordinal%50)/10.0 END,
  CASE WHEN subject>0 THEN 1+(ordinal*19)%50000 END,
  CASE WHEN ordinal%4=0 THEN 'ENDED' ELSE 'ONGOING' END,title,title,

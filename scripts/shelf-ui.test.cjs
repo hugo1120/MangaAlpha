@@ -1246,6 +1246,7 @@ function bfcacheHarness(options = {}) {
   const auth = { claimed: true, authenticated: true, userId: 'u1', showNsfw: false, ...(options.auth || {}) };
   const calls = { route: 0, api: [], returns: [], cleared: 0 };
   const inertAttrs = new Set();
+  const retryBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', onclick: null };
   const appEl = {
     innerHTML: 'protected shelf content',
     style: { visibility: '' },
@@ -1254,8 +1255,17 @@ function bfcacheHarness(options = {}) {
     hasAttribute: (name) => inertAttrs.has(name),
   };
   const document = {
-    getElementById: (id) => (id === 'app' ? appEl : null),
+    title: '旧作品 · MangaAlpha',
+    getElementById: (id) => {
+      if (id === 'app') return appEl;
+      if (id === 'btn-bfcache-retry') return retryBtn;
+      return null;
+    },
   };
+  let apiImpl = options.apiHandler || (async () => {
+    if (options.apiError) throw new Error('offline');
+    return options.status;
+  });
   const ctx = vm.createContext({
     document,
     sessionStorage: {
@@ -1275,18 +1285,33 @@ function bfcacheHarness(options = {}) {
     api: async (url, opts) => {
       calls.api.push({ url, opts });
       if (options.onApi) options.onApi(ctx, appEl);
-      if (options.apiError) throw new Error('offline');
-      return options.status;
+      return apiImpl(url, opts);
     },
-    handleReaderReturn: async (detail) => { calls.returns.push(detail); },
+    handleReaderReturn: async (detail) => {
+      calls.returns.push(detail);
+      if (options.onReturn) await options.onReturn(ctx, appEl);
+    },
     closeModal: () => {},
     closeConfirmModal: () => {},
     stopPolling: () => {},
     teardownShelfObserver: () => {},
     clearProtectedDom: () => { calls.cleared += 1; },
+    AbortController,
+    setTimeout,
+    clearTimeout,
   });
   vm.runInContext(bfcacheSource, ctx);
-  return { ctx, calls, storage, auth, appEl, inertAttrs, document };
+  return {
+    ctx,
+    calls,
+    storage,
+    auth,
+    appEl,
+    inertAttrs,
+    document,
+    retryBtn,
+    setApiHandler: (handler) => { apiImpl = handler; },
+  };
 }
 
 test('bfcache pageshow silently refreshes the same account and consumes the reader return hint', async () => {
@@ -1336,6 +1361,7 @@ test('bfcache pageshow fails closed on account, auth or NSFW changes', async () 
     assert.equal(h.appEl.innerHTML, '', 'the old account DOM must not survive');
     assert.equal(h.appEl.style.visibility, '', 'the fresh route controls visibility itself');
     assert.equal(h.inertAttrs.has('inert'), false);
+    assert.equal(h.document.title, 'MangaAlpha', 'the revoked account title must not survive');
   }
 });
 
@@ -1361,17 +1387,64 @@ test('bfcache pageshow hides the protected DOM before auth is re-verified', asyn
   assert.equal(h.calls.returns.length, 1);
 });
 
-test('bfcache pageshow fails closed when auth status cannot be verified or the route moved on', async () => {
-  const offline = bfcacheHarness({ apiError: true });
-  await offline.ctx.handleBfcacheReturn();
-  assert.equal(offline.calls.route, 1, 'a failed re-verification reroutes instead of showing stale data');
-  assert.equal(offline.calls.returns.length, 0);
-  assert.equal(offline.appEl.innerHTML, '');
-  assert.equal(offline.appEl.style.visibility, '');
-  assert.equal(offline.inertAttrs.has('inert'), false);
-  assert.equal(offline.ctx.state.auth.authenticated, false);
-  assert.equal(offline.ctx.state.auth.claimed, true, 'a transient 503 must not bounce to /setup');
+test('bfcache pageshow stays visible when a 401 recovery reroutes during the silent refresh', async () => {
+  const h = bfcacheHarness({
+    status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
+    onReturn: (ctx, appEl) => {
+      // Simulate api() -> recoverUnauthorized() -> navigate('/login') -> route():
+      // the new route repaints #app while the bfcache mask is still active.
+      ctx.routeSeq += 1;
+      appEl.innerHTML = '<form id="login-form">login</form>';
+    },
+  });
+  await h.ctx.handleBfcacheReturn();
+  assert.equal(h.calls.returns.length, 1);
+  assert.equal(h.calls.route, 0, 'the login takeover owns routing');
+  assert.equal(h.appEl.style.visibility, '', 'a route takeover must never inherit the bfcache mask');
+  assert.equal(h.inertAttrs.has('inert'), false, 'the login form must stay interactive');
+  assert.equal(h.appEl.innerHTML, '<form id="login-form">login</form>');
+});
 
+test('bfcache pageshow renders a fail-closed retry UI when auth status cannot be verified', async () => {
+  const h = bfcacheHarness({ apiError: true });
+  await h.ctx.handleBfcacheReturn();
+  assert.equal(h.calls.route, 0, 'the retry screen replaces the stale page without bouncing to /setup');
+  assert.equal(h.calls.returns.length, 0);
+  assert.match(h.appEl.innerHTML, /auth-screen/);
+  assert.match(h.appEl.innerHTML, /暂时无法验证登录状态，请检查网络或稍后重试。/);
+  assert.match(h.appEl.innerHTML, /id="btn-bfcache-retry"/);
+  assert.match(h.appEl.innerHTML, /href="\/login" data-nav/);
+  assert.equal(h.appEl.style.visibility, '');
+  assert.equal(h.inertAttrs.has('inert'), false);
+  assert.equal(h.document.title, 'MangaAlpha');
+  assert.equal(h.ctx.state.auth.authenticated, false);
+  assert.equal(h.ctx.state.auth.claimed, true, 'a transient 503 must not bounce to /setup');
+
+  h.setApiHandler(async () => ({ claimed: true, authenticated: true, userId: 'u1', showNsfw: false }));
+  await h.retryBtn.onclick();
+  assert.equal(h.calls.route, 1, 'a successful retry re-renders the current URL');
+  assert.equal(h.ctx.state.auth.authenticated, true);
+  assert.ok(h.ctx.state.authCheckedAt > 0);
+});
+
+test('bfcache auth status check aborts and offers a retry after a bounded timeout', async () => {
+  const h = bfcacheHarness({ apiHandler: () => new Promise(() => {}) });
+  const startedAt = Date.now();
+  await h.ctx.handleBfcacheReturn({ authTimeoutMs: 25 });
+  assert.ok(Date.now() - startedAt < 1000, 'the bfcache mask must not hang indefinitely');
+  assert.match(h.appEl.innerHTML, /登录状态复核超时，请稍后重试。/);
+  assert.match(h.appEl.innerHTML, /id="btn-bfcache-retry"/);
+  assert.equal(h.document.title, 'MangaAlpha');
+  assert.equal(h.appEl.style.visibility, '');
+  assert.equal(h.inertAttrs.has('inert'), false);
+  assert.equal(h.ctx.state.auth.claimed, true);
+
+  h.setApiHandler(async () => ({ claimed: true, authenticated: true, userId: 'u1', showNsfw: false }));
+  await h.retryBtn.onclick();
+  assert.equal(h.calls.route, 1);
+});
+
+test('bfcache pageshow never hides a newer route or skips auth for a logged-out page', async () => {
   const stale = bfcacheHarness({
     status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
     onApi: (ctx) => { ctx.routeSeq += 1; },
@@ -1381,6 +1454,7 @@ test('bfcache pageshow fails closed when auth status cannot be verified or the r
   assert.equal(stale.calls.returns.length, 0);
   assert.equal(stale.appEl.innerHTML, 'protected shelf content', 'a newer route owns the DOM');
   assert.equal(stale.appEl.style.visibility, '', 'the newer route must not stay hidden');
+  assert.equal(stale.inertAttrs.has('inert'), false);
 
   const loggedOut = bfcacheHarness({ auth: { authenticated: false, userId: '' } });
   await loggedOut.ctx.handleBfcacheReturn();
@@ -1603,14 +1677,16 @@ function readerReturnHarness({
   };
   const appEl = createAppStub();
   const contentEl = { innerHTML: '' };
+  const retryBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', onclick: null };
   const document = {
     visibilityState,
-    title: '',
+    title: '旧作品 · MangaAlpha',
     querySelectorAll: querySelectorAll || (() => []),
     querySelector: () => null,
     getElementById: getElementById || ((id) => {
       if (id === 'app') return appEl;
       if (id === 'page-content') return contentEl;
+      if (id === 'btn-bfcache-retry') return retryBtn;
       return null;
     }),
     addEventListener: () => {},
@@ -1649,6 +1725,7 @@ function readerReturnHarness({
     renderHistory: renderers.renderHistory
       || (async (opts) => { calls.history.push(opts); }),
     route: async () => { calls.routed += 1; },
+    renderShell: renderers.renderShell,
     setTimeout: (fn, ms) => {
       calls.timers.push({ fn, ms });
       return calls.timers.length;
@@ -1668,7 +1745,7 @@ function readerReturnHarness({
     console,
   });
   vm.runInContext(extractSlice('  // --- Reader Return Silent Refresh ---', '  // --- Router ---'), ctx);
-  return { ctx, calls, appEl, contentEl, document };
+  return { ctx, calls, appEl, contentEl, document, retryBtn };
 }
 
 function revokedError(status = 403) {
@@ -1680,19 +1757,19 @@ test('reader return asks every access-checked surface to surface revoked access'
 
   const series = readerReturnHarness({ pathname: '/series/s1' });
   await series.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(series.calls.series)), [['s1', { silent: true, throwOnAccessError: true }]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(series.calls.series)), [['s1', { silent: true, throwOnAccessError: true, throwOnError: true }]]);
 
   const book = readerReturnHarness({ pathname: '/books/b1' });
   await book.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(book.calls.books)), [['b1', { silent: true, throwOnAccessError: true }]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(book.calls.books)), [['b1', { silent: true, throwOnAccessError: true, throwOnError: true }]]);
 
   const readlist = readerReturnHarness({ pathname: '/readlists/rl1' });
   await readlist.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(readlist.calls.readlists)), [['rl1', { silent: true, throwOnAccessError: true }]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(readlist.calls.readlists)), [['rl1', { silent: true, throwOnAccessError: true, throwOnError: true }]]);
 
   const history = readerReturnHarness({ pathname: '/history' });
   await history.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(history.calls.history)), [{ silent: true, throwOnAccessError: true }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(history.calls.history)), [{ silent: true, throwOnAccessError: true, throwOnError: true }]);
 
   const libraries = readerReturnHarness({
     pathname: '/libraries/lib1',
@@ -1700,7 +1777,7 @@ test('reader return asks every access-checked surface to surface revoked access'
   });
   libraries.ctx.state.libraries = [{ id: 'old' }];
   await libraries.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(libraries.calls.libraries)), [['lib1', { silent: true, throwOnAccessError: true }]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(libraries.calls.libraries)), [['lib1', { silent: true, throwOnAccessError: true, throwOnError: true }]]);
 
   const collection = readerReturnHarness({ pathname: '/collections/c1' });
   await collection.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
@@ -1713,6 +1790,19 @@ test('reader return asks every access-checked surface to surface revoked access'
   home.ctx.state.libraries = [{ id: 'lib1' }];
   await home.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
   assert.equal(home.calls.home, 1, 'home rerenders when the visible library set changed');
+});
+
+test('normal reader return keeps transient refresh failures non-disruptive', async () => {
+  for (const pathname of ['/series/s1', '/books/b1', '/readlists/rl1', '/history']) {
+    const h = readerReturnHarness({ pathname });
+    await h.ctx.handleReaderReturn({ seriesId: 's1' });
+    const calls = pathname.startsWith('/series') ? h.calls.series
+      : pathname.startsWith('/books') ? h.calls.books
+        : pathname.startsWith('/readlists') ? h.calls.readlists : h.calls.history;
+    const opts = calls[0][1] || calls[0];
+    assert.deepEqual(JSON.parse(JSON.stringify(opts)), { silent: true, throwOnAccessError: true }, pathname);
+    assert.equal(h.calls.routed, 0, pathname);
+  }
 });
 
 test('reader return clears protected DOM and reroutes when any surface reports revoked access', async () => {
@@ -1756,6 +1846,50 @@ test('reader return clears protected DOM and reroutes when any surface reports r
   await home.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
   assert.equal(home.calls.routed, 1);
   assert.equal(home.appEl.innerHTML, '');
+});
+
+test('bfcache visibility recheck fails closed on 5xx or network errors across protected surfaces', async () => {
+  const transient = (status) => Object.assign(new Error(status ? 'service unavailable' : 'network down'), status ? { status } : {});
+  const cases = [
+    ['/series/s1', { renderers: { renderSeriesDetail: async () => { throw transient(503); } } }],
+    ['/books/b1', { renderers: { renderBookDetail: async () => { throw transient(503); } } }],
+    ['/readlists/rl1', { renderers: { renderReadListDetail: async () => { throw transient(503); } } }],
+    ['/history', { renderers: { renderHistory: async () => { throw transient(0); } } }],
+    ['/libraries/lib1', { apiHandler: () => { throw transient(503); } }],
+    ['/collections/c1', { apiHandler: () => { throw transient(0); } }],
+    ['/', { apiHandler: () => { throw transient(503); } }],
+  ];
+  for (const [pathname, setup] of cases) {
+    const h = readerReturnHarness({ pathname, ...setup });
+    h.appEl.innerHTML = 'stale protected content';
+    h.document.title = '已撤权的漫画 · MangaAlpha';
+    await h.ctx.handleReaderReturn({ seriesId: 's1', syncPending: true }, { failOnAccessError: true });
+    assert.equal(h.calls.routed, 0, `${pathname} must not route away from the retry screen`);
+    assert.equal(h.appEl.innerHTML.includes('stale protected content'), false, pathname);
+    assert.match(h.appEl.innerHTML, /暂时无法验证当前页面的最新内容与访问权限/, pathname);
+    assert.match(h.appEl.innerHTML, /id="btn-bfcache-retry"/, pathname);
+    assert.match(h.appEl.innerHTML, /href="\/" data-nav/, pathname);
+    assert.equal(h.document.title, 'MangaAlpha', `${pathname} must scrub the revoked title`);
+    assert.equal(h.appEl.style.visibility, '', pathname);
+    assert.equal(h.appEl.hasAttribute('inert'), false, pathname);
+    assert.equal(h.calls.timers.length, 0, 'no progress recheck may run over the fail-closed error screen');
+    await h.retryBtn.onclick();
+    assert.equal(h.calls.routed, 1, `${pathname} retry re-renders the current URL`);
+  }
+});
+
+test('revoked access resets the document title as well as the protected DOM', async () => {
+  const h = readerReturnHarness({
+    pathname: '/series/s1',
+    renderers: { renderSeriesDetail: async () => { throw revokedError(403); } },
+  });
+  h.document.title = '已撤权的漫画 · MangaAlpha';
+  await h.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
+  assert.equal(h.calls.routed, 1);
+  assert.equal(h.appEl.innerHTML, '');
+  assert.equal(h.document.title, 'MangaAlpha');
+  assert.equal(h.appEl.style.visibility, '');
+  assert.equal(h.appEl.hasAttribute('inert'), false);
 });
 
 test('reader return reroutes when the current library disappeared from the account', async () => {
@@ -1879,6 +2013,62 @@ test('silent history refresh keeps loaded pages, expanded groups and scroll', as
   assert.deepEqual(scrolls, [[0, 240]]);
 });
 
+test('silent history refresh never truncates more than ten loaded pages', async () => {
+  const apiPages = [];
+  const content = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const ctx = vm.createContext({
+    routeSeq: 1,
+    location: { pathname: '/history', search: '' },
+    state: { historyView: { key: '|0', pages: 12 } },
+    window: { scrollX: 0, scrollY: 0, scrollTo: () => {} },
+    document: {
+      title: '',
+      querySelectorAll: () => [],
+      getElementById: (id) => {
+        if (id === 'page-content') return content;
+        if (id === 'history-filter-form' || id === 'btn-history-refresh' || id === 'history-merge-bgm') return {};
+        return null;
+      },
+    },
+    URLSearchParams,
+    api: async (url) => {
+      apiPages.push(url);
+      return { content: [], totalElements: 0, totalPages: 12 };
+    },
+    ensureLibrariesLoaded: async () => {},
+    mergedWorks: () => false,
+    groupHistoryDays: () => [],
+    renderHistoryEntryHTML: () => '',
+    historyDayKey: () => '',
+    historyTimestampMs: () => 0,
+    esc: (value) => String(value ?? ''),
+    renderShell: () => {},
+    navigate: () => {},
+    toast: () => {},
+    CSS: { escape: (value) => String(value) },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    Date,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Math,
+    Array,
+    Object,
+    Promise,
+    console,
+  });
+  vm.runInContext([
+    'var historyRenderSeq = 0;',
+    extractSlice('  async function renderHistory(', '  // --- Personal Account Settings Page (/account) ---'),
+  ].join('\n'), ctx);
+
+  await ctx.renderHistory({ silent: true });
+  assert.equal(apiPages.length, 12, 'all twelve loaded pages are refreshed');
+  assert.match(apiPages[11], /page=11/);
+  assert.equal(ctx.state.historyView.pages, 12);
+});
+
 test('a stale readlist render cannot overwrite a newer navigation', async () => {
   let resolveStale;
   const staleGate = new Promise((resolve) => { resolveStale = resolve; });
@@ -1953,7 +2143,7 @@ test('collection bfcache return rerenders when partial library revocation hides 
   await h.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
   assert.deepEqual(
     JSON.parse(JSON.stringify(h.calls.collections)),
-    [['c1', { throwOnAccessError: true }]],
+    [['c1', { throwOnAccessError: true, throwOnError: true }]],
   );
   assert.deepEqual(h.calls.scrolls, [[3, 40]]);
 });

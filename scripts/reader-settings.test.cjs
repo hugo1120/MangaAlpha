@@ -670,8 +670,56 @@ test('reader exit does not wait for the full timeout when progress writes fail i
   harness.bridge.flushAllProgress(false);
   const startedAt = Date.now();
   const timedOut = await harness.bridge.flushAllProgressAndWait(400);
-  assert.equal(timedOut, false);
+  assert.equal(timedOut, true, 'unconfirmed progress stays queued for the unload retry');
   assert.ok(Date.now() - startedAt < 250, 'a failed write resolves the waiter instead of lingering');
+});
+
+test('reader exit marks the hint when the latest PATCH fails and pagehide retries it', async () => {
+  let progressCalls = 0;
+  const harness = readerWithActiveBook({
+    referrer: 'https://alpha.test/series/S1',
+    historyLength: 3,
+    fetch: (url) => {
+      if (url === '/admin/api/me') return Promise.resolve(new Response(null, { status: 503 }));
+      if (url.endsWith('/read-progress')) {
+        progressCalls += 1;
+        return Promise.resolve(new Response(null, { status: progressCalls === 1 ? 503 : 204 }));
+      }
+      return Promise.resolve(new Response(null, { status: 503 }));
+    },
+  });
+  harness.bridge.recordViewportPage(7, 4, false);
+  const startedAt = Date.now();
+  await harness.bridge.exitToPrevious('S1');
+  assert.ok(Date.now() - startedAt < 250, 'the failed PATCH does not hold the exit for the full grace period');
+  const hint = JSON.parse(harness.storage.get('fk115_web_reader_return_v1'));
+  assert.equal(hint.syncPending, true);
+  assert.equal(progressCalls, 1);
+
+  harness.window.dispatchEvent(new Event('pagehide'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(progressCalls, 2, 'pagehide retries the unconfirmed progress with keepalive');
+  assert.equal(JSON.parse(harness.storage.get('fk115_web_reader_return_v1')).syncPending, true);
+});
+
+test('direct pagehide with pending progress writes syncPending before unloading', async () => {
+  let progressCalls = 0;
+  const harness = readerWithActiveBook({
+    fetch: (url) => {
+      if (url === '/admin/api/me') return Promise.resolve(new Response(null, { status: 503 }));
+      if (url.endsWith('/read-progress')) {
+        progressCalls += 1;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(new Response(null, { status: 503 }));
+    },
+  });
+  harness.bridge.recordViewportPage(7, 4, false);
+  harness.window.dispatchEvent(new Event('pagehide'));
+  const hint = JSON.parse(harness.storage.get('fk115_web_reader_return_v1'));
+  assert.equal(hint.syncPending, true, 'browser Back without exitToPrevious still tells the shelf to recheck');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(progressCalls, 1, 'pagehide flushes the queued progress immediately');
 });
 
 test('reader exit skips #hash reader entries through the Navigation API', async () => {

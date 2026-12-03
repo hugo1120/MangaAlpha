@@ -889,6 +889,13 @@ class KomgaBridgeImpl {
         });
     }
 
+    private hasUnconfirmedProgress(): boolean {
+        for (const write of this.progressWrites.values()) {
+            if (write.inFlight || write.pending !== undefined) return true;
+        }
+        return false;
+    }
+
     public async flushAllProgressAndWait(timeoutMs = 400): Promise<boolean> {
         this.flushAllProgress(false);
         const registrations: Array<{ write: ProgressWrite; resolve: () => void }> = [];
@@ -902,7 +909,7 @@ class KomgaBridgeImpl {
                 registrations.push({ write, resolve: wrapped });
             }));
         });
-        if (waits.length === 0) return false;
+        if (waits.length === 0) return this.hasUnconfirmedProgress();
         let timer: ReturnType<typeof setTimeout> | undefined;
         const timedOut = await Promise.race([
             Promise.allSettled(waits).then(() => false),
@@ -916,7 +923,7 @@ class KomgaBridgeImpl {
                 write.drainWaiters?.delete(resolve);
             });
         }
-        return timedOut;
+        return timedOut || this.hasUnconfirmedProgress();
     }
 
     private startExitWatchdog(delayMs = 700): void {
@@ -1037,7 +1044,7 @@ class KomgaBridgeImpl {
         window.addEventListener('pagehide', () => {
             this.isUnloading = true;
             if (this.pendingExit?.timer) clearTimeout(this.pendingExit.timer);
-            if (!this.returnHintWritten) this.writeReaderReturnHint();
+            if (!this.returnHintWritten) this.writeReaderReturnHint(undefined, this.hasUnconfirmedProgress());
             this.flushAllProgress(true);
         });
         window.addEventListener('beforeunload', () => {

@@ -269,6 +269,7 @@ UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,updated_at
 		return Library{}, UnionRefreshStats{}, RegroupResult{}, err
 	}
 	if result.Regrouped {
+		s.invalidateArchiveIndexStats()
 		s.wakeSearchFTSWorker()
 	}
 	lib, err = s.Library(ctx, unionID)
@@ -1292,7 +1293,11 @@ WHERE ub.library_id=?`, unionLibraryID)
 UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+? WHERE id=1`, boolInt(progressChanged)); err != nil {
 					return err
 				}
-				return chunkTx.Commit()
+				if err := chunkTx.Commit(); err != nil {
+					return err
+				}
+				s.invalidateArchiveIndexStats()
+				return nil
 			})
 			wroteIncrementalChunks = wroteIncrementalChunks || err == nil
 			return err
@@ -1537,6 +1542,9 @@ WHERE id=1`, catBump, progBump); err != nil {
 
 	if err := tx.Commit(); err != nil {
 		return UnionRefreshStats{}, err
+	}
+	if catalogMutated || zipCopied > 0 {
+		s.invalidateArchiveIndexStats()
 	}
 	if ownsTx {
 		coverRefs = append(coverRefs, finalCoverRefs...)
@@ -1831,18 +1839,17 @@ func syncUnionZipIndexesTx(
 	unionLibraryID string,
 	enableBulk func() error,
 ) (int, error) {
-	// Drive from zip_indexes (small) via idx_union_book_sources_src so 0-change refreshes stay sub-millisecond.
+	// Probe the narrow index for an existing union row before accessing any source payload.
 	// Allow inheriting cached page_count from lower layers ONLY when source_size matches the winning union book size,
 	// keeping same-name different-size files strictly isolated.
 	rows, err := tx.QueryContext(ctx, `
-SELECT ubs.union_book_id, z.version, z.page_count, z.index_duration_ns, z.created_at, z.updated_at
-FROM zip_indexes z
-CROSS JOIN union_book_sources ubs ON ubs.source_book_id=z.book_id
-CROSS JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
+SELECT ub.id, z.version, z.page_count, z.index_duration_ns, z.created_at, z.updated_at
+FROM books ub INDEXED BY idx_books_library_size
 LEFT JOIN zip_indexes uz ON uz.book_id=ub.id
-WHERE uz.book_id IS NULL
-  AND ubs.source_size=ub.size
-ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, unionLibraryID)
+CROSS JOIN union_book_sources ubs ON ubs.union_book_id=ub.id AND ubs.source_size=ub.size
+CROSS JOIN zip_indexes z ON z.book_id=ubs.source_book_id
+WHERE ub.library_id=? AND uz.book_id IS NULL
+ORDER BY ub.id ASC, ubs.priority ASC`, unionLibraryID)
 	if err != nil {
 		return 0, err
 	}

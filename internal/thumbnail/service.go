@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	xdraw "golang.org/x/image/draw"
@@ -117,9 +118,10 @@ type Service struct {
 	bookCoverMu       sync.RWMutex
 	bookThumbnailMu   sync.RWMutex
 
-	operationMu sync.RWMutex
-	inflightMu  sync.Mutex
-	inflight    map[string]struct{}
+	operationMu  sync.RWMutex
+	statsCleanup atomic.Uint64
+	inflightMu   sync.Mutex
+	inflight     map[string]struct{}
 }
 
 func New(store *database.Store, root string, logger *slog.Logger) (*Service, error) {
@@ -263,6 +265,7 @@ ON CONFLICT(series_id) DO UPDATE SET
 		_ = os.Remove(s.path(name))
 		return err
 	}
+	s.store.InvalidateGlobalPerformance()
 	if s.logger != nil {
 		s.logger.Info("series thumbnail generated", "series", book.SeriesID, "book", book.ID, "width", width, "height", height)
 	}
@@ -912,7 +915,13 @@ func (s *Service) BangumiStats(ctx context.Context) (Stats, error) {
 	return st, nil
 }
 
+// StatsCleanupRevision changes when a cleanup may have removed cached covers.
+func (s *Service) StatsCleanupRevision() uint64 {
+	return s.statsCleanup.Load()
+}
+
 func (s *Service) ClearBangumiCovers(ctx context.Context) error {
+	defer s.statsCleanup.Add(1)
 	defer s.invalidateFallbackCoverCache()
 	s.bgmMu.Lock()
 	defer s.bgmMu.Unlock()
@@ -1048,6 +1057,7 @@ func (s *Service) SeriesStats(
 }
 
 func (s *Service) Clear(ctx context.Context) error {
+	defer s.statsCleanup.Add(1)
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
 	if err := os.RemoveAll(s.root); err != nil {
@@ -1057,6 +1067,9 @@ func (s *Service) Clear(ctx context.Context) error {
 		return err
 	}
 	_, err := s.store.DB().ExecContext(ctx, `DELETE FROM series_thumbnails`)
+	if err == nil {
+		s.store.InvalidateGlobalPerformance()
+	}
 	return err
 }
 
@@ -1092,8 +1105,11 @@ FROM series_thumbnails WHERE series_id=?`, seriesID).Scan(
 
 func (s *Service) delete(ctx context.Context, seriesID string, item metadata) {
 	_ = os.Remove(s.path(item.Path))
-	_, _ = s.store.DB().ExecContext(ctx,
-		`DELETE FROM series_thumbnails WHERE series_id=?`, seriesID)
+	if _, err := s.store.DB().ExecContext(ctx,
+		`DELETE FROM series_thumbnails WHERE series_id=?`, seriesID); err == nil {
+		s.store.InvalidateGlobalPerformance()
+		s.statsCleanup.Add(1)
+	}
 }
 
 func (s *Service) path(name string) string {

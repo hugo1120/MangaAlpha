@@ -451,7 +451,7 @@ func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64,
 	sort := strings.ToLower(strings.TrimSpace(q.Sort))
 	commonSort := sort == "" || sort == "lastmodifieddate,desc" || sort == "createddate,desc" ||
 		sort == "bgmrank,asc" || sort == "metadata.titlesort,asc"
-	commonSize := q.Size == 12 || q.Size == 18 || q.Size == 20 || q.Size == 25 || q.Size == 36 || q.Size == 50
+	commonSize := q.Size == 12 || q.Size == 18 || q.Size == 20 || q.Size == 25 || q.Size == 26 || q.Size == 36 || q.Size == 50
 	if !common || q.GroupBangumi || !commonSort || q.Page != 0 || !commonSize {
 		return s.querySeriesPage(ctx, q)
 	}
@@ -514,19 +514,35 @@ func (s *Store) WarmShelf(ctx context.Context) {
 }
 
 func (s *Store) warmShelfQueries(ctx context.Context, catalog bool) {
-	var libraries []Library
-	if catalog {
-		libraries, _ = s.LibrariesBasic(ctx, true)
-	}
+	catalogCtx := ctx
 	if _, scoped := UserScopeFromContext(ctx); !scoped {
 		if admin, err := s.UserByID(ctx, PrimaryAdminUserID); err == nil {
 			ctx = WithUserScope(ctx, admin.Scope())
+		}
+	}
+	if catalog && ctx.Err() == nil {
+		adminCtx := ctx
+		scope, scoped := UserScopeFromContext(ctx)
+		if scoped && scope.IsAdmin {
+			scope.HiddenLibraries = nil
+			adminCtx = WithUserScope(ctx, scope)
+		} else {
+			adminCtx = WithUserScope(ctx, UserScope{
+				IsAdmin: true, AllowNSFW: true, ShowNSFW: s.ShowNSFW(ctx),
+			})
+		}
+		s.warmCatalogSummaries(adminCtx)
+		_, _ = s.Libraries(adminCtx, false)
+		_, _ = s.GlobalPerformance(adminCtx)
+		if personal, _ := UserScopeFromContext(ctx); len(personal.HiddenLibraries) > 0 {
+			s.warmCatalogSummaries(ctx)
 		}
 	}
 	_, _, _ = s.BooksPage(ctx, BookQuery{ReadStatus: []string{"IN_PROGRESS"}, Size: 8, Sort: "readProgress.readDate,desc"})
 	if !catalog || ctx.Err() != nil {
 		return
 	}
+	libraries, _ := s.LibrariesBasic(catalogCtx, true)
 	_, _, _ = s.SeriesPage(ctx, SeriesQuery{Size: 36, Sort: "lastModifiedDate,desc", GroupBangumi: true})
 	for _, library := range libraries[:min(len(libraries), 16)] {
 		if ctx.Err() != nil {
@@ -540,6 +556,8 @@ func (s *Store) warmShelfQueries(ctx context.Context, catalog bool) {
 	for _, q := range []SeriesQuery{
 		{Size: 18, Sort: "lastModifiedDate,desc"},
 		{Size: 12, Sort: "createdDate,desc"},
+		{Size: 26, Sort: "lastModifiedDate,desc"},
+		{Size: 20, Sort: "createdDate,desc"},
 		{Size: 36, Sort: "lastModifiedDate,desc"},
 		{Size: 36, Sort: "bgmRank,asc"},
 	} {
@@ -550,10 +568,14 @@ func (s *Store) warmShelfQueries(ctx context.Context, catalog bool) {
 		q.GroupBangumi = true
 		_, _, _ = s.SeriesPage(ctx, q)
 	}
-	_, _, _, _, _ = s.Counts(ctx)
-	_, _, _, _ = s.ScrapeSummary(ctx)
 	_, _ = s.Genres(ctx, nil)
 	_, _ = s.Tags(ctx, nil)
 	_, _ = s.Publishers(ctx, nil)
 	_, _ = s.Authors(ctx, nil, "", "")
+}
+
+func (s *Store) warmCatalogSummaries(ctx context.Context) {
+	_, _, _, _, _ = s.Counts(ctx)
+	_, _, _, _ = s.ScrapeSummary(ctx)
+	_, _ = s.NSFWSeriesCount(ctx)
 }

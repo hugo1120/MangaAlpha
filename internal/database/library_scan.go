@@ -131,6 +131,7 @@ UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+? WHER
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.invalidateArchiveIndexStats()
 	s.wakeSearchFTSWorker()
 	if len(coverRefs) > 0 {
 		cleanup(ctx, coverRefs)

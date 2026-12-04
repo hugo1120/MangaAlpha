@@ -95,6 +95,7 @@ UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,updated_at
 		return Library{}, RegroupResult{}, err
 	}
 	if result.Regrouped {
+		s.invalidateArchiveIndexStats()
 		s.wakeSearchFTSWorker()
 	}
 	lib, err = s.Library(ctx, lib.ID)
@@ -174,6 +175,7 @@ func (s *Store) RegroupLibraryOneShot(ctx context.Context, libraryID string) (Re
 		return RegroupResult{}, err
 	}
 	if result.Regrouped {
+		s.invalidateArchiveIndexStats()
 		s.wakeSearchFTSWorker()
 	}
 	return result, nil

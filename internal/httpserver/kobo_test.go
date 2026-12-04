@@ -472,6 +472,25 @@ func assertKoboZipEntry(t *testing.T, raw []byte, name, contains string) {
 	}
 }
 
+func TestKoboCacheLimitInvalidatesAdminCacheUsage(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	maxBytes := func() int64 {
+		t.Helper()
+		rec := f.request(http.MethodGet, "/admin/api/cache", owner, nil, nil, http.StatusOK)
+		return koboTestDecode[struct {
+			KoboCache struct{ MaxBytes int64 }
+		}](t, rec).KoboCache.MaxBytes
+	}
+	if got := maxBytes(); got != 10*koboGiB {
+		t.Fatalf("initial koboCache.maxBytes = %d, want %d", got, 10*koboGiB)
+	}
+	f.jsonRequest(http.MethodPut, "/admin/api/settings", owner, map[string]int{"kobo_cache_max_gib": 2}, http.StatusOK)
+	if got := maxBytes(); got != 2*koboGiB {
+		t.Fatalf("updated koboCache.maxBytes = %d, want %d", got, 2*koboGiB)
+	}
+}
+
 func TestKoboHTTPDownloadPriorityAndAdminCompatibility(t *testing.T) {
 	f := newKoboHTTPFixture(t)
 	f.seedComic(true)

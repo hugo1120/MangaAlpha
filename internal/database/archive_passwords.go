@@ -439,6 +439,9 @@ func (s *Store) DeleteArchivePassword(ctx context.Context, passwordID string) ([
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	if len(allBookIDs) > 0 {
+		s.invalidateArchiveIndexStats()
+	}
 	return allBookIDs, nil
 }
 
@@ -487,6 +490,9 @@ WHERE NOT EXISTS (
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	if len(allBookIDs) > 0 {
+		s.invalidateArchiveIndexStats()
+	}
 	return allBookIDs, nil
 }
 
@@ -533,6 +539,9 @@ func (s *Store) ClearAllArchivePasswords(ctx context.Context) ([]string, error) 
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	if len(allBookIDs) > 0 {
+		s.invalidateArchiveIndexStats()
 	}
 	return allBookIDs, nil
 }

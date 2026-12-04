@@ -107,7 +107,7 @@ func readFixtureFile(path string) ([]byte, error) {
 // Copy only artifacts produced by the generator, excluding sessions, cache
 // blocks, WAL sidecars and runtime state. Both callers use a closed fixture DB.
 func copyFixture(ctx context.Context, source, target string) error {
-	for _, dir := range []string{"data", "archives"} {
+	for _, dir := range []string{"data", filepath.Join("data", bangumiDir), "archives"} {
 		info, err := os.Lstat(filepath.Join(source, dir))
 		if err != nil {
 			return err
@@ -125,7 +125,7 @@ func copyFixture(ctx context.Context, source, target string) error {
 			return err
 		}
 	}
-	for _, rel := range []string{filepath.Join("data", databaseName), filepath.Join("archives", cbzName),
+	for _, rel := range []string{dbPath(""), bangumiPath(""), filepath.Join("archives", cbzName),
 		filepath.Join("archives", pdfName), filepath.Join("archives", encName)} {
 		if err := copyFixtureFile(ctx, filepath.Join(source, rel), filepath.Join(target, rel)); err != nil {
 			return err

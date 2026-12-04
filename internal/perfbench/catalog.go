@@ -169,6 +169,9 @@ func buildBase(ctx context.Context, dir string, options Options, spec scaleSpec)
 	if err := seedCatalog(ctx, store, dir, spec, &m); err != nil {
 		return m, err
 	}
+	if err := seedBangumi(ctx, dir, spec.bangumiSubjects, options.Seed); err != nil {
+		return m, fmt.Errorf("seed Bangumi archive: %w", err)
+	}
 	if err := seedAccounts(ctx, store, m); err != nil {
 		return m, err
 	}
@@ -281,6 +284,9 @@ VALUES(?,?,0,?),(?,?,1,?)`, unionLibrary, secondLibrary, fixtureTime.Format(time
 		}
 	}
 	if err := populateCatalog(ctx, tx, planCatalog(spec, m.Seed), m); err != nil {
+		return err
+	}
+	if err := seedPerformanceRows(ctx, tx, spec); err != nil {
 		return err
 	}
 	return tx.Commit()

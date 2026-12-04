@@ -47,25 +47,70 @@ class NativeReaderSettingsTest {
     }
 
     @Test
-    fun systemScalingDefaultsByModeAndExplicitFilterAndRippleChoicesRoundTrip() {
+    fun systemScalingDefaultsByModeAndExplicitFilterChoicesRoundTrip() {
         val regular = load(false)
         val eink = load(true)
         assertEquals(DownsampleFilter.MITCHELL, regular.snapshot().downsampleFilter)
         assertEquals(DownsampleFilter.OFF, eink.snapshot().downsampleFilter)
-        assertEquals(WaterRippleMode.OFF, eink.snapshot().waterRippleMode)
 
         regular.update("downsampleFilter", DownsampleFilter.OFF.name)
         eink.update("downsampleFilter", DownsampleFilter.MITCHELL.name)
-        eink.updateMany(
-            mapOf("downsampleFilter" to DownsampleFilter.LANCZOS3.name, "waterRippleMode" to WaterRippleMode.FAST.name),
-            perSeries = true,
-        )
+        eink.update("downsampleFilter", DownsampleFilter.LANCZOS3.name, perSeries = true)
         awaitPatches(3)
         assertEquals(DownsampleFilter.OFF, load(false).snapshot().downsampleFilter)
         val savedEink = load(true)
         assertEquals(DownsampleFilter.MITCHELL, savedEink.snapshot(false).downsampleFilter)
         assertEquals(DownsampleFilter.LANCZOS3, savedEink.snapshot().downsampleFilter)
-        assertEquals(WaterRippleMode.FAST, savedEink.snapshot().waterRippleMode)
+    }
+
+    @Test
+    fun waterRippleDefaultsToStandardOnlyOnSupportedDevicesInBothModes() {
+        for (einkMode in listOf(false, true)) {
+            assertEquals(WaterRippleMode.OFF, load(einkMode, waterRippleSupported = false).snapshot().waterRippleMode)
+            assertEquals(WaterRippleMode.STANDARD, load(einkMode, waterRippleSupported = true).snapshot().waterRippleMode)
+        }
+    }
+
+    @Test
+    fun waterRippleWritesGoToEachModesGlobalSettingsEvenFromSeriesScope() {
+        val regular = load(false, waterRippleSupported = true)
+        val eink = load(true, waterRippleSupported = true)
+
+        regular.update("waterRippleMode", WaterRippleMode.OFF, perSeries = true)
+        awaitPatches(1)
+        assertEquals(setOf(ReaderApi.globalKey(false)), patchKeys())
+
+        eink.updateMany(
+            mapOf("waterRippleMode" to WaterRippleMode.FAST, "downsampleFilter" to DownsampleFilter.LANCZOS3),
+            perSeries = true,
+        )
+        awaitPatches(3)
+        val seriesKey = ReaderApi.seriesKey("series", true)
+        assertEquals(setOf(ReaderApi.globalKey(false), ReaderApi.globalKey(true), seriesKey), patchKeys())
+        val savedSeries = JSONObject(settings.getJSONObject(seriesKey).getString("value"))
+        assertFalse(savedSeries.has("waterRippleMode"))
+        assertEquals(DownsampleFilter.LANCZOS3.name, savedSeries.getString("downsampleFilter"))
+        assertEquals(WaterRippleMode.OFF, load(false, waterRippleSupported = true).snapshot(false).waterRippleMode)
+        assertEquals(WaterRippleMode.FAST, load(true, waterRippleSupported = true).snapshot(false).waterRippleMode)
+    }
+
+    @Test
+    fun legacySeriesWaterRippleIsIgnoredInBothScopes() {
+        for (einkMode in listOf(false, true)) {
+            seed(ReaderApi.seriesKey("series", einkMode), """{"waterRippleMode":"OFF"}""")
+            seed(ReaderApi.globalKey(einkMode), """{"waterRippleMode":"unknown"}""")
+            val preferences = load(einkMode, waterRippleSupported = true)
+
+            assertEquals(WaterRippleMode.STANDARD, preferences.snapshot(true).waterRippleMode)
+            assertEquals(WaterRippleMode.STANDARD, preferences.snapshot(false).waterRippleMode)
+            assertFalse(preferences.hasOverride("waterRippleMode"))
+            assertFalse(preferences.hasAnySeriesOverride())
+
+            seed(ReaderApi.globalKey(einkMode), """{"waterRippleMode":"SLOW"}""")
+            val saved = load(einkMode, waterRippleSupported = true)
+            assertEquals(WaterRippleMode.SLOW, saved.snapshot(true).waterRippleMode)
+            assertEquals(WaterRippleMode.SLOW, saved.snapshot(false).waterRippleMode)
+        }
     }
 
     @Test
@@ -176,8 +221,8 @@ class NativeReaderSettingsTest {
         assertEquals(TapAction.PREVIOUS, TapLayout.KINDLISH.action(.2f, .15f, TapInvert.BOTH, rtl = true))
     }
 
-    private fun load(einkMode: Boolean) =
-        NativeReaderSettings(api, "series", einkMode).also { runBlocking { it.load() } }
+    private fun load(einkMode: Boolean, waterRippleSupported: Boolean = false) =
+        NativeReaderSettings(api, "series", einkMode, waterRippleSupported).also { runBlocking { it.load() } }
 
     private fun seed(key: String, value: String) {
         settings.put(key, JSONObject().put("value", value))

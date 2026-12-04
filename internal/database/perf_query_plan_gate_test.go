@@ -4,12 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"modernc.org/libc"
+	sqlite "modernc.org/sqlite/lib"
 )
 
 type perfPlanStatement struct {
@@ -68,7 +73,7 @@ func perfPlanSource() string {
 	}
 }
 
-func perfPlanFixture(t *testing.T, analyze bool) (*Store, string, string, []string) {
+func perfPlanFixture(t *testing.T, statsMode string) (*Store, string, string, []string) {
 	t.Helper()
 	store := openR1AStore(t)
 	store.ftsStopCancel()
@@ -130,12 +135,30 @@ VALUES('reader','series-001-2','series-001',2,2,8,'2000')`)
 		t.Fatal("series FTS fixture is not ready")
 	}
 	requireNoPlannerStats(t, store)
-	if analyze {
+	r1aExec(t, store, `
+INSERT INTO book_download_stats(book_id,series_id,bytes,duration_ns,samples,updated_at)
+SELECT id,series_id,size,100,1,'2000' FROM books WHERE library_id='left' AND number_sort=1`)
+	r1aExec(t, store, `
+INSERT INTO series_thumbnails(series_id,source_book_id,source_version,path,media_type,width,height,size,created_at,updated_at)
+SELECT series_id,id,'v1','synthetic.jpg','image/jpeg',120,180,1024,'2000','2000'
+FROM books WHERE library_id='left' AND number_sort=1`)
+	if statsMode != "stale" {
+		perfSeedZipIndexes(t, store, union.ID)
+	}
+	if statsMode != "fresh" {
 		r1aExec(t, store, "ANALYZE")
 		var stats int
 		if err := store.db.QueryRow("SELECT count(*) FROM sqlite_stat1").Scan(&stats); err != nil || stats == 0 {
 			t.Fatalf("ANALYZE produced %d statistics rows, error %v", stats, err)
 		}
+	}
+
+	if statsMode == "stale" {
+		var stats int
+		if err := store.db.QueryRow("SELECT count(*) FROM sqlite_stat1 WHERE tbl='zip_indexes'").Scan(&stats); err != nil || stats != 0 {
+			t.Fatalf("empty zip_indexes has %d statistics rows, error %v", stats, err)
+		}
+		perfSeedZipIndexes(t, store, union.ID)
 	}
 
 	// Use the production driver for both execution and EXPLAIN. Keep the
@@ -150,14 +173,29 @@ VALUES('reader','series-001-2','series-001',2,2,8,'2000')`)
 	return store, union.ID, unionSeries, unionBooks
 }
 
+func perfSeedZipIndexes(t *testing.T, store *Store, union string) {
+	t.Helper()
+	payload := `["` + strings.Repeat("x", 24<<10) + `"]`
+	r1aExec(t, store, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
+SELECT id,'v1',8,?,100,'2000','2000' FROM (
+ SELECT id FROM (
+   SELECT id FROM books WHERE library_id IN ('left','right') AND number_sort=1 ORDER BY id LIMIT 200
+ )
+ UNION ALL SELECT id FROM books WHERE library_id IN (?, 'layer-a')
+)`, payload, union)
+}
+
 func TestPerfQueryPlans(t *testing.T) {
-	for _, analyze := range []bool{false, true} {
-		name := "fresh"
-		if analyze {
-			name = "analyzed"
-		}
+	for _, name := range []string{"fresh", "analyzed", "stale"} {
 		t.Run(name, func(t *testing.T) {
-			store, union, unionSeries, unionBooks := perfPlanFixture(t, analyze)
+			store, union, unionSeries, unionBooks := perfPlanFixture(t, name)
+			t.Run("admin", func(t *testing.T) {
+				perfCheckAdminPlans(t, store, union)
+			})
+			if name == "stale" {
+				return
+			}
 			scope := UserScope{UserID: "reader", AllowedLibraryIDs: []string{"left", "right", union, "layer-a", "layer-b"}}
 			ctx := WithUserScope(t.Context(), scope)
 			left := []string{"left"}
@@ -275,6 +313,243 @@ func TestPerfQueryPlans(t *testing.T) {
 	}
 }
 
+func perfCheckAdminPlans(t *testing.T, store *Store, union string) {
+	t.Helper()
+	ctx := WithUserScope(t.Context(), UserScope{IsAdmin: true, AllowNSFW: true})
+	t.Run("admin-overview", func(t *testing.T) {
+		perfExplain(t, store, ctx, "admin-overview", func(ctx context.Context) error {
+			if _, _, _, _, err := store.Counts(ctx); err != nil {
+				return err
+			}
+			if _, err := store.NSFWSeriesCount(ctx); err != nil {
+				return err
+			}
+			if _, _, _, err := store.ScrapeSummary(ctx); err != nil {
+				return err
+			}
+			stats, err := store.GlobalPerformance(ctx)
+			if err == nil && (stats.IndexCount < 200 || stats.CoverCount == 0 || stats.DownloadSamples == 0 ||
+				stats.IndexAverageDurationNs != 0 || stats.CoverAverageDurationNs != 0) {
+				t.Errorf("unexpected global performance: %+v", stats)
+			}
+			return err
+		})
+		var statements []perfPlanStatement
+		if _, err := store.GlobalPerformance(context.WithValue(ctx, perfPlanContextKey{}, &statements)); err != nil {
+			t.Fatal(err)
+		}
+		if len(statements) != 0 {
+			t.Fatalf("warm global performance ran %d SQL statements", len(statements))
+		}
+	})
+	t.Run("libraries-counts", func(t *testing.T) {
+		perfExplain(t, store, ctx, "libraries-counts", func(ctx context.Context) error {
+			_, err := store.Libraries(ctx, false)
+			return err
+		})
+		var statements []perfPlanStatement
+		trace := context.WithValue(ctx, perfPlanContextKey{}, &statements)
+		libraries, err := store.Libraries(trace, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range statements {
+			if strings.Contains(stmt.sql, "GROUP BY library_id") {
+				t.Fatalf("warm library list repeated the aggregate: %s", stmt.sql)
+			}
+		}
+		for _, lib := range libraries {
+			if lib.ID == "left" && (lib.SeriesCount != 220 || lib.BookCount != 1760 || lib.ComicBytes != 1760*4096) {
+				t.Fatalf("unexpected library rollup: %+v", lib)
+			}
+		}
+	})
+	t.Run("series-performance", func(t *testing.T) {
+		perfExplain(t, store, ctx, "series-performance", func(ctx context.Context) error {
+			if _, err := store.ArchiveIndexStatsBySeries(ctx, "series-001"); err != nil {
+				return err
+			}
+			_, err := store.SeriesPerformance(ctx, "series-001", nil)
+			return err
+		})
+	})
+	t.Run("union-refresh-zip-indexes", func(t *testing.T) {
+		perfExplain(t, store, ctx, "union-refresh-zip-indexes", func(ctx context.Context) error {
+			return perfSyncCachedUnionIndexes(ctx, store, union)
+		})
+	})
+}
+
+func perfSyncCachedUnionIndexes(ctx context.Context, store *Store, union string) error {
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	copied, err := syncUnionZipIndexesTx(ctx, tx, union, func() error {
+		return fmt.Errorf("union unexpectedly tried to inherit an archive index")
+	})
+	if err != nil {
+		return err
+	}
+	if copied != 0 {
+		return fmt.Errorf("union inherited %d archive indexes, want zero", copied)
+	}
+	return nil
+}
+
+func TestPerfGlobalPerformanceInvalidation(t *testing.T) {
+	ctx := t.Context()
+	store := openR1AStore(t)
+	for _, lib := range []string{"top", "bottom", "standalone"} {
+		r1aLibrary(t, store, lib, true)
+		insertCatalogSeries(t, store, lib, lib+"-work", "Work", make([]catalogBookTime, 1))
+	}
+	// Seed the pre-existing cover before making the first cached read.
+	r1aExec(t, store, `
+INSERT INTO series_thumbnails(series_id,source_book_id,source_version,path,media_type,width,height,size,created_at,updated_at)
+VALUES('standalone-work','standalone-work-book-a','v1','synthetic.jpg','image/jpeg',1,1,1,'2000','2000')`)
+	check := func(indexes, covers, bytes, samples int64) {
+		t.Helper()
+		want := GlobalPerformanceStats{
+			IndexCount: indexes, CoverCount: covers, DownloadBytes: bytes, DownloadSamples: samples,
+			DownloadDurationNs: samples * int64(time.Second),
+		}
+		got, err := store.GlobalPerformance(ctx)
+		if err != nil || got != want {
+			t.Fatalf("GlobalPerformance = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	union, _, err := store.CreateUnionLibrary(ctx, "Union", true, []string{"top", "bottom"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(0, 1, 0, 0)
+
+	if err := store.RecordArchiveIndexBuild(ctx, "top-work-book-a", "v1", "[]", 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 1, 0, 0)
+	if _, err := store.RefreshUnionLibrary(ctx, union.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 1, 0, 0)
+	if err := store.DeleteArchiveIndex(ctx, "top-work-book-a"); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 1, 0, 0)
+
+	if err := store.RecordArchiveIndexBuild(ctx, "standalone-work-book-a", "v1", "[]", 1, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordBookDownload(ctx, Book{ID: "standalone-work-book-a"}, 128, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 1, 128, 1)
+	if err := store.DeleteLibrary(ctx, "standalone"); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 0, 0, 0)
+	if err := store.ClearArchiveIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 0, 0, 0)
+}
+
+func TestPerfZipIndexesOverflowNoScan(t *testing.T) {
+	fixture, union, _, _ := perfPlanFixture(t, "stale")
+	var pageSize, overflow int
+	if err := fixture.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.QueryRow(`SELECT count(*) FROM dbstat WHERE name='zip_indexes' AND pagetype='overflow'`).Scan(&overflow); err != nil {
+		t.Fatal(err)
+	}
+	if min(pageSize, 24<<10)*overflow < 200*(20<<10) {
+		t.Fatalf("fixture has only %d overflow pages of %d bytes", overflow, pageSize)
+	}
+
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, *Store) error
+	}{
+		{"global-performance", func(ctx context.Context, s *Store) error {
+			_, err := s.GlobalPerformance(ctx)
+			return err
+		}},
+		{"union-index-sync", func(ctx context.Context, s *Store) error {
+			return perfSyncCachedUnionIndexes(ctx, s, union)
+		}},
+		{"series-performance", func(ctx context.Context, s *Store) error {
+			_, err := s.SeriesPerformance(ctx, "series-001", nil)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := sql.Open("sqlite", SQLiteFileURI(fixture.Path(), "mode=ro&cache=private"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			db.SetMaxIdleConns(1)
+			// Parse the schema before measuring, leaving the archive tables cold.
+			var schema int
+			if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&schema); err != nil {
+				t.Fatal(err)
+			}
+			before := perfSQLiteCacheMisses(t, db)
+			if err := tc.run(t.Context(), &Store{db: db}); err != nil {
+				t.Fatal(err)
+			}
+			misses := perfSQLiteCacheMisses(t, db) - before
+			t.Logf("%d cold page misses with %d archive index overflow pages", misses, overflow)
+			if misses <= 0 || misses >= 50 {
+				t.Fatalf("read %d pages, want between 1 and 49", misses)
+			}
+		})
+	}
+}
+
+func perfSQLiteCacheMisses(t *testing.T, db *sql.DB) int32 {
+	t.Helper()
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var misses int32
+	err = conn.Raw(func(raw any) error {
+		// The driver exposes sqlite3 through Raw but has no db_status wrapper.
+		// As in the HTTP SQL trace, check its layout before invoking the API.
+		driverConn := reflect.ValueOf(raw)
+		if driverConn.Kind() != reflect.Pointer || driverConn.IsNil() {
+			return fmt.Errorf("unexpected modernc SQLite connection type %T", raw)
+		}
+		driverConn = driverConn.Elem()
+		handle, tlsField := driverConn.FieldByName("db"), driverConn.FieldByName("tls")
+		if !handle.IsValid() || handle.Kind() != reflect.Uintptr ||
+			!tlsField.IsValid() || tlsField.Type() != reflect.TypeFor[*libc.TLS]() {
+			return fmt.Errorf("modernc SQLite connection layout changed")
+		}
+		tls := (*libc.TLS)(tlsField.UnsafePointer())
+		// The translated SQLite API writes to libc memory addresses, so allocate
+		// two C ints on the same TLS stack used by the driver.
+		counters := tls.Alloc(8)
+		defer tls.Free(8)
+		if rc := sqlite.Xsqlite3_db_status(tls, uintptr(handle.Uint()), sqlite.SQLITE_DBSTATUS_CACHE_MISS,
+			counters, counters+4, 0); rc != sqlite.SQLITE_OK {
+			return fmt.Errorf("sqlite3_db_status returned %d", rc)
+		}
+		misses = int32(binary.NativeEndian.Uint32(libc.GoBytes(counters, 4)))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return misses
+}
+
 func TestPerfOptimizeCreatesPlannerStats(t *testing.T) {
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "lib", true)
@@ -301,6 +576,29 @@ type perfPlanCheck struct {
 
 func perfPlanChecks(name string) []perfPlanCheck {
 	switch name {
+	case "admin-overview":
+		return []perfPlanCheck{
+			{"count(*) FROM zip_indexes", []string{"SCAN zip_indexes USING COVERING INDEX", "SCAN series_thumbnails USING COVERING INDEX"}},
+			{"sum(size),0) FROM books WHERE library_id", []string{"SEARCH books USING COVERING INDEX idx_books_library_size (library_id=?)"}},
+			{"WHERE sm.is_nsfw=1", []string{"SEARCH sm USING COVERING INDEX idx_series_metadata_nsfw_series (is_nsfw=?)"}},
+			{"sm.scrape_status IN", []string{"(library_id=?)", "SEARCH sm USING", "(series_id=?"}},
+		}
+	case "libraries-counts":
+		return []perfPlanCheck{
+			{"GROUP BY library_id", []string{"SCAN series USING COVERING INDEX", "SCAN books USING COVERING INDEX idx_books_library_size"}},
+		}
+	case "series-performance":
+		return []perfPlanCheck{
+			{"z.page_count,z.index_duration_ns", []string{"SEARCH b USING INDEX|SEARCH b USING COVERING INDEX", "(series_id=?)", "SEARCH z USING INDEX sqlite_autoindex_zip_indexes_1 (book_id=?)"}},
+			{"z.version,z.index_duration_ns", []string{"SEARCH b USING INDEX|SEARCH b USING COVERING INDEX", "(series_id=?)", "SEARCH z USING INDEX sqlite_autoindex_zip_indexes_1 (book_id=?)"}},
+		}
+	case "union-refresh-zip-indexes":
+		return []perfPlanCheck{
+			{"CROSS JOIN zip_indexes z", []string{"SEARCH ub USING INDEX idx_books_library_size (library_id=?)",
+				"SEARCH uz USING COVERING INDEX sqlite_autoindex_zip_indexes_1 (book_id=?)",
+				"SEARCH ubs USING PRIMARY KEY (union_book_id=?)",
+				"SEARCH z USING INDEX sqlite_autoindex_zip_indexes_1 (book_id=?)"}},
+		}
 	case "continue-reading":
 		return []perfPlanCheck{
 			{"WITH matching AS", []string{"(user_id=? AND completed=?)", "(user_id=? AND book_id=?)", "SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)", "(group_key=? AND day_key=?)"}},
@@ -431,12 +729,20 @@ func perfCheckPlanShape(t *testing.T, name string, stmt perfPlanStatement, query
 	allDates := name == "all-updated" || name == "all-added"
 	for _, alias := range []string{"books", "b", "ub", "cur", "series", "s", "sf", "_slib", "series_metadata", "sm", "gm",
 		"sm_nsfw", "sm_n", "book_read_progress", "book_page_progress", "p", "book_metadata", "bm",
-		"zip_indexes", "z", "book_download_stats", "union_book_sources", "ubs", "union_series_sources", "uss"} {
+		"zip_indexes", "z", "uz", "series_thumbnails", "book_download_stats", "union_book_sources", "ubs", "union_series_sources", "uss"} {
 		for _, step := range strings.Split(plan, "\n") {
 			if step != "SCAN "+alias && !strings.HasPrefix(step, "SCAN "+alias+" ") {
 				continue
 			}
 			switch {
+			case name == "admin-overview" && strings.Contains(query, "SELECT count(*) FROM zip_indexes") &&
+				(alias == "zip_indexes" || alias == "series_thumbnails") && strings.Contains(step, " USING COVERING INDEX "):
+				// The overview counts keys without reading row payloads.
+			case name == "admin-overview" && alias == "book_download_stats" && strings.Contains(query, "sum(samples)"):
+				// The cold overview sums the dedicated narrow download-stats table.
+			case name == "libraries-counts" && (alias == "series" || alias == "books") &&
+				strings.Contains(query, "GROUP BY library_id") && strings.Contains(step, " USING COVERING INDEX "):
+				// A cold catalog revision computes each library rollup in index order.
 			case alias == "b" && strings.Contains(query, "FROM scoped_books b") && strings.Contains(plan, "SEARCH b USING INDEX"):
 				// The ordered reading target scans only this series' volumes.
 			case alias == "p" && page && (step == "SCAN p" || step == "SCAN p LEFT-JOIN"):
@@ -445,6 +751,22 @@ func perfCheckPlanShape(t *testing.T, name string, stmt perfPlanStatement, query
 				// The date index scan stops after satisfying the page limit.
 			default:
 				fail("unexpected base-table scan of " + alias)
+			}
+		}
+	}
+
+	if strings.Contains(query, "CROSS JOIN zip_indexes z") {
+		remaining := plan
+		aliases := []string{"b", "z"}
+		if name == "union-refresh-zip-indexes" {
+			aliases = []string{"ub", "uz", "ubs", "z"}
+		}
+		for _, alias := range aliases {
+			var found bool
+			_, remaining, found = strings.Cut(remaining, "SEARCH "+alias+" ")
+			if !found {
+				fail("archive index lookups must follow the selected book rows")
+				break
 			}
 		}
 	}

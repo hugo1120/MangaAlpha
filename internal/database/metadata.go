@@ -1681,6 +1681,10 @@ WHERE s.library_id IN ` + libPH + ` AND sm.scrape_status IN ('matched','unmatche
 }
 
 func (s *Store) NSFWSeriesCount(ctx context.Context) (int64, error) {
+	return shelfCached(ctx, s, "nsfw-series-count", false, s.queryNSFWSeriesCount)
+}
+
+func (s *Store) queryNSFWSeriesCount(ctx context.Context) (int64, error) {
 	enabledLibs, err := s.enabledLibraryIDs(ctx)
 	if err != nil {
 		return 0, err

@@ -4,9 +4,10 @@ package io.github.xjogger.fakekomga115.reader.model
 
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
-import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.reader.ui.SmartOsWaterRipple
 import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
+import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -92,6 +93,7 @@ internal class NativeReaderSettings(
     private val api: ReaderApi,
     seriesId: String,
     private val einkMode: Boolean,
+    private val waterRippleSupported: Boolean = SmartOsWaterRipple.process.isSupported,
 ) {
     private val globalKey = ReaderApi.globalKey(einkMode)
     private val seriesKey = ReaderApi.seriesKey(seriesId, einkMode)
@@ -170,7 +172,10 @@ internal class NativeReaderSettings(
             keepScreenOn = bool("keepScreenOn", defaults.keepScreenOn),
             showPageNumber = bool("showPageNumber", defaults.showPageNumber),
             pageTransitions = bool("pageTransitions", defaults.pageTransitions),
-            waterRippleMode = choice(string("waterRippleMode"), defaults.waterRippleMode),
+            waterRippleMode = choice(
+                stored(global, "waterRippleMode") as? String,
+                if (waterRippleSupported) WaterRippleMode.STANDARD else WaterRippleMode.OFF,
+            ),
             alwaysShowChapterTransition = bool("alwaysShowChapterTransition", defaults.alwaysShowChapterTransition),
             showTapZonesOverlay = bool("showTapZonesOverlay", defaults.showTapZonesOverlay),
             volumeKeys = bool("volumeKeys", defaults.volumeKeys),
@@ -215,7 +220,14 @@ internal class NativeReaderSettings(
                 field == "webtoonDualPageRotate" && value == true -> patch["webtoonDualPageSplit"] = false
             }
         }
-        write(patch, perSeries, onError)
+        if (perSeries) {
+            val globalPatch = patch.filterKeys { it in globalOnlyFields }
+            val seriesPatch = patch.filterKeys { it !in globalOnlyFields }
+            write(globalPatch, false, onError)
+            write(seriesPatch, true, onError)
+        } else {
+            write(patch, false, onError)
+        }
     }
 
     fun clearSeriesOverride(field: String, onError: (Boolean) -> Unit = {}) {
@@ -233,13 +245,14 @@ internal class NativeReaderSettings(
         write(series.keys().asSequence().associateWith { JSONObject.NULL }, true, onError)
     }
 
-    fun hasOverride(field: String): Boolean = seriesOverride(field) != null
+    fun hasOverride(field: String): Boolean = field !in globalOnlyFields && seriesOverride(field) != null
 
     private fun seriesOverride(field: String): Any? =
         if (field in webtoonLegacyFields && explicitValue(global, field) != null) explicitValue(series, field)
         else stored(series, field)
 
-    fun hasAnySeriesOverride(): Boolean = series.keys().asSequence().any { !series.isNull(it) }
+    fun hasAnySeriesOverride(): Boolean =
+        series.keys().asSequence().any { it !in globalOnlyFields && !series.isNull(it) }
 
     fun webDefault(): Boolean = !einkMode && (
         stored(global, "useWebReader") as? Boolean ?: ReaderPreferences.useWebReader(api.session)
@@ -308,6 +321,8 @@ internal class NativeReaderSettings(
     }
 
     companion object {
+        private val globalOnlyFields = setOf("useWebReader", "waterRippleMode")
+
         private class Edit(val value: Any)
         private class Batch {
             val edits = linkedMapOf<String, Edit>()

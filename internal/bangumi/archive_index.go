@@ -41,6 +41,8 @@ const (
 	archiveUserAgent            = "xJogger/fake-komga-115/2.5 (https://github.com/xJogger/MangaAlpha)"
 	currentTermsSchemaVersion   = "5"
 	currentImportFormatVersion  = "6"
+	archiveSubjectCountKey      = "subject_count"
+	archiveTankobonCountKey     = "tankobon_relation_count"
 )
 
 // TankobonSubject describes a single-volume (tankobon) entry linked from a series subject.
@@ -821,6 +823,13 @@ ON CONFLICT(subject_id,relation_type,related_subject_id) DO UPDATE SET sort_orde
 		}
 		relStmt.Close()
 	}
+	// Count persisted relations so duplicate dump lines count only once.
+	var tankobonCount int64
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM bgm_subject_relations WHERE relation_type=?`,
+		relationTypeTankobon).Scan(&tankobonCount); err != nil {
+		tx.Rollback()
+		return err
+	}
 	importedAt := time.Now().UTC().Format(time.RFC3339)
 	for k, v := range map[string]string{
 		"dump_name":             dumpName,
@@ -828,7 +837,8 @@ ON CONFLICT(subject_id,relation_type,related_subject_id) DO UPDATE SET sort_orde
 		"dump_created_at":       dumpCreatedAt,
 		"dump_digest":           strings.ToLower(strings.TrimSpace(dumpDigest)),
 		"imported_at":           importedAt,
-		"subject_count":         fmt.Sprintf("%d", importedCount),
+		archiveSubjectCountKey:  strconv.FormatInt(importedCount, 10),
+		archiveTankobonCountKey: strconv.FormatInt(tankobonCount, 10),
 		"terms_schema_version":  currentTermsSchemaVersion,
 		"includes_nsfw":         "1",
 	} {
@@ -1020,6 +1030,12 @@ CREATE INDEX IF NOT EXISTS idx_bgm_subject_relations_src
   ON bgm_subject_relations(subject_id, relation_type, sort_order);`); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO meta(key,value)
+SELECT ?, count(*) FROM bgm_subject_relations WHERE relation_type=?
+ON CONFLICT(key) DO UPDATE SET value=excluded.value`, archiveTankobonCountKey, relationTypeTankobon); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1130,12 +1146,26 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 		}
 	}
 	rows.Close()
-	var count int64
-	_ = db.QueryRow(`SELECT count(*) FROM bgm_subjects`).Scan(&count)
 	_, hasISBNCol, hasRelTable, hasTotalEpisodesCol := inspectArchiveCapabilities(db)
-	var tankobons int
+	backfill := make(map[string]int64)
+	readCount := func(key, query string, args ...any) int64 {
+		if count, err := strconv.ParseInt(meta[key], 10, 64); err == nil && count >= 0 {
+			return count
+		}
+		var count int64
+		if err := db.QueryRow(query, args...).Scan(&count); err == nil {
+			backfill[key] = count
+		}
+		return count
+	}
+	count := readCount(archiveSubjectCountKey, `SELECT count(*) FROM bgm_subjects`)
+	var tankobons int64
 	if hasRelTable {
-		_ = db.QueryRow(`SELECT count(*) FROM bgm_subject_relations WHERE relation_type=1003`).Scan(&tankobons)
+		tankobons = readCount(archiveTankobonCountKey,
+			`SELECT count(*) FROM bgm_subject_relations WHERE relation_type=?`, relationTypeTankobon)
+	}
+	if len(backfill) > 0 {
+		a.backfillArchiveCounts(backfill)
 	}
 
 	a.mu.Lock()
@@ -1148,7 +1178,7 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 	a.hasISBNCol = hasISBNCol
 	a.hasTotalEpisodesCol = hasTotalEpisodesCol
 	a.status.Ready = count > 0
-	a.status.TankobonRelationCount = tankobons
+	a.status.TankobonRelationCount = int(tankobons)
 	a.status.NeedsTankobonReimport = a.status.Ready && legacyArchiveFormat(a.importFormatVersion)
 	a.status.DumpName = meta["dump_name"]
 	a.status.DumpCreatedAt = meta["dump_created_at"]
@@ -1159,6 +1189,28 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 		a.status.Phase = "idle"
 	}
 	a.mu.Unlock()
+}
+
+// Old archives also remain usable on read-only storage.
+func (a *ArchiveIndex) backfillArchiveCounts(counts map[string]int64) {
+	db, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "mode=rw"))
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	for key, value := range counts {
+		if _, err := tx.Exec(`
+INSERT INTO meta(key,value) VALUES(?,?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, strconv.FormatInt(value, 10)); err != nil {
+			return
+		}
+	}
+	_ = tx.Commit()
 }
 
 func (a *ArchiveIndex) Search(

@@ -20,7 +20,7 @@ const (
 	DefaultSeed    = 20261203
 	databaseName   = "fake-komga-115.db"
 	slotsName      = "slots.json"
-	fixtureVersion = 1
+	fixtureVersion = 2
 	mainLibrary    = "perf-main"
 	secondLibrary  = "perf-secondary"
 	vaultLibrary   = "perf-vault"
@@ -108,12 +108,23 @@ type Manifest struct {
 
 type scaleSpec struct {
 	visible, books, groups, big, monster int
+	zipIndexes, downloads, cacheEntries  int
+	bangumiSubjects                      int
 }
 
 var scales = map[string]scaleSpec{
-	"smoke":  {240, 2400, 40, 72, 96},
-	"medium": {3000, 50000, 600, 130, 1000},
-	"c1":     {21000, 500000, 4000, 130, 1000},
+	"smoke": {
+		visible: 240, books: 2400, groups: 40, big: 72, monster: 96,
+		zipIndexes: 240, downloads: 600, cacheEntries: 200, bangumiSubjects: 500,
+	},
+	"medium": {
+		visible: 3000, books: 50_000, groups: 600, big: 130, monster: 1000,
+		zipIndexes: 3000, downloads: 10_000, cacheEntries: 2000, bangumiSubjects: 5000,
+	},
+	"c1": {
+		visible: 21_000, books: 500_000, groups: 4000, big: 130, monster: 1000,
+		zipIndexes: 30_000, downloads: 100_000, cacheEntries: 20_000, bangumiSubjects: 40_000,
+	},
 }
 
 // Generate creates a synthetic fixture in a new or empty directory. Seed zero

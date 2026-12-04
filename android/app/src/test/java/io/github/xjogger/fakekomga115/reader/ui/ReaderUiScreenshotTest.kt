@@ -640,14 +640,23 @@ class ReaderUiScreenshotTest {
     fun generalSettingsShowRippleOnlyOnSupportedHorizontalDevices() {
         var supported by mutableStateOf(false)
         var mode by mutableStateOf(ReadingMode.LEFT_TO_RIGHT)
+        var change: Triple<String, Any, Boolean>? = null
+        val seriesControls = controls.copy(
+            perSeries = true,
+            hasOverride = { it == "waterRippleMode" },
+            onChange = { field, value, perSeries -> change = Triple(field, value, perSeries) },
+        )
         setThemedContent(light) {
             ReaderSettingsSheet(
-                config, mode, ReadingMode.RIGHT_TO_LEFT, controls, 1, {}, {}, waterRippleSupported = supported,
+                config, mode, ReadingMode.RIGHT_TO_LEFT, seriesControls, 1, {}, {}, waterRippleSupported = supported,
             )
         }
         compose.onNodeWithText("水波纹翻页").assertDoesNotExist()
         compose.runOnIdle { supported = true }
         captureSheet(light, "settings-water-ripple", listOf("水波纹翻页", "关闭", "慢", "标准", "快"))
+        compose.onNodeWithText("沿用全局").assertDoesNotExist()
+        compose.onNodeWithText("快").performClick()
+        compose.runOnIdle { assertEquals(Triple("waterRippleMode", WaterRippleMode.FAST.name, false), change) }
         for (verticalMode in listOf(ReadingMode.VERTICAL, ReadingMode.WEBTOON, ReadingMode.CONTINUOUS_VERTICAL)) {
             compose.runOnIdle { mode = verticalMode }
             compose.onNodeWithText("水波纹翻页").assertDoesNotExist()

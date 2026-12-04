@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -30,10 +31,11 @@ type Manager struct {
 	store *database.Store
 	root  string
 
-	pageWrites  sync.Mutex
-	rangeWrites *semaphore.Weighted
-	mu          sync.Mutex
-	inflight    map[flightKey]*flight
+	pageWrites   sync.Mutex
+	rangeWrites  *semaphore.Weighted
+	mu           sync.Mutex
+	inflight     map[flightKey]*flight
+	statsCleanup atomic.Uint64
 }
 
 type flightKey struct {
@@ -258,6 +260,7 @@ ON CONFLICT(cache_key) DO UPDATE SET
 }
 
 func (m *Manager) Clear(ctx context.Context, cacheType string) error {
+	defer m.statsCleanup.Add(1)
 	types := []string{cacheType}
 	if cacheType == "" || cacheType == "all" {
 		types = []string{TypeRange, TypePage, TypePDFPage}
@@ -290,6 +293,11 @@ func (m *Manager) Clear(ctx context.Context, cacheType string) error {
 		}
 	}
 	return nil
+}
+
+// StatsCleanupRevision changes when a cleanup may have removed cached files.
+func (m *Manager) StatsCleanupRevision() uint64 {
+	return m.statsCleanup.Load()
 }
 
 func (m *Manager) Stats(ctx context.Context) ([]database.CacheStats, error) {
@@ -332,6 +340,7 @@ func (m *Manager) EnforceLimit(ctx context.Context, cacheType string, maxBytes i
 	default:
 		return fmt.Errorf("unknown cache type %q", cacheType)
 	}
+	defer m.statsCleanup.Add(1)
 	return m.enforceLimit(ctx, m.store.DB(), cacheType, maxBytes)
 }
 
@@ -343,6 +352,7 @@ func (m *Manager) DeleteBookPages(ctx context.Context, bookIDs []string) error {
 	}
 	m.pageWrites.Lock()
 	defer m.pageWrites.Unlock()
+	defer m.statsCleanup.Add(1)
 	seen := make(map[string]bool, len(bookIDs))
 	for _, bookID := range bookIDs {
 		if bookID == "" || seen[bookID] {

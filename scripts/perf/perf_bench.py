@@ -36,6 +36,7 @@ ASSETS = {
     "webdav": ("webdav", 50, ".cbz", ("syntheticWebdavCbzBookId", "webdavCbzBookId", "webdavReaderBookId", "webdavBookId")),
 }
 DATABASE = "fake-komga-115.db"
+FIXTURE_VERSION = 2
 API = ("/api/", "/admin/api/")
 SHELF = ("/api/v1/series", "/admin/api/bookshelf/series")
 CARDS = '#library-cards a[href^="/series/"]'
@@ -265,7 +266,7 @@ def regular_tree(directory):
 def generate_fixture(args):
     cache = args.cache_dir.resolve()
     cache.mkdir(parents=True, exist_ok=True)
-    root = cache / f"perfseed-{args.scale}-{args.seed}"
+    root = cache / f"perfseed-v{FIXTURE_VERSION}-{args.scale}-{args.seed}"
     if not root.exists():
         with tempfile.TemporaryDirectory(prefix="fk115-perf-", dir=cache) as temporary:
             generated = Path(temporary) / "fixture"
@@ -281,6 +282,8 @@ def generate_fixture(args):
                         raise BenchError("perfseed_failed")
                 finally:
                     stop_child(process)
+            if fixture_slots(generated).get("schemaVersion") != FIXTURE_VERSION:
+                raise BenchError("perfseed_fixture_version_mismatch")
             try:
                 generated.rename(root)
             except OSError:
@@ -334,7 +337,7 @@ def relocate_root(path, fixture):
     return str(target)
 
 
-def cold_copy(fixture, run, dav_url):
+def cold_copy(fixture, run, dav_url, *, keep_seeded_caches=False):
     data = run / "data"
     shutil.copytree(fixture / "data", data, ignore=shutil.ignore_patterns("cache", "*-shm"))
     data.chmod(0o700)
@@ -347,7 +350,10 @@ def cold_copy(fixture, run, dav_url):
             columns = {row[1] for row in db.execute("PRAGMA table_info(webdav_accounts)")}
             for column in columns & {"base_url", "url"}:
                 db.execute(f"UPDATE webdav_accounts SET {column} = ?", (dav_url,))
-        for name in tables & {"zip_indexes", "cache_entries", "downurl_cache"}:
+        clear = {"downurl_cache"}
+        if not keep_seeded_caches:
+            clear.update(("zip_indexes", "cache_entries"))
+        for name in tables & clear:
             db.execute(f"DELETE FROM {name}")
         for library, path in db.execute("SELECT id, root_path FROM libraries WHERE provider_type='local'").fetchall():
             db.execute("UPDATE libraries SET root_path=? WHERE id=?", (relocate_root(path, fixture), library))
@@ -698,7 +704,8 @@ def warm_catalog(session, search):
     shelf = None
     for path in SHELF:
         for sort, size in (("lastModifiedDate,desc", 36), ("lastModifiedDate,desc", 18),
-                           ("createdDate,desc", 12)):
+                           ("createdDate,desc", 12), ("lastModifiedDate,desc", 26),
+                           ("createdDate,desc", 20)):
             params = {"size": size, "sort": sort, "page": 0}
             if path == SHELF[1]:
                 params["merge_bangumi"] = 1
@@ -706,7 +713,8 @@ def warm_catalog(session, search):
             if path == SHELF[0] and size == 36:
                 shelf = shelf_data
     session.call(query(SHELF[0], search=search, size=1))
-    session.call("/admin/api/bookshelf/continue-reading?size=8&merge_bangumi=1")
+    for size in (8, 12, 16):
+        session.call(f"/admin/api/bookshelf/continue-reading?size={size}&merge_bangumi=1")
     return elapsed(start), int(shelf["totalPages"])
 
 
@@ -766,6 +774,33 @@ def book_ready(page):
     link = page.locator('.detail-cta a[href^="/reader/"]').first
     link.wait_for()
     return link
+
+
+def admin_suite(session, dav, results, profile, version, number, error_type):
+    page = session.page
+    # These render targets are shared by v3.7.0, v3.8.0 and the candidate.
+    for name, route, api_path, ready in (
+        ("overview", "/admin", "/admin/api/status", ".stat-grid .stat-box .v"),
+        ("settings", "/admin?tab=settings", "/admin/api/cache",
+         '.stat-box:has([data-clear-cache="range"]) .v'),
+        ("libraries", "/admin?tab=libraries", "/admin/api/libraries", "input[data-lib-select]"),
+        ("jobs", "/admin?tab=jobs", "/admin/api/scans", "#jobs-scan-card"),
+    ):
+        key = (profile, f"admin.{name}", version, number)
+        with measure(session, dav, results, key, error_type, browsing=True) as phase:
+            phase.api_paths = (api_path,)
+            start = time.perf_counter()
+            with page.expect_response(lambda res: urlsplit(res.url).path == api_path) as captured:
+                session.goto(route)
+            if not captured.value.ok:
+                raise BenchError("admin_api_rejected")
+            rendered = page.locator(f"#admin-tab-body {ready}")
+            rendered.first.wait_for()
+            phase.timing(f"{name}_visible", elapsed(start))
+            if name == "overview":
+                stats = rendered.all_inner_texts()
+                if not stats or not all(text.strip() for text in stats):
+                    raise BenchError("empty_admin_overview_stats")
 
 
 def browse_suite(session, dav, results, profile, version, number, slots, tags, search, error_type):
@@ -1015,7 +1050,10 @@ def run_version(browser, args, fixtures, dav, results, profile, version, number,
             with tempfile.TemporaryDirectory(prefix="fk115-perf-") as directory:
                 dav.reset()
                 run = Path(directory)
-                data = cold_copy(fixture, run, dav.url)
+                # The v2 seed includes indexes and cache statistics only for
+                # catalog volumes. Reader assets start with no index or pages.
+                data = cold_copy(fixture, run, dav.url,
+                                 keep_seeded_caches=slots.get("schemaVersion", 0) >= FIXTURE_VERSION)
                 executable = run / ("server.exe" if os.name == "nt" else "server")
                 shutil.copy2(binary, executable)
                 with run_server(executable, data, args.startup_timeout) as (origin, startup_ms):
@@ -1025,6 +1063,7 @@ def run_version(browser, args, fixtures, dav, results, profile, version, number,
                     try:
                         session.login(slots)
                         if not low:
+                            admin_suite(session, dav, results, profile, version, number, error_type)
                             browse_suite(session, dav, results, profile, version, number,
                                          slots, tags, search, error_type)
                         reader_suite(session, dav, results, profile, version, number,

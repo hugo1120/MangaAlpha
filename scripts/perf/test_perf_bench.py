@@ -1,6 +1,6 @@
 """Stdlib-only tests for the synthetic benchmark's deterministic pieces."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 import http.client
 import json
 import os
@@ -8,13 +8,15 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from mock_webdav import DAV, STAT_KEYS, serve_in_thread
-from perf_bench import (DATABASE, Results, classify, cold_copy, json_report,
-                        markdown_report, percentile, run_order, structural_gate)
+from perf_bench import (DATABASE, Results, admin_suite, classify, cold_copy, json_report,
+                        markdown_report, percentile, run_order, run_version, structural_gate)
 
 
 class MockWebDAVTest(unittest.TestCase):
@@ -115,6 +117,96 @@ class MockWebDAVTest(unittest.TestCase):
         self.assertEqual(old["rangeBytes"], 100)
 
 
+class AdminBenchmarkTest(unittest.TestCase):
+    def test_pages_record_their_own_api_visible_time_and_gates(self):
+        routes = {
+            "/admin": ("overview", "/admin/api/status", {}),
+            "/admin?tab=settings": ("settings", "/admin/api/cache", {"rangeCount": 1}),
+            "/admin?tab=libraries": ("libraries", "/admin/api/libraries", {"fullGetCount": 1}),
+            "/admin?tab=jobs": ("jobs", "/admin/api/scans", {}),
+        }
+        visited = []
+        session, dav = MagicMock(), Mock()
+
+        def goto(route):
+            visited.append(route)
+
+        @contextmanager
+        def expect_response(matches):
+            response = SimpleNamespace()
+            yield response
+            path = routes[visited[-1]][1]
+            response.value = SimpleNamespace(url=f"http://localhost{path}?limit=25", ok=True)
+            self.assertTrue(matches(response.value))
+            self.assertFalse(matches(SimpleNamespace(url="http://localhost/admin/api/auth/status")))
+
+        def network_records(path):
+            self.assertEqual(path, routes[visited[-1]][1])
+            return [{"ms": 41, "status": 200}]
+
+        session.goto.side_effect = goto
+        session.page.expect_response.side_effect = expect_response
+        session.page.is_closed.return_value = False
+        session.page.locator.return_value.all_inner_texts.return_value = ["5", "240", "2400"]
+        session.network.for_path.side_effect = network_records
+        session.network.counters.side_effect = lambda: {"http5xxCount": int(visited[-1].endswith("jobs"))}
+        dav.snapshot.side_effect = lambda: {**dict.fromkeys(STAT_KEYS, 0), **routes[visited[-1]][2]}
+
+        results = Results()
+        admin_suite(session, dav, results, "lan", "candidate", 1, TimeoutError)
+        report = results.report("smoke", 1, False)
+        self.assertEqual(visited, list(routes))
+        self.assertEqual(session.page.locator.return_value.first.wait_for.call_count, 4)
+        self.assertEqual({row["scenario"]: row["candidate"] for row in report["gates"]}, {
+            "admin.overview": [], "admin.settings": ["archive_read_during_browse"],
+            "admin.libraries": ["archive_read_during_browse"], "admin.jobs": ["http_5xx"],
+        })
+        for name, _, _ in routes.values():
+            rows = {row["metric"]: row for row in report["metrics"] if row["scenario"] == f"admin.{name}"}
+            self.assertEqual(rows["api_response"]["candidate"]["p95"], 41)
+            self.assertGreaterEqual(rows[f"{name}_visible"]["candidate"]["p95"], 0)
+
+    def test_admin_runs_once_after_login_before_warmup(self):
+        events = []
+        results, dav = Results(), Mock(url="http://localhost/dav")
+        session = Mock()
+        session.network.total_5xx = 0
+        session.login.side_effect = lambda *_: events.append("login")
+
+        def run_reader(_session, _dav, _results, _profile, _version, _number, _assets, low, *_):
+            events.append("low" if low else "read")
+
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "fixture-server"
+            binary.touch()
+            args = SimpleNamespace(candidate_binary=binary, startup_timeout=1, timeout=1)
+            fixtures = (Path(directory), {"schemaVersion": 2}, {}, [], "search")
+            with patch.multiple(
+                "perf_bench",
+                cold_copy=Mock(return_value=binary.parent),
+                run_server=Mock(side_effect=lambda *_: nullcontext(("http://localhost", 1))),
+                Session=Mock(return_value=session),
+                admin_suite=Mock(side_effect=lambda *_: events.append("admin")),
+                browse_suite=Mock(side_effect=lambda *_: events.append("browse")),
+                reader_suite=run_reader,
+            ):
+                run_version(None, args, fixtures, dav, results, "lan", "candidate", 1, TimeoutError)
+        self.assertEqual(events, ["login", "admin", "browse", "read", "login", "low"])
+
+    def test_admin_metrics_use_api_and_browser_thresholds(self):
+        results = Results()
+        for number, (api, visible) in enumerate(((55, 520), (40, 400), (55, 520)), 1):
+            for version, a, b in (("baseline", 40, 400), ("candidate", api, visible)):
+                results.record("lan", "admin.overview", version, number, [
+                    ("api_response", "api", "ms", [a]),
+                    ("overview_visible", "browser", "ms", [b]),
+                ])
+        rows = {row["metric"]: row for row in results.report("smoke", 3, True)["metrics"]}
+        self.assertEqual(rows["api_response"]["threshold"], ">20% & >10 ms (≥2 轮)")
+        self.assertEqual(rows["overview_visible"]["threshold"], ">20% & >100 ms (≥2 轮)")
+        self.assertEqual({row["status"] for row in rows.values()}, {"REGRESSION"})
+
+
 class ResultTest(unittest.TestCase):
     def test_regression_requires_both_thresholds_and_two_rounds(self):
         self.assertEqual(classify(5 / .21, 5 / .21 + 5, [(5 / .21, 5 / .21 + 5)] * 3, "api"), "OK")
@@ -191,6 +283,13 @@ class ResultTest(unittest.TestCase):
                     db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT)")
                     db.execute("CREATE TABLE zip_indexes(version TEXT)")
                     db.execute("INSERT INTO zip_indexes VALUES('old')")
+                    db.execute("CREATE TABLE cache_entries(size INTEGER)")
+                    db.execute("INSERT INTO cache_entries VALUES(100)")
+                    db.execute("CREATE TABLE downurl_cache(file_id TEXT)")
+                    db.execute("INSERT INTO downurl_cache VALUES('old')")
+                bangumi = master / "bangumi" / "bangumi-archive.db"
+                bangumi.parent.mkdir()
+                bangumi.touch()
                 server_url = "http://127.0.0.1:12345/dav"
                 run = root / "run"
                 run.mkdir()
@@ -204,9 +303,17 @@ class ResultTest(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT root_path FROM libraries").fetchone()[0],
                                      str(archives / "books"))
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM zip_indexes").fetchone()[0], 0)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM cache_entries").fetchone()[0], 0)
                 with closing(sqlite3.connect(master / DATABASE)) as db:
                     self.assertEqual(db.execute(f"SELECT {column} FROM webdav_accounts").fetchone()[0], "stale")
                     self.assertEqual(db.execute("SELECT version FROM zip_indexes").fetchone()[0], "old")
+                data = cold_copy(fixture, root / "run-v2", server_url, keep_seeded_caches=True)
+                self.assertTrue((data / "bangumi" / bangumi.name).is_file())
+                self.assertFalse((data / "cache").exists())
+                with closing(sqlite3.connect(data / DATABASE)) as db:
+                    self.assertEqual(db.execute("SELECT version FROM zip_indexes").fetchone()[0], "old")
+                    self.assertEqual(db.execute("SELECT size FROM cache_entries").fetchone()[0], 100)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM downurl_cache").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

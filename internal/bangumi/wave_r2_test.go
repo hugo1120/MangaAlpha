@@ -40,7 +40,10 @@ func TestArchiveTankobonReimportStatus(t *testing.T) {
 	}{
 		{`UPDATE meta SET value='4' WHERE key='import_format_version'`, 1},
 		{`DELETE FROM meta WHERE key='import_format_version'`, 1},
-		{`INSERT INTO meta VALUES('import_format_version','5'); DELETE FROM bgm_subject_relations WHERE relation_type=1003`, 0},
+		{`
+INSERT INTO meta VALUES('import_format_version','5');
+DELETE FROM meta WHERE key='tankobon_relation_count';
+DELETE FROM bgm_subject_relations WHERE relation_type=1003`, 0},
 	} {
 		if _, err := db.Exec(tc.sql); err != nil {
 			t.Fatal(err)

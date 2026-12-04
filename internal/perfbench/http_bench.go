@@ -24,6 +24,7 @@ import (
 	pagecache "github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
+	"github.com/xJogger/fake-komga-115/internal/scanner"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
@@ -69,11 +70,15 @@ const (
 
 func httpCases(s Slots) []httpCase {
 	cases := []httpCase{
+		{scenario: "admin", name: "status", paths: []string{"/admin/api/status"}},
+		{scenario: "admin", name: "cache", paths: []string{"/admin/api/cache"}},
+		{scenario: "admin", name: "libraries", paths: []string{"/admin/api/libraries"}},
+		{scenario: "admin", name: "jobs", paths: []string{"/admin/api/scans?limit=25"}},
 		{scenario: "library", name: "libraries", paths: []string{"/api/v1/libraries"}},
 		{scenario: "library", name: "home", paths: []string{"/"}},
 		{scenario: "library", name: "home-continue", paths: []string{"/admin/api/bookshelf/continue-reading?size=12&merge_bangumi=1"}, reader: true},
-		{scenario: "library", name: "home-updated", paths: []string{"/admin/api/bookshelf/series?merge_bangumi=1&sort=lastModifiedDate,desc&size=12"}},
-		{scenario: "library", name: "home-added", paths: []string{"/admin/api/bookshelf/series?merge_bangumi=1&sort=createdDate,desc&size=12"}},
+		{scenario: "library", name: "home-updated", paths: []string{"/admin/api/bookshelf/series?merge_bangumi=1&sort=lastModifiedDate,desc&size=26"}},
+		{scenario: "library", name: "home-added", paths: []string{"/admin/api/bookshelf/series?merge_bangumi=1&sort=createdDate,desc&size=20"}},
 		{scenario: "library", name: "history-deep", paths: []string{"/admin/api/bookshelf/history?page=2&size=12"}, reader: true},
 		{scenario: "library", name: "main", paths: []string{"/api/v1/series?size=60&library_id=" + s.MainLibraryID}},
 		{scenario: "library", name: "all", paths: []string{"/api/v1/series?size=60"}},
@@ -138,7 +143,8 @@ func readingCase(name, id string, kind requestKind, first, last int) httpCase {
 }
 
 type benchServer struct {
-	server        *httptest.Server
+	testServer    *httptest.Server
+	server        *httpserver.Server
 	store         *database.Store
 	cache         *pagecache.Manager
 	admin, reader *http.Client
@@ -163,7 +169,8 @@ func openBenchServer(ctx context.Context, dir string, m Manifest) (*benchServer,
 	}
 	dav := webdav.NewManager()
 	archives := archive.NewServiceWithWebDAV(store, nil, dav, cache, logger)
-	s := httpserver.New(store, nil, nil, cache, archives, thumbs, nil, nil,
+	scans := scanner.NewWithWebDAV(store, nil, dav, logger)
+	s := httpserver.New(store, nil, scans, cache, archives, thumbs, nil, nil,
 		httpserver.RuntimeInfo{DataDir: dataDir, Host: "127.0.0.1"}, logger).WithServices(dav, nil)
 	// The production router runs over an actual TCP listener. Scheduled work and
 	// startup shelf prewarming are excluded so the measured routes control cache state.
@@ -171,10 +178,11 @@ func openBenchServer(ctx context.Context, dir string, m Manifest) (*benchServer,
 	cleanup := func() {
 		s.CloseSSE()
 		server.Close()
+		scans.Close()
 		archives.Close()
 		store.Close()
 	}
-	b := &benchServer{server: server, store: store, cache: cache}
+	b := &benchServer{testServer: server, server: s, store: store, cache: cache}
 	b.admin, err = b.login(ctx, m.Credentials.Admin)
 	if err == nil {
 		b.reader, err = b.login(ctx, m.Credentials.Reader)
@@ -191,7 +199,7 @@ func (b *benchServer) login(ctx context.Context, credential Credential) (*http.C
 	if err != nil {
 		return nil, err
 	}
-	client := *b.server.Client()
+	client := *b.testServer.Client()
 	client.Jar = jar
 	client.Timeout = 90 * time.Second
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -199,12 +207,12 @@ func (b *benchServer) login(ctx context.Context, credential Credential) (*http.C
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.server.URL+"/admin/api/auth/login", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.testServer.URL+"/admin/api/auth/login", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", b.server.URL)
+	req.Header.Set("Origin", b.testServer.URL)
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -218,7 +226,7 @@ func (b *benchServer) login(ctx context.Context, credential Credential) (*http.C
 }
 
 func (b *benchServer) request(ctx context.Context, path string, reader bool) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.server.URL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.testServer.URL+path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -259,9 +267,10 @@ func (b *benchServer) reset(ctx context.Context, c httpCase) error {
 	case originalPage, lowBandwidthPage:
 		return b.cache.DeleteBookPages(ctx, []string{c.archiveID})
 	default:
-		// Advance the shelf revision so the next request cannot use a cached
-		// shelf result. Keep the OS page cache and SQLite connections in place.
+		// Invalidate in-memory results while preserving the OS and SQLite page caches.
 		_, err := b.store.DB().ExecContext(ctx, "UPDATE shelf_revision SET catalog=catalog+1,progress=progress+1 WHERE id=1")
+		b.store.InvalidateGlobalPerformance()
+		b.server.InvalidateAdminCacheUsage()
 		return err
 	}
 }
@@ -405,7 +414,7 @@ func summarize(c httpCase, analyze, cold bool, samples []responseSample) (HTTPRe
 func (r HTTPReport) Markdown() string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "# MangaAlpha synthetic HTTP benchmark\n\nScale `%s`, seed `%d`, %d rounds per case and state. Latencies include response body transfer over loopback.\n\n", r.Scale, r.Seed, r.Rounds)
-	out.WriteString("Cold samples invalidate shelf results, remove the saved archive index or clear cached page variants before each round. Hot samples follow a priming request for each path. OS and SQLite page caches stay in place.\n\n")
+	out.WriteString("Before each cold round, metadata cases invalidate shelf results, global performance statistics and admin cache usage. Reading cases remove the saved archive index or clear cached page variants. Hot samples follow a priming request for each path. OS and SQLite page caches stay in place.\n\n")
 	out.WriteString("| Scenario | Case | ANALYZE | Cache | Requests | P50 ms | P95 ms | P99 ms | Max ms | Mean bytes | HTTP statuses |\n")
 	out.WriteString("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n")
 	for _, row := range r.Results {

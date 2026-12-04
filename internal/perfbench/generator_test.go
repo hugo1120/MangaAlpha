@@ -18,6 +18,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/xJogger/fake-komga-115/internal/archive"
+	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/cache"
+	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
 func TestFixture(t *testing.T) {
@@ -57,9 +62,11 @@ func TestFixture(t *testing.T) {
 		t.Fatalf("read slots.json: %v, equality %t", err, m == onDisk)
 	}
 	t.Run("database", func(t *testing.T) { checkDatabase(t, out, m) })
+	t.Run("bangumi-archive", func(t *testing.T) { checkBangumi(t, out, m) })
 	t.Run("archives", func(t *testing.T) { checkArchiveFiles(t, out) })
+	t.Run("admin-cold-resets", func(t *testing.T) { checkAdminColdResets(t, out, m) })
 	t.Run("slots-over-real-http", func(t *testing.T) {
-		checkHTTPSlots(t, out, m)
+		checkHTTPSlots(t, out, m, ranges.Load)
 		if ranges.Load() == 0 {
 			t.Fatal("mock WebDAV received no Range reads")
 		}
@@ -93,9 +100,7 @@ func checkDatabase(t *testing.T, dir string, m Manifest) {
 	if n := scalar[int](t, db, "SELECT count(*) FROM sqlite_schema WHERE name='sqlite_stat1'"); (n != 0) != m.Analyze {
 		t.Fatalf("sqlite_stat1 presence = %d, analyze = %t", n, m.Analyze)
 	}
-	if n := scalar[int](t, db, "SELECT count(*) FROM zip_indexes"); n != 0 {
-		t.Fatalf("seeded %d archive indexes before reading", n)
-	}
+	checkPerformanceRows(t, db, m)
 	if n := scalar[int](t, db, "SELECT count(*) FROM search_fts_dirty"); n != 0 {
 		t.Fatalf("%d unindexed FTS rows", n)
 	}
@@ -121,6 +126,79 @@ func checkDatabase(t *testing.T, dir string, m Manifest) {
 	}
 	if n := scalar[int](t, db, "SELECT count(DISTINCT user_id) FROM book_read_progress WHERE completed=0"); n != 2 {
 		t.Fatalf("fixture has %d users with active progress", n)
+	}
+}
+
+func checkPerformanceRows(t *testing.T, db *sql.DB, m Manifest) {
+	t.Helper()
+	spec := scales[m.Scale]
+	if got := scalar[int](t, db, "PRAGMA page_size"); got != 4096 {
+		t.Fatalf("fixture has %d-byte pages, want 4096", got)
+	}
+	if got := scalar[int](t, db, `SELECT count(*) FROM zip_indexes z JOIN books b ON b.id=z.book_id
+WHERE b.library_id IN (?,?,?) AND z.page_count=48 AND z.index_duration_ns>0
+AND length(CAST(z.index_json AS BLOB)) BETWEEN 16000 AND 17000 AND json_array_length(z.index_json)=48`,
+		mainLibrary, secondLibrary, vaultLibrary); got != spec.zipIndexes {
+		t.Fatalf("physical archive indexes = %d, want %d", got, spec.zipIndexes)
+	}
+	if got := scalar[int](t, db, `SELECT count(*) FROM (
+ SELECT count(*) AS pages FROM dbstat WHERE name='zip_indexes' AND pagetype='overflow'
+ GROUP BY substr(path,1,instr(path,'+')-1) HAVING pages BETWEEN 3 AND 4
+)`); got != spec.zipIndexes {
+		t.Fatalf("archive indexes with 3–4 overflow pages = %d, want %d", got, spec.zipIndexes)
+	}
+	wantUnion := scalar[int](t, db, `SELECT count(DISTINCT u.union_book_id)
+FROM zip_indexes z JOIN union_book_sources u ON u.source_book_id=z.book_id
+JOIN books b ON b.id=u.union_book_id AND b.size=u.source_size`)
+	gotUnion := scalar[int](t, db, `SELECT count(*) FROM zip_indexes z JOIN books b ON b.id=z.book_id
+WHERE b.library_id=? AND z.index_json='[]' AND z.page_count=48 AND z.index_duration_ns>0`, unionLibrary)
+	total := scalar[int](t, db, "SELECT count(*) FROM zip_indexes")
+	if wantUnion == 0 || gotUnion != wantUnion || total != spec.zipIndexes+wantUnion {
+		t.Fatalf("archive indexes = %d total, %d matching union rows of %d", total, gotUnion, wantUnion)
+	}
+	if got := scalar[int](t, db, `SELECT count(*) FROM book_download_stats
+WHERE bytes>0 AND duration_ns>0 AND samples>0`); got != spec.downloads {
+		t.Fatalf("download stats = %d, want %d", got, spec.downloads)
+	}
+	if got := scalar[int](t, db, `SELECT count(*) FROM cache_entries
+WHERE cache_type IN (?,?,?) AND size>0 AND path LIKE cache_type||'/perfseed/%.cache'`,
+		cache.TypeRange, cache.TypePage, cache.TypePDFPage); got != spec.cacheEntries {
+		t.Fatalf("cache entries = %d, want %d", got, spec.cacheEntries)
+	}
+	if got := scalar[int](t, db, "SELECT count(DISTINCT cache_type) FROM cache_entries"); got != 3 {
+		t.Fatalf("cache types = %d, want 3", got)
+	}
+	s := m.Slots
+	for _, id := range []string{s.SyntheticCBZBookID, s.SyntheticPDFBookID, s.SyntheticEncBookID, s.SyntheticWebDAVCBZBookID} {
+		if got := scalar[int](t, db, `SELECT (SELECT count(*) FROM zip_indexes WHERE book_id=?1)
++ (SELECT count(*) FROM cache_entries WHERE cache_key LIKE ?1||':%')`, id); got != 0 {
+			t.Fatalf("reading slot %q has %d seeded cache entries", id, got)
+		}
+	}
+}
+
+func checkBangumi(t *testing.T, dir string, m Manifest) {
+	t.Helper()
+	db, err := sql.Open("sqlite", database.SQLiteFileURI(bangumiPath(dir), "mode=ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	subjects := scales[m.Scale].bangumiSubjects
+	if n := scalar[int](t, db, "SELECT count(*) FROM bgm_terms"); n != subjects {
+		t.Fatalf("Bangumi terms = %d, want %d", n, subjects)
+	}
+	if n := scalar[int](t, db, "SELECT count(*) FROM meta WHERE key LIKE '%count%'"); n != 0 {
+		t.Fatalf("Bangumi has %d cached counts, want the legacy load path", n)
+	}
+	index, err := bangumi.NewArchiveIndex(filepath.Dir(bangumiPath(dir)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	status := index.Status()
+	if !status.Ready || status.NeedsTankobonReimport || status.SubjectCount != int64(subjects) || status.TankobonRelationCount != subjects/2 {
+		t.Fatalf("Bangumi archive status = %+v", status)
 	}
 }
 
@@ -169,7 +247,7 @@ func checkArchiveFiles(t *testing.T, dir string) {
 	}
 }
 
-func checkHTTPSlots(t *testing.T, dir string, m Manifest) {
+func checkHTTPSlots(t *testing.T, dir string, m Manifest, rangeCount func() int64) {
 	t.Helper()
 	b, closeServer, err := openBenchServer(t.Context(), dir, m)
 	if err != nil {
@@ -181,6 +259,17 @@ func checkHTTPSlots(t *testing.T, dir string, m Manifest) {
 		return getFixture(t, b, path, false, http.StatusOK)
 	}
 	s := m.Slots
+	checkAdminHTTPCases(t, b, s)
+	indexCount := scalar[int](t, b.store.DB(), "SELECT count(*) FROM zip_indexes")
+	for _, id := range []string{s.FirstBookID, s.UnionBookID} {
+		book, err := b.store.BookByID(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version := scalar[string](t, b.store.DB(), "SELECT version FROM zip_indexes WHERE book_id=?", id); version != archive.BookVersion(book) {
+			t.Fatalf("seeded archive index does not match book version for %s", id)
+		}
+	}
 	var libraries []struct {
 		ID string `json:"id"`
 	}
@@ -244,8 +333,11 @@ func checkHTTPSlots(t *testing.T, dir string, m Manifest) {
 	getFixture(t, b, "/api/v1/books/"+s.SyntheticCBZBookID, true, http.StatusNotFound)
 	getFixture(t, b, "/api/v1/books/"+s.UnionBookID, true, http.StatusOK)
 	// All book and series detail calls above must leave archive bytes untouched.
-	if n := scalar[int](t, b.store.DB(), "SELECT count(*) FROM zip_indexes"); n != 0 {
-		t.Fatalf("browsing built %d archive indexes", n)
+	if n := scalar[int](t, b.store.DB(), "SELECT count(*) FROM zip_indexes"); n != indexCount {
+		t.Fatalf("browsing changed the archive index count from %d to %d", indexCount, n)
+	}
+	if n := rangeCount(); n != 0 {
+		t.Fatalf("browsing made %d WebDAV Range requests", n)
 	}
 	for _, item := range []struct {
 		id    string
@@ -378,6 +470,9 @@ func checkCache(t *testing.T, dir string, options Options) {
 	}
 	if !reflect.DeepEqual(catalogSignature(t, fresh.OutDir), catalogSignature(t, fromCache.OutDir)) {
 		t.Fatal("independently generated catalog data differs")
+	}
+	if digest(t, bangumiPath(fresh.OutDir)) != digest(t, bangumiPath(fromCache.OutDir)) {
+		t.Fatal("Bangumi archive differs for the same seed")
 	}
 
 	analyzed := fromCache

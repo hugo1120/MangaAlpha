@@ -66,7 +66,7 @@ import kotlin.math.roundToInt
 
 internal enum class ReaderQuickSetting { MODE, ORIENTATION }
 
-internal class ReaderSettingControls(
+internal data class ReaderSettingControls(
     val perSeries: Boolean,
     val onScope: (Boolean) -> Unit,
     val hasOverride: (String) -> Boolean,
@@ -410,7 +410,10 @@ private fun SettingBlocks.generalSettingsPage(
     choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
     if (!einkMode) toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
     if (showWaterRipple) {
-        choices("水波纹翻页", "waterRippleMode", config.waterRippleMode, WaterRippleMode.entries, { it.label }, controls)
+        choices(
+            "水波纹翻页", "waterRippleMode", config.waterRippleMode, WaterRippleMode.entries, { it.label },
+            controls.copy(perSeries = false),
+        )
     }
     toggle("显示底部页码", "showPageNumber", config.showPageNumber, controls)
     toggle("全屏沉浸模式", "fullscreen", config.fullscreen, controls)

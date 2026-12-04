@@ -17,6 +17,8 @@
 *.sqlite-shm
 *.sqlite-wal
 coverage.out
+__pycache__/
+*.py[cod]
 .DS_Store
 /.cache/
 /bin/

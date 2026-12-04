@@ -15,11 +15,11 @@ go test -v ./internal/httpserver -run TestPerf
 FK115_PERF_SCALE=c1 go test -run '^$' -bench 'BenchmarkPerf' -benchmem -benchtime=3x ./internal/perfbench/...
 ```
 
-Go 基准中书库场景的 `-cold` 子项在计时前使书架缓存失效，未加后缀的同名子项在预热请求后计时。两者保留操作系统和 SQLite 页缓存，`-benchmem` 报告每次请求的分配字节数与分配次数。
+Go HTTP 基准以管理员会话测量 `admin/status`、`admin/cache`、`admin/libraries` 和 `admin/jobs`（最近 25 条扫描任务）。书架和后台场景在每轮冷态计时前推进书架修订号，并使 `GlobalPerformance` 聚合缓存和 `/admin/api/cache` 的 5 秒内存缓存失效。热态先执行预热请求。两者均保留操作系统和 SQLite 页缓存。Go 子基准用 `-cold` 标记冷态，`-benchmem` 报告每次请求的分配字节数与分配次数。
 
 ## 2. 生成离线夹具
 
-合入第 2 层后，编译 `cmd/perfseed`。先用 `smoke` 检查流程，再按需使用 `medium` 或 `c1`。`c1` 包含约 50 万卷目录记录。为母本和串行运行期间的独立数据库副本预留磁盘空间。
+编译 `cmd/perfseed` 后，先用 `smoke` 检查流程，再按需使用 `medium` 或 `c1`。`c1` 包含约 50 万卷目录记录和约 500 MB 归档索引溢出页。为母本、生成期间的 SQLite WAL 和串行运行的数据库副本预留磁盘空间。
 
 ```bash
 mkdir -p .cache/perf
@@ -27,7 +27,17 @@ CGO_ENABLED=0 go build -o .cache/perf/perfseed ./cmd/perfseed
 .cache/perf/perfseed --scale c1 --seed 20261203 --out-dir .cache/perf/c1
 ```
 
-母本包含 `slots.json`、`data/fake-komga-115.db`、`catalog/` 和 `archives/`。本地合成书库根路径位于 `catalog/` 或 `archives/` 内。WebDAV 的合成账号使用 Mock 默认值 `perfdav` / `perfdavpass`，远程目录相对于 `archives/`。已初始化的母本在 `slots.json` 的 `credentials.admin`（兼容 `auth`）提供合成登录信息，字段为 `username` 和 `password`。未初始化的母本在运行副本中完成设密。
+v2 母本包含 `slots.json`、`data/fake-komga-115.db`、`data/bangumi/bangumi-archive.db`、`catalog/` 和 `archives/`。自动生成使用带版本号的缓存键。Go HTTP 基准使用 v2 母本，浏览器的 `--fixture-dir` 也支持显式传入旧母本。
+
+| 规模 | 物理卷归档索引 | 下载统计 | 磁盘缓存记录 | Bangumi 词条 / 单行本关系 |
+| --- | ---: | ---: | ---: | ---: |
+| `smoke` | 240 | 600 | 200 | 500 / 250 |
+| `medium` | 3,000 | 10,000 | 2,000 | 5,000 / 2,500 |
+| `c1` | 30,000 | 100,000 | 20,000 | 40,000 / 20,000 |
+
+每条物理卷索引含 48 页，JSON 为 16,000–17,000 字节，在 4 KiB SQLite 页上产生 3–4 个真实溢出页。符合联合层优先级和大小条件的联合卷另存空页表和索引统计。磁盘缓存仅写 SQLite 记录，涵盖 `range`、`page` 和生产使用的 `pdf-pages`。合成 Bangumi 离线库沿用生产表结构，省略计数元数据以覆盖已有离线库的启动加载路径。
+
+本地合成书库根路径位于 `catalog/` 或 `archives/` 内。WebDAV Mock 的远程目录相对于 `archives/`。已初始化母本的 `slots.json` 在 `credentials.admin`（兼容 `auth`）提供合成登录信息，未初始化的母本在运行副本中完成设密。
 
 场景使用 `bigSeriesId`、`medianSeriesId`、`oneshotSeriesId`、`unionSeriesId`，以及 `firstBookId`、`midBookId`、`lastBookId`、`unionBookId`。阅读器槽位优先读取 `syntheticCbzBookId`、`syntheticWebdavCbzBookId`、`syntheticPdfBookId`（兼容 `localCbzBookId` / `webdavCbzBookId` / `localPdfBookId`），以及 `commonTag`、`rareTag` 和 `ftsQuery`。缺少阅读器槽位时，会按提供商和合成文件名查找 `synthetic-50p.cbz` 与 `synthetic*.pdf`。无 WebDAV 阅读器卷时，该场景显示为 `SKIPPED`。可用零基 `deepPage` 指定目标页，默认跳至索引 999，并限制在夹具实际的分页范围内。
 
@@ -60,8 +70,9 @@ PYTHONDONTWRITEBYTECODE=1 playwright-python scripts/perf/perf_bench.py \
   --out-json .cache/perf/results.json --out-md .cache/perf/results.md
 ```
 
-每种网络配置按轮次交错运行 A → B、B → A、A → B。每轮为每个版本分别复制数据库，重新绑定 Mock 的 WebDAV 地址，并清理副本的归档索引和页图缓存。省流冷开书再使用一份独立副本。启动就绪和书架／FTS 预热单独计时。`lan` 无延迟、无限速。`wan` 注入 80 ms Chromium 延迟、10/5 Mbps 下行／上行，以及独立的 80 ms WebDAV 请求延迟。
+每种网络配置按轮次交错运行 A → B、B → A、A → B。每轮为每个版本分别复制数据库并重新绑定 Mock 的 WebDAV 地址。v2 副本保留合成归档索引和缓存统计，实测 CBZ、PDF、加密 CBZ 和 WebDAV 阅读槽位保持无缓存。省流冷开书再使用一份独立副本。启动就绪和书架／FTS 预热单独计时。`lan` 无延迟、无限速。`wan` 注入 80 ms Chromium 延迟、10/5 Mbps 下行／上行，以及独立的 80 ms WebDAV 请求延迟。
 
+- 每轮原图场景登录后、书架预热前，依次打开 `admin.overview`、`admin.settings`、`admin.libraries` 和 `admin.jobs`。各页报告对应的 Status、Cache、Libraries 或 Scans 接口耗时 `api_response`，以及页面主要内容可见耗时 `*_visible`。四页均要求 Range、整包 GET 和 HTTP 5xx 计数为零。
 - 场景涵盖首页 FCP 和首批卡片、标签／FTS／深分页、系列及单卷详情、50 页 CBZ 冷开书和翻页、跳至未请求过的第 35 页、以及 12 页 PDF 首图。旧版缺少页码输入框时使用分页 URL。
 - API 耗时取自 CDP 的请求开始至响应传完，包含模拟网络。传输字节取自 Chromium 的编码后传输量。十页翻页汇总按每次按键至目标页可见并完成解码计算，报告均值、P95 和最慢耗时。
 - 冷开书的 `page_index_api` 是浏览器 `/pages` 单请求耗时。v3.7.0+ 并发预取会占满同源连接池，单请求排队增加属于首图解码总耗时下降 54% 的预期取舍。后端独立 `/pages` 耗时见 Go 基准的 `reading/cbz-index`。

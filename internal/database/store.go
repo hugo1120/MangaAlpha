@@ -24,6 +24,8 @@ type Store struct {
 	path                 string
 	shelf                shelfCache
 	unpagedBookThreshold int64
+	performance          globalPerformanceCache
+	archiveIndexCleanup  atomic.Uint64
 
 	unionMu        sync.Mutex
 	coverCleanupMu sync.RWMutex
@@ -397,17 +399,12 @@ SELECT l.id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.nam
  l.enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
- ` + metadataChainNeedsRematchSQL + `,
- coalesce(sc.cnt,0),
- coalesce(bc.cnt,0),
- coalesce(bc.bytes,0)
+ ` + metadataChainNeedsRematchSQL + `
 FROM libraries l
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
-LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
-LEFT JOIN (SELECT library_id, count(*) AS cnt FROM series GROUP BY library_id) sc ON sc.library_id=l.id
-LEFT JOIN (SELECT library_id, count(*) AS cnt, coalesce(sum(size),0) AS bytes FROM books GROUP BY library_id) bc ON bc.library_id=l.id`
+LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 	if enabledOnly {
 		query += ` WHERE l.enabled=1 AND ul.union_library_id IS NULL`
 	}
@@ -427,7 +424,6 @@ LEFT JOIN (SELECT library_id, count(*) AS cnt, coalesce(sum(size),0) AS bytes FR
 			&item.Enabled, &item.OneShot, &item.OneshotsDirectory, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 			&item.CreatedAt, &item.UpdatedAt,
 			&item.LastScanStartedAt, &item.LastScanCompletedAt, &item.LastScanStatus, &item.LastScanError, &item.MetadataChainNeedsRematch,
-			&item.SeriesCount, &item.BookCount, &item.ComicBytes,
 		); err != nil {
 			return nil, err
 		}
@@ -440,10 +436,49 @@ LEFT JOIN (SELECT library_id, count(*) AS cnt, coalesce(sum(size),0) AS bytes FR
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	// Counts are independent of preferences. Apply them only to libraries
+	// that passed the visibility filter above.
+	counts, err := shelfCachedByKey(ctx, s, "library-counts", false, s.queryLibraryCounts)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		count := counts[out[i].ID]
+		out[i].SeriesCount, out[i].BookCount, out[i].ComicBytes = count.series, count.books, count.bytes
+	}
 	if err := s.populateUnionLayers(ctx, out); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+type libraryCounts struct {
+	series, books, bytes int64
+}
+
+func (s *Store) queryLibraryCounts(ctx context.Context) (map[string]libraryCounts, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT library_id, count(*), 0, 0 FROM series GROUP BY library_id
+UNION ALL
+SELECT library_id, 0, count(*), coalesce(sum(size),0) FROM books GROUP BY library_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]libraryCounts)
+	for rows.Next() {
+		var id string
+		var row libraryCounts
+		if err := rows.Scan(&id, &row.series, &row.books, &row.bytes); err != nil {
+			return nil, err
+		}
+		count := counts[id]
+		counts[id] = libraryCounts{count.series + row.series, count.books + row.books, count.bytes + row.bytes}
+	}
+	return counts, rows.Err()
 }
 
 func (s *Store) populateUnionLayers(ctx context.Context, libs []Library) error {
@@ -751,6 +786,7 @@ WHERE union_series_id IN (SELECT id FROM series WHERE library_id=?)`, id); err !
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.invalidateArchiveIndexStats()
 	if len(coverRefs) > 0 {
 		cleanup(ctx, coverRefs)
 	}

@@ -55,6 +55,7 @@ type Server struct {
 	scanner        *scanner.Manager
 	pipelines      *pipeline.Manager
 	cache          *cache.Manager
+	cacheUsage     adminCacheUsage
 	archive        *archive.Service
 	thumbs         *thumbnail.Service
 	covers         *thumbnail.BatchManager

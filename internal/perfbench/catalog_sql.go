@@ -3,7 +3,11 @@ package perfbench
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+
+	"github.com/xJogger/fake-komga-115/internal/archive"
+	"github.com/xJogger/fake-komga-115/internal/cache"
 )
 
 func populateCatalog(ctx context.Context, tx *sql.Tx, plan []plannedSeries, m *Manifest) error {
@@ -108,4 +112,58 @@ WHERE (s.ordinal<=5 OR s.ordinal%19=0) AND (b.number_sort=1 OR b.number_sort%7=0
 	{"leave bulk mode", `UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1 WHERE id=1`},
 	{"drop series plan", `DROP TABLE perf_series`},
 	{"drop catalog plan", `DROP TABLE perf_plan`},
+}
+
+// Seed persisted performance data for the catalog-only volumes. The archive
+// template is shared by the physical ZIP rows and requires no archive reads.
+func seedPerformanceRows(ctx context.Context, tx *sql.Tx, spec scaleSpec) error {
+	const pageCount = 48
+	pages := make([]archive.PageEntry, pageCount)
+	for i := range pages {
+		pages[i] = archive.PageEntry{
+			Number: i + 1, ArchiveIndex: i, Format: "zip",
+			Name:           fmt.Sprintf("Synthetic Archive Edition/Digital Master/High Resolution Art Proof/Restored Color Pages/Chapter 001/Double Spread/Illustrated sequence %03d/Perf test Page %03d.jpg", i+1, i+1),
+			CompressedSize: uint64(148000 + i*113), UncompressedSize: uint64(149000 + i*131),
+			Method: 8, MimeType: "image/jpeg", DataOffset: int64(145000 + i*153011), CRC32: uint32(3700000000) + uint32(i)*32539,
+		}
+	}
+	indexJSON, err := json.Marshal(pages)
+	if err != nil {
+		return err
+	}
+	for _, step := range []struct {
+		name, query string
+		args        []any
+	}{
+		{"physical archive indexes", `INSERT INTO zip_indexes
+(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
+SELECT id,printf('%s:zip:%d:%s:%s',file_id,size,sha1,file_modified_at),?,?,1500000+rowid%9000000,created_at,updated_at
+FROM books WHERE library_id IN (?,?,?) ORDER BY rowid LIMIT ?`,
+			[]any{pageCount, string(indexJSON), mainLibrary, secondLibrary, vaultLibrary, spec.zipIndexes}},
+		{"union archive indexes", `INSERT INTO zip_indexes
+(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
+SELECT union_book_id,version,page_count,'[]',index_duration_ns,created_at,updated_at
+FROM (
+ SELECT ubs.union_book_id,z.version,z.page_count,z.index_duration_ns,z.created_at,z.updated_at,
+        row_number() OVER (PARTITION BY ubs.union_book_id ORDER BY ubs.priority) AS source_rank
+ FROM zip_indexes z
+ CROSS JOIN union_book_sources ubs ON ubs.source_book_id=z.book_id
+ CROSS JOIN books ub ON ub.id=ubs.union_book_id
+ WHERE ub.library_id=? AND ubs.source_size=ub.size
+) WHERE source_rank=1`, []any{unionLibrary}},
+		{"download statistics", `INSERT INTO book_download_stats(book_id,series_id,bytes,duration_ns,samples,updated_at)
+SELECT id,series_id,size*(1+rowid%7),2000000+rowid%90000000,1+rowid%7,updated_at
+FROM books ORDER BY rowid LIMIT ?`, []any{spec.downloads}},
+		{"cache statistics", `INSERT INTO cache_entries(cache_key,cache_type,path,size,last_access_at,created_at)
+SELECT id||':perfseed',cache_type,printf('%s/perfseed/%08d.cache',cache_type,rowid),65536+rowid*997%262144,updated_at,created_at
+FROM (
+ SELECT id,rowid,updated_at,created_at,CASE rowid%3 WHEN 0 THEN ? WHEN 1 THEN ? ELSE ? END AS cache_type
+ FROM books WHERE library_id IN (?,?,?) ORDER BY rowid LIMIT ?
+)`, []any{cache.TypeRange, cache.TypePage, cache.TypePDFPage, mainLibrary, secondLibrary, vaultLibrary, spec.cacheEntries}},
+	} {
+		if _, err := tx.ExecContext(ctx, step.query, step.args...); err != nil {
+			return fmt.Errorf("seed %s: %w", step.name, err)
+		}
+	}
+	return nil
 }

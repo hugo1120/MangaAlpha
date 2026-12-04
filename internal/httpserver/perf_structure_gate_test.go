@@ -96,6 +96,7 @@ type perfHTTPStatement struct {
 
 type perfSQLTrace struct {
 	count           atomic.Int64
+	rollups         atomic.Int64
 	captureVersions bool
 	versions        []perfHTTPStatement
 }
@@ -112,6 +113,15 @@ func perfCountStatement(tls *libc.TLS, event uint32, _, stmt, detail uintptr) in
 		return 0
 	}
 	trace.count.Add(1)
+	if strings.Contains(query, "GROUP BY library_id") ||
+		strings.Contains(query, "GROUP BY cache_type") ||
+		strings.Contains(query, "FROM zip_indexes") && strings.Contains(query, "count(*)") ||
+		strings.Contains(query, "FROM series_thumbnails") && strings.Contains(query, "count(*)") ||
+		strings.Contains(query, "sm.scrape_status IN") ||
+		strings.Contains(query, "WHERE sm.is_nsfw=1") ||
+		strings.Contains(query, "FROM books WHERE library_id IN") && strings.Contains(query, "sum(size)") {
+		trace.rollups.Add(1)
+	}
 	if trace.captureVersions && (strings.HasPrefix(query, "SELECT s.id,s.name,l.name,l.provider_type,s.books_count") ||
 		strings.HasPrefix(query, "SELECT b.series_id,b.id,coalesce(p.page,1),p.completed")) {
 		// Both version queries are synchronous on the request goroutine.
@@ -209,6 +219,8 @@ func perfHDArchive(t *testing.T) (cbz, original []byte) {
 type perfHTTPFixture struct {
 	v33HTTPFixture
 	counts                        *perfArchiveCounters
+	caches                        *cache.Manager
+	thumbs                        *thumbnail.Service
 	union, unionSeries, unionBook string
 }
 
@@ -367,7 +379,8 @@ SELECT ?,id,series_id,0,2,? FROM books WHERE series_id LIKE 'shelf-%' ORDER BY i
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.handler = New(f.store, client, nil, nil, archives, thumbs, nil, nil, RuntimeInfo{}, logger).Handler()
+	f.caches, f.thumbs = caches, thumbs
+	f.handler = New(f.store, client, nil, caches, archives, thumbs, nil, nil, RuntimeInfo{}, logger).Handler()
 	perfTraceSQL(t, f.store)
 	return f
 }
@@ -468,6 +481,9 @@ func TestPerfHTTPStructure(t *testing.T) {
 					}
 				})
 			}
+			t.Run("admin", func(t *testing.T) {
+				f.checkPerfAdmin(t, volumes, smallCounts)
+			})
 			for _, path := range []string{
 				"/api/v1/series/work/thumbnail", "/api/v1/series/single/thumbnail",
 				"/api/v1/series/locked/thumbnail", "/api/v1/series/remote/thumbnail", "/api/v1/series/" + f.unionSeries + "/thumbnail",
@@ -488,6 +504,107 @@ func TestPerfHTTPStructure(t *testing.T) {
 				t.Run("reader", func(t *testing.T) { f.checkPerfReader(t, hd, original) })
 			}
 		})
+	}
+}
+
+func (f perfHTTPFixture) checkPerfAdmin(t *testing.T, volumes int, smallCounts map[string]int64) {
+	t.Helper()
+	ctx := t.Context()
+	f.exec(t, "UPDATE series_metadata SET scrape_status='matched' WHERE series_id='remote'")
+	f.exec(t, "UPDATE series_metadata SET is_nsfw=1 WHERE series_id='remote'")
+	if _, err := f.store.SetUserPreferences(ctx, database.PrimaryAdminUserID, new(true), &[]string{"dav"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.RecordArchiveIndexBuild(ctx, "volume-001", "fixture", "[]", 1, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.caches.Put(ctx, cache.TypePage, "volume-001:test", []byte("page"), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, "bangumi", "fixture.jpg"), []byte("cover"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	request := func(path string, wantRollup bool) (*httptest.ResponseRecorder, int64) {
+		t.Helper()
+		trace := new(perfSQLTrace)
+		perfSQLTraceState.Store(trace)
+		defer perfSQLTraceState.Store(nil)
+		before := f.counts.snapshot()
+		rec := f.request(t, "owner", http.MethodGet, path, "", http.StatusOK)
+		if after := f.counts.snapshot(); after != before {
+			t.Fatalf("%s did archive I/O: before=%+v after=%+v", path, before, after)
+		}
+		rollups, queries := trace.rollups.Load(), trace.count.Load()
+		if (rollups > 0) != wantRollup {
+			t.Fatalf("%s ran %d rollup statements, want a rollup: %t", path, rollups, wantRollup)
+		}
+		t.Logf("%s SQL=%d rollups=%d Open=0 ReadAt=0 Range=0", path, queries, rollups)
+		return rec, queries
+	}
+	const cachePath = "/admin/api/cache"
+	for _, path := range []string{"/admin/api/status", cachePath, "/admin/api/libraries"} {
+		cold, coldSQL := request(path, true)
+		warm, warmSQL := request(path, false)
+		if warmSQL >= coldSQL {
+			t.Fatalf("%s warm SQL=%d, cold SQL=%d", path, warmSQL, coldSQL)
+		}
+		for _, stage := range []struct {
+			label string
+			count int64
+		}{{"cold", coldSQL}, {"warm", warmSQL}} {
+			key := path + "/" + stage.label
+			if volumes == 40 {
+				smallCounts[key] = stage.count
+			} else if stage.count > smallCounts[key] {
+				t.Fatalf("%s doubled fixture grew SQL count: %d -> %d", key, smallCounts[key], stage.count)
+			}
+		}
+		if path == "/admin/api/status" {
+			body := decodeV33[struct {
+				NSFWSeries, BgmMatched int
+				Performance            database.GlobalPerformanceStats
+			}](t, warm)
+			if body.NSFWSeries != 1 || body.BgmMatched != 1 || body.Performance.IndexCount != 1 {
+				t.Fatalf("admin global overview after personal hide: %+v", body)
+			}
+		}
+		if path == "/admin/api/libraries" && cold.Body.String() != warm.Body.String() {
+			t.Fatal("warm library list did not preserve its counts")
+		}
+	}
+	cacheUsage := func(wantRollup bool, indexes, pages, covers int64) {
+		t.Helper()
+		rec, _ := request(cachePath, wantRollup)
+		body := decodeV33[struct {
+			ArchiveIndexes int64
+			Entries        []database.CacheStats
+			BangumiCovers  thumbnail.Stats
+		}](t, rec)
+		if body.ArchiveIndexes != indexes || len(body.Entries) != 2 ||
+			body.Entries[1].Files != pages || body.BangumiCovers.Files != covers {
+			t.Fatalf("cache usage: %+v, want indexes=%d pages=%d covers=%d", body, indexes, pages, covers)
+		}
+	}
+	cacheUsage(false, 1, 1, 1)
+	if err := f.caches.DeleteBookPages(ctx, []string{"volume-001"}); err != nil {
+		t.Fatal(err)
+	}
+	cacheUsage(true, 1, 0, 1)
+	if err := f.thumbs.ClearBangumiCovers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cacheUsage(true, 1, 0, 0)
+	if err := f.store.DeleteArchiveIndex(ctx, "volume-001"); err != nil {
+		t.Fatal(err)
+	}
+	cacheUsage(true, 0, 0, 0)
+	f.request(t, "owner", http.MethodDelete, cachePath+"/page", "", http.StatusNoContent)
+	cacheUsage(true, 0, 0, 0)
+	// Restore the reader fixture's catalog before its route checks.
+	f.exec(t, "UPDATE series_metadata SET is_nsfw=0,scrape_status='none' WHERE series_id='remote'")
+	if _, err := f.store.SetUserPreferences(ctx, database.PrimaryAdminUserID, new(false), &[]string{}); err != nil {
+		t.Fatal(err)
 	}
 }
 

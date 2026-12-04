@@ -3,7 +3,10 @@ package database
 import (
 	"context"
 	"database/sql"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 func (s *Store) RecordArchiveIndexBuild(
@@ -24,6 +27,9 @@ ON CONFLICT(book_id) DO UPDATE SET
  index_duration_ns=excluded.index_duration_ns,
  updated_at=excluded.updated_at`,
 		bookID, version, pageCount, indexJSON, maxDurationNS(duration), now, now)
+	if err == nil {
+		s.InvalidateGlobalPerformance()
+	}
 	return err
 }
 
@@ -103,7 +109,20 @@ func (s *Store) ArchiveIndexVersions(ctx context.Context, bookIDs []string) (map
 }
 
 func (s *Store) DeleteArchiveIndex(ctx context.Context, bookID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM zip_indexes WHERE book_id=?`, bookID)
+	return s.deleteArchiveIndexes(ctx, `DELETE FROM zip_indexes WHERE book_id=?`, bookID)
+}
+
+func (s *Store) ClearArchiveIndexes(ctx context.Context) error {
+	return s.deleteArchiveIndexes(ctx, `DELETE FROM zip_indexes`)
+}
+
+func (s *Store) deleteArchiveIndexes(ctx context.Context, query string, args ...any) error {
+	result, err := s.db.ExecContext(ctx, query, args...)
+	if err == nil {
+		if changed, countErr := result.RowsAffected(); changed > 0 || countErr != nil {
+			s.invalidateArchiveIndexStats()
+		}
+	}
 	return err
 }
 
@@ -138,8 +157,8 @@ func (s *Store) ArchiveIndexStatsBySeries(
 	rows, err := s.db.QueryContext(ctx, `
 SELECT z.book_id,z.version,z.page_count,z.index_duration_ns,z.updated_at,
  b.name,b.number_sort,b.series_id,b.library_id
-FROM zip_indexes z
-JOIN books b ON b.id=z.book_id
+FROM books b
+CROSS JOIN zip_indexes z ON z.book_id=b.id
 WHERE b.series_id=?`, seriesID)
 	if err != nil {
 		return nil, err
@@ -183,6 +202,9 @@ ON CONFLICT(book_id) DO UPDATE SET
  samples=book_download_stats.samples+1,
  updated_at=excluded.updated_at`,
 		bytes, maxDurationNS(duration), nowText(), book.ID)
+	if err == nil {
+		s.InvalidateGlobalPerformance()
+	}
 	return err
 }
 
@@ -255,8 +277,8 @@ SELECT count(*) FROM books WHERE series_id=?`, seriesID).Scan(&stats.BooksCount)
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT z.book_id,z.version,z.index_duration_ns,z.updated_at
-FROM zip_indexes z
-JOIN books b ON b.id=z.book_id
+FROM books b
+CROSS JOIN zip_indexes z ON z.book_id=b.id
 WHERE b.series_id=?`, seriesID)
 	if err != nil {
 		return SeriesPerformanceStats{}, err
@@ -326,37 +348,93 @@ FROM book_download_stats WHERE series_id=?`, seriesID).Scan(
 	return stats, nil
 }
 
+type globalPerformanceCache struct {
+	version atomic.Uint64
+	entry   atomic.Pointer[globalPerformanceEntry]
+	load    singleflight.Group
+}
+
+type globalPerformanceEntry struct {
+	version uint64
+	stats   GlobalPerformanceStats
+}
+
+// InvalidateGlobalPerformance is called after committing writes to the
+// aggregate's inputs, including thumbnail writes owned by the cover service.
+func (s *Store) InvalidateGlobalPerformance() {
+	s.performance.version.Add(1)
+}
+
+// ArchiveIndexCleanupRevision tracks archive index removals, including catalog
+// operations that may delete indexes via foreign key cascades.
+func (s *Store) ArchiveIndexCleanupRevision() uint64 {
+	return s.archiveIndexCleanup.Load()
+}
+
+func (s *Store) invalidateArchiveIndexStats() {
+	s.InvalidateGlobalPerformance()
+	s.archiveIndexCleanup.Add(1)
+}
+
 func (s *Store) GlobalPerformance(ctx context.Context) (GlobalPerformanceStats, error) {
+	for range 3 {
+		if err := ctx.Err(); err != nil {
+			return GlobalPerformanceStats{}, err
+		}
+		version := s.performance.version.Load()
+		if entry := s.performance.entry.Load(); entry != nil && entry.version == version {
+			return entry.stats, nil
+		}
+		ch := s.performance.load.DoChan("global", func() (any, error) {
+			version := s.performance.version.Load()
+			if entry := s.performance.entry.Load(); entry != nil && entry.version == version {
+				return entry, nil
+			}
+			calc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			stats, err := s.queryGlobalPerformance(calc)
+			if err != nil {
+				return nil, err
+			}
+			entry := &globalPerformanceEntry{version, stats}
+			if s.performance.version.Load() == version {
+				s.performance.entry.Store(entry)
+			}
+			return entry, nil
+		})
+		select {
+		case <-ctx.Done():
+			return GlobalPerformanceStats{}, ctx.Err()
+		case res := <-ch:
+			if res.Err != nil {
+				return GlobalPerformanceStats{}, res.Err
+			}
+			entry := res.Val.(*globalPerformanceEntry)
+			if entry.version == s.performance.version.Load() {
+				return entry.stats, nil
+			}
+		}
+	}
+	// A busy writer can invalidate every shared load. Return a fresh read
+	// snapshot without publishing it when there is no stable cache generation.
+	return s.queryGlobalPerformance(ctx)
+}
+
+func (s *Store) queryGlobalPerformance(ctx context.Context) (GlobalPerformanceStats, error) {
 	var stats GlobalPerformanceStats
-	var indexAvg, coverAvg sql.NullFloat64
-	if err := s.db.QueryRowContext(ctx, `
-SELECT count(*),avg(index_duration_ns)
-FROM zip_indexes WHERE index_duration_ns>0`).Scan(
-		&stats.IndexCount, &indexAvg,
-	); err != nil {
-		return GlobalPerformanceStats{}, err
-	}
-	if indexAvg.Valid {
-		stats.IndexAverageDurationNs = int64(indexAvg.Float64)
-	}
-	if err := s.db.QueryRowContext(ctx, `
-SELECT count(*),avg(generation_duration_ns)
-FROM series_thumbnails WHERE generation_duration_ns>0`).Scan(
-		&stats.CoverCount, &coverAvg,
-	); err != nil {
-		return GlobalPerformanceStats{}, err
-	}
-	if coverAvg.Valid {
-		stats.CoverAverageDurationNs = int64(coverAvg.Float64)
-	}
-	if err := s.db.QueryRowContext(ctx, `
-SELECT coalesce(sum(bytes),0),coalesce(sum(duration_ns),0),coalesce(sum(samples),0)
-FROM book_download_stats`).Scan(
-		&stats.DownloadBytes, &stats.DownloadDurationNs, &stats.DownloadSamples,
-	); err != nil {
-		return GlobalPerformanceStats{}, err
-	}
-	return stats, nil
+	// A single read snapshot keeps the totals consistent. Both counts can use
+	// narrow covering indexes without reading the table payload.
+	err := s.db.QueryRowContext(ctx, `
+SELECT (SELECT count(*) FROM zip_indexes),
+       (SELECT count(*) FROM series_thumbnails),
+       d.bytes, d.duration_ns, d.samples
+FROM (
+ SELECT coalesce(sum(bytes),0) AS bytes, coalesce(sum(duration_ns),0) AS duration_ns,
+        coalesce(sum(samples),0) AS samples
+ FROM book_download_stats
+) d`).Scan(&stats.IndexCount, &stats.CoverCount, &stats.DownloadBytes,
+		&stats.DownloadDurationNs, &stats.DownloadSamples)
+	return stats, err
 }
 
 func maxDurationNS(duration time.Duration) int64 {

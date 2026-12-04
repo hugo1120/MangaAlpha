@@ -5,14 +5,18 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
@@ -187,20 +191,21 @@ func (s *Server) adminRoutes(r chi.Router) {
 func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 	account, _ := s.store.Account(r.Context())
 	webdavAccounts, _ := s.store.WebDAVAccounts(r.Context())
-	libraries, series, books, comicBytes, err := s.store.Counts(adminCatalogContext(r.Context()))
+	adminCtx := adminCatalogContext(r.Context())
+	libraries, series, books, comicBytes, err := s.store.Counts(adminCtx)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
 	hiddenLibraries, _ := s.store.HiddenLibraryCount(r.Context())
-	nsfwSeries, _ := s.store.NSFWSeriesCount(r.Context())
+	nsfwSeries, _ := s.store.NSFWSeriesCount(adminCtx)
 	showNSFW := s.store.ShowNSFW(r.Context())
 	performance, err := s.store.GlobalPerformance(r.Context())
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	matched, unmatched, _, _ := s.store.ScrapeSummary(r.Context())
+	matched, unmatched, _, _ := s.store.ScrapeSummary(adminCtx)
 	writeJSON(w, 200, map[string]any{
 		"configured":      account.RefreshToken != "" || len(webdavAccounts) > 0 || (libraries+hiddenLibraries) > 0,
 		"configured115":   account.RefreshToken != "",
@@ -1120,7 +1125,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if value, ok := request["kobo_cache_max_gib"]; ok {
 			gib, _ := strconv.ParseInt(value, 10, 64)
-			if err := s.kobo.Cache.SetMaxBytes(gib * koboGiB); err != nil {
+			err := s.kobo.Cache.SetMaxBytes(gib * koboGiB)
+			// A failed eviction can still change the reported usage.
+			s.InvalidateAdminCacheUsage()
+			if err != nil {
 				writeError(w, 500, "CACHE_LIMIT_FAILED", "Unable to update the Kobo cache limit.")
 				return
 			}
@@ -1336,33 +1344,105 @@ func (s *Server) cancelMaintenanceJob(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+const adminCacheUsageTTL = 5 * time.Second
+
+type adminCacheUsage struct {
+	mu      sync.Mutex
+	cleanup atomic.Uint64
+	load    singleflight.Group
+	entry   adminCacheUsageEntry
+}
+
+type adminCacheUsageRevision struct {
+	pages, covers, indexes, admin uint64
+}
+
+type adminCacheUsageEntry struct {
+	revision adminCacheUsageRevision
+	until    time.Time
+	value    map[string]any
+}
+
+func (c *adminCacheUsage) lookup(revision adminCacheUsageRevision) map[string]any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entry.revision == revision && time.Now().Before(c.entry.until) {
+		return c.entry.value
+	}
+	return nil
+}
+
+func (s *Server) cacheUsageRevision() adminCacheUsageRevision {
+	return adminCacheUsageRevision{
+		s.cache.StatsCleanupRevision(), s.thumbs.StatsCleanupRevision(),
+		s.store.ArchiveIndexCleanupRevision(), s.cacheUsage.cleanup.Load(),
+	}
+}
+
+// InvalidateAdminCacheUsage forces the next cache stats request to recompute usage.
+func (s *Server) InvalidateAdminCacheUsage() {
+	s.cacheUsage.cleanup.Add(1)
+}
+
 func (s *Server) cacheStats(w http.ResponseWriter, r *http.Request) {
-	stats, err := s.cache.Stats(r.Context())
-	if err != nil {
-		s.writeDBError(w, r, err)
+	ctx := r.Context()
+	revision := s.cacheUsageRevision()
+	if hit := s.cacheUsage.lookup(revision); hit != nil {
+		writeJSON(w, 200, hit)
 		return
+	}
+	ch := s.cacheUsage.load.DoChan(fmt.Sprint(revision), func() (any, error) {
+		if hit := s.cacheUsage.lookup(revision); hit != nil {
+			return hit, nil
+		}
+		calc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		stats, err := s.queryCacheStats(calc)
+		if err == nil {
+			s.cacheUsage.mu.Lock()
+			if revision == s.cacheUsageRevision() {
+				s.cacheUsage.entry = adminCacheUsageEntry{revision, time.Now().Add(adminCacheUsageTTL), stats}
+			}
+			s.cacheUsage.mu.Unlock()
+		}
+		return stats, err
+	})
+	select {
+	case <-ctx.Done():
+	case res := <-ch:
+		if res.Err != nil {
+			s.writeDBError(w, r, res.Err)
+			return
+		}
+		writeJSON(w, 200, res.Val)
+	}
+}
+
+func (s *Server) queryCacheStats(ctx context.Context) (map[string]any, error) {
+	stats, err := s.cache.Stats(ctx)
+	if err != nil {
+		return nil, err
 	}
 	var indexes int64
-	_ = s.store.DB().QueryRowContext(r.Context(), `SELECT count(*) FROM zip_indexes`).Scan(&indexes)
-	thumbnailStats, err := s.thumbs.Stats(r.Context())
+	_ = s.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes`).Scan(&indexes)
+	thumbnailStats, err := s.thumbs.Stats(ctx)
 	if err != nil {
-		s.writeDBError(w, r, err)
-		return
+		return nil, err
 	}
-	bgmThumbStats, _ := s.thumbs.BangumiStats(r.Context())
+	bgmThumbStats, _ := s.thumbs.BangumiStats(ctx)
 	var koboCache any
 	if s.kobo != nil {
 		stats := s.kobo.Cache.Stats()
 		koboCache = map[string]any{"count": stats.FileCount, "sizeBytes": stats.TotalBytes, "maxBytes": stats.MaxBytes}
 	}
-	writeJSON(w, 200, map[string]any{
+	return map[string]any{
 		"entries":          stats,
 		"archiveIndexes":   indexes,
 		"zipIndexes":       indexes,
 		"seriesThumbnails": thumbnailStats,
 		"bangumiCovers":    bgmThumbStats,
 		"koboCache":        koboCache,
-	})
+	}, nil
 }
 
 func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
@@ -1372,6 +1452,7 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
+		defer s.InvalidateAdminCacheUsage()
 		if err := s.kobo.Cache.Clear(); err != nil {
 			writeError(w, 500, "CACHE_CLEAR_FAILED", "Unable to clear the Kobo cache.")
 			return
@@ -1382,7 +1463,7 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if cacheType == "archive" || cacheType == "zip" {
-		_, err := s.store.DB().ExecContext(r.Context(), `DELETE FROM zip_indexes`)
+		err := s.store.ClearArchiveIndexes(r.Context())
 		if err != nil {
 			s.writeDBError(w, r, err)
 			return
@@ -1415,7 +1496,7 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cacheType == "all" {
-		_, _ = s.store.DB().ExecContext(r.Context(), `DELETE FROM zip_indexes`)
+		_ = s.store.ClearArchiveIndexes(r.Context())
 		_, _ = s.store.DB().ExecContext(r.Context(), `DELETE FROM downurl_cache`)
 		if err := s.thumbs.Clear(r.Context()); err != nil {
 			writeError(w, 500, "CACHE_CLEAR_FAILED", err.Error())

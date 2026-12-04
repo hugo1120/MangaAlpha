@@ -348,7 +348,7 @@ INSERT INTO books(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if global.IndexCount != 1 || global.IndexAverageDurationNs != int64(1500*time.Millisecond) ||
+	if global.IndexCount != 1 || global.IndexAverageDurationNs != 0 ||
 		global.DownloadBytes != 6<<20 || global.DownloadDurationNs != int64(3*time.Second) ||
 		global.DownloadSamples != 2 {
 		t.Fatalf("global performance: %#v", global)

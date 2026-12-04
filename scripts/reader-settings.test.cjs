@@ -433,22 +433,39 @@ function readerNavHarness(options = {}) {
   const navigationEntries = options.navType ? [{ type: options.navType }] : [];
   const performance = { getEntriesByType: (type) => (type === 'navigation' ? navigationEntries : []) };
   const fetchUrls = [];
-  const fetchImpl = options.fetch || (async (url) => {
+  const fetchRequests = [];
+  const fetchImpl = options.fetch || (async (url, init) => {
     fetchUrls.push(url);
+    fetchRequests.push({ url, init });
     return new Response(null, { status: 503 });
   });
+  const wrappedFetch = async (url, init) => {
+    fetchUrls.push(url);
+    fetchRequests.push({ url, init });
+    return options.fetch ? options.fetch(url, init) : new Response(null, { status: 503 });
+  };
+  const localStorageStore = new Map();
+  const localStorage = {
+    getItem: (key) => (localStorageStore.has(key) ? localStorageStore.get(key) : null),
+    setItem: (key, value) => localStorageStore.set(key, String(value)),
+    removeItem: (key) => localStorageStore.delete(key),
+    key: (index) => Array.from(localStorageStore.keys())[index] ?? null,
+    get length() {
+      return localStorageStore.size;
+    },
+  };
   const context = vm.createContext({
     window,
     document,
     sessionStorage,
-    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {}, key: () => null, length: 0 },
+    localStorage,
     performance,
     crypto: globalThis.crypto,
     Headers,
     URL,
     URLSearchParams,
     Response,
-    fetch: fetchImpl,
+    fetch: wrappedFetch,
     Promise,
     Date,
     Number,
@@ -473,10 +490,12 @@ function readerNavHarness(options = {}) {
     historyCalls,
     storage,
     storageSets,
+    localStorageStore,
     history,
     window,
     document,
     fetchUrls,
+    fetchRequests,
   };
 }
 
@@ -911,4 +930,213 @@ test('reader patch defaults progressBarPosition to BOTTOM and integrates touch s
   assert.match(applyHost, /"    progressBarPosition: ProgressBarPosition\.BOTTOM,"/);
   assert.match(applyHost, /ReaderSwipeGesture\.ts/);
   assert.match(applyHost, /ReaderControls\.openPage\(logicalDirection,\s*'ltr'\)/);
+});
+
+test('reader pre-writes per-user localStorage pending progress before PATCH starts and removes only matching 2xx', async () => {
+  let resolvePatch;
+  let patchStarted = false;
+  let preWriteSnapshot = null;
+  let hRef;
+  hRef = readerWithActiveBook({
+    fetch: async (url) => {
+      if (url === '/api/v1/books/B1/read-progress') {
+        patchStarted = true;
+        preWriteSnapshot = hRef.localStorageStore.get('fk115_reader_pending_progress_v1:reader') || null;
+        return new Promise((resolve) => { resolvePatch = resolve; });
+      }
+      return new Response(null, { status: 503 });
+    },
+  });
+
+  hRef.bridge.recordViewportPage(7, 3, false);
+  hRef.bridge.flushAllProgress(true);
+  assert.equal(patchStarted, true);
+  assert.ok(preWriteSnapshot, 'localStorage pending record must exist BEFORE PATCH resolves');
+  const parsedBefore = JSON.parse(preWriteSnapshot);
+  assert.equal(parsedBefore.B1.bookId, 'B1');
+  assert.equal(parsedBefore.B1.seriesId, 'S1');
+  assert.equal(parsedBefore.B1.page, 4);
+  assert.equal(parsedBefore.B1.totalPages, 10);
+  assert.equal(parsedBefore.B1.completed, false);
+  const firstReq = hRef.fetchRequests.find((r) => r.url === '/api/v1/books/B1/read-progress');
+  assert.equal(firstReq.init.method, 'PATCH');
+  assert.equal(firstReq.init.keepalive, true);
+  assert.equal(
+    firstReq.init.headers.get('X-FK115-Progress-Order'),
+    `${parsedBefore.B1.writerId}:${parsedBefore.B1.sequence}`,
+  );
+
+  // Supersede with a higher sequence in localStorage before the old 2xx settles:
+  // resolving the older PATCH must NOT clobber the newer sequence.
+  const superseded = {
+    B1: {
+      ...parsedBefore.B1,
+      page: 8,
+      sequence: parsedBefore.B1.sequence + 10,
+    },
+  };
+  hRef.localStorageStore.set('fk115_reader_pending_progress_v1:reader', JSON.stringify(superseded));
+  resolvePatch(new Response(null, { status: 204 }));
+  await new Promise((r) => setTimeout(r, 20));
+  const afterStaleAck = JSON.parse(hRef.localStorageStore.get('fk115_reader_pending_progress_v1:reader'));
+  assert.equal(afterStaleAck.B1.page, 8, 'older 2xx must preserve newer local pending record');
+
+  // Matching sequence resolves 2xx -> record removed cleanly.
+  let resolveSecond;
+  const hClean = readerWithActiveBook({
+    fetch: async (url) => {
+      if (url === '/api/v1/books/B1/read-progress') {
+        return new Promise((resolve) => { resolveSecond = resolve; });
+      }
+      return new Response(null, { status: 503 });
+    },
+  });
+  hClean.bridge.recordViewportPage(7, 4, false);
+  hClean.bridge.flushAllProgress(true);
+  assert.equal(hClean.localStorageStore.has('fk115_reader_pending_progress_v1:reader'), true);
+  resolveSecond(new Response(null, { status: 204 }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hClean.localStorageStore.has('fk115_reader_pending_progress_v1:reader'), false);
+});
+
+test('reader retains per-user localStorage pending progress on 503/network error and caps at 50 entries', async () => {
+  const h = readerNavHarness({
+    fetch: async () => new Response(null, { status: 503 }),
+  });
+  h.bridge.currentUserId = 'reader';
+  h.bridge.activeSeriesId = 'S1';
+
+  for (let i = 1; i <= 55; i += 1) {
+    const chId = 100 + i;
+    const bookId = `B${String(i).padStart(2, '0')}`;
+    h.bridge.chaptersById.set(chId, {
+      chapterId: chId,
+      mangaId: 1,
+      seriesId: 'S1',
+      bookId,
+      sourceOrder: i,
+      chapterNumber: i,
+      name: `Vol ${i}`,
+      uploadDate: '0',
+      pageCount: 10,
+      sizeBytes: 1024,
+      isRead: false,
+      lastPageRead: 0,
+      isBookmarked: false,
+    });
+    h.bridge.recordViewportPage(chId, 2, false);
+  }
+  h.bridge.flushAllProgress(true);
+  await new Promise((r) => setTimeout(r, 40));
+
+  const saved = JSON.parse(h.localStorageStore.get('fk115_reader_pending_progress_v1:reader') || '{}');
+  const keys = Object.keys(saved);
+  assert.equal(keys.length, 50, 'pending progress map must cap at 50 newest entries');
+  assert.equal(saved.B01, undefined, 'oldest entries must be evicted');
+  assert.equal(saved.B05, undefined);
+  assert.equal(saved.B55.page, 3, 'newest entry retained after 503');
+});
+
+test('incognito readers never write pending progress or hints to localStorage or sessionStorage', async () => {
+  const h = readerWithActiveBook({
+    search: '?incognito=1',
+    referrer: 'https://alpha.test/series/S1',
+    historyLength: 3,
+    fetch: async () => new Response(null, { status: 503 }),
+  });
+  h.bridge.recordViewportPage(7, 4, true);
+  h.bridge.flushAllProgress(true);
+  await h.bridge.exitToPrevious('S1');
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(h.localStorageStore.size, 0, 'incognito must not touch localStorage');
+  for (const key of h.storage.keys()) {
+    assert.equal(key.startsWith('fk115_reader_pending_progress_v1'), false);
+    assert.equal(key.startsWith('fk115_reader_progress_writer_v1'), false);
+    assert.notEqual(key, 'fk115_web_reader_return_v1');
+  }
+});
+
+test('prepareEntry defers previous and next neighbor requests until after /pages settles (Q2A)', async () => {
+  let resolvePages;
+  const pagesGate = new Promise((resolve) => { resolvePages = resolve; });
+  const hHeaders = { 'X-FK115-User-Id': 'reader' };
+  const h = readerNavHarness({
+    referrer: 'https://alpha.test/series/S1',
+    historyLength: 2,
+    fetch: async (url) => {
+      if (url === '/api/v2/users/me') {
+        return Response.json({ id: 'reader', username: 'reader' }, { headers: hHeaders });
+      }
+      if (url === '/api/v1/client-settings/user/list') {
+        return Response.json({}, { headers: hHeaders });
+      }
+      if (url === '/api/v1/series/S1') {
+        return Response.json({ id: 'S1', name: 'Series', booksCount: 3, metadata: { title: 'Series' } }, { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B2') {
+        return Response.json({
+          id: 'B2',
+          seriesId: 'S1',
+          name: 'Vol 2',
+          readerSourceOrder: 2,
+          media: { pagesCount: 10 },
+          metadata: { title: 'Vol 2' },
+        }, { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B2/pages') {
+        return pagesGate;
+      }
+      if (url === '/api/v1/books/B2/previous' || url === '/api/v1/books/B2/next') {
+        return new Response(null, { status: 404, headers: hHeaders });
+      }
+      if (url.startsWith('/api/v1/series/S1/books?')) {
+        return Response.json({ content: [{ id: 'B2', seriesId: 'S1', name: 'Vol 2', media: { pagesCount: 10 }, metadata: {} }], totalElements: 1 }, { headers: hHeaders });
+      }
+      return Response.json({}, { headers: hHeaders });
+    },
+  });
+
+  const entry = await h.bridge.prepareEntry('S1', 'B2', 1, false);
+  assert.ok(entry.mangaId > 0);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.fetchUrls.includes('/api/v1/books/B2/pages'), true, '/pages must start immediately');
+  assert.equal(h.fetchUrls.includes('/api/v1/books/B2/previous'), false, '/previous must wait for /pages');
+  assert.equal(h.fetchUrls.includes('/api/v1/books/B2/next'), false, '/next must wait for /pages');
+
+  resolvePages(Response.json([{ number: 1 }, { number: 2 }], { headers: hHeaders }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(h.fetchUrls.includes('/api/v1/books/B2/previous'), true, '/previous starts once /pages settles');
+  assert.equal(h.fetchUrls.includes('/api/v1/books/B2/next'), true, '/next starts once /pages settles');
+});
+
+test('non-unloading flush persists newer pending page to localStorage while older PATCH is in flight', async () => {
+  let resolveFirst;
+  let patchCount = 0;
+  const h = readerWithActiveBook({
+    fetch: async (url) => {
+      if (url === '/api/v1/books/B1/read-progress') {
+        patchCount += 1;
+        if (patchCount === 1) {
+          return new Promise((resolve) => { resolveFirst = resolve; });
+        }
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 503 });
+    },
+  });
+
+  h.bridge.recordViewportPage(7, 1, false);
+  h.bridge.flushAllProgress(false);
+  assert.equal(patchCount, 1);
+
+  h.bridge.recordViewportPage(7, 5, false);
+  h.bridge.flushAllProgress(false);
+  const persisted = JSON.parse(h.localStorageStore.get('fk115_reader_pending_progress_v1:reader') || '{}');
+  assert.equal(persisted.B1.page, 6, 'newer queued page must be persisted even while older PATCH is in flight');
+
+  resolveFirst(new Response(null, { status: 204 }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(patchCount, 2);
+  assert.equal(h.localStorageStore.has('fk115_reader_pending_progress_v1:reader'), false);
 });

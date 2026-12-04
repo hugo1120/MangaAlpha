@@ -851,40 +851,15 @@ func buildFoldedTaxonomySeriesSubquery(
 	if len(cleaned) == 0 {
 		return "", nil
 	}
-	folded := make([]string, 0, len(cleaned))
-	seenFolded := make(map[string]bool, len(cleaned))
-	phrases := make([]string, 0, len(cleaned))
-	allHavePhrase := true
-	for _, v := range cleaned {
-		key := cjk.SearchKey(v)
-		if key == "" {
-			continue
-		}
-		if !seenFolded[key] {
-			seenFolded[key] = true
-			folded = append(folded, key)
-		}
-		p := cjk.FTSQueryPhrase(v)
-		if p == "" {
-			allHavePhrase = false
-		} else {
-			phrases = append(phrases, p)
-		}
-	}
+	folded, phrases := foldedTaxonomyValues(cleaned)
 	if len(folded) == 0 {
 		return `SELECT id AS series_id FROM series WHERE 0`, nil
 	}
-	if useFTS && allHavePhrase && len(phrases) > 0 {
-		matchExpr := ftsCol + " : (" + strings.Join(phrases, " OR ") + ")"
-		args := make([]any, 0, 1+len(folded))
-		args = append(args, matchExpr)
-		for _, k := range folded {
-			args = append(args, k)
-		}
-		sql := `SELECT DISTINCT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid JOIN ` +
-			tableName + ` ` + tableAlias + ` ON ` + tableAlias + `.series_id=sf.id WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid) AND cjk_key(` +
-			tableAlias + `.` + colName + `) IN ` + Placeholders(len(folded))
-		return sql, args
+	column := tableAlias + "." + colName
+	if useFTS && len(phrases) > 0 {
+		match, args := exactFoldedTaxonomyMatch(cleaned, folded,
+			"SELECT 1 FROM "+tableName+" "+tableAlias+" WHERE "+tableAlias+".series_id=sf.id AND "+column)
+		return seriesTaxonomyFTSSQL + match, append([]any{ftsCol + " : (" + strings.Join(phrases, " OR ") + ")"}, args...)
 	}
 	// Fallback when FTS5 is warming up or a filter value is pure symbols.
 	args := make([]any, len(cleaned))
@@ -892,6 +867,67 @@ func buildFoldedTaxonomySeriesSubquery(
 		args[i] = v
 	}
 	sql := `SELECT DISTINCT ` + tableAlias + `.series_id AS series_id FROM ` +
-		tableName + ` ` + tableAlias + ` WHERE ` + tableAlias + `.` + colName + ` COLLATE NOCASE IN ` + Placeholders(len(cleaned))
+		tableName + ` ` + tableAlias + ` WHERE ` + column + ` COLLATE NOCASE IN ` + Placeholders(len(cleaned))
 	return sql, args
+}
+
+const seriesTaxonomyFTSSQL = `SELECT sf.id AS series_id FROM series_search_fts f
+CROSS JOIN series sf ON sf.rowid=f.rowid
+WHERE f.series_search_fts MATCH ?
+ AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)
+ AND `
+
+func foldedTaxonomyValues(cleaned []string) (folded, phrases []string) {
+	seen := make(map[string]bool, len(cleaned))
+	allHavePhrase := true
+	for _, v := range cleaned {
+		key := cjk.SearchKey(v)
+		if key == "" {
+			continue
+		}
+		if !seen[key] {
+			seen[key] = true
+			folded = append(folded, key)
+		}
+		if phrase := cjk.FTSQueryPhrase(v); phrase != "" {
+			phrases = append(phrases, phrase)
+		} else {
+			allHavePhrase = false
+		}
+	}
+	if !allHavePhrase {
+		phrases = nil
+	}
+	return folded, phrases
+}
+
+// Each lookup ends in its taxonomy column. SQLite can seek on the native
+// equality before evaluating the folded fallback. NOCASE folds only ASCII
+// case and stops at a NUL, so use native comparisons only for NUL-free keys.
+func exactFoldedTaxonomyMatch(cleaned, folded []string, lookups ...string) (string, []any) {
+	var exact []string
+	for _, v := range cleaned {
+		if !strings.ContainsRune(v, 0) && cjk.SearchKey(v) != "" {
+			exact = append(exact, v)
+		}
+	}
+
+	var predicates []string
+	var args []any
+	for _, lookup := range lookups {
+		if len(exact) != 0 {
+			predicates = append(predicates, "EXISTS ("+lookup+" COLLATE NOCASE IN "+Placeholders(len(exact))+")")
+			for _, v := range exact {
+				args = append(args, v)
+			}
+		}
+	}
+	for _, lookup := range lookups {
+		before, column, _ := strings.Cut(lookup, " AND ")
+		predicates = append(predicates, "EXISTS ("+before+" AND cjk_key("+column+") IN "+Placeholders(len(folded))+")")
+		for _, k := range folded {
+			args = append(args, k)
+		}
+	}
+	return "(" + strings.Join(predicates, " OR ") + ")", args
 }

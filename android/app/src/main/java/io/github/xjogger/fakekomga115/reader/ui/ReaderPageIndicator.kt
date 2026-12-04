@@ -14,9 +14,15 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
+internal fun readerPageLabel(page: Int, halfNumber: Int?): String = when (halfNumber) {
+    1 -> "${page}①"
+    2 -> "${page}②"
+    else -> page.toString()
+}
+
 @Composable
-internal fun ReaderPageIndicator(page: Int, totalPages: Int, modifier: Modifier = Modifier) {
-    val label = "$page / $totalPages"
+internal fun ReaderPageIndicator(page: Int, totalPages: Int, modifier: Modifier = Modifier, halfNumber: Int? = null) {
+    val label = "${readerPageLabel(page, halfNumber)} / $totalPages"
     val style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp)
     Box(modifier) {
         Text(

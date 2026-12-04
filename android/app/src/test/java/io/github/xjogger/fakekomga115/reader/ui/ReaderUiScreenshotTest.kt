@@ -64,6 +64,7 @@ import androidx.core.graphics.ColorUtils
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
+import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
 import io.github.xjogger.fakekomga115.readerHidesSystemBars
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
@@ -625,11 +626,58 @@ class ReaderUiScreenshotTest {
         compose.onNodeWithText("省流模式（压缩至 1280px）").assertIsNotEnabled()
         captureSheet(
             theme, "settings-general",
-            tabs + listOf("背景颜色", "缩放采样", "区域平均", "Catmull-Rom", "Lanczos3", "管理员已全服强制开启"),
+            tabs + listOf(
+                "背景颜色", "缩放采样", "关闭（系统原生）", "区域平均", "Catmull-Rom", "Lanczos3",
+                "翻页平滑动画", "管理员已全服强制开启",
+            ),
         )
 
         compose.onNodeWithText("色彩滤镜").performClick()
         captureSheet(theme, "settings-color-filter", tabs + "反色模式")
+    }
+
+    @Test
+    fun generalSettingsShowRippleOnlyOnSupportedHorizontalDevices() {
+        var supported by mutableStateOf(false)
+        var mode by mutableStateOf(ReadingMode.LEFT_TO_RIGHT)
+        setThemedContent(light) {
+            ReaderSettingsSheet(
+                config, mode, ReadingMode.RIGHT_TO_LEFT, controls, 1, {}, {}, waterRippleSupported = supported,
+            )
+        }
+        compose.onNodeWithText("水波纹翻页").assertDoesNotExist()
+        compose.runOnIdle { supported = true }
+        captureSheet(light, "settings-water-ripple", listOf("水波纹翻页", "关闭", "慢", "标准", "快"))
+        for (verticalMode in listOf(ReadingMode.VERTICAL, ReadingMode.WEBTOON, ReadingMode.CONTINUOUS_VERTICAL)) {
+            compose.runOnIdle { mode = verticalMode }
+            compose.onNodeWithText("水波纹翻页").assertDoesNotExist()
+        }
+        compose.runOnIdle { mode = ReadingMode.RIGHT_TO_LEFT }
+        compose.onNodeWithText("水波纹翻页").assertIsDisplayed()
+    }
+
+    @Test
+    fun splitPageBadgesAreShownInTheIndicatorAndProgressNavigator() {
+        var page by mutableIntStateOf(1)
+        var half by mutableStateOf<Int?>(1)
+        setThemedContent(dark) {
+            ReaderPageIndicator(page, 3, Modifier.align(Alignment.Center), halfNumber = half)
+            ChapterNavigator(page, 3, false, true, true, {}, {}, Modifier.align(Alignment.BottomCenter), halfNumber = half)
+        }
+        for ((number, part) in listOf(1 to 1, 1 to 2, 2 to null, 1 to 2)) {
+            compose.runOnIdle {
+                page = number
+                half = part
+            }
+            val expected = when (part) {
+                1 -> "1①"
+                2 -> "1②"
+                else -> "2"
+            }
+            compose.onNodeWithText("$expected / 3").assertIsDisplayed()
+            compose.onNodeWithText(expected).assertIsDisplayed()
+        }
+        compose.onRoot().captureRoboImage(screenshot("split-page-indicator-and-progress"))
     }
 
     @Test
@@ -845,7 +893,7 @@ class ReaderUiScreenshotTest {
         override fun transitionInfo(forward: Boolean) =
             ChapterTransitionInfo(bookTitle, "光死去的夏天 Vol.02.zip", forward)
 
-        override fun viewed(page: Int, pageFinished: Boolean) = Unit
+        override fun viewed(page: Int, pageFinished: Boolean, half: PageHalf) = Unit
         override fun tap(x: Float, y: Float) = Unit
         override fun longPress(target: LongPressPageTarget) = Unit
         override fun toggleControls() = Unit

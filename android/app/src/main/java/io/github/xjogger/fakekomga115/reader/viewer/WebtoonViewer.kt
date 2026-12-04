@@ -6,8 +6,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -24,6 +26,7 @@ import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.data.pageImageRegion
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -41,36 +44,72 @@ import kotlin.math.roundToInt
 
 private data class StripPage(val page: ReaderPage, val half: PageHalf = PageHalf.FULL)
 
-private data class StripRegion(val bounds: Rect, val rotation: Int) {
+internal data class StripTile(val bitmap: Bitmap, val extraTop: Float = 0f, val extraBottom: Float = 0f)
+
+internal data class StripRegion(val bounds: Rect, val rotation: Int) {
     val size = if (rotation == 0) PageSize(bounds.width(), bounds.height())
     else PageSize(bounds.height(), bounds.width())
 
-    fun decode(source: ImageDecoder, plan: StripImageView.Plan, index: Int, filter: DownsampleFilter): Bitmap {
+    fun decode(
+        plan: StripImageView.Plan, index: Int, filter: DownsampleFilter, decodeRegion: (Rect, Int) -> Bitmap?,
+    ): StripTile {
         val start = index * plan.stride
         val end = plan.endOf(index)
         val step = size.height.toDouble() / plan.height
         val top = start * step
         val bottom = if (end == plan.height) size.height.toDouble() else end * step
-        // Leave Lanczos3's full support on either side and keep every tile on the
-        // same source sampling grid, including when a budgeted 2x decode is needed.
-        val halo = 3 * maxOf(step, plan.sample.toDouble()) + plan.sample
-        val firstRow = (floor((top - halo) / plan.sample).toInt() * plan.sample).coerceAtLeast(0)
-        val endRow = (ceil((bottom + halo) / plan.sample).toInt() * plan.sample).coerceAtMost(size.height)
+        val systemScaling = filter == DownsampleFilter.OFF
+        var sample = plan.sample
+        val firstRow: Int
+        val endRow: Int
+        if (systemScaling) {
+            // The decoded bitmap itself becomes the display texture.
+            while (size.width.toLong() > 4096L * sample) sample *= 2
+            var rowStart: Int
+            var rowEnd: Int
+            while (true) {
+                rowStart = (floor(top / sample).toInt() * sample).coerceAtLeast(0)
+                rowEnd = (ceil(bottom / sample).toInt() * sample).coerceAtMost(size.height)
+                if ((rowEnd - rowStart).toLong() <= 4096L * sample) break
+                sample *= 2
+            }
+            firstRow = rowStart
+            endRow = rowEnd
+        } else {
+            // Filtered tiles share their sampling grid and carry Lanczos3's full support on each side.
+            val halo = 3 * maxOf(step, sample.toDouble()) + sample
+            firstRow = (floor((top - halo) / sample).toInt() * sample).coerceAtLeast(0)
+            endRow = (ceil((bottom + halo) / sample).toInt() * sample).coerceAtMost(size.height)
+        }
         val region = when (rotation) {
             90 -> Rect(bounds.left + firstRow, bounds.top, bounds.left + endRow, bounds.bottom)
             270 -> Rect(bounds.right - endRow, bounds.top, bounds.right - firstRow, bounds.bottom)
             else -> Rect(bounds.left, bounds.top + firstRow, bounds.right, bounds.top + endRow)
         }
-        if (PageResampler.decodeSample(region.width(), region.height()) > plan.sample) {
+        if (PageResampler.decodeSample(region.width(), region.height()) > sample) {
             throw IOException("Strip exceeds decode budget")
         }
-        val decoded = source.decode(region, plan.sample) ?: throw IOException("Unable to decode strip")
+        val decoded = decodeRegion(region, sample) ?: throw IOException("Unable to decode strip")
+        if (systemScaling) {
+            var bitmap = decoded
+            if (rotation != 0) {
+                var rotated: Bitmap? = null
+                try {
+                    val matrix = Matrix().apply { setRotate(rotation.toFloat()) }
+                    rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, false)
+                    bitmap = rotated
+                } finally {
+                    if (rotated !== decoded) decoded.recycle()
+                }
+            }
+            return StripTile(bitmap, ((top - firstRow) / step).toFloat(), ((endRow - bottom) / step).toFloat())
+        }
         val decodedHeight = if (rotation == 0) decoded.height else decoded.width
         val decodedScale = decodedHeight.toDouble() / (endRow - firstRow)
-        return PageResampler.resizeStrip(
+        return StripTile(PageResampler.resizeStrip(
             decoded, plan.width, end - start, filter, rotation,
             (top - firstRow) * decodedScale, ((bottom - firstRow) * decodedScale).coerceAtMost(decodedHeight.toDouble()),
-        )
+        ))
     }
 }
 
@@ -89,12 +128,17 @@ internal class WebtoonViewer(
     private val spec: ViewerSpec,
     private val events: ViewerEvents,
     start: Int,
+    startHalf: PageHalf = PageHalf.FULL,
 ) : ReaderViewer {
     private var downsampleFilter = spec.downsampleFilter
     private var filterRevision = 0
     private var progressHolder: StripHolder? = null
     private val layout = WebtoonLayoutManager(context)
     private var strips = buildStrips()
+    private var focus = start.coerceIn(1, pages.size.coerceAtLeast(1))
+    private var focusHalf = startHalf.takeIf { spec.dualPageSplit } ?: PageHalf.FULL
+    override val position: ReaderPosition
+        get() = ReaderPosition(focus, focusHalf)
     private val sizes = mutableMapOf<StripPage, PageSize>()
     private val adapter = Pages()
     private var closed = false
@@ -118,7 +162,7 @@ internal class WebtoonViewer(
                 }
             })
         }
-        seek(start)
+        scrollToFocus()
     }
 
     private fun buildStrips(): List<StripPage> = buildList {
@@ -148,7 +192,14 @@ internal class WebtoonViewer(
             val position = when {
                 first == strips.size + 1 -> next.size + 1
                 exact >= 0 -> exact + 1
-                anchor != null -> next.indexOfFirst { it.page == anchor.page } + 1
+                anchor != null -> {
+                    val restored = if (anchor.page.number == focus && focusHalf != PageHalf.FULL) {
+                        next.indexOfFirst { it.page == anchor.page && it.half == focusHalf }
+                    } else {
+                        -1
+                    }
+                    (if (restored >= 0) restored else next.indexOfFirst { it.page == anchor.page }) + 1
+                }
                 else -> 0
             }
             strips = next
@@ -187,9 +238,21 @@ internal class WebtoonViewer(
 
     override fun seek(page: Int) {
         if (pages.isEmpty()) return
-        val number = page.coerceIn(1, pages.size)
-        val position = strips.indexOfFirst { it.page.number == number }
-        if (position >= 0) layout.scrollToPositionWithOffset(position + 1, 0)
+        focus = page.coerceIn(1, pages.size)
+        focusHalf = PageHalf.FULL
+        scrollToFocus()
+    }
+
+    private fun scrollToFocus() {
+        if (pages.isEmpty()) return
+        val position = strips.indexOfFirst { it.page.number == focus && it.half == focusHalf }
+            .takeIf { it >= 0 } ?: strips.indexOfFirst { it.page.number == focus }
+        if (position >= 0) {
+            val strip = strips[position]
+            val pendingHalf = strip.half == PageHalf.FULL && spec.dualPageSplit && strip.page.size == null
+            if (!pendingHalf) focusHalf = strip.half
+            layout.scrollToPositionWithOffset(position + 1, 0)
+        }
     }
 
     override fun recycle() {
@@ -275,6 +338,12 @@ internal class WebtoonViewer(
         if (progressHolder !== primary) progressHolder?.observeLoading(false)
         progressHolder = primary
         primary?.observeLoading(true)
+        primary?.strip?.let { strip ->
+            val pendingHalf = focus == strip.page.number && strip.half == PageHalf.FULL &&
+                spec.dualPageSplit && strip.page.size == null
+            focus = strip.page.number
+            if (!pendingHalf) focusHalf = strip.half
+        }
         events.selected(primary?.strip?.page?.number)
         primary?.let {
             it.failure?.let(events::pageError)
@@ -284,7 +353,7 @@ internal class WebtoonViewer(
                     events.pageBackgroundDetected(color)
                 }
                 it.strip?.let { strip ->
-                    events.viewed(strip.page.number, pageFinished = spec.finishesPage(strip.half))
+                    events.viewed(strip.page.number, pageFinished = spec.finishesPage(strip.half), half = strip.half)
                 }
             }
         }
@@ -430,7 +499,7 @@ internal class WebtoonViewer(
                         return@launch
                     }
                     store.read(book, page) { stream ->
-                        decoder = ImageDecoder.newInstance(stream, spec.cropBorders)
+                        decoder = ImageDecoder.newInstance(stream, spec.cropBorders && current.half == PageHalf.FULL)
                     }
                     val source = decoder ?: throw IOException("Unsupported image format")
                     val rotation = when {
@@ -438,7 +507,7 @@ internal class WebtoonViewer(
                         spec.dualPageRotateToFitInvert -> 270
                         else -> 90
                     }
-                    val region = StripRegion(current.half.region(source.width, source.height), rotation)
+                    val region = StripRegion(pageImageRegion(source, current.half, spec.cropBorders), rotation)
                     val size = region.size
                     if (size.width <= 0 || size.height <= 0) throw IOException("Invalid image dimensions")
                     sizes[current] = size
@@ -451,15 +520,15 @@ internal class WebtoonViewer(
                         val plan = image.plan() ?: continue
                         for (index in plan.indices) {
                             if (image.has(index, plan)) continue
-                            var bitmap: Bitmap? = null
+                            var tile: StripTile? = null
                             try {
                                 val filter = downsampleFilter
                                 withContext(decodes) {
-                                    bitmap = region.decode(source, plan, index, filter)
+                                    tile = region.decode(plan, index, filter, source::decode)
                                 }
                                 if (!image.accepts(index, plan)) break
-                                image.put(index, plan, checkNotNull(bitmap))
-                                bitmap = null
+                                image.put(index, plan, checkNotNull(tile))
+                                tile = null
                                 updateViewport()
                                 if (ready && spec.autoBackground && !sampledBackground) {
                                     sampledBackground = true
@@ -479,7 +548,7 @@ internal class WebtoonViewer(
                                     }
                                 }
                             } finally {
-                                bitmap?.recycle()
+                                tile?.bitmap?.recycle()
                             }
                         }
                     }
@@ -754,7 +823,7 @@ internal class StripImageView(context: Context) : View(context) {
             width == other.width && height == other.height && sample == other.sample && stride == other.stride
     }
 
-    private data class Tile(val bitmap: Bitmap, val filterRevision: Int)
+    private data class Tile(val strip: StripTile, val filterRevision: Int)
 
     var onRegionChanged: (() -> Unit)? = null
     var onViewportLayout: (() -> Unit)? = null
@@ -764,7 +833,7 @@ internal class StripImageView(context: Context) : View(context) {
     private var lastPlan: Plan? = null
     private var filterRevision = 0
     private val bitmaps = linkedMapOf<Int, Tile>()
-    private val destination = Rect()
+    private val destination = RectF()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     fun setSize(size: PageSize?) {
@@ -824,7 +893,7 @@ internal class StripImageView(context: Context) : View(context) {
         while (iterator.hasNext()) {
             val entry = iterator.next()
             if (entry.key !in plan.indices) {
-                entry.value.bitmap.recycle()
+                entry.value.strip.bitmap.recycle()
                 iterator.remove()
             }
         }
@@ -841,20 +910,26 @@ internal class StripImageView(context: Context) : View(context) {
 
     fun has(index: Int, plan: Plan) = accepts(index, plan) && bitmaps[index]?.filterRevision == plan.filterRevision
 
-    fun put(index: Int, plan: Plan, bitmap: Bitmap) {
+    fun put(index: Int, plan: Plan, strip: StripTile) {
         if (accepts(index, plan)) {
-            bitmaps.put(index, Tile(bitmap, plan.filterRevision))?.bitmap?.recycle()
+            bitmaps.put(index, Tile(strip, plan.filterRevision))?.strip?.bitmap?.recycle()
             invalidate()
         } else {
-            bitmap.recycle()
+            strip.bitmap.recycle()
         }
     }
 
     override fun onDraw(canvas: Canvas) {
         val plan = lastPlan ?: return
         bitmaps.forEach { (index, tile) ->
-            destination.set(0, index * plan.stride, plan.width, plan.endOf(index))
-            canvas.drawBitmap(tile.bitmap, null, destination, paint)
+            val start = index * plan.stride
+            val end = plan.endOf(index)
+            val strip = tile.strip
+            destination.set(0f, start - strip.extraTop, plan.width.toFloat(), end + strip.extraBottom)
+            val state = canvas.save()
+            canvas.clipRect(0, start, plan.width, end)
+            canvas.drawBitmap(strip.bitmap, null, destination, paint)
+            canvas.restoreToCount(state)
         }
     }
 
@@ -865,7 +940,7 @@ internal class StripImageView(context: Context) : View(context) {
     }
 
     private fun clearTiles() {
-        bitmaps.values.forEach { it.bitmap.recycle() }
+        bitmaps.values.forEach { it.strip.bitmap.recycle() }
         bitmaps.clear()
         lastPlan = null
         invalidate()

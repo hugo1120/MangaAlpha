@@ -252,14 +252,19 @@ func shelfCachedByKey[T any](ctx context.Context, s *Store, key string, progress
 		var zero T
 		return zero, false
 	}, func(rev shelfRevision, val T) {
-		if len(s.shelf.items) >= 96 {
-			clear(s.shelf.items)
-		}
-		if s.shelf.items == nil {
-			s.shelf.items = make(map[string]shelfCacheEntry)
-		}
-		s.shelf.items[key] = shelfCacheEntry{rev, val}
+		s.shelf.putItem(key, rev, val)
 	})
+}
+
+// The caller holds the shelf cache lock.
+func (c *shelfCache) putItem(key string, rev shelfRevision, value any) {
+	if len(c.items) >= 96 {
+		clear(c.items)
+	}
+	if c.items == nil {
+		c.items = make(map[string]shelfCacheEntry)
+	}
+	c.items[key] = shelfCacheEntry{rev, value}
 }
 
 func loadShelfCached[T any](ctx context.Context, s *Store, key string, progress bool, fn func(context.Context) (T, error),
@@ -337,6 +342,23 @@ type bookPageResult struct {
 func (s *Store) cachedLibrarySeriesCount(ctx context.Context, library, nsfwMode string, count func(context.Context) (int64, error)) (int64, error) {
 	key, _ := json.Marshal([]string{s.VisibilityCacheKey(ctx), library, nsfwMode})
 	return shelfCachedByKey(ctx, s, "library-series-count:"+string(key), false, count)
+}
+
+func (s *Store) cachedVisibleSeriesCount(ctx context.Context) (int64, error) {
+	visibility := "|v=" + s.VisibilityCacheKey(ctx)
+	key := "visible-series-count" + visibility
+	countsKey := "counts" + visibility
+	return loadShelfCached(ctx, s, key, false, s.queryVisibleSeriesCount, func(rev shelfRevision) (int64, bool) {
+		if hit, ok := s.shelf.items[countsKey]; ok && hit.revision == rev {
+			return hit.value.(countsResult).series, true
+		}
+		if hit, ok := s.shelf.items[key]; ok && hit.revision == rev {
+			return hit.value.(int64), true
+		}
+		return 0, false
+	}, func(rev shelfRevision, count int64) {
+		s.shelf.putItem(key, rev, count)
+	})
 }
 
 func (s *Store) groupedShelfIDs(ctx context.Context, q SeriesQuery, library string) ([]string, error) {
@@ -458,6 +480,8 @@ func (s *Store) BooksPage(ctx context.Context, q BookQuery) ([]Book, int64, erro
 func (s *Store) WarmShelf(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	optimize := time.NewTimer(30 * time.Second)
+	defer optimize.Stop()
 	var previous, warmed shelfRevision
 	dirtySince := time.Now()
 	started := false
@@ -478,6 +502,13 @@ func (s *Store) WarmShelf(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-optimize.C:
+			latest, revErr := s.shelfRevision(ctx, false)
+			if revErr != nil || latest.bulk || s.optimizeQueryPlanner(ctx) != nil {
+				optimize.Reset(5 * time.Minute)
+			} else {
+				optimize.Reset(24 * time.Hour)
+			}
 		}
 	}
 }

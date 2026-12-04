@@ -1301,6 +1301,11 @@ function bfcacheHarness(options = {}) {
     clearTimeout,
   });
   vm.runInContext(bfcacheSource, ctx);
+  const origClear = ctx.clearProtectedDom;
+  ctx.clearProtectedDom = () => {
+    calls.cleared += 1;
+    origClear();
+  };
   return {
     ctx,
     calls,
@@ -2146,4 +2151,691 @@ test('collection bfcache return rerenders when partial library revocation hides 
     [['c1', { throwOnAccessError: true, throwOnError: true }]],
   );
   assert.deepEqual(h.calls.scrolls, [[3, 40]]);
+});
+
+function fullBfcacheHarness({
+  pathname = '/series/s1',
+  search = '',
+  auth = {},
+  status,
+  apiHandler,
+  onNavigate,
+  handleReaderReturn: customReaderReturn,
+} = {}) {
+  const authState = {
+    claimed: true,
+    authenticated: true,
+    userId: 'u1',
+    isAdmin: false,
+    allowNsfw: false,
+    showNsfw: false,
+    ...auth,
+  };
+  const calls = { route: [], navigate: [], api: [], returns: [], cleared: 0, recoverUnauthorized: 0, coverBumps: 0 };
+  const location = { pathname, search, origin: 'http://alpha.test' };
+  const appEl = createAppStub();
+  appEl.innerHTML = 'protected sensitive content';
+  const retryBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', isConnected: true, onclick: null };
+  const document = {
+    visibilityState: 'visible',
+    title: '敏感作品 · MangaAlpha',
+    getElementById: (id) => {
+      if (id === 'app') return appEl;
+      if (id === 'btn-bfcache-retry') return retryBtn;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  let apiImpl = apiHandler || (async () => status);
+  const ctx = vm.createContext({
+    document,
+    location,
+    URLSearchParams,
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Date,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Math,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    console,
+    routeSeq: 1,
+    state: { auth: authState, authCheckedAt: 99 },
+    esc: (v) => String(v ?? ''),
+    currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId || '' : ''),
+    route: async (opts) => { calls.route.push(opts || {}); },
+    navigate: (url, replace) => {
+      calls.navigate.push({ url, replace });
+      if (onNavigate) onNavigate(url, replace, location);
+      else location.pathname = String(url).split('?')[0];
+    },
+    api: async (url, opts) => {
+      calls.api.push({ url, opts });
+      return apiImpl(url, opts);
+    },
+    handleReaderReturn: customReaderReturn || (async (detail, opts) => { calls.returns.push({ detail, opts }); }),
+    closeModal: () => {},
+    closeConfirmModal: () => {},
+    stopPolling: () => {},
+    teardownShelfObserver: () => {},
+    clearProtectedDom: () => {
+      calls.cleared += 1;
+      appEl.innerHTML = '';
+      appEl.style.visibility = '';
+      appEl.removeAttribute('inert');
+      document.title = 'MangaAlpha';
+    },
+    recoverUnauthorized: () => { calls.recoverUnauthorized += 1; },
+    bumpCoverVersion: () => { calls.coverBumps += 1; },
+  });
+  vm.runInContext(bfcacheSource, ctx);
+  const origClear = ctx.clearProtectedDom;
+  ctx.clearProtectedDom = () => {
+    calls.cleared += 1;
+    origClear();
+  };
+  return {
+    ctx,
+    calls,
+    location,
+    appEl,
+    document,
+    retryBtn,
+    setApiHandler: (handler) => { apiImpl = handler; },
+  };
+}
+
+test('P1A bfcache handles 401/403 redirect, non-2xx fail-closed (409/500/502), downgrade and uncovered routes', async () => {
+  // 1. 401 / 403 on session endpoint clears auth/DOM and redirects to /login?redirect=...
+  for (const statusCode of [401, 403]) {
+    const h = fullBfcacheHarness({
+      pathname: '/series/s1',
+      search: '?v=2',
+      apiHandler: async () => { throw Object.assign(new Error('denied'), { status: statusCode }); },
+    });
+    await h.ctx.handleBfcacheReturn();
+    assert.equal(h.calls.cleared, 1);
+    assert.equal(h.ctx.state.auth.authenticated, false);
+    assert.equal(h.calls.navigate.length, 1);
+    assert.equal(h.calls.navigate[0].url, '/login?redirect=%2Fseries%2Fs1%3Fv%3D2');
+    assert.equal(h.appEl.innerHTML, '');
+  }
+
+  // 2. Non-2xx (409/429/500/502) and network TypeError fail closed: clear DOM, keep URL, unmask & render retry UI
+  for (const err of [
+    Object.assign(new Error('conflict'), { status: 409 }),
+    Object.assign(new Error('rate limit'), { status: 429 }),
+    Object.assign(new Error('server error'), { status: 500 }),
+    Object.assign(new Error('bad gateway'), { status: 502 }),
+    new TypeError('Failed to fetch'),
+  ]) {
+    const h = fullBfcacheHarness({
+      pathname: '/series/s1',
+      apiHandler: async () => { throw err; },
+    });
+    await h.ctx.handleBfcacheReturn();
+    assert.equal(h.calls.cleared, 1);
+    assert.equal(h.calls.navigate.length, 0, 'transient errors must preserve original URL');
+    assert.equal(h.location.pathname, '/series/s1');
+    assert.equal(h.appEl.style.visibility, '');
+    assert.equal(h.appEl.hasAttribute('inert'), false);
+    assert.equal(h.document.title, 'MangaAlpha');
+    assert.match(h.appEl.innerHTML, /id="btn-bfcache-retry"/);
+    assert.match(h.appEl.innerHTML, /href="\/" data-nav/);
+  }
+
+  // 3. Permission downgrade (isAdmin true->false, allowNsfw true->false) and uncovered routes rerun full route()
+  const downgraded = fullBfcacheHarness({
+    pathname: '/series/s1',
+    auth: { isAdmin: true, allowNsfw: true, showNsfw: true },
+    status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: false, allowNsfw: true, showNsfw: true },
+  });
+  await downgraded.ctx.handleBfcacheReturn();
+  assert.equal(downgraded.calls.cleared, 1);
+  assert.equal(downgraded.calls.route.length, 1);
+  assert.equal(downgraded.calls.returns.length, 0);
+
+  const nsfwRevoked = fullBfcacheHarness({
+    pathname: '/series/s1',
+    auth: { isAdmin: false, allowNsfw: true, showNsfw: true },
+    status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: false, allowNsfw: false, showNsfw: true },
+  });
+  await nsfwRevoked.ctx.handleBfcacheReturn();
+  assert.equal(nsfwRevoked.calls.cleared, 1);
+  assert.equal(nsfwRevoked.calls.route.length, 1);
+  assert.equal(nsfwRevoked.calls.returns.length, 0);
+
+  for (const uncovered of ['/admin', '/account', '/collections', '/readlists', '/kobo-send']) {
+    const u = fullBfcacheHarness({
+      pathname: uncovered,
+      auth: { isAdmin: true },
+      status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: true, allowNsfw: false, showNsfw: false },
+    });
+    await u.ctx.handleBfcacheReturn();
+    assert.equal(u.calls.cleared, 1, uncovered);
+    assert.equal(u.calls.route.length, 1, uncovered);
+    assert.equal(u.calls.returns.length, 0, uncovered);
+  }
+
+  // 4. Non-USER_CONTEXT_MISMATCH 409 in handleReaderReturn must NOT bypass fail-closed retry UI
+  const rr409 = readerReturnHarness({
+    pathname: '/series/s1',
+    renderers: {
+      renderSeriesDetail: async () => { throw Object.assign(new Error('stale version'), { status: 409, code: 'CONFLICT' }); },
+    },
+  });
+  rr409.appEl.innerHTML = 'stale sensitive detail';
+  await rr409.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
+  assert.equal(rr409.calls.routed, 0);
+  assert.match(rr409.appEl.innerHTML, /暂时无法验证当前页面的最新内容与访问权限/);
+  assert.match(rr409.appEl.innerHTML, /id="btn-bfcache-retry"/);
+  assert.equal(rr409.document.title, 'MangaAlpha');
+});
+
+test('P1A smooth visibilitychange preserves DOM/modal on transient failures and clears on 401 or downgrade', async () => {
+  // 1. 502 / TypeError / timeout silently keep existing DOM untouched
+  for (const err of [
+    Object.assign(new Error('bad gateway'), { status: 502 }),
+    new TypeError('Failed to fetch'),
+  ]) {
+    const h = fullBfcacheHarness({
+      pathname: '/series/s1',
+      auth: { isAdmin: true, allowNsfw: true, showNsfw: true },
+      apiHandler: async () => { throw err; },
+    });
+    h.appEl.innerHTML = 'active reading series + open edit modal';
+    await h.ctx.handleVisibilityAuthCheck({ minIntervalMs: 0 });
+    assert.equal(h.calls.cleared, 0);
+    assert.equal(h.calls.route.length, 0);
+    assert.equal(h.calls.recoverUnauthorized, 0);
+    assert.equal(h.appEl.innerHTML, 'active reading series + open edit modal');
+    assert.equal(h.ctx.state.auth.authenticated, true);
+  }
+
+  // Timeout on visibility check is also silently ignored
+  const hang = fullBfcacheHarness({
+    pathname: '/series/s1',
+    apiHandler: () => new Promise(() => {}),
+  });
+  hang.appEl.innerHTML = 'active page kept';
+  await hang.ctx.handleVisibilityAuthCheck({ authTimeoutMs: 25, minIntervalMs: 0 });
+  assert.equal(hang.calls.cleared, 0);
+  assert.equal(hang.appEl.innerHTML, 'active page kept');
+
+  // 2. Throttle avoids duplicate checks within minIntervalMs
+  const throttled = fullBfcacheHarness({
+    status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: false, allowNsfw: false, showNsfw: false },
+  });
+  await throttled.ctx.handleVisibilityAuthCheck({ minIntervalMs: 5000 });
+  await throttled.ctx.handleVisibilityAuthCheck({ minIntervalMs: 5000 });
+  assert.equal(throttled.calls.api.length, 1);
+
+  // 3. Explicit 401 and isAdmin downgrade clear DOM and trigger recovery/routing
+  const unauth = fullBfcacheHarness({
+    pathname: '/admin',
+    auth: { isAdmin: true },
+    apiHandler: async () => { throw Object.assign(new Error('unauthorized'), { status: 401 }); },
+  });
+  await unauth.ctx.handleVisibilityAuthCheck({ minIntervalMs: 0 });
+  assert.equal(unauth.calls.cleared, 1);
+  assert.equal(unauth.calls.recoverUnauthorized, 1);
+
+  const adminDropped = fullBfcacheHarness({
+    pathname: '/admin',
+    auth: { isAdmin: true },
+    status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: false, allowNsfw: false, showNsfw: false },
+  });
+  await adminDropped.ctx.handleVisibilityAuthCheck({ minIntervalMs: 0 });
+  assert.equal(adminDropped.calls.cleared, 1);
+  assert.equal(adminDropped.calls.route.length, 1);
+  assert.equal(adminDropped.calls.coverBumps, 1, 'permission downgrade must bump cover version');
+
+  const userSwitched = fullBfcacheHarness({
+    pathname: '/series/s1',
+    auth: { userId: 'u1', showNsfw: true },
+    status: { claimed: true, authenticated: true, userId: 'u2', isAdmin: false, allowNsfw: false, showNsfw: false },
+  });
+  await userSwitched.ctx.handleBfcacheReturn();
+  assert.equal(userSwitched.calls.cleared, 1);
+  assert.equal(userSwitched.calls.route.length, 1);
+  assert.equal(userSwitched.calls.coverBumps, 1, 'bfcache account switch must bump cover version');
+});
+
+test('P2A AbortController timeout & anti-double-click retry cover bfcache detail, cold route, recovery, and login', async () => {
+  // 1. handleBfcacheReturn succeeds auth 200, then handleReaderReturn detail request hangs past timeoutMs
+  const appEl = createAppStub();
+  appEl.innerHTML = 'stale protected detail';
+  const retryBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', isConnected: true, onclick: null };
+  let abortedSignals = 0;
+  let routeResolve;
+  let routeCalls = 0;
+  const rrCtx = vm.createContext({
+    document: {
+      visibilityState: 'visible',
+      title: '作品 · MangaAlpha',
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      getElementById: (id) => (id === 'app' ? appEl : id === 'btn-bfcache-retry' ? retryBtn : null),
+      addEventListener: () => {},
+    },
+    window: { scrollX: 0, scrollY: 0, scrollTo: () => {}, addEventListener: () => {} },
+    location: { pathname: '/series/s1', search: '', origin: 'http://alpha.test' },
+    URLSearchParams,
+    state: {
+      auth: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
+      authCheckedAt: 0,
+      libraries: [],
+      seriesDetailReqSeq: 0,
+    },
+    routeSeq: 1,
+    currentUserId: () => 'u1',
+    esc: (v) => String(v ?? ''),
+    displayPref: () => 0,
+    mergedWorks: () => false,
+    api: async (url, opts) => {
+      if (url === '/admin/api/auth/status') {
+        return { claimed: true, authenticated: true, userId: 'u1', showNsfw: false };
+      }
+      if (opts && opts.signal) {
+        opts.signal.addEventListener('abort', () => { abortedSignals += 1; });
+      }
+      return new Promise(() => {});
+    },
+    renderSeriesDetail: async (_id, opts) => {
+      if (opts && opts.signal) {
+        return new Promise((_resolve, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            abortedSignals += 1;
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          });
+        });
+      }
+      return new Promise(() => {});
+    },
+    route: async () => {
+      routeCalls += 1;
+      return new Promise((r) => { routeResolve = r; });
+    },
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Math,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    console,
+  });
+  vm.runInContext(extractSlice('  // --- Reader Return Silent Refresh ---', '  // --- Router ---'), rrCtx);
+
+  await rrCtx.handleBfcacheReturn({ authTimeoutMs: 25 });
+  assert.ok(abortedSignals >= 1, 'detail timeout must abort underlying AbortController');
+  assert.equal(appEl.style.visibility, '', 'app must unmask on detail timeout');
+  assert.equal(appEl.hasAttribute('inert'), false);
+  assert.equal(rrCtx.document.title, 'MangaAlpha');
+  assert.match(appEl.innerHTML, /连接超时/);
+  assert.match(appEl.innerHTML, /id="btn-bfcache-retry"/);
+
+  // Anti-double-click lock during retry
+  const firstClick = retryBtn.onclick();
+  const secondClick = retryBtn.onclick();
+  assert.equal(routeCalls, 1, 'double clicking retry while in flight must only invoke route once');
+  routeResolve();
+  await Promise.all([firstClick, secondClick]);
+
+  // 2. Cold-start route() and recoverUnauthorized() timeout paths
+  const makeRouteHarness = ({ pathname = '/series/s1', auth = {}, apiHandler }) => {
+    const rApp = createAppStub();
+    rApp.innerHTML = 'old stale';
+    const rBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', isConnected: true, onclick: null };
+    const counts = { loginRenders: 0, navigates: 0 };
+    const rCtx = vm.createContext({
+      routeSeq: 0,
+      state: {
+        auth: { claimed: true, authenticated: false, userId: '', ...auth },
+        authCheckedAt: 0,
+        authTimeoutMs: 25,
+      },
+      location: { pathname, search: '' },
+      history: { state: null, replaceState: (_s, _t, u) => { rCtx.location.pathname = String(u).split('?')[0]; } },
+      document: {
+        title: 'Old',
+        getElementById: (id) => (id === 'app' ? rApp : id === 'btn-bfcache-retry' ? rBtn : null),
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      URLSearchParams,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      Date,
+      Number,
+      String,
+      Boolean,
+      JSON,
+      Math,
+      Array,
+      Object,
+      Promise,
+      api: apiHandler,
+      closeActionMenu: () => {},
+      stopPolling: () => {},
+      teardownShelfObserver: () => {},
+      closeConfirmModal: () => {},
+      bumpCoverVersion: () => {},
+      loadCoverVersion: () => {},
+      resetDisplayPrefs: () => {},
+      updateFooterVersion: () => {},
+      renderShell: () => {},
+      navigate: () => { counts.navigates += 1; },
+      safeRedirectTarget: (v) => v,
+      renderLogin: () => { counts.loginRenders += 1; },
+      renderSetup: () => {},
+      renderHome: async () => {},
+      console,
+    });
+    const routeSlice = extractSlice('  async function route(', '  route();\n})();');
+    vm.runInContext(`var routeSeq = 0;\n${routeSlice}`, rCtx);
+    return { rCtx, rApp, rBtn, counts };
+  };
+
+  // Cold-start route hanging on /series/s1 shows retry card without bouncing to /setup or /login
+  const coldHang = makeRouteHarness({ pathname: '/series/s1', apiHandler: () => new Promise(() => {}) });
+  await coldHang.rCtx.route();
+  assert.equal(coldHang.rCtx.location.pathname, '/series/s1');
+  assert.equal(coldHang.counts.loginRenders, 0);
+  assert.equal(coldHang.rApp.style.visibility, '');
+  assert.match(coldHang.rApp.innerHTML, /id="btn-bfcache-retry"/);
+  assert.match(coldHang.rApp.innerHTML, /连接超时/);
+
+  // recoverUnauthorized -> /login with claimed:true & hanging auth/status falls through to login box
+  const recoveredTimeout = makeRouteHarness({
+    pathname: '/login',
+    auth: { claimed: true, authenticated: false, recoveredUnauthorized: true },
+    apiHandler: () => new Promise(() => {}),
+  });
+  await recoveredTimeout.rCtx.route();
+  assert.equal(recoveredTimeout.counts.loginRenders, 1, 'recoverUnauthorized->/login never traps user behind blank screen on timeout');
+
+  // 3. Login form submission aborts on timeout, shows error toast and re-enables submit button
+  const loginFormSlice = extractSlice('  function renderLogin(', '  // --- Home View (/) ---');
+  const loginToasts = [];
+  const loginBtn = { disabled: false };
+  const loginForm = { onsubmit: null };
+  const loginNav = [];
+  const lCtx = vm.createContext({
+    state: { theme: 'light', themeMode: 'light', auth: { claimed: true, authenticated: false }, authTimeoutMs: 25 },
+    document: {
+      title: '',
+      getElementById: (id) => {
+        if (id === 'app') return createAppStub();
+        if (id === 'login-theme-btn') return {};
+        if (id === 'login-user') return { value: 'alice' };
+        if (id === 'login-pass') return { value: 'password123' };
+        if (id === 'login-submit') return loginBtn;
+        if (id === 'login-form') return loginForm;
+        return null;
+      },
+    },
+    location: { search: '' },
+    URLSearchParams,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    esc: (v) => String(v ?? ''),
+    brandIconURL: () => '',
+    themeButtonTitle: () => '',
+    themeButtonLabel: () => '',
+    isAndroidClient: () => false,
+    androidSettingsLink: () => '',
+    focusIfDesktop: () => {},
+    bumpCoverVersion: () => {},
+    resetDisplayPrefs: () => {},
+    safeRedirectTarget: (v) => v,
+    navigate: (u) => loginNav.push(u),
+    toast: (msg, type) => loginToasts.push({ msg, type }),
+    api: () => new Promise(() => {}),
+    Date,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    Promise,
+    console,
+  });
+  vm.runInContext(`
+    ${extractSlice('  function resolveAuthTimeoutMs(', '  function isAdminAuth(')}
+    ${loginFormSlice}
+  `, lCtx);
+  lCtx.renderLogin();
+  await loginForm.onsubmit({ preventDefault: () => {} });
+  assert.equal(loginBtn.disabled, false);
+  assert.ok(loginToasts.some((t) => t.type === 'error' && /超时/.test(t.msg)));
+  assert.equal(loginNav.length, 0);
+});
+
+test('P3A main site merges per-user localStorage pending progress, replays idempotently after grace period, and clears on reset', async () => {
+  const localMap = new Map();
+  const sessionMap = new Map();
+  const timers = [];
+  const apiCalls = [];
+  let apiResponder = async () => ({});
+  const pendingBookBadge = {
+    attrs: { 'data-pending-sync-book': 'b1' },
+    removed: false,
+    getAttribute(n) { return this.attrs[n] || null; },
+    remove() { this.removed = true; },
+  };
+  const pendingSeriesBadge = {
+    attrs: { 'data-pending-sync-series': 's1' },
+    removed: false,
+    getAttribute(n) { return this.attrs[n] || null; },
+    remove() { this.removed = true; },
+  };
+  const writerId = '0123456789abcdef0123456789abcdef';
+
+  const ctx = vm.createContext({
+    document: {
+      visibilityState: 'visible',
+      title: 'MangaAlpha',
+      querySelectorAll: (sel) => {
+        if (sel === '[data-pending-sync-book]') return pendingBookBadge.removed ? [] : [pendingBookBadge];
+        if (sel === '[data-pending-sync-series]') return pendingSeriesBadge.removed ? [] : [pendingSeriesBadge];
+        return [];
+      },
+      querySelector: () => null,
+      getElementById: () => null,
+      addEventListener: () => {},
+    },
+    window: { scrollX: 0, scrollY: 0, scrollTo: () => {}, addEventListener: () => {} },
+    navigator: { onLine: true },
+    location: { pathname: '/', search: '', origin: 'http://alpha.test' },
+    URLSearchParams,
+    state: {
+      auth: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
+      libraries: [{ id: 'lib1', name: 'Lib 1' }],
+      coverVer: 1,
+      seriesDetailReqSeq: 0,
+    },
+    routeSeq: 1,
+    currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId : ''),
+    esc: (v) => String(v ?? ''),
+    mergedWorks: () => false,
+    seriesVersionURL: (id) => `/series/${id}`,
+    coverThumbURL: (t, id) => `/${t}/${id}`,
+    librarySourceText: () => 'Lib 1',
+    displayPref: () => 8,
+    isAdminUser: () => false,
+    localStorage: {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => localMap.set(k, String(v)),
+      removeItem: (k) => localMap.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+      setItem: (k, v) => sessionMap.set(k, String(v)),
+      removeItem: (k) => sessionMap.delete(k),
+      get length() { return sessionMap.size; },
+      key: (i) => Array.from(sessionMap.keys())[i] ?? null,
+    },
+    api: async (url, opts) => {
+      apiCalls.push({ url, opts });
+      return apiResponder(url, opts);
+    },
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms });
+      return timers.length;
+    },
+    clearTimeout: () => {},
+    Date,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Math,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    console,
+  });
+
+  vm.runInContext([
+    extractSlice('  function seriesCardHTML(', '  function posterSkeletonHTML('),
+    extractSlice('  function renderHomeContinueHTML(', '  // --- Libraries Browse View ---'),
+    extractSlice('  function historyTimestampMs(', '  function groupHistoryDays('),
+    extractSlice('  function renderHistoryEntryHTML(', '  let historyRenderSeq = 0;'),
+    extractSlice('  // --- Reader Return Silent Refresh ---', '  // --- Router ---'),
+  ].join('\n'), ctx);
+
+  // Legacy sessionStorage item migrates into localStorage and preserves JSON writerId format
+  sessionMap.set('fk115_reader_progress_writer_v1:u1', JSON.stringify({ id: writerId, sequence: 3 }));
+  sessionMap.set('fk115_reader_pending_progress_v1:u1:b_legacy', JSON.stringify({
+    sequence: 3,
+    updatedAt: Date.now() - 2000,
+    payload: { page: 5, completed: false },
+  }));
+  const migratedMap = ctx.readPendingProgressMap('u1');
+  assert.equal(migratedMap.b_legacy.page, 5);
+  assert.equal(migratedMap.b_legacy.writerId, writerId);
+  assert.equal(sessionMap.has('fk115_reader_pending_progress_v1:u1:b_legacy'), false);
+  ctx.clearPendingProgressForBook('u1', 'b_legacy');
+  pendingBookBadge.removed = false;
+  pendingSeriesBadge.removed = false;
+
+  // Seed user u1 and user u2 records (isolated!)
+  const now = Date.now();
+  localMap.set('fk115_reader_pending_progress_v1:u1', JSON.stringify({
+    b1: {
+      bookId: 'b1',
+      seriesId: 's1',
+      page: 14,
+      totalPages: 30,
+      completed: false,
+      writerId,
+      sequence: 7,
+      updatedAt: now,
+    },
+  }));
+  localMap.set('fk115_reader_pending_progress_v1:u2', JSON.stringify({
+    b_other: {
+      bookId: 'b_other',
+      seriesId: 's_other',
+      page: 22,
+      totalPages: 25,
+      completed: false,
+      writerId,
+      sequence: 9,
+      updatedAt: now,
+    },
+  }));
+
+  // Merging ignores u2 completely
+  const otherBook = ctx.mergePendingBookProgress({ id: 'b_other', seriesId: 's_other', readProgress: { page: 1, completed: false } });
+  assert.equal(otherBook.readProgress.page, 1);
+  assert.equal(Boolean(otherBook._pendingSync), false);
+
+  // Merging overlays u1 book progress + renders 待同步 on continue-reading, shelf card & history
+  const contHtml = ctx.renderHomeContinueHTML({
+    content: [{ id: 'b1', seriesId: 's1', name: 'Vol 1', seriesTitle: 'S1', media: { pagesCount: 30 }, readProgress: { page: 2, completed: false } }],
+  });
+  assert.match(contHtml, /第 14 \/ 30 页/);
+  assert.match(contHtml, /data-pending-sync-book="b1">待同步/);
+
+  const cardHtml = ctx.seriesCardHTML({ id: 's1', name: 'S1', booksCount: 1, booksUnreadCount: 1, booksReadCount: 0, oneshot: true });
+  assert.match(cardHtml, /data-pending-sync-series="s1">待同步/);
+
+  const histHtml = ctx.renderHistoryEntryHTML({
+    primary: { id: 'b1', seriesId: 's1', name: 'Vol 1', seriesTitle: 'S1', media: { pagesCount: 30 }, readProgress: { page: 2, completed: false, readDate: '2026-01-01T00:00:00Z' } },
+    others: [],
+  });
+  assert.match(histHtml, /第 14 \/ 30 页/);
+  assert.match(histHtml, /data-pending-sync-book="b1">待同步/);
+
+  // Multi-book detail startTarget picks updated pending page & readBooksCount
+  const mergedDetail = ctx.mergePendingSeriesDetailTarget(
+    's1',
+    [ctx.mergePendingBookProgress({ id: 'b1', name: 'Vol 1', media: { pagesCount: 30 }, readProgress: { page: 2, completed: false } })],
+    [{ id: 'b1', name: 'Vol 1', media: { pagesCount: 30 }, readProgress: { page: 2, completed: false } }],
+    { bookId: 'b1', bookName: 'Vol 1', page: 2, completed: false, inProgress: true },
+    0,
+    1,
+    false,
+  );
+  assert.equal(mergedDetail.startTarget.page, 14);
+
+  // Grace period defers immediate PATCH when updatedAt is fresh
+  await ctx.replayPendingProgressQueue();
+  assert.equal(apiCalls.length, 0, 'must wait 500ms grace period before replaying fresh pending write');
+  assert.equal(timers.length, 1);
+  assert.ok(timers[0].ms > 0 && timers[0].ms <= 500);
+
+  // On 503 during replay: retain record and badges
+  apiResponder = async () => { throw Object.assign(new Error('503'), { status: 503 }); };
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].opts.method, 'PATCH');
+  assert.equal(apiCalls[0].opts.headers['X-FK115-User-Id'], 'u1');
+  assert.equal(apiCalls[0].opts.headers['X-FK115-Progress-Order'], `${writerId}:7`);
+  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u1'), true);
+  assert.equal(pendingBookBadge.removed, false);
+  assert.equal(pendingSeriesBadge.removed, false);
+
+  // On 204 during next replay: clear u1 record, remove 待同步 badges, keep u2 untouched
+  apiResponder = async () => ({});
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u1'), false);
+  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u2'), true);
+  assert.equal(pendingBookBadge.removed, true);
+  assert.equal(pendingSeriesBadge.removed, true);
+
+  // 404 cleanup & manual clearPendingProgressForSeries
+  localMap.set('fk115_reader_pending_progress_v1:u1', JSON.stringify({
+    b404: { bookId: 'b404', seriesId: 's404', page: 3, totalPages: 10, completed: false, writerId, sequence: 1, updatedAt: now - 2000 },
+  }));
+  apiResponder = async () => { throw Object.assign(new Error('gone'), { status: 404 }); };
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u1'), false, '404 book must clear stale pending record');
+
+  localMap.set('fk115_reader_pending_progress_v1:u1', JSON.stringify({
+    b_reset: { bookId: 'b_reset', seriesId: 's_reset', page: 9, totalPages: 20, completed: false, writerId, sequence: 2, updatedAt: now },
+  }));
+  ctx.clearPendingProgressForSeries('u1', 's_reset', ['b_reset']);
+  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u1'), false, 'manual reset clears series pending records');
 });

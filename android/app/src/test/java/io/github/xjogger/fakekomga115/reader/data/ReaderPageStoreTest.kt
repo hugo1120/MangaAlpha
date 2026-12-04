@@ -1,5 +1,6 @@
 package io.github.xjogger.fakekomga115.reader.data
 
+import android.graphics.Rect
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -203,7 +204,9 @@ class ReaderPageStoreTest {
     fun rejectsMismatchedContentLengthAndEvictsFileAndDimensionsOnRetry() {
         runBlocking {
             var transfers = 0
-            val page = ReaderPage(1, PageSize(10, 20)).apply { croppedSize = PageSize(8, 18) }
+            val page = ReaderPage(1, PageSize(20, 10)).apply {
+                splitRegions[PageHalf.LEFT to true] = Rect(2, 0, 10, 10)
+            }
             val store = ReaderPageStore(temporary.root, { true }) { _, _, transfer ->
                 when (++transfers) {
                     1 -> transfer(byteArrayOf(1).inputStream(), 2)
@@ -225,7 +228,7 @@ class ReaderPageStoreTest {
 
                 store.evict(book, page)
                 assertNull(page.size)
-                assertNull(page.croppedSize)
+                assertTrue(page.splitRegions.isEmpty())
                 assertEquals(4, store.open(book, page).use { it.read() })
                 assertEquals(5, transfers)
             } finally {

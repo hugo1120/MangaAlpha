@@ -1176,8 +1176,6 @@ CREATE TABLE IF NOT EXISTS book_read_progress (
   FOREIGN KEY(book_id) REFERENCES books(id) ON DELETE CASCADE,
   FOREIGN KEY(series_id) REFERENCES series(id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS idx_book_read_progress_series ON book_read_progress(series_id, completed);
-
 CREATE TABLE IF NOT EXISTS book_page_progress (
   book_id TEXT PRIMARY KEY,
   series_id TEXT NOT NULL,
@@ -1188,7 +1186,6 @@ CREATE TABLE IF NOT EXISTS book_page_progress (
   FOREIGN KEY(book_id) REFERENCES books(id) ON DELETE CASCADE,
   FOREIGN KEY(series_id) REFERENCES series(id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS idx_book_page_progress_series_updated ON book_page_progress(series_id, updated_at DESC);
 `); err != nil {
 		return err
 	}
@@ -1601,14 +1598,16 @@ SELECT 'admin',bgm_subject_id,series_id,series_title,status,remote_type,remote_v
 		}
 	}
 
+	if err := ensureSeriesProgressIndex(db); err != nil {
+		return err
+	}
+
 	// Ensure all multi-user indexes exist on both fresh installs and upgraded databases.
 	for _, idxSQL := range []string{
 		`CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id, last_seen_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_auth_api_keys_user ON auth_api_keys(user_id, created_at DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_book_read_progress_series ON book_read_progress(user_id, series_id, completed)`,
 		`CREATE INDEX IF NOT EXISTS idx_book_read_progress_updated ON book_read_progress(user_id, completed, updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_book_read_progress_updated_all ON book_read_progress(user_id, updated_at DESC, book_id)`,
-		`CREATE INDEX IF NOT EXISTS idx_book_page_progress_series_updated ON book_page_progress(user_id, series_id, updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_progress_tombstones_series ON book_read_progress_tombstones(user_id, series_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_collections_user ON collections(user_id, name COLLATE NOCASE)`,
 		`CREATE INDEX IF NOT EXISTS idx_readlists_user ON readlists(user_id, name COLLATE NOCASE)`,
@@ -1620,6 +1619,45 @@ SELECT 'admin',bgm_subject_id,series_id,series_title,status,remote_type,remote_v
 		}
 	}
 	return nil
+}
+
+func ensureSeriesProgressIndex(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, idx := range []struct {
+		name    string
+		columns string
+		create  string
+	}{
+		{
+			name:    "idx_book_read_progress_series",
+			columns: "user_id,series_id,completed",
+			create:  `CREATE INDEX idx_book_read_progress_series ON book_read_progress(user_id, series_id, completed)`,
+		},
+		{
+			name:    "idx_book_page_progress_series_updated",
+			columns: "user_id,series_id,updated_at",
+			create:  `CREATE INDEX idx_book_page_progress_series_updated ON book_page_progress(user_id, series_id, updated_at DESC)`,
+		},
+	} {
+		var columns string
+		if err := tx.QueryRow(`SELECT coalesce(group_concat(name, ','), '') FROM (
+ SELECT name FROM pragma_index_info(?) ORDER BY seqno)`, idx.name).Scan(&columns); err != nil {
+			return err
+		}
+		if columns != idx.columns {
+			// Older databases and fresh installs could retain a 2-column single-user
+			// definition under the same index name. Replace it atomically after table migration.
+			if _, err := tx.Exec(`DROP INDEX IF EXISTS ` + idx.name + `; ` + idx.create); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 func ensureMetadataUnionSchema(db *sql.DB) error {

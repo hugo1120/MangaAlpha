@@ -220,6 +220,7 @@ internal fun ChapterNavigator(
     onVolume: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     onJump: () -> Unit = {},
+    halfNumber: Int? = null,
 ) {
     val einkMode = LocalReaderEinkMode.current
     PageNavigationState(page, total, onSeek) { shown, change, seek ->
@@ -246,10 +247,10 @@ internal fun ChapterNavigator(
                         ) {
                             if (einkMode) {
                                 EinkPageStep(-1, page, total, onSeek)
-                                EinkButton("第 $page / $total 页", Modifier.weight(1f), onClick = onJump)
+                                EinkButton("第 ${readerPageLabel(page, halfNumber)} / $total 页", Modifier.weight(1f), onClick = onJump)
                                 EinkPageStep(1, page, total, onSeek)
                             } else {
-                                NavigatorNumber(shown, total)
+                                NavigatorNumber(shown, total, halfNumber.takeIf { shown == page })
                                 PageNavigationSlider(shown, total, change, seek, Modifier.weight(1f))
                                 NavigatorNumber(total, total)
                             }
@@ -272,6 +273,7 @@ internal fun VerticalChapterNavigator(
     onVolume: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     onJump: () -> Unit = {},
+    halfNumber: Int? = null,
 ) {
     if (LocalReaderEinkMode.current) {
         Column(
@@ -286,7 +288,7 @@ internal fun VerticalChapterNavigator(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     EinkPageStep(-1, page, total, onSeek)
-                    EinkButton("$page/$total", onClick = onJump)
+                    EinkButton("${readerPageLabel(page, halfNumber)}/$total", onClick = onJump)
                     EinkPageStep(1, page, total, onSeek)
                 }
             }
@@ -308,7 +310,7 @@ internal fun VerticalChapterNavigator(
                 contentColor = MaterialTheme.colorScheme.onSurface,
             ) {
                 Column(Modifier.width(48.dp).padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    NavigatorNumber(shown, total)
+                    NavigatorNumber(shown, total, halfNumber.takeIf { shown == page })
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         // Transpose measurement and rotate the slider layer so its touch target follows the track.
                         PageNavigationSlider(
@@ -385,11 +387,12 @@ private fun PageNavigationSlider(
 }
 
 @Composable
-private fun NavigatorNumber(page: Int, total: Int) {
-    val width = with(LocalDensity.current) { (total.toString().length.coerceAtLeast(2) * 8).sp.toDp() }
+private fun NavigatorNumber(page: Int, total: Int, halfNumber: Int? = null) {
+    val digits = total.toString().length.coerceAtLeast(2)
+    val width = with(LocalDensity.current) { (digits * 8 + if (halfNumber == null) 0 else 12).sp.toDp() }
     Box(Modifier.width(width), contentAlignment = Alignment.Center) {
         Text(
-            text = page.toString(),
+            text = readerPageLabel(page, halfNumber),
             color = MaterialTheme.colorScheme.onSurface,
             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
             textAlign = TextAlign.Center,

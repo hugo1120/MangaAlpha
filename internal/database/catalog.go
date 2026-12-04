@@ -90,12 +90,19 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 	if q.Empty {
 		return nil, 0, nil
 	}
-	if q.NSFWMode == "" {
-		if s.ShowNSFW(ctx) {
+	showNSFW := s.ShowNSFW(ctx)
+	switch strings.ToLower(strings.TrimSpace(q.NSFWMode)) {
+	case "":
+		q.NSFWMode = "exclude"
+		if showNSFW {
 			q.NSFWMode = "all"
-		} else {
-			q.NSFWMode = "exclude"
 		}
+	case "only", "true":
+		q.NSFWMode = "only"
+	case "all":
+		q.NSFWMode = "all"
+	default:
+		q.NSFWMode = "exclude"
 	}
 	var enabledLibs []string
 	if !q.IncludeHidden {
@@ -104,58 +111,34 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 		if err != nil {
 			return nil, 0, err
 		}
-		if len(enabledLibs) == 0 {
+		if _, empty := intersectLibraryIDs(q.LibraryIDs, enabledLibs); empty {
 			return []Series{}, 0, nil
 		}
 	}
 	needSeriesFTS := strings.TrimSpace(q.Search) != "" ||
-		len(q.Publishers) > 0 || len(q.Authors) > 0 || len(q.Tags) > 0 || len(q.Genres) > 0
+		len(q.Publishers)+len(q.Authors)+len(q.Tags)+len(q.Genres) > 0
 	seriesFTSReady := needSeriesFTS && s.ensureSearchFTSFresh(ctx, "s")
 
-	searchDriven := false
-	var searchCandSQL string
-	var searchCandArgs []any
+	userID := UserIDFromContext(ctx)
+	filterQ := q
 	source := " FROM series s"
 	var sourceArgs []any
 	if !q.GroupBangumi && strings.TrimSpace(q.Search) != "" {
-		var searchLibs []string
+		searchLibs := cleanStringSliceCaseSensitive(q.LibraryIDs)
 		if !q.IncludeHidden {
-			var libEmpty bool
-			searchLibs, libEmpty = intersectLibraryIDs(q.LibraryIDs, enabledLibs)
-			if libEmpty {
-				return []Series{}, 0, nil
-			}
-		} else if len(q.LibraryIDs) > 0 {
-			searchLibs = cleanStringSliceCaseSensitive(q.LibraryIDs)
+			searchLibs, _ = intersectLibraryIDs(q.LibraryIDs, enabledLibs)
 		}
 		if candSQL, candArgs, ok := buildSeriesSearchCandidateSQL(q.Search, searchLibs, seriesFTSReady); ok {
-			searchCandSQL = candSQL
-			searchCandArgs = candArgs
 			source = " FROM (" + candSQL + ") _drv CROSS JOIN series s ON s.id=_drv.series_id"
 			sourceArgs = candArgs
-			searchDriven = true
+			filterQ.Search = ""
 		}
 	}
-	userID := UserIDFromContext(ctx)
-	filterQ := q
-	if searchDriven {
-		filterQ.Search = ""
-	}
-	where, args, empty := buildSeriesFilters(filterQ, enabledLibs, userID, seriesFTSReady)
-	if empty {
-		return []Series{}, 0, nil
-	}
-	noExtraNonSearchFilters := len(q.CollectionIDs) == 0 &&
-		q.OneShot == nil && len(q.Statuses) == 0 && len(q.Genres) == 0 &&
-		len(q.Tags) == 0 && len(q.Publishers) == 0 && len(q.Authors) == 0 &&
-		len(q.Languages) == 0 && strings.TrimSpace(q.ScrapeStatus) == "" &&
-		len(q.ReadStatus) == 0
-	noExtraFilters := noExtraNonSearchFilters && strings.TrimSpace(q.Search) == ""
-	if !q.GroupBangumi && !searchDriven {
+	if source == " FROM series s" {
 		if drvSQL, drvArgs, drvKind := selectiveSeriesDriver(q, userID, seriesFTSReady); drvSQL != "" {
 			source = " FROM (" + drvSQL + ") _drv CROSS JOIN series s ON s.id=_drv.series_id"
 			sourceArgs = drvArgs
-			// Avoid evaluating the same selective driver subquery a second time inside WHERE.
+			// Avoid testing driver membership again inside WHERE.
 			switch drvKind {
 			case "collection":
 				filterQ.CollectionIDs = nil
@@ -168,42 +151,33 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 			case "genre":
 				filterQ.Genres = nil
 			}
-			where, args, empty = buildSeriesFilters(filterQ, enabledLibs, userID, seriesFTSReady)
-			if empty {
-				return []Series{}, 0, nil
-			}
 		}
 	}
+	where, args, empty := buildSeriesFilters(filterQ, enabledLibs, userID, seriesFTSReady)
+	if empty {
+		return []Series{}, 0, nil
+	}
+	filterArgs := append(sourceArgs, args...)
+
 	sortValue := strings.ToLower(strings.TrimSpace(q.Sort))
 	dir := sortDirection(sortValue)
-	primary := seriesTitleSort
+	const metadataJoin = " LEFT JOIN series_metadata sm ON sm.series_id=s.id"
+	const seriesSource = " FROM series s"
+	const titleOrder = `COALESCE(NULLIF(sm.title_sort,''), s.name) COLLATE NOCASE`
+	primary, sortJoin := titleOrder, metadataJoin
+	sortCols := ""
+	dateIndex := ""
 	ties := " " + dir + ",s.id " + dir
+	nameTies := ",s.name COLLATE NOCASE ASC,s.id ASC"
 	var orderArgs []any
-	// Search CTE path uses a single LEFT JOIN series_metadata sm instead of repeated correlated subqueries.
-	searchJoinSM := true
-	searchPrimary := `COALESCE(NULLIF(sm.title_sort,''), s.name) COLLATE NOCASE`
-	searchTies := ties
 	switch {
 	case strings.Contains(sortValue, "random"):
-		primary, ties = "RANDOM()", ""
-		searchJoinSM = false
-		searchPrimary, searchTies = primary, ties
+		primary, sortJoin, ties = "RANDOM()", "", ""
 	case strings.HasPrefix(sortValue, "relevance") && strings.TrimSpace(q.Search) != "":
-		phrase := extractPrimarySearchPhrase(q.Search)
-		key := cjk.SearchKey(phrase)
-		if phrase != "" && key != "" {
+		if key := cjk.SearchKey(extractPrimarySearchPhrase(q.Search)); key != "" {
 			prefix := escapeLike(key) + "%"
 			contains := "%" + escapeLike(key) + "%"
 			primary = `CASE
- WHEN cjk_key(COALESCE(NULLIF((SELECT sm.title FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name)) = ? THEN 0
- WHEN cjk_key(s.name) = ? THEN 1
- WHEN cjk_key(COALESCE(NULLIF((SELECT sm.title FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name)) LIKE ? ESCAPE '\' THEN 2
- WHEN cjk_key(s.name) LIKE ? ESCAPE '\' THEN 3
- WHEN cjk_key(COALESCE(NULLIF((SELECT sm.title FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name)) LIKE ? ESCAPE '\' THEN 4
- WHEN cjk_key(s.name) LIKE ? ESCAPE '\' THEN 5
- ELSE 6 END`
-			ties = ` ASC, COALESCE(NULLIF((SELECT sm.title_sort FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name) COLLATE NOCASE ASC, s.id ASC`
-			searchPrimary = `CASE
  WHEN cjk_key(COALESCE(NULLIF(sm.title,''), s.name)) = ? THEN 0
  WHEN cjk_key(s.name) = ? THEN 1
  WHEN cjk_key(COALESCE(NULLIF(sm.title,''), s.name)) LIKE ? ESCAPE '\' THEN 2
@@ -211,167 +185,122 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
  WHEN cjk_key(COALESCE(NULLIF(sm.title,''), s.name)) LIKE ? ESCAPE '\' THEN 4
  WHEN cjk_key(s.name) LIKE ? ESCAPE '\' THEN 5
  ELSE 6 END`
-			searchTies = ` ASC, COALESCE(NULLIF(sm.title_sort,''), s.name) COLLATE NOCASE ASC, s.id ASC`
-			orderArgs = append(orderArgs, key, key, prefix, prefix, contains, contains)
+			sortCols = ", " + titleOrder + " AS _title"
+			ties = " ASC, _title ASC, s.id ASC"
+			orderArgs = []any{key, key, prefix, prefix, contains, contains}
 		}
 	case strings.HasPrefix(sortValue, "lastmodifieddate"):
-		primary = `s.sort_modified_at`
-		ties = " " + dir + ",s.name COLLATE NOCASE ASC,s.id ASC"
-		searchJoinSM = false
-		searchPrimary, searchTies = primary, ties
+		primary, sortJoin, sortCols = "s.sort_modified_at", "", ",s.name"
+		ties = " " + dir + nameTies
+		dateIndex = "idx_series_sort_mod"
 	case strings.HasPrefix(sortValue, "createddate"):
-		primary = `s.sort_created_at`
-		ties = " " + dir + ",s.name COLLATE NOCASE ASC,s.id ASC"
-		searchJoinSM = false
-		searchPrimary, searchTies = primary, ties
+		primary, sortJoin, sortCols = "s.sort_created_at", "", ",s.name"
+		ties = " " + dir + nameTies
+		dateIndex = "idx_series_sort_cre"
 	case strings.HasPrefix(sortValue, "bgmrank"):
-		primary = `(SELECT sm.bgm_rank FROM series_metadata sm WHERE sm.series_id=s.id AND sm.bgm_rank>0)`
-		ties = " " + dir + " NULLS LAST,s.name COLLATE NOCASE ASC,s.id ASC"
-		searchPrimary = `CASE WHEN sm.bgm_rank>0 THEN sm.bgm_rank END`
-		searchTies = ties
+		primary, sortCols = "CASE WHEN sm.bgm_rank>0 THEN sm.bgm_rank END", ",s.name"
+		ties = " " + dir + " NULLS LAST" + nameTies
 	case strings.HasPrefix(sortValue, "bgmscore"):
-		primary = `COALESCE((SELECT sm.bgm_score FROM series_metadata sm WHERE sm.series_id=s.id), -1)`
-		ties = " " + dir + ",s.name COLLATE NOCASE ASC,s.id ASC"
-		searchPrimary = `COALESCE(sm.bgm_score, -1)`
-		searchTies = ties
+		primary, sortCols = "COALESCE(sm.bgm_score, -1)", ",s.name"
+		ties = " " + dir + nameTies
 	}
 
+	// Share qualified IDs (or grouped representatives) between the exact total
+	// and the page. Only the requested IDs are joined back for the wide row.
+	var prefix, counted string
+	var queryArgs []any
+	pageFrom, pageWhere := source, where
 	var total int64
-	if q.GroupBangumi {
-		grouped, primary := groupedSeriesSQL(where, sortValue, primary)
-		// Materialize the representatives once. The count supplies a row even
-		// when the requested page is empty, including for out-of-range offsets.
-		query := grouped + `, _page AS MATERIALIZED (
-SELECT ` + seriesRowColumns + `, ` + primary + ` AS _sort` + groupedSeriesFrom +
-			` ORDER BY _sort` + ties + ` LIMIT ? OFFSET ?
-), _total AS (SELECT COUNT(*) AS n FROM grouped)
-SELECT ` + seriesRowColumns + `, _total.n FROM _total LEFT JOIN _page s ON true
-ORDER BY s._sort` + ties
-		queryArgs := append(append(append([]any(nil), args...), orderArgs...), q.Size, q.offset())
-		rows, err := s.db.QueryContext(ctx, query, queryArgs...)
-		if err != nil {
-			return nil, 0, err
+	switch {
+	case q.GroupBangumi:
+		prefix, primary = groupedSeriesSQL(source, where, sortValue, primary)
+		if strings.HasPrefix(sortValue, "bgmrank") || strings.HasPrefix(sortValue, "bgmscore") {
+			sortJoin = ""
 		}
-		defer rows.Close()
-		return scanSeriesRowsWithTotal(rows)
-	} else if strings.TrimSpace(q.Search) != "" {
-		// Single-pass query via MATERIALIZED candidate ID CTE: avoids executing search twice
-		// while preserving SQLite's bounded top-N heap for ORDER BY ... LIMIT (unlike COUNT(*) OVER()).
-		var candCTE string
-		var candQueryArgs []any
+		counted = "grouped"
+		pageFrom, pageWhere = groupedSeriesFrom, ""
+		queryArgs = filterArgs
+	case q.hasSeriesFilters():
+		// All drivers yield ID sets, and the join to series is one-to-one.
+		prefix = "WITH _cand(series_id) AS MATERIALIZED (SELECT s.id" + source + where + ")"
+		counted = "_cand"
+		pageFrom, pageWhere = " FROM _cand CROSS JOIN series s ON s.id=_cand.series_id", ""
+		queryArgs = filterArgs
+	default:
+		var err error
 		switch {
-		case searchDriven && noExtraNonSearchFilters && q.NSFWMode == "exclude":
-			candCTE = `WITH _cand(series_id) AS MATERIALIZED (SELECT series_id FROM (` + searchCandSQL + `) EXCEPT SELECT sm_n.series_id FROM series_metadata sm_n WHERE sm_n.is_nsfw=1)`
-			candQueryArgs = searchCandArgs
-		case searchDriven && noExtraNonSearchFilters && q.NSFWMode == "all":
-			candCTE = `WITH _cand(series_id) AS MATERIALIZED (` + searchCandSQL + `)`
-			candQueryArgs = searchCandArgs
-		case searchDriven:
-			candCTE = `WITH _cand(series_id) AS MATERIALIZED (SELECT s.id AS series_id` + source + where + `)`
-			candQueryArgs = append(append([]any(nil), sourceArgs...), args...)
-		default:
-			candCTE = `WITH _cand(series_id) AS MATERIALIZED (SELECT s.id AS series_id` + source + where + `)`
-			candQueryArgs = append(append([]any(nil), sourceArgs...), args...)
-		}
-		smJoin := ""
-		if searchJoinSM {
-			smJoin = ` LEFT JOIN series_metadata sm ON sm.series_id=s.id`
-		}
-		query := candCTE + `, _tot AS (SELECT COUNT(*) AS n FROM _cand)
-SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count,
- (SELECT n FROM _tot) AS _total
-FROM _cand _c
-CROSS JOIN series s ON s.id=_c.series_id` + smJoin + ` ORDER BY ` + searchPrimary + searchTies + ` LIMIT ? OFFSET ?`
-		queryArgs := make([]any, 0, len(candQueryArgs)+len(orderArgs)+2)
-		queryArgs = append(queryArgs, candQueryArgs...)
-		queryArgs = append(queryArgs, orderArgs...)
-		queryArgs = append(queryArgs, q.Size, q.offset())
-		rows, err := s.db.QueryContext(ctx, query, queryArgs...)
-		if err != nil {
-			return nil, 0, err
-		}
-		defer rows.Close()
-		items, winTotal, err := scanSeriesRowsWithTotal(rows)
-		if err != nil {
-			return nil, 0, err
-		}
-		if len(items) > 0 || q.Page == 0 {
-			return items, winTotal, nil
-		}
-		// Rare case: out-of-range page > 0 returned 0 rows, fetch exact total.
-		if err := s.db.QueryRowContext(ctx, candCTE+` SELECT COUNT(*) FROM _cand`, candQueryArgs...).Scan(&total); err != nil {
-			return nil, 0, err
-		}
-		return []Series{}, total, nil
-	} else {
-		countDone := false
-		if noExtraFilters && !q.IncludeHidden && len(q.LibraryIDs) == 0 &&
-			((s.ShowNSFW(ctx) && q.NSFWMode == "all") || (!s.ShowNSFW(ctx) && q.NSFWMode == "exclude")) {
-			if _, cnt, _, _, cErr := s.Counts(ctx); cErr == nil {
-				total = cnt
-				countDone = true
-			}
-		}
-		if !countDone {
-			countArgs := append(append([]any(nil), sourceArgs...), args...)
-			countSQL := "SELECT count(*)" + source + where
-			cacheCount := noExtraFilters && !q.IncludeHidden && len(q.LibraryIDs) == 1
-			if cacheCount {
-				// Recheck top-level visibility within the cache load's revision.
-				// The enabled library IDs above may have been read before a write.
-				countSQL += ` AND EXISTS (SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
+		case !q.IncludeHidden && len(q.LibraryIDs) == 0 &&
+			((showNSFW && q.NSFWMode == "all") || (!showNSFW && q.NSFWMode == "exclude")):
+			total, err = s.cachedVisibleSeriesCount(ctx)
+		case !q.IncludeHidden && len(q.LibraryIDs) == 1:
+			// Recheck visibility within the cache load's revision.
+			countSQL := "SELECT count(*)" + source + where + ` AND EXISTS (
+SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
  AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id))`
-				countArgs = append(countArgs, strings.TrimSpace(q.LibraryIDs[0]))
-			}
-			count := func(ctx context.Context) (int64, error) {
-				var n int64
-				err := s.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&n)
-				return n, err
-			}
-			var err error
-			if cacheCount {
-				total, err = s.cachedLibrarySeriesCount(ctx, q.LibraryIDs[0], q.NSFWMode, count)
-			} else {
-				total, err = count(ctx)
-			}
-			if err != nil {
-				return nil, 0, err
-			}
+			countArgs := append(append([]any(nil), filterArgs...), strings.TrimSpace(q.LibraryIDs[0]))
+			total, err = s.cachedLibrarySeriesCount(ctx, q.LibraryIDs[0], q.NSFWMode, func(ctx context.Context) (int64, error) {
+				return s.seriesCountQuery(ctx, countSQL, countArgs)
+			})
+		default:
+			total, err = s.seriesCountQuery(ctx, "SELECT count(*)"+source+where, filterArgs)
 		}
-		if total == 0 {
-			return []Series{}, 0, nil
+		if err != nil || total == 0 {
+			return []Series{}, 0, err
 		}
-		// Fast path for default Bangumi rank ASC on unfiltered visible libraries:
-		// drive directly from partial covering index idx_series_metadata_bgm_rank.
-		if noExtraFilters && !q.IncludeHidden && strings.HasPrefix(sortValue, "bgmrank") && dir == "ASC" && q.NSFWMode != "only" {
-			if fastItems, ok, err := s.querySeriesBgmRankAscFast(ctx, q, enabledLibs, total); err != nil {
-				return nil, 0, err
-			} else if ok {
-				return fastItems, total, nil
+		scope, scoped := UserScopeFromContext(ctx)
+		if dateIndex != "" && dir == "DESC" && !q.IncludeHidden && len(q.LibraryIDs) == 0 && len(enabledLibs) > 1 &&
+			q.NSFWMode != "only" &&
+			(!scoped || ((scope.IsAdmin || scope.AllLibraries) && len(scope.HiddenLibraries) == 0)) {
+			// The global date index can stop at LIMIT across all visible
+			// libraries. Restricted scopes and NSFW-only queries keep narrower seeks.
+			pageFrom = seriesSource + " INDEXED BY " + dateIndex
+		}
+		if !q.IncludeHidden && strings.HasPrefix(sortValue, "bgmrank") && dir == "ASC" && q.NSFWMode != "only" {
+			if items, ok, err := s.querySeriesBgmRankAscFast(ctx, q, enabledLibs, total); ok || err != nil {
+				return items, total, err
 			}
 		}
 	}
-	query := `
-SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count` +
-		source + where + ` ORDER BY ` + primary + ties + ` LIMIT ? OFFSET ?`
-	queryArgs := make([]any, 0, len(sourceArgs)+len(args)+len(orderArgs)+2)
-	queryArgs = append(queryArgs, sourceArgs...)
-	queryArgs = append(queryArgs, args...)
+
+	page := `_page AS MATERIALIZED (SELECT s.id, ` + primary + ` AS _sort` + sortCols +
+		pageFrom + sortJoin + pageWhere + ` ORDER BY _sort` + ties + ` LIMIT ? OFFSET ?)`
 	queryArgs = append(queryArgs, orderArgs...)
+	if counted == "" {
+		queryArgs = append(queryArgs, filterArgs...)
+	}
 	queryArgs = append(queryArgs, q.Size, q.offset())
+
+	outerOrder := " ORDER BY p._sort" + strings.ReplaceAll(ties, "s.", "p.")
+	query := "WITH " + page + " SELECT " + seriesRowColumns +
+		" FROM _page p CROSS JOIN series s ON s.id=p.id" + outerOrder
+	if counted != "" {
+		// The total row survives even when the requested offset is past the end.
+		query = prefix + ", " + page + ", _total AS (SELECT count(*) AS n FROM " + counted + ")" +
+			" SELECT " + seriesRowColumns + ", _total.n FROM _total LEFT JOIN _page p ON true" +
+			" LEFT JOIN series s ON s.id=p.id" + outerOrder
+	}
 	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
+	if counted != "" {
+		return scanSeriesRowsWithTotal(rows)
+	}
 	items, err := scanSeriesRows(rows)
 	return items, total, err
+}
+
+func (s *Store) seriesCountQuery(ctx context.Context, query string, args []any) (int64, error) {
+	var count int64
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&count)
+	return count, err
 }
 
 const seriesRowColumns = "s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count"
 const groupedSeriesFrom = " FROM grouped CROSS JOIN series s ON s.id=grouped.id"
 
-func groupedSeriesSQL(where, sortValue, primary string) (string, string) {
+func groupedSeriesSQL(source, where, sortValue, primary string) (string, string) {
 	// Filter versions before choosing the representative and computing group rollups.
 	groupKey := "CASE WHEN NOT " + effectiveOneShotSQL + " AND gm.bgm_subject_id>0 THEN 'bgm:'||gm.bgm_subject_id ELSE 'series:'||s.id END"
 	sortExpr := ""
@@ -398,7 +327,7 @@ func groupedSeriesSQL(where, sortValue, primary string) (string, string) {
 		"SELECT s.id, ROW_NUMBER() OVER (PARTITION BY " + groupKey +
 		" ORDER BY s.books_count DESC, CASE WHEN gl.provider_type='union' THEN 0 ELSE 1 END ASC," +
 		" gl.name COLLATE NOCASE ASC, s.name COLLATE NOCASE ASC, s.id ASC) AS _rn" + rollup +
-		" FROM series s JOIN libraries gl ON gl.id=s.library_id LEFT JOIN series_metadata gm ON gm.series_id=s.id" +
+		source + " JOIN libraries gl ON gl.id=s.library_id LEFT JOIN series_metadata gm ON gm.series_id=s.id" +
 		where + ") WHERE _rn=1)", primary
 }
 
@@ -414,7 +343,7 @@ func (s *Store) queryGroupedShelfIDs(ctx context.Context, q SeriesQuery) ([]stri
 		return nil, nil
 	}
 	dir := sortDirection(q.Sort)
-	grouped, primary := groupedSeriesSQL(where, q.Sort, seriesTitleSort)
+	grouped, primary := groupedSeriesSQL(" FROM series s", where, q.Sort, seriesTitleSort)
 	ties := " " + dir + ",s.name COLLATE NOCASE ASC,s.id ASC"
 	switch {
 	case primary == seriesTitleSort:
@@ -472,50 +401,24 @@ func buildSeriesTagFilter(tags []string, useFTS bool) (string, []any) {
 	if len(cleaned) == 0 {
 		return "", nil
 	}
-	folded := make([]string, 0, len(cleaned))
-	seenFolded := make(map[string]bool, len(cleaned))
-	phrases := make([]string, 0, len(cleaned))
-	allHavePhrase := true
-	for _, v := range cleaned {
-		key := cjk.SearchKey(v)
-		if key == "" {
-			continue
-		}
-		if !seenFolded[key] {
-			seenFolded[key] = true
-			folded = append(folded, key)
-		}
-		p := cjk.FTSQueryPhrase(v)
-		if p == "" {
-			allHavePhrase = false
-		} else {
-			phrases = append(phrases, p)
-		}
-	}
+	folded, phrases := foldedTaxonomyValues(cleaned)
 	if len(folded) == 0 {
 		return `SELECT id AS series_id FROM series WHERE 0`, nil
 	}
-	if useFTS && allHavePhrase && len(phrases) > 0 {
-		matchExpr := "tags_fts : (" + strings.Join(phrases, " OR ") + ")"
-		ph := Placeholders(len(folded))
-		args := make([]any, 0, 1+2*len(folded))
-		args = append(args, matchExpr)
-		for _, k := range folded {
-			args = append(args, k)
-		}
-		for _, k := range folded {
-			args = append(args, k)
-		}
-		sql := `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid) AND (EXISTS (SELECT 1 FROM series_tags st WHERE st.series_id=sf.id AND cjk_key(st.tag) IN ` + ph + `) OR EXISTS (SELECT 1 FROM series_book_tags sbt WHERE sbt.series_id=sf.id AND cjk_key(sbt.tag) IN ` + ph + `))`
-		return sql, args
+	if useFTS && len(phrases) > 0 {
+		// Probe both exact indexes before folding any stored tags. This also
+		// skips folding when the exact match is in the aggregated book tags.
+		match, args := exactFoldedTaxonomyMatch(cleaned, folded,
+			"SELECT 1 FROM series_tags st WHERE st.series_id=sf.id AND st.tag",
+			"SELECT 1 FROM series_book_tags sbt WHERE sbt.series_id=sf.id AND sbt.tag")
+		return seriesTaxonomyFTSSQL + match, append([]any{"tags_fts : (" + strings.Join(phrases, " OR ") + ")"}, args...)
 	}
 	ph := Placeholders(len(cleaned))
 	args := make([]any, 0, 2*len(cleaned))
-	for _, v := range cleaned {
-		args = append(args, v)
-	}
-	for _, v := range cleaned {
-		args = append(args, v)
+	for range 2 {
+		for _, v := range cleaned {
+			args = append(args, v)
+		}
 	}
 	sql := `SELECT st.series_id AS series_id FROM series_tags st WHERE st.tag COLLATE NOCASE IN ` + ph +
 		` UNION SELECT sbt.series_id AS series_id FROM series_book_tags sbt WHERE sbt.tag COLLATE NOCASE IN ` + ph
@@ -532,7 +435,7 @@ func (s *Store) querySeriesBgmRankAscFast(
 	if empty {
 		return []Series{}, true, nil
 	}
-	offset := q.Page * q.Size
+	offset := q.offset()
 	// Fetch an extra slice so ties on the boundary of bgm_rank are ordered identically by name/id.
 	nsfwClause := ""
 	if q.NSFWMode != "all" {
@@ -1246,6 +1149,25 @@ func (s *Store) Counts(
 	return res.libraries, res.series, res.books, res.comicBytes, nil
 }
 
+func (s *Store) queryVisibleSeriesCount(ctx context.Context) (int64, error) {
+	libraries, err := s.enabledLibraryIDs(ctx)
+	if err != nil || len(libraries) == 0 {
+		return 0, err
+	}
+	ph := Placeholders(len(libraries))
+	args := make([]any, 0, 2*len(libraries))
+	for _, id := range libraries {
+		args = append(args, id)
+	}
+	query := `SELECT (SELECT count(*) FROM series WHERE library_id IN ` + ph + ")"
+	if !s.ShowNSFW(ctx) {
+		query += ` - (SELECT count(*) FROM series_metadata sm
+JOIN series s ON s.id=sm.series_id WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + ")"
+		args = append(args, args...)
+	}
+	return s.seriesCountQuery(ctx, query, args)
+}
+
 func (s *Store) queryCounts(ctx context.Context) (countsResult, error) {
 	enabledLibs, err := s.enabledLibraryIDs(ctx)
 	if err != nil {
@@ -1623,7 +1545,7 @@ func scanSeriesRowsWithTotal(rows *sql.Rows) ([]Series, int64, error) {
 			return nil, 0, err
 		}
 		if !id.Valid {
-			continue // The count row when a grouped query has no page results.
+			continue // The count row when the query has no page results.
 		}
 		item.ID, item.LibraryID, item.CID, item.Name, item.RelativePath = id.String, library.String, cid.String, name.String, path.String
 		item.OneShot, item.OneShotOverride = oneShot.Bool, override.Bool

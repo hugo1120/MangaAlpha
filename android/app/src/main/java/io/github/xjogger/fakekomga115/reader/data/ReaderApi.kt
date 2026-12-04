@@ -1,5 +1,6 @@
 package io.github.xjogger.fakekomga115.reader.data
 
+import android.graphics.Rect
 import android.net.Uri
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerHttp
@@ -72,7 +73,7 @@ internal data class LowBandwidthState(
 internal class ReaderPage(val number: Int, val initialSize: PageSize?, val sizeBytes: Long = 0) {
     // Original aspect ratio, shared by spread planning and reading-mode detection.
     @Volatile var size = initialSize
-    @Volatile var croppedSize: PageSize? = null
+    val splitRegions = mutableMapOf<Pair<PageHalf, Boolean>, Rect>() // Guarded by inspectLock.
     val downloadLock = Mutex()
     var cacheRevision = 0 // Guarded by the page store cache lock.
     val inspectLock = Mutex()

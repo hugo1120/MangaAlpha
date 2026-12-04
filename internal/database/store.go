@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
@@ -93,6 +94,38 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 func (s *Store) DB() *sql.DB { return s.db }
+
+// optimizeQueryPlanner runs outside transactions on the server's background
+// maintenance loop. The 0x10012 mask checks all tables across pooled
+// connections while capping ANALYZE work with the 0x10 row limit.
+func (s *Store) optimizeQueryPlanner(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	var timeout int
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout); err != nil {
+		return err
+	}
+	defer func() {
+		restoreCtx, restoreCancel := context.WithTimeout(context.Background(), time.Second)
+		defer restoreCancel()
+		if _, err := conn.ExecContext(restoreCtx, "PRAGMA busy_timeout="+strconv.Itoa(timeout)); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout=250"); err != nil {
+		return err
+	}
+	return RetryOnBusy(ctx, 3, func() error {
+		_, err := conn.ExecContext(ctx, "PRAGMA optimize=0x10012")
+		return err
+	})
+}
 
 // Path returns the resolved file path of the main SQLite database.
 func (s *Store) Path() string {

@@ -15,6 +15,8 @@ go test -v ./internal/httpserver -run TestPerf
 FK115_PERF_SCALE=c1 go test -run '^$' -bench 'BenchmarkPerf' -benchmem -benchtime=3x ./internal/perfbench/...
 ```
 
+Go 基准中书库场景的 `-cold` 子项在计时前使书架缓存失效，未加后缀的同名子项在预热请求后计时。两者保留操作系统和 SQLite 页缓存，`-benchmem` 报告每次请求的分配字节数与分配次数。
+
 ## 2. 生成离线夹具
 
 合入第 2 层后，编译 `cmd/perfseed`。先用 `smoke` 检查流程，再按需使用 `medium` 或 `c1`。`c1` 包含约 50 万卷目录记录。为母本和串行运行期间的独立数据库副本预留磁盘空间。
@@ -62,6 +64,7 @@ PYTHONDONTWRITEBYTECODE=1 playwright-python scripts/perf/perf_bench.py \
 
 - 场景涵盖首页 FCP 和首批卡片、标签／FTS／深分页、系列及单卷详情、50 页 CBZ 冷开书和翻页、跳至未请求过的第 35 页、以及 12 页 PDF 首图。旧版缺少页码输入框时使用分页 URL。
 - API 耗时取自 CDP 的请求开始至响应传完，包含模拟网络。传输字节取自 Chromium 的编码后传输量。十页翻页汇总按每次按键至目标页可见并完成解码计算，报告均值、P95 和最慢耗时。
+- 冷开书的 `page_index_api` 是浏览器 `/pages` 单请求耗时。v3.7.0+ 并发预取会占满同源连接池，单请求排队增加属于首图解码总耗时下降 54% 的预期取舍。后端独立 `/pages` 耗时见 Go 基准的 `reading/cbz-index`。
 - 浏览阶段出现任何 Range 或整包 GET、任一阶段出现大归档整包 GET 违规或 HTTP 5xx、以及省流头缺失均判定 `FAIL`。省流以同轮原图传输量为基准，要求冷开书的首图和第 2–11 页的合计分别减少至少 20%。缺少账号省流功能的旧基线（例如 `v3.6.3`）省流场景显示为 `SKIPPED`，当前版仍执行门禁。
 - P95 回归要求同时超过 +20% 和绝对门槛（API +10 ms，浏览器 +100 ms），且至少两轮超线。改善同时低于 −15% 和 −50 ms 时显示 `IMPROVED`。`FAIL` 或 `REGRESSION` 的退出码为 1。
 - 可用 `python3 scripts/perf/mock_webdav.py <合成归档目录>` 单独启动 Mock。默认拦截大于 1 MiB 的归档整包 GET。传入 `--allow-full-get` 可放行，同时保留违规计数。

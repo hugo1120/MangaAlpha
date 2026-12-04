@@ -122,6 +122,7 @@ const LEGACY_GLOBAL_META_KEY = 'fk115_reader_global_meta_v2';
 const LEGACY_SERIES_META_PREFIX = 'fk115_reader_series_meta_v2:';
 const PENDING_META_KEY = 'fk115_reader_pending_meta_v1';
 const PENDING_PROGRESS_PREFIX = 'fk115_reader_pending_progress_v1:';
+const MAX_LOCAL_PENDING_PROGRESS = 50;
 const PROGRESS_WRITER_PREFIX = 'fk115_reader_progress_writer_v1:';
 const READER_ENTRY_ORIGIN_KEY = 'fk115_reader_entry_origin_v1';
 const WEB_READER_RETURN_KEY = 'fk115_web_reader_return_v1';
@@ -146,7 +147,21 @@ type ReaderMeta = Record<string, string>;
 
 interface ProgressEntry {
     sequence: number;
+    writerId?: string;
+    updatedAt?: number;
     payload: { page: number; completed: boolean } | null;
+}
+
+interface LocalPendingProgressRecord {
+    bookId: string;
+    seriesId: string;
+    page: number;
+    totalPages: number;
+    completed: boolean;
+    writerId: string;
+    sequence: number;
+    updatedAt: number;
+    deleted?: boolean;
 }
 
 interface ProgressWrite {
@@ -169,6 +184,18 @@ function readStoredProgress(key: string): ProgressEntry | undefined {
         // Storage may be disabled or contain malformed data.
     }
     return undefined;
+}
+
+function isValidLocalPendingRecord(raw: unknown): raw is LocalPendingProgressRecord {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    const rec = raw as Partial<LocalPendingProgressRecord>;
+    if (typeof rec.bookId !== 'string' || !rec.bookId) return false;
+    if (typeof rec.seriesId !== 'string') return false;
+    if (typeof rec.writerId !== 'string' || !/^[a-f0-9]{32}$/i.test(rec.writerId)) return false;
+    if (!Number.isSafeInteger(rec.sequence) || Number(rec.sequence) <= 0) return false;
+    if (typeof rec.completed !== 'boolean') return false;
+    if (rec.deleted) return rec.page === 0;
+    return Number.isSafeInteger(rec.page) && Number(rec.page) > 0;
 }
 
 function changedMetaKeys(previous: ReaderMeta, next: ReaderMeta): string[] {
@@ -1339,13 +1366,6 @@ class KomgaBridgeImpl {
         const bookPath = `/api/v1/books/${encodeURIComponent(bookId)}`;
         const seriesRequest = komgaFetch<KomgaSeriesDTO>(seriesPath, undefined, user);
         const bookRequest = komgaFetch<KomgaBookDTO>(bookPath, undefined, user);
-        const neighbor = (direction: 'previous' | 'next') =>
-            komgaFetch<KomgaBookDTO>(`${bookPath}/${direction}`, undefined, user).catch((err: KomgaAPIError) => {
-                if (err.status === 404) return undefined;
-                throw err;
-            });
-        const previousRequest = neighbor('previous');
-        const nextRequest = neighbor('next');
         const pages = komgaFetch<KomgaPage[]>(`${bookPath}/pages`, undefined, user);
         this.entryPages.set(bookId, pages);
         // The viewer handles an encrypted archive once its password dialog is mounted.
@@ -1355,24 +1375,19 @@ class KomgaBridgeImpl {
             this.warmInitialPage(bookId, bookPath, pageOneBased, user);
         }
 
-        const [series, initialBook, previous, next] = await Promise.all([
-            seriesRequest, bookRequest, previousRequest, nextRequest, settings,
+        const [series, initialBook] = await Promise.all([
+            seriesRequest, bookRequest, settings,
         ]);
         if (this.identityMismatch || initialBook.seriesId !== seriesId) {
             throw new Error('未找到该系列下的漫画卷');
         }
         await this.progressReplay;
-        // Only a book whose queued write was replayed can have a stale boot DTO.
-        const books = await Promise.all(
-            [previous, initialBook, next].filter((book): book is KomgaBookDTO => book?.seriesId === seriesId)
-                .map((book) => this.replayedBooks.has(book.id)
-                    ? komgaFetch<KomgaBookDTO>(`/api/v1/books/${encodeURIComponent(book.id)}`, { headers: this.userBoundHeaders() })
-                    : book),
-        );
+        const resolvedBook = this.replayedBooks.has(initialBook.id)
+            ? await komgaFetch<KomgaBookDTO>(bookPath, { headers: this.userBoundHeaders() })
+            : initialBook;
         const mangaId = this.getOrCreateMangaId(seriesId);
-        const startIndex = books.findIndex((book) => book.id === bookId);
-        const order = initialBook.readerSourceOrder ?? startIndex + 1;
-        const bundle = this.buildSeriesBundle(series, books, order - startIndex);
+        const order = Math.max(1, resolvedBook.readerSourceOrder ?? 1);
+        const bundle = this.buildSeriesBundle(series, [resolvedBook], order);
         const found = bundle.chaptersDesc.find((chapter) => chapter.bookId === bookId)!;
         this.activeSeriesId = seriesId;
         this.activeBookId = bookId;
@@ -1382,10 +1397,67 @@ class KomgaBridgeImpl {
             this.livePages.delete(found.chapterId);
         }
 
-        if (series.booksCount > books.length) {
-            void this.loadFullChapterList(bundle);
+        if ((series.booksCount ?? 2) > 1) {
+            void this.prefetchAdjacentAndChapters(bundle, resolvedBook, order, pages, user);
         }
         return { mangaId, sourceOrder: found.sourceOrder };
+    }
+
+    private async prefetchAdjacentAndChapters(
+        seededBundle: SeriesBundle,
+        initialBook: KomgaBookDTO,
+        order: number,
+        pages: Promise<KomgaPage[]>,
+        user: Promise<string>,
+    ): Promise<void> {
+        // Defer non-first-paint neighbor lookups until /pages settles so opening a
+        // volume never contends with the page index or initial image on HTTP/1.1.
+        await pages.catch(() => undefined);
+        if (this.identityMismatch || this.bundles.get(seededBundle.mangaId) !== seededBundle) {
+            return;
+        }
+        const bookPath = `/api/v1/books/${encodeURIComponent(initialBook.id)}`;
+        const neighbor = (direction: 'previous' | 'next') =>
+            komgaFetch<KomgaBookDTO>(`${bookPath}/${direction}`, undefined, user).catch(() => undefined);
+        const [rawPrevious, rawNext] = await Promise.all([neighbor('previous'), neighbor('next')]);
+        if (this.identityMismatch || this.bundles.get(seededBundle.mangaId) !== seededBundle) {
+            return;
+        }
+        await this.progressReplay;
+        if (this.identityMismatch || this.bundles.get(seededBundle.mangaId) !== seededBundle) {
+            return;
+        }
+        const refreshIfReplayed = async (book: KomgaBookDTO | undefined): Promise<KomgaBookDTO | undefined> => {
+            if (!book || book.seriesId !== seededBundle.seriesId) return undefined;
+            if (!this.replayedBooks.has(book.id)) return book;
+            try {
+                return await komgaFetch<KomgaBookDTO>(`/api/v1/books/${encodeURIComponent(book.id)}`, {
+                    headers: this.userBoundHeaders(),
+                });
+            } catch {
+                return book;
+            }
+        };
+        const [previous, next] = await Promise.all([
+            refreshIfReplayed(rawPrevious),
+            refreshIfReplayed(rawNext),
+        ]);
+        if (this.identityMismatch || this.bundles.get(seededBundle.mangaId) !== seededBundle) {
+            return;
+        }
+        const books = [previous, initialBook, next].filter(
+            (book): book is KomgaBookDTO => Boolean(book && book.seriesId === seededBundle.seriesId),
+        );
+        let activeBundle = seededBundle;
+        if (books.length > 1) {
+            const startIndex = books.findIndex((book) => book.id === initialBook.id);
+            const firstOrder = Math.max(1, order - Math.max(0, startIndex));
+            activeBundle = this.buildSeriesBundle(seededBundle.series, books, firstOrder, seededBundle);
+            this.onChapterListRefreshed?.(activeBundle.mangaId, this.buildChaptersGql(activeBundle));
+        }
+        if (seededBundle.series.booksCount > books.length) {
+            await this.loadFullChapterList(activeBundle);
+        }
     }
 
     private warmInitialPage(bookId: string, bookPath: string, page: number, user: Promise<string>): void {
@@ -1450,7 +1522,7 @@ class KomgaBridgeImpl {
         const chaptersAsc: ChapterRecord[] = booksAsc.map((b, idx) => {
             const existing = seedChapters.get(b.id);
             if (existing) {
-                existing.chapterNumber = idx + 1;
+                existing.chapterNumber = firstOrder + idx;
                 return existing;
             }
             const sourceOrder = firstOrder + idx;
@@ -1569,22 +1641,187 @@ class KomgaBridgeImpl {
             (byte) => byte.toString(16).padStart(2, '0')).join('');
     }
 
+    private localPendingProgressKey(userId = this.currentUserId ?? ''): string {
+        return userId ? PENDING_PROGRESS_PREFIX + encodeURIComponent(userId) : '';
+    }
+
+    private findChapterByBookId(bookId: string): ChapterRecord | undefined {
+        for (const rec of this.chaptersById.values()) {
+            if (rec.bookId === bookId) return rec;
+        }
+        return undefined;
+    }
+
+    private getProgressWriterId(): string {
+        if (!this.progressWriter && !this.incognito && !this.identityMismatch && this.currentUserId) {
+            this.loadProgressWriter();
+        }
+        return this.progressWriter;
+    }
+
+    private readLocalPendingProgressMap(userId = this.currentUserId ?? ''): Record<string, LocalPendingProgressRecord> {
+        if (this.incognito || !userId || typeof localStorage === 'undefined' ||
+            typeof localStorage.getItem !== 'function') {
+            return {};
+        }
+        const key = this.localPendingProgressKey(userId);
+        if (!key) return {};
+        try {
+            const raw = localStorage.getItem(key);
+            if (!raw) return {};
+            const parsed: unknown = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+            const out: Record<string, LocalPendingProgressRecord> = {};
+            for (const [bookId, value] of Object.entries(parsed as Record<string, unknown>)) {
+                if (isValidLocalPendingRecord(value) && value.bookId === bookId) {
+                    out[bookId] = { ...value, writerId: value.writerId.toLowerCase() };
+                }
+            }
+            return out;
+        } catch {
+            return {};
+        }
+    }
+
+    private writeLocalPendingProgressMap(
+        map: Record<string, LocalPendingProgressRecord>,
+        userId = this.currentUserId ?? '',
+    ): void {
+        if (this.incognito || !userId || typeof localStorage === 'undefined') return;
+        const key = this.localPendingProgressKey(userId);
+        if (!key) return;
+        const entries = Object.entries(map);
+        if (entries.length === 0) {
+            try {
+                if (typeof localStorage.removeItem === 'function') localStorage.removeItem(key);
+                else if (typeof localStorage.setItem === 'function') localStorage.setItem(key, '{}');
+            } catch {
+                // Ignore storage errors.
+            }
+            return;
+        }
+        let nextMap = map;
+        if (entries.length > MAX_LOCAL_PENDING_PROGRESS) {
+            entries.sort(([, a], [, b]) => {
+                const timeDiff = Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
+                return timeDiff !== 0 ? timeDiff : Number(b.sequence || 0) - Number(a.sequence || 0);
+            });
+            nextMap = Object.fromEntries(entries.slice(0, MAX_LOCAL_PENDING_PROGRESS));
+        }
+        try {
+            if (typeof localStorage.setItem === 'function') {
+                localStorage.setItem(key, JSON.stringify(nextMap));
+            }
+        } catch {
+            // Ignore quota/storage errors.
+        }
+    }
+
+    private saveLocalPendingProgress(bookId: string, entry: ProgressEntry): void {
+        if (this.incognito || this.identityMismatch || !this.currentUserId) return;
+        const writerId = (entry.writerId || this.getProgressWriterId()).toLowerCase();
+        if (!/^[a-f0-9]{32}$/.test(writerId)) return;
+        const chapter = this.findChapterByBookId(bookId);
+        const map = this.readLocalPendingProgressMap(this.currentUserId);
+        const existing = map[bookId];
+        if (existing && existing.writerId === writerId && existing.sequence > entry.sequence) {
+            return;
+        }
+        const seriesId = chapter?.seriesId || (bookId === this.activeBookId ? this.activeSeriesId || '' : '') || existing?.seriesId || '';
+        const totalPages = chapter?.pageCount || existing?.totalPages || 0;
+        const updatedAt = entry.updatedAt || Date.now();
+        map[bookId] = {
+            bookId,
+            seriesId,
+            page: entry.payload ? entry.payload.page : 0,
+            totalPages,
+            completed: entry.payload ? Boolean(entry.payload.completed) : false,
+            writerId,
+            sequence: entry.sequence,
+            updatedAt,
+            ...(entry.payload === null ? { deleted: true } : {}),
+        };
+        this.writeLocalPendingProgressMap(map, this.currentUserId);
+    }
+
+    private removeLocalPendingProgress(bookId: string, writerId: string, sequence: number): void {
+        if (this.incognito || !this.currentUserId) return;
+        const normalizedWriter = writerId.toLowerCase();
+        const map = this.readLocalPendingProgressMap(this.currentUserId);
+        const existing = map[bookId];
+        if (!existing) return;
+        if (existing.writerId.toLowerCase() !== normalizedWriter || existing.sequence > sequence) {
+            return;
+        }
+        delete map[bookId];
+        this.writeLocalPendingProgressMap(map, this.currentUserId);
+    }
+
+    private clearLegacySessionPendingProgress(bookId?: string): void {
+        try {
+            if (typeof sessionStorage === 'undefined' || typeof sessionStorage.removeItem !== 'function') return;
+            if (bookId !== undefined) {
+                sessionStorage.removeItem(this.pendingProgressKey(bookId));
+                return;
+            }
+            const prefix = this.pendingProgressPrefix();
+            for (const key of Object.keys(sessionStorage)) {
+                if (key.startsWith(prefix)) sessionStorage.removeItem(key);
+            }
+        } catch {
+            // Storage may be unavailable.
+        }
+    }
+
     private async replayStoredProgress(): Promise<void> {
+        if (this.incognito || this.identityMismatch || !this.currentUserId) return;
         const prefix = this.pendingProgressPrefix();
         const replay: Promise<void>[] = [];
+        const localMap = this.readLocalPendingProgressMap(this.currentUserId);
+        let migratedLegacy = false;
+        const writerId = this.getProgressWriterId();
         try {
-            for (const key of Object.keys(sessionStorage)) {
-                if (!key.startsWith(prefix)) continue;
-                const entry = readStoredProgress(key);
-                if (!entry) continue;
-                const bookId = decodeURIComponent(key.slice(prefix.length));
-                this.progressSequence = Math.max(this.progressSequence, entry.sequence);
-                this.replayedBooks.add(bookId);
-                this.progressWrites.set(bookId, { pending: entry, ready: true });
-                replay.push(this.sendProgressWrite(bookId));
+            if (typeof sessionStorage !== 'undefined') {
+                for (const key of Object.keys(sessionStorage)) {
+                    if (!key.startsWith(prefix)) continue;
+                    const legacyEntry = readStoredProgress(key);
+                    const bookId = decodeURIComponent(key.slice(prefix.length));
+                    if (legacyEntry && writerId && (!localMap[bookId] || localMap[bookId].sequence < legacyEntry.sequence)) {
+                        localMap[bookId] = {
+                            bookId,
+                            seriesId: this.findChapterByBookId(bookId)?.seriesId || '',
+                            page: legacyEntry.payload ? legacyEntry.payload.page : 0,
+                            totalPages: this.findChapterByBookId(bookId)?.pageCount || 0,
+                            completed: legacyEntry.payload ? Boolean(legacyEntry.payload.completed) : false,
+                            writerId,
+                            sequence: legacyEntry.sequence,
+                            updatedAt: Date.now(),
+                            ...(legacyEntry.payload === null ? { deleted: true } : {}),
+                        };
+                        migratedLegacy = true;
+                    }
+                    if (typeof sessionStorage.removeItem === 'function') sessionStorage.removeItem(key);
+                }
             }
         } catch {
             // Progress can continue without access to session storage.
+        }
+        if (migratedLegacy) {
+            this.writeLocalPendingProgressMap(localMap, this.currentUserId);
+        }
+        for (const [bookId, rec] of Object.entries(localMap)) {
+            const entry: ProgressEntry = {
+                sequence: rec.sequence,
+                writerId: rec.writerId,
+                updatedAt: rec.updatedAt,
+                payload: rec.deleted ? null : { page: rec.page, completed: rec.completed },
+            };
+            if (rec.writerId === this.progressWriter) {
+                this.progressSequence = Math.max(this.progressSequence, entry.sequence);
+            }
+            this.replayedBooks.add(bookId);
+            this.progressWrites.set(bookId, { pending: entry, ready: true });
+            replay.push(this.sendProgressWrite(bookId));
         }
         await Promise.all(replay);
     }
@@ -1594,18 +1831,24 @@ class KomgaBridgeImpl {
             return;
         }
 
+        const writerId = this.getProgressWriterId();
         const write = this.progressWrites.get(bookId) ?? { ready: false };
         this.progressWrites.set(bookId, write);
         this.progressSequence = Math.max(Date.now(), this.progressSequence + 1);
         try {
             sessionStorage.setItem(this.progressWriterKey(), JSON.stringify({
-                id: this.progressWriter,
+                id: writerId,
                 sequence: this.progressSequence,
             }));
         } catch {
             // Keep ordering writes within the current document.
         }
-        write.pending = { sequence: this.progressSequence, payload };
+        write.pending = {
+            sequence: this.progressSequence,
+            writerId,
+            updatedAt: Date.now(),
+            payload,
+        };
         clearTimeout(write.timer);
 
         if (flush || write.ready || document.hidden) {
@@ -1622,11 +1865,15 @@ class KomgaBridgeImpl {
 
     private async sendProgressWrite(bookId: string): Promise<void> {
         const write = this.progressWrites.get(bookId);
-        if (!write || write.inFlight || !write.ready || write.pending === undefined || this.identityMismatch) {
+        if (!write || write.inFlight || !write.ready || write.pending === undefined ||
+            this.identityMismatch || this.incognito || !this.currentUserId) {
             return;
         }
 
         const entry = write.pending;
+        const writerId = (entry.writerId || this.getProgressWriterId()).toLowerCase();
+        entry.writerId = writerId;
+        entry.updatedAt = entry.updatedAt || Date.now();
         const { payload } = entry;
         const controller = new AbortController();
         let settle: () => void = () => {};
@@ -1634,32 +1881,34 @@ class KomgaBridgeImpl {
             settle = resolve;
         });
         const request = { entry, controller, promise };
-        const storageKey = this.pendingProgressKey(bookId);
         write.pending = undefined;
         write.ready = false;
         write.inFlight = request;
+
+        // Pre-write to per-user localStorage BEFORE issuing PATCH/DELETE so a failed
+        // keepalive after tab close or native Back still survives for main-site replay.
+        this.saveLocalPendingProgress(bookId, entry);
+
         try {
             await komgaFetch(`/api/v1/books/${encodeURIComponent(bookId)}/read-progress`, {
                 method: payload === null ? 'DELETE' : 'PATCH',
                 headers: {
                     ...this.userBoundHeaders(),
-                    'X-FK115-Progress-Order': `${this.progressWriter}:${entry.sequence}`,
+                    'X-FK115-Progress-Order': `${writerId}:${entry.sequence}`,
                 },
                 body: payload === null ? undefined : JSON.stringify(payload),
                 keepalive: true,
                 signal: controller.signal,
             });
-            try {
-                const saved = readStoredProgress(storageKey);
-                if (saved && saved.sequence <= entry.sequence) {
-                    sessionStorage.removeItem(storageKey);
-                }
-            } catch {
-                // Storage access can change after the request was sent.
-            }
-        } catch {
-            // Retry on reconnect or the next flush unless a newer position has already replaced it.
-            if (write.inFlight === request && !write.pending) {
+            this.removeLocalPendingProgress(bookId, writerId, entry.sequence);
+            this.clearLegacySessionPendingProgress(bookId);
+        } catch (err) {
+            const apiErr = err as KomgaAPIError;
+            if (apiErr?.status === 404 || apiErr?.status === 400) {
+                this.removeLocalPendingProgress(bookId, writerId, entry.sequence);
+                this.clearLegacySessionPendingProgress(bookId);
+            } else if (write.inFlight === request && !write.pending) {
+                // Retry on reconnect or the next flush unless a newer position has already replaced it.
                 write.pending = entry;
             }
         }
@@ -1681,24 +1930,17 @@ class KomgaBridgeImpl {
     }
 
     public flushAllProgress(unloading = false): void {
-        if (this.identityMismatch || !this.currentUserId) {
+        if (this.incognito || this.identityMismatch || !this.currentUserId) {
             this.cancelAllPendingProgress();
             return;
         }
         for (const [bookId, write] of this.progressWrites) {
             clearTimeout(write.timer);
+            const latest = write.pending ?? write.inFlight?.entry;
+            if (latest) {
+                this.saveLocalPendingProgress(bookId, latest);
+            }
             if (unloading) {
-                const latest = write.pending ?? write.inFlight?.entry;
-                if (latest) {
-                    try {
-                        const key = this.pendingProgressKey(bookId);
-                        if ((readStoredProgress(key)?.sequence ?? 0) < latest.sequence) {
-                            sessionStorage.setItem(key, JSON.stringify(latest));
-                        }
-                    } catch {
-                        // The keepalive request can still send progress.
-                    }
-                }
                 if (write.pending && write.inFlight) {
                     const superseded = write.inFlight;
                     write.inFlight = undefined;

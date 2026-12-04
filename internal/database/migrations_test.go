@@ -11,6 +11,57 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
 
+func TestOpenRepairsLegacySeriesProgressIndex(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "legacy-progress-index.db")
+	legacy, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	r1aLibrary(t, legacy, "lib", true)
+	insertCatalogSeries(t, legacy, "lib", "work", "Work", make([]catalogBookTime, 1))
+	r1aExec(t, legacy, `
+DROP INDEX idx_book_read_progress_series;
+CREATE INDEX idx_book_read_progress_series ON book_read_progress(series_id, completed);
+DROP INDEX idx_book_page_progress_series_updated;
+CREATE INDEX idx_book_page_progress_series_updated ON book_page_progress(series_id, updated_at DESC);
+INSERT INTO book_read_progress(user_id, book_id, series_id, completed, updated_at)
+VALUES ('admin', 'work-book-a', 'work', 1, '2026-01-01T00:00:00Z');
+INSERT INTO book_page_progress(user_id, book_id, series_id, last_loaded_page, max_loaded_page, page_count, updated_at)
+VALUES ('admin', 'work-book-a', 'work', 3, 5, 10, '2026-01-01T00:00:00Z');`)
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		store, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		const query = `SELECT count(*) FROM book_read_progress INDEXED BY idx_book_read_progress_series
+WHERE user_id=? AND series_id=? AND completed=1`
+		requireR1APlan(t, explainR1A(t, store, query, "admin", "work"),
+			"USING COVERING INDEX idx_book_read_progress_series (user_id=? AND series_id=? AND completed=?)")
+		var count int
+		if err := store.db.QueryRowContext(ctx, query, "admin", "work").Scan(&count); err != nil || count != 1 {
+			t.Fatalf("migrated progress count = %d, error %v", count, err)
+		}
+		const pageQuery = `SELECT book_id FROM book_page_progress INDEXED BY idx_book_page_progress_series_updated
+WHERE user_id=? AND series_id=? ORDER BY updated_at DESC LIMIT 1`
+		requireR1APlan(t, explainR1A(t, store, pageQuery, "admin", "work"),
+			"USING INDEX idx_book_page_progress_series_updated (user_id=? AND series_id=?)")
+		var bookID string
+		if err := store.db.QueryRowContext(ctx, pageQuery, "admin", "work").Scan(&bookID); err != nil || bookID != "work-book-a" {
+			t.Fatalf("migrated page progress book_id = %q, error %v", bookID, err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestOpenMigratesReadingDirectionOnce(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-direction.db")
 	legacy, err := sql.Open("sqlite", path)

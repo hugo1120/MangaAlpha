@@ -5,6 +5,7 @@ package io.github.xjogger.fakekomga115.reader.model
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +56,7 @@ internal data class ReaderConfigSnapshot(
     val keepScreenOn: Boolean = true,
     val showPageNumber: Boolean = true,
     val pageTransitions: Boolean = true,
+    val waterRippleMode: WaterRippleMode = WaterRippleMode.OFF,
     val alwaysShowChapterTransition: Boolean = true,
     val showTapZonesOverlay: Boolean = false,
     val volumeKeys: Boolean = false,
@@ -168,6 +170,7 @@ internal class NativeReaderSettings(
             keepScreenOn = bool("keepScreenOn", defaults.keepScreenOn),
             showPageNumber = bool("showPageNumber", defaults.showPageNumber),
             pageTransitions = bool("pageTransitions", defaults.pageTransitions),
+            waterRippleMode = choice(string("waterRippleMode"), defaults.waterRippleMode),
             alwaysShowChapterTransition = bool("alwaysShowChapterTransition", defaults.alwaysShowChapterTransition),
             showTapZonesOverlay = bool("showTapZonesOverlay", defaults.showTapZonesOverlay),
             volumeKeys = bool("volumeKeys", defaults.volumeKeys),
@@ -313,6 +316,7 @@ internal class NativeReaderSettings(
         private val standardDefaults = ReaderConfigSnapshot()
         private val einkDefaults = ReaderConfigSnapshot(
             background = ReaderBackground.WHITE,
+            downsampleFilter = DownsampleFilter.OFF,
             pageTransitions = false,
             flashEveryPages = EinkDefaultFlashInterval,
         )

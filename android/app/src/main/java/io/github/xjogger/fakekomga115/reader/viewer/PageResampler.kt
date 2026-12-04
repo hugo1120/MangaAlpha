@@ -9,11 +9,12 @@ import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-internal enum class DownsampleFilter(val label: String) {
-    MITCHELL("Mitchell（默认）"),
-    AREA("区域平均"),
-    CATMULL_ROM("Catmull-Rom"),
-    LANCZOS3("Lanczos3"),
+internal enum class DownsampleFilter(val label: String, val nativeCode: Int) {
+    OFF("关闭（系统原生）", -1),
+    MITCHELL("Mitchell", 0),
+    AREA("区域平均", 1),
+    CATMULL_ROM("Catmull-Rom", 2),
+    LANCZOS3("Lanczos3", 3),
 }
 
 internal object PageResampler {
@@ -57,6 +58,7 @@ internal object PageResampler {
         source: Bitmap, width: Int, height: Int, filter: DownsampleFilter,
         top: Double = 0.0, bottom: Double = source.height.toDouble(),
     ): Bitmap {
+        require(filter != DownsampleFilter.OFF)
         require(supportsTarget(width, height))
         require(supportsSource(source.width.toLong(), source.height.toLong()))
         require(top >= 0.0 && bottom > top && bottom <= source.height)
@@ -67,7 +69,7 @@ internal object PageResampler {
         try {
             val resized = nativeAvailable && source.config == Bitmap.Config.ARGB_8888 &&
                 (!source.hasAlpha() || source.isPremultiplied) &&
-                resizeNative(source, result, filter.ordinal, top, bottom)
+                resizeNative(source, result, filter.nativeCode, top, bottom)
             if (!resized) resizeKotlin(source, result, filter, top, bottom)
             result.setHasAlpha(source.hasAlpha())
             return result
@@ -175,6 +177,7 @@ internal object PageResampler {
                 val weights = DoubleArray(last - first + 1) { offset ->
                     val distance = abs(first + offset + .5 - center)
                     when (filter) {
+                        DownsampleFilter.OFF -> error("System scaling does not use resampling weights")
                         DownsampleFilter.AREA -> minOf(step, 1.0, radius - distance).coerceAtLeast(0.0)
                         DownsampleFilter.MITCHELL -> cubic(distance / stretch, 1.0 / 3, 1.0 / 3)
                         DownsampleFilter.CATMULL_ROM -> cubic(distance / stretch, 0.0, .5)

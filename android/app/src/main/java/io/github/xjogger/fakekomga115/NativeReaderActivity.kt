@@ -97,6 +97,7 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSetting
 import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSettingsSheet
 import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingControls
 import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingsSheet
+import io.github.xjogger.fakekomga115.reader.ui.SmartOsWaterRipple
 import io.github.xjogger.fakekomga115.reader.ui.ReaderStatus
 import io.github.xjogger.fakekomga115.reader.ui.ReaderStatusOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderTapZonesOverlay
@@ -111,6 +112,7 @@ import io.github.xjogger.fakekomga115.reader.ui.readerStatusBarInsets
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
 import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
+import io.github.xjogger.fakekomga115.reader.viewer.ReaderPosition
 import io.github.xjogger.fakekomga115.reader.viewer.ReaderViewer
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerEvents
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerSpec
@@ -154,6 +156,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var book by mutableStateOf<ReaderBook?>(null)
     private var pages by mutableStateOf(emptyList<ReaderPage>())
     private var page by mutableIntStateOf(1)
+    private var pageHalf by mutableStateOf(PageHalf.FULL)
     private var pageFinished = true
     private var ready = false
     private var resumed by mutableStateOf(false)
@@ -165,6 +168,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var opening: Job? = null
     private var openingBookId: String? = null
     private var openingRequestedPage = 0
+    private var openingRequestedHalf = PageHalf.FULL
     private var lowBandwidthState by mutableStateOf<LowBandwidthState?>(null)
     private var savingLowBandwidth by mutableStateOf(false)
     private var sessionLowBandwidth = false
@@ -193,7 +197,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var nextKnown by mutableStateOf(false)
     private var viewer: ReaderViewer? = null
     private var viewerScope: CoroutineScope? = null
-    private var viewerSpec: ViewerSpec? = null
+    private var viewerSpec by mutableStateOf<ViewerSpec?>(null)
     private var status by mutableStateOf<ReaderStatus?>(null)
     private var detectedBackground: Int? = null
     private var appliedMatrix: Pair<Boolean, Boolean>? = null
@@ -262,7 +266,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             dismissedForBook = savedInstanceState.getBoolean("dismissedForBook")
             store.lowBandwidth = sessionLowBandwidth
         }
-        openBook(bookId, start)
+        val startHalf = PageHalf.entries.find { it.name == savedInstanceState?.getString("pageHalf") }
+        openBook(bookId, start, startHalf ?: PageHalf.FULL)
     }
 
     @Suppress("DEPRECATION")
@@ -340,13 +345,19 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             }
         }
 
+        val splitEnabled = if (effectiveMode.isWebtoonType) snapshot?.webtoonDualPageSplit == true
+        else snapshot?.dualPageSplit == true
+        val halfNumber = if (splitEnabled) readerHalfNumber(viewerSpec, pageHalf) else null
         Box(Modifier.fillMaxSize()) {
             effectConfig?.let { ReaderColorOverlay(it) }
             if (!showChrome && !colorTab && status == null && snapshot?.showPageNumber == true && total > 0) {
                 val safeBottom = if (snapshot.fullscreen && !einkMode) Modifier else Modifier.windowInsetsPadding(
                     navigationBars.union(cutout).only(WindowInsetsSides.Bottom),
                 )
-                ReaderPageIndicator(page, total, Modifier.align(Alignment.BottomCenter).then(safeBottom).padding(bottom = 10.dp))
+                ReaderPageIndicator(
+                    page, total, Modifier.align(Alignment.BottomCenter).then(safeBottom).padding(bottom = 10.dp),
+                    halfNumber = halfNumber,
+                )
             }
             ReaderTopBar(
                 visible, seriesTitle, currentBook?.let { it.title.ifBlank { it.numberLabel } }.orEmpty(),
@@ -370,6 +381,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                                     chromeInsets.only(WindowInsetsSides.Horizontal),
                                 ).padding(bottom = 8.dp),
                                 onJump = { pageJumpOpen = true },
+                                halfNumber = halfNumber,
                             )
                         }
                     }
@@ -399,6 +411,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                                 Modifier.fillMaxHeight(snapshot.verticalNavHeightPercent.coerceIn(65, 100) / 100f)
                                     .padding(horizontal = 8.dp, vertical = 4.dp),
                                 onJump = { pageJumpOpen = true },
+                                halfNumber = halfNumber,
                             )
                         }
                     }
@@ -476,7 +489,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
     }
 
-    private fun openBook(id: String, requestedPage: Int) {
+    private fun openBook(id: String, requestedPage: Int, requestedHalf: PageHalf = PageHalf.FULL) {
         if (closing) return
         dismissUnlock()
         dismissSheet()
@@ -491,12 +504,13 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             store.lowBandwidth = lowBandwidthState?.effective == true
         }
         openingRequestedPage = requestedPage
+        openingRequestedHalf = requestedHalf
         neighbors?.cancel()
         stopFlash()
         viewport.visibility = View.INVISIBLE
         status = ReaderStatus("正在打开漫画…", loading = true)
         applyAppearance()
-        val retry = { openBook(id, requestedPage) }
+        val retry = { openBook(id, requestedPage, requestedHalf) }
         opening = readerScope.launch {
             try {
                 val (loadedBook, loadedPages) = coroutineScope {
@@ -554,6 +568,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 book = loadedBook
                 pages = loadedPages
                 page = (if (requestedPage <= 0) loadedBook.resumePage else requestedPage).coerceIn(1, loadedPages.size)
+                pageHalf = requestedHalf
+                pageFinished = requestedHalf == PageHalf.FULL
                 if (firstVolume && !incognito && settings?.webDefault() == true) {
                     switchToWeb()
                     return@launch
@@ -626,9 +642,16 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private fun refreshPageRequests(startPage: Int) {
         // Closing the viewer cancels its stalled downloads, decodes, and prefetch.
+        val startHalf = if (viewerSpec?.dualPageSplit == true) {
+            viewer?.position?.takeIf { it.page == startPage }?.half
+                ?: if (page == startPage) pageHalf else PageHalf.FULL
+        } else {
+            PageHalf.FULL
+        }
         removeViewer()
         pages = pages.map { ReaderPage(it.number, it.initialSize, it.sizeBytes) }
         page = startPage
+        pageHalf = startHalf
         renderViewer()
     }
 
@@ -761,7 +784,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             webtoonSidePadding = snapshot.webtoonSidePadding,
             webtoonDoubleTapZoom = snapshot.webtoonDoubleTapZoom,
             webtoonDisableZoomOut = snapshot.webtoonDisableZoomOut,
-            pageTransitions = !einkMode && snapshot.pageTransitions,
+            pageTransitions = snapshot.pageTransitions,
+            waterRippleMode = snapshot.waterRippleMode,
             einkMode = einkMode,
             alwaysShowChapterTransition = snapshot.alwaysShowChapterTransition,
             autoBackground = !einkMode && snapshot.background == ReaderBackground.AUTO,
@@ -773,11 +797,14 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             return
         }
         if (force || previousSpec != spec) {
+            val start = viewer?.position ?: ReaderPosition(page, pageHalf)
+            val startHalf = if (spec.dualPageSplit) start.half else PageHalf.FULL
+            if (!spec.dualPageSplit) pageHalf = PageHalf.FULL
             removeViewer()
             viewerSpec = spec
             val scope = CoroutineScope(SupervisorJob(readerScope.coroutineContext[Job]) + Dispatchers.Main.immediate)
             viewerScope = scope
-            val created = createReaderViewer(this, scope, store, current, pages, spec, this, page)
+            val created = createReaderViewer(this, scope, store, current, pages, spec, this, start.page, startHalf)
             if (status == null) {
                 viewer = created
                 viewport.addView(created.view, FrameLayout.LayoutParams(-1, -1))
@@ -814,11 +841,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         inspecting = null
     }
 
-    override fun viewed(page: Int, pageFinished: Boolean) {
+    override fun viewed(page: Int, pageFinished: Boolean, half: PageHalf) {
         val current = book ?: return
         if (closing || status != null || page !in 1..pages.size) return
         selected(page)
-        if (ready && this.page == page && this.pageFinished == pageFinished) {
+        if (ready && this.page == page && this.pageFinished == pageFinished && pageHalf == half) {
             if (resumed && prefetch == null) {
                 inspectWebtoon()
                 prefetchNext()
@@ -828,10 +855,13 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val shouldPrefetch = !ready || this.page != page || prefetch == null
         val turned = ready && this.page != page
         this.page = page
+        pageHalf = half
         this.pageFinished = pageFinished
         ready = true
         if (resumed) {
-            if (turned && !einkMode) flashOnTurn()
+            val instantPager = !effectiveMode.isWebtoonType &&
+                viewerSpec?.instantPageTurns(SmartOsWaterRipple.process.isSupported) == true
+            if (turned && !einkMode && !instantPager && shouldRefreshOnPageTurn()) refreshAfterPageTurn()
             progress?.viewed(current, page, pages.size, pageFinished)
             if (shouldPrefetch) {
                 inspectWebtoon()
@@ -1144,16 +1174,15 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         pageTurns = 0
     }
 
-    override fun turned() {
-        if (einkMode && resumed && !closing && status == null) flashOnTurn()
+    override fun shouldRefreshOnPageTurn(): Boolean {
+        val snapshot = config ?: return false
+        if (!resumed || closing || status != null || (!einkMode && !snapshot.flashOnPageChange)) return false
+        val interval = if (snapshot.flashOnPageChange) snapshot.flashEveryPages.coerceIn(1, 10) else EinkDefaultFlashInterval
+        return ++pageTurns >= interval
     }
 
-    private fun flashOnTurn() {
+    override fun refreshAfterPageTurn() {
         val snapshot = config ?: return
-        if (!einkMode && !snapshot.flashOnPageChange) return
-        val interval = if (snapshot.flashOnPageChange) snapshot.flashEveryPages.coerceIn(1, 10) else EinkDefaultFlashInterval
-        pageTurns++
-        if (pageTurns < interval) return
         stopFlash()
         if (einkMode) {
             val refresh = EinkRefreshHelper.process
@@ -1311,7 +1340,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     override fun onSaveInstanceState(outState: Bundle) {
         openingBookId?.let { id ->
             outState.putString("bookId", id)
-            outState.putInt("page", if (book?.id == id) page else openingRequestedPage)
+            val anchor = if (book?.id == id) viewer?.position ?: ReaderPosition(page, pageHalf)
+                else ReaderPosition(openingRequestedPage, openingRequestedHalf)
+            outState.putInt("page", anchor.page)
+            outState.putString("pageHalf", anchor.half.name)
             outState.putBoolean("sessionLowBandwidth", sessionLowBandwidth)
             outState.putBoolean("dismissedForBook", dismissedForBook)
         }
@@ -1421,3 +1453,9 @@ internal fun readerHidesSystemBars(
     chromeVisible: Boolean,
     statusVisible: Boolean,
 ): Boolean = fullscreen && (einkMode || (!chromeVisible && !statusVisible))
+
+internal fun readerHalfNumber(spec: ViewerSpec?, half: PageHalf): Int? = when {
+    spec == null || !spec.dualPageSplit || half == PageHalf.FULL -> null
+    half == spec.pageHalves().first() -> 1
+    else -> 2
+}

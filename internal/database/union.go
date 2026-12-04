@@ -2475,7 +2475,8 @@ func (s *Store) LookupSeriesByBangumiSubject(ctx context.Context, subjectID int6
 	query := `
 SELECT s.id, COALESCE(NULLIF(sm.title,''), s.name), s.name, s.library_id,
  l.name, l.provider_type, coalesce(w.name,''), s.books_count, ` + effectiveOneShotSQL + `,
- (SELECT count(*) FROM book_read_progress p WHERE p.user_id=? AND p.series_id=s.id AND p.completed=1)
+ (SELECT count(*) FROM book_read_progress p INDEXED BY idx_book_read_progress_series
+  WHERE p.user_id=? AND p.series_id=s.id AND p.completed=1)
 FROM series_metadata sm
 JOIN series s ON s.id=sm.series_id
 JOIN libraries l ON l.id=s.library_id AND l.enabled=1

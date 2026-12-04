@@ -5,10 +5,59 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 )
+
+func TestFilteredSeriesPageUsesVisibleUniqueIDsInTitleOrder(t *testing.T) {
+	store := openR1AStore(t)
+	r1aLibrary(t, store, "visible", true)
+	r1aLibrary(t, store, "restricted", true)
+	r1aLibrary(t, store, "disabled", false)
+	for _, row := range []struct{ id, library, name string }{
+		{"a", "visible", "beta"}, {"b", "visible", "Alpha"}, {"c", "visible", "Zebra"},
+		{"adult", "visible", "Adult"}, {"other", "restricted", "Other"}, {"hidden", "disabled", "Hidden"},
+	} {
+		insertCatalogSeries(t, store, row.library, row.id, row.name, nil)
+	}
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,title_sort,is_nsfw,updated_at)
+SELECT id, CASE id WHEN 'c' THEN 'BETA' ELSE '' END, id='adult', '2000' FROM series;
+INSERT INTO series_tags(series_id,tag) SELECT id,'Sci-Fi' FROM series;
+INSERT INTO series_book_tags(series_id,tag) VALUES ('a','SCI-FI'),('b','籃球');`)
+
+	scope := UserScope{UserID: "reader", AllowedLibraryIDs: []string{"visible", "disabled"}, ShowNSFW: true}
+	ctx := WithUserScope(t.Context(), scope)
+	for _, grouped := range []bool{false, true} {
+		q := SeriesQuery{Tags: []string{"sci-fi", "篮球"}, GroupBangumi: grouped, Size: 2, Page: 0}
+		for _, tc := range []struct {
+			sort string
+			page int
+			ids  []string
+		}{
+			{"metadata.titleSort,asc", 0, []string{"b", "a"}},
+			{"metadata.titleSort,asc", 1, []string{"c"}},
+			{"metadata.titleSort,desc", 0, []string{"c", "a"}},
+			{"metadata.titleSort,desc", 999, nil},
+		} {
+			q.Sort, q.Page = tc.sort, tc.page
+			items, total, err := store.SeriesPage(ctx, q)
+			ids := make([]string, 0, len(items))
+			for _, item := range items {
+				ids = append(ids, item.ID)
+			}
+			if err != nil || total != 3 || !slices.Equal(ids, tc.ids) {
+				t.Fatalf("SeriesPage(%+v) = %v, total %d, error %v, want %v/3", q, ids, total, err, tc.ids)
+			}
+		}
+		items, total, err := store.SeriesPage(WithUserScope(ctx, UserScope{UserID: "reader"}), q)
+		if err != nil || total != 0 || len(items) != 0 {
+			t.Fatalf("empty allowlist returned %d/%d, error %v", len(items), total, err)
+		}
+	}
+}
 
 func TestSeriesPageSortsByRemoteBookTimes(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "test.db"))

@@ -3,6 +3,8 @@ package io.github.xjogger.fakekomga115.reader.model
 import android.os.Looper
 import android.webkit.CookieManager
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
+import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
+import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import kotlinx.coroutines.runBlocking
@@ -42,6 +44,28 @@ class NativeReaderSettingsTest {
         CookieManager.getInstance().setCookie(origin.url, "fk115_session=fixture-${UUID.randomUUID()}")
         api = ReaderApi(ReaderPreferences.Session(origin, false), foregroundClient = client)
         runBlocking { api.identify() }
+    }
+
+    @Test
+    fun systemScalingDefaultsByModeAndExplicitFilterAndRippleChoicesRoundTrip() {
+        val regular = load(false)
+        val eink = load(true)
+        assertEquals(DownsampleFilter.MITCHELL, regular.snapshot().downsampleFilter)
+        assertEquals(DownsampleFilter.OFF, eink.snapshot().downsampleFilter)
+        assertEquals(WaterRippleMode.OFF, eink.snapshot().waterRippleMode)
+
+        regular.update("downsampleFilter", DownsampleFilter.OFF.name)
+        eink.update("downsampleFilter", DownsampleFilter.MITCHELL.name)
+        eink.updateMany(
+            mapOf("downsampleFilter" to DownsampleFilter.LANCZOS3.name, "waterRippleMode" to WaterRippleMode.FAST.name),
+            perSeries = true,
+        )
+        awaitPatches(3)
+        assertEquals(DownsampleFilter.OFF, load(false).snapshot().downsampleFilter)
+        val savedEink = load(true)
+        assertEquals(DownsampleFilter.MITCHELL, savedEink.snapshot(false).downsampleFilter)
+        assertEquals(DownsampleFilter.LANCZOS3, savedEink.snapshot().downsampleFilter)
+        assertEquals(WaterRippleMode.FAST, savedEink.snapshot().waterRippleMode)
     }
 
     @Test

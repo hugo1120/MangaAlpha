@@ -2,6 +2,7 @@ package io.github.xjogger.fakekomga115.reader.viewer
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,10 +15,73 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class PageResamplerTest {
+    private val filters = DownsampleFilter.entries.filter { it != DownsampleFilter.OFF }
+
+    @Test
+    fun nativeFilterCodesAreStableAfterAddingSystemScaling() {
+        assertEquals(-1, DownsampleFilter.OFF.nativeCode)
+        assertEquals(0, DownsampleFilter.MITCHELL.nativeCode)
+        assertEquals(1, DownsampleFilter.AREA.nativeCode)
+        assertEquals(2, DownsampleFilter.CATMULL_ROM.nativeCode)
+        assertEquals(3, DownsampleFilter.LANCZOS3.nativeCode)
+    }
+
+    @Test
+    fun webtoonSystemScalingKeepsDecodedPixelsAndOwnsTheBitmap() {
+        val decoded = bitmap(80, 60) { _, _ -> Color.RED }
+        val plan = StripImageView.Plan(40, 120, 1, 30, 0, 1..1)
+        val strip = StripRegion(Rect(0, 0, 80, 240), rotation = 0).decode(plan, 1, DownsampleFilter.OFF) { rect, sample ->
+            assertEquals(Rect(0, 60, 80, 120), rect)
+            assertEquals(1, sample)
+            decoded
+        }
+        try {
+            assertTrue(decoded === strip.bitmap)
+            assertFalse(decoded.isRecycled)
+        } finally {
+            decoded.recycle()
+        }
+    }
+
+    @Test
+    fun webtoonSystemScalingCapsDecodedStripHeightAt4096Pixels() {
+        val decoded = bitmap(100, 3000) { _, _ -> Color.BLUE }
+        val plan = StripImageView.Plan(100, 100, 1, 100, 0, 0..0)
+        var capturedSample = 0
+        var capturedRect: Rect? = null
+        val strip = StripRegion(Rect(0, 0, 400, 12000), rotation = 0).decode(plan, 0, DownsampleFilter.OFF) { rect, sample ->
+            capturedRect = rect
+            capturedSample = sample
+            decoded
+        }
+        try {
+            assertEquals(4, capturedSample)
+            assertEquals(Rect(0, 0, 400, 12000), capturedRect)
+            assertTrue(checkNotNull(capturedRect).height().toLong() <= 4096L * capturedSample)
+            assertTrue(decoded === strip.bitmap)
+        } finally {
+            decoded.recycle()
+        }
+    }
+
+    @Test
+    fun einkChoosesItsFirstFrameOnceAndDiscardsLateResampling() {
+        val fallback = EinkPagePresentation()
+        assertTrue(fallback.waiting)
+        fallback.showNative()
+        assertFalse(fallback.waiting)
+        assertFalse(fallback.acceptResampled())
+
+        val highQuality = EinkPagePresentation()
+        assertTrue(highQuality.acceptResampled())
+        assertFalse(highQuality.waiting)
+        assertFalse(highQuality.acceptResampled())
+    }
+
     @Test
     fun fourFiltersProduceDistinctImpulseResponsesAndPreserveOpacity() {
         val source = bitmap(17, 1) { x, _ -> if (x == 7) Color.WHITE else Color.BLACK }
-        val responses = DownsampleFilter.entries.map { filter ->
+        val responses = filters.map { filter ->
             val resized = PageResampler.resize(source, 7, 1, filter)
             try {
                 val response = (0 until resized.width).map { x ->
@@ -31,14 +95,14 @@ class PageResamplerTest {
             }
         }
         assertEquals(4, responses.toSet().size)
-        assertEquals(listOf(0, 0, 30, 75, 0, 0, 0), responses[DownsampleFilter.AREA.ordinal])
+        assertEquals(listOf(0, 0, 30, 75, 0, 0, 0), responses[filters.indexOf(DownsampleFilter.AREA)])
         source.recycle()
     }
 
     @Test
     fun checkerboardDownsamplingSuppressesMoireWithEveryFilter() {
         val source = bitmap(197, 181) { x, y -> if ((x + y) % 2 == 0) Color.BLACK else Color.WHITE }
-        for (filter in DownsampleFilter.entries) {
+        for (filter in filters) {
             val result = PageResampler.resize(source, 34, 31, filter)
             var maxDeviation = 0
             for (y in 2 until result.height - 2) {
@@ -62,7 +126,7 @@ class PageResamplerTest {
         source.recycle()
 
         val alpha = bitmap(2, 1) { x, _ -> if (x == 0) Color.RED else Color.TRANSPARENT }
-        for (filter in DownsampleFilter.entries) {
+        for (filter in filters) {
             val result = PageResampler.resize(alpha, 1, 1, filter)
             val pixel = result.getPixel(0, 0)
             assertTrue(abs(Color.alpha(pixel) - 128) <= 1)
@@ -76,7 +140,7 @@ class PageResamplerTest {
     fun filteredBandsKeepThePhaseOfTheWholeImage() {
         val source = bitmap(29, 73) { x, y -> Color.rgb((x * 10 + y * 13) % 256, 180, 100) }
         val piece = Bitmap.createBitmap(source, 0, 12, 29, 40)
-        for (filter in DownsampleFilter.entries) {
+        for (filter in filters) {
             val full = PageResampler.resize(source, 11, 31, filter)
             val band = PageResampler.resize(piece, 11, 6, filter, 10 * 73.0 / 31 - 12, 16 * 73.0 / 31 - 12)
             for (y in 0 until band.height) {

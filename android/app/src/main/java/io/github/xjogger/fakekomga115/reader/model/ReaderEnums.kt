@@ -11,6 +11,8 @@ internal enum class ReadingMode(val label: String) {
     DEFAULT("默认"), LEFT_TO_RIGHT("从左向右"), RIGHT_TO_LEFT("从右向左"),
     VERTICAL("纵向分页"), WEBTOON("无缝条漫"), CONTINUOUS_VERTICAL("连续纵向");
 
+    val isHorizontalPaged: Boolean get() = this == LEFT_TO_RIGHT || this == RIGHT_TO_LEFT
+
     val isWebtoonType: Boolean get() = this == WEBTOON || this == CONTINUOUS_VERTICAL
 
     companion object {

@@ -118,17 +118,27 @@ internal class ReaderPageStore(
                     }
                     page.transfer.value = null
                     page.size = null
-                    page.croppedSize = null
+                    page.splitRegions.clear()
                 }
             }
         }
     }
 
-    suspend fun size(book: ReaderBook, page: ReaderPage): PageSize = page.inspectLock.withLock {
-        page.size?.let { return it }
-        val size = read(book, page, ::imageBounds) ?: decodedSize(book, page, cropBorders = false)
-        return size.also { page.size = it }
-    }
+    suspend fun size(book: ReaderBook, page: ReaderPage, background: Boolean = false): PageSize =
+        page.inspectLock.withLock {
+            page.size?.let { return it }
+            val size = withPageStream(book, page, background = background, consume = ::imageBounds)
+                ?: withPageStream(book, page, background = background) { stream ->
+                    val decoder = ImageDecoder.newInstance(stream) ?: throw IOException("Unsupported image")
+                    try {
+                        if (decoder.width <= 0 || decoder.height <= 0) throw IOException("Invalid image dimensions")
+                        PageSize(decoder.width, decoder.height)
+                    } finally {
+                        decoder.recycle()
+                    }
+                }
+            size.also { page.size = it }
+        }
 
     private fun imageBounds(stream: InputStream): PageSize? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -136,19 +146,22 @@ internal class ReaderPageStore(
         return if (options.outWidth > 0 && options.outHeight > 0) PageSize(options.outWidth, options.outHeight) else null
     }
 
-    suspend fun croppedSize(book: ReaderBook, page: ReaderPage): PageSize = page.inspectLock.withLock {
-        page.croppedSize ?: decodedSize(book, page, cropBorders = true).also { page.croppedSize = it }
-    }
-
-    private suspend fun decodedSize(book: ReaderBook, page: ReaderPage, cropBorders: Boolean): PageSize =
-        read(book, page) { stream ->
-            val decoder = ImageDecoder.newInstance(stream, cropBorders) ?: throw IOException("Unsupported image")
-            try {
-                if (decoder.width <= 0 || decoder.height <= 0) throw IOException("Invalid image dimensions")
-                PageSize(decoder.width, decoder.height)
-            } finally {
-                decoder.recycle()
-            }
+    suspend fun splitRegion(book: ReaderBook, page: ReaderPage, half: PageHalf, cropBorders: Boolean): Rect =
+        page.inspectLock.withLock {
+            val key = half to cropBorders
+            val region = page.splitRegions[key] ?: run {
+                // The reader may be displaying a low-bandwidth rendition with different pixel dimensions.
+                val raw = if (cropBorders) null else read(book, page, ::imageBounds)
+                raw?.let { half.region(it.width, it.height) } ?: read(book, page) { stream ->
+                    val decoder = ImageDecoder.newInstance(stream) ?: throw IOException("Unsupported image")
+                    try {
+                        pageImageRegion(decoder, half, cropBorders)
+                    } finally {
+                        decoder.recycle()
+                    }
+                }
+            }.also { page.splitRegions[key] = it }
+            Rect(region)
         }
 
     suspend fun <T> read(book: ReaderBook, page: ReaderPage, consume: (InputStream) -> T): T =
@@ -180,9 +193,9 @@ internal class ReaderPageStore(
                 stream = input.buffered()
             }
         }
-        val decoder = ImageDecoder.newInstance(stream, cropBorders) ?: throw IOException("Unsupported image")
+        val decoder = ImageDecoder.newInstance(stream, cropBorders && half == PageHalf.FULL) ?: throw IOException("Unsupported image")
         try {
-            val region = half.region(decoder.width, decoder.height)
+            val region = pageImageRegion(decoder, half, cropBorders)
             if (region.isEmpty) throw IOException("Invalid page dimensions")
             val maxDimension = maxOf(region.width(), region.height())
             var sample = 1
@@ -275,9 +288,9 @@ internal class ReaderPageStore(
             }
         }
         return sampled ?: read(book, page) { stream ->
-            val decoder = ImageDecoder.newInstance(stream, cropBorders) ?: return@read null
+            val decoder = ImageDecoder.newInstance(stream, cropBorders && half == PageHalf.FULL) ?: return@read null
             try {
-                val bounds = half.region(decoder.width, decoder.height)
+                val bounds = pageImageRegion(decoder, half, cropBorders)
                 if (bounds.isEmpty) return@read null
                 val width = minOf(bounds.width(), 16)
                 val height = minOf(bounds.height(), 16)

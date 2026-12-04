@@ -440,6 +440,13 @@
       syncBrandIcons();
       syncAndroidSystemBars();
     }
+    if (!ev.key || ev.key.startsWith('fk115_reader_pending_progress_v1:')) {
+      if (typeof syncPendingProgressBadgesInDom === 'function') syncPendingProgressBadgesInDom();
+      if (typeof replayPendingProgressQueue === 'function') void replayPendingProgressQueue();
+    }
+  });
+  window.addEventListener('online', () => {
+    if (typeof replayPendingProgressQueue === 'function') void replayPendingProgressQueue();
   });
   setThemeMode(state.themeMode);
 
@@ -692,8 +699,17 @@
 
   document.addEventListener('visibilitychange', () => {
     state.authCheckedAt = 0;
+    const isVisible = typeof document.visibilityState === 'string'
+      ? document.visibilityState === 'visible'
+      : !document.hidden;
     if (!document.hidden && state.pollFn && !state.pollTimer) {
       state.pollFn();
+    }
+    if (isVisible && typeof handleVisibilityAuthCheck === 'function') {
+      void handleVisibilityAuthCheck();
+    }
+    if (isVisible && typeof replayPendingProgressQueue === 'function') {
+      void replayPendingProgressQueue();
     }
   });
 
@@ -801,12 +817,31 @@
     const err = new Error('登录账号已切换，页面已刷新，请重试');
     err.status = 409;
     err.code = 'USER_CONTEXT_MISMATCH';
+    err.recovered = true;
     return err;
   }
 
   function recoverUnauthorized(data) {
     state.authCheckedAt = 0;
     closeModal();
+    const isSetupRequired = data?.error === 'SETUP_REQUIRED' || data?.code === 'SETUP_REQUIRED';
+    state.auth = {
+      claimed: isSetupRequired ? false : Boolean(state.auth && state.auth.claimed),
+      authenticated: false,
+      recoveredUnauthorized: !isSetupRequired && Boolean(state.auth && state.auth.claimed),
+      userId: '',
+      username: '',
+      role: '',
+      isAdmin: false,
+      allowNsfw: false,
+      showNsfw: false,
+      allLibraries: false,
+      authorizedLibrariesCount: 0,
+      hasHiddenLibraries: false,
+      version: '',
+      codename: '',
+      codenameQuote: '',
+    };
     if (typeof clearProtectedDom === 'function') {
       clearProtectedDom();
     } else {
@@ -818,15 +853,18 @@
       }
       if (typeof document !== 'undefined') document.title = 'MangaAlpha';
     }
-    if (data?.error === 'SETUP_REQUIRED') {
+    if (isSetupRequired) {
       navigate('/setup', true);
     } else if (location.pathname !== '/login') {
       const redir = encodeURIComponent(location.pathname + location.search);
       navigate(`/login?redirect=${redir}`, true);
+    } else if (typeof route === 'function') {
+      void route({ reuseAuth: false });
     }
     const err = new Error(data?.message || '请先登录');
     err.status = 401;
-    err.code = data?.error;
+    err.code = data?.error || data?.code;
+    err.recovered = true;
     return err;
   }
 
@@ -1252,9 +1290,11 @@
     const title = meta.title || s.name || '未命名';
     const origDiff = s.name && s.name !== title ? s.name : '';
     const isOneShot = Boolean(s.oneshot);
-    const unread = Number(s.booksUnreadCount || 0);
+    const pendingOverlay = typeof pendingSeriesCardOverlay === 'function' ? pendingSeriesCardOverlay(s) : null;
+    const unread = pendingOverlay ? pendingOverlay.unread : Number(s.booksUnreadCount || 0);
     const total = Number(s.booksCount || 0);
-    const read = Number(s.booksReadCount || 0);
+    const read = pendingOverlay ? pendingOverlay.read : Number(s.booksReadCount || 0);
+    const hasPendingSync = Boolean(pendingOverlay && pendingOverlay.hasPending);
     const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
     const score = typeof s.bgmScore === 'number' && s.bgmScore > 0 ? s.bgmScore.toFixed(1) : '';
     const sourceText = !libraryID ? librarySourceText(s.libraryId) : '';
@@ -1274,6 +1314,7 @@
           ${score ? `<span class="poster-badge-top-left" title="Bangumi 评分 ${esc(score)}">★ ${esc(score)}</span>` : ''}
           ${unread > 0 ? `<span class="poster-badge-top-right" title="${unread} 册未读">${unread}</span>` : ''}
           ${isOneShot ? `<span class="poster-badge-bottom-left" title="单篇 (One-shot)">单篇</span>` : ''}
+          ${hasPendingSync ? `<span class="poster-badge-bottom-right" data-pending-sync-series="${esc(s.id)}">待同步</span>` : ''}
           ${read > 0 ? `<div class="poster-progress-bar" title="已读 ${read} / ${total} 册"><span style="width:${pct}%"></span></div>` : ''}
         </div>
         <div class="poster-body">
@@ -1384,11 +1425,16 @@
       const btn = document.getElementById('setup-submit');
       btn.disabled = true;
       try {
-        const res = await api('/admin/api/auth/setup', {
+        const timeoutMs = typeof resolveAuthTimeoutMs === 'function' ? resolveAuthTimeoutMs() : 8000;
+        const callSetup = (signal) => api('/admin/api/auth/setup', {
           method: 'POST',
           body: { username, password },
           allow401: true,
+          ...(signal ? { signal } : {}),
         });
+        const res = typeof withRequestTimeout === 'function'
+          ? await withRequestTimeout(callSetup, { timeoutMs, code: 'AUTH_SETUP_TIMEOUT', message: '初始化请求超时，请检查网络后重试' })
+          : await callSetup();
         state.authCheckedAt = 0;
         state.auth = {
           claimed: true,
@@ -1452,11 +1498,16 @@
       const btn = document.getElementById('login-submit');
       btn.disabled = true;
       try {
-        const res = await api('/admin/api/auth/login', {
+        const timeoutMs = typeof resolveAuthTimeoutMs === 'function' ? resolveAuthTimeoutMs() : 8000;
+        const callLogin = (signal) => api('/admin/api/auth/login', {
           method: 'POST',
           body: { username, password },
           allow401: true,
+          ...(signal ? { signal } : {}),
         });
+        const res = typeof withRequestTimeout === 'function'
+          ? await withRequestTimeout(callLogin, { timeoutMs, code: 'AUTH_LOGIN_TIMEOUT', message: '登录请求超时，请检查网络后重试' })
+          : await callLogin();
         state.authCheckedAt = 0;
         state.auth = {
           claimed: true,
@@ -1624,15 +1675,23 @@
         </div>
         <div class="continue-grid">
           ${contGroups.map((g) => {
-            const b = (g && g.primary) || g;
-            if (!b || !b.id) return '';
-            const pg = (b.readProgress && b.readProgress.page) || 1;
+            const rawBook = (g && g.primary) || g;
+            if (!rawBook || !rawBook.id) return '';
+            const b = typeof mergePendingBookProgress === 'function' ? mergePendingBookProgress(rawBook) : rawBook;
+            const rp = b.readProgress;
+            const completed = Boolean(rp && rp.completed);
+            const pg = (rp && rp.page) || 1;
             const totalPg = (b.media && b.media.pagesCount) || 0;
-            const readerURL = `/reader/series/${encodeURIComponent(b.seriesId)}/book/${encodeURIComponent(b.id)}?page=${pg}`;
+            const readerURL = `/reader/series/${encodeURIComponent(b.seriesId)}/book/${encodeURIComponent(b.id)}?page=${completed ? 1 : pg}`;
             const seriesURL = `/series/${encodeURIComponent(b.seriesId)}${g && g.mergedByBangumi && g.bgmSubjectId ? '?versions=1' : ''}`;
             const seriesTitle = b.seriesTitle || b.name || '未命名';
             const bookTitle = (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
             const otherInProgress = Number((g && g.otherInProgressCount) || 0);
+            const statusBadge = completed
+              ? '<span class="badge badge-success">已读完</span>'
+              : (rp && rp.page > 0)
+                ? `<span class="badge badge-accent">第 ${pg}${totalPg > 0 ? ` / ${totalPg}` : ''} 页</span>`
+                : '<span class="badge">未读</span>';
             return `
               <div class="continue-card">
                 <a href="${seriesURL}" data-nav>
@@ -1642,11 +1701,12 @@
                   <a href="${seriesURL}" data-nav class="continue-series" title="${esc(seriesTitle)}">${esc(seriesTitle)}</a>
                   <div class="continue-book" title="${esc(bookTitle)}">${esc(bookTitle)}</div>
                   <div class="continue-badges">
-                    <span class="badge badge-accent">第 ${pg}${totalPg > 0 ? ` / ${totalPg}` : ''} 页</span>
+                    ${statusBadge}
+                    ${b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">待同步</span>` : ''}
                     ${otherInProgress > 0 ? `<span class="badge" title="同作品还有 ${otherInProgress} 卷正在阅读，点击系列名查看全部卷">另有 ${otherInProgress} 卷在读</span>` : ''}
                   </div>
                 </div>
-                <a href="${readerURL}" class="btn btn-primary btn-sm">继续读</a>
+                <a href="${readerURL}" class="btn btn-primary btn-sm">${completed ? '重读' : '继续读'}</a>
               </div>`;
           }).join('')}
         </div>
@@ -1655,7 +1715,7 @@
 
   // --- Libraries Browse View ---
 
-  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null, scrollTop = false, shelfAnchor = null, throwOnAccessError = false, throwOnError = false } = {}) {
+  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null, scrollTop = false, shelfAnchor = null, throwOnAccessError = false, throwOnError = false, signal = null } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.shelfReqSeq = (state.shelfReqSeq || 0) + 1);
     const startPathname = location.pathname || '';
@@ -1739,6 +1799,17 @@
     // cannot land on a newer view (or trip the global 401 redirect) after the
     // user has already navigated away.
     const shelfAbort = typeof AbortController === 'function' ? new AbortController() : null;
+    let onOuterSignalAbort = null;
+    if (shelfAbort && signal) {
+      if (signal.aborted) {
+        shelfAbort.abort();
+      } else if (typeof signal.addEventListener === 'function') {
+        onOuterSignalAbort = () => {
+          try { shelfAbort.abort(); } catch (_) {}
+        };
+        signal.addEventListener('abort', onOuterSignalAbort, { once: true });
+      }
+    }
     if (silent) state.shelfRefreshAbort = shelfAbort;
     else state.shelfAbort = shelfAbort;
     // Always build the opts object (even without AbortController) so every shelf
@@ -1747,6 +1818,7 @@
     // letting another account's titles land in this DOM.
     const apiOpts = {};
     if (shelfAbort) apiOpts.signal = shelfAbort.signal;
+    else if (signal) apiOpts.signal = signal;
     if (shelfUserId) apiOpts.headers = { 'X-FK115-User-Id': shelfUserId };
 
     try {
@@ -2304,7 +2376,9 @@
       }
       return true;
     } catch (err) {
-      if (!isStillCurrent() || (typeof isAbortError === 'function' && isAbortError(err))) return false;
+      if (!isStillCurrent()) return false;
+      if (throwOnError && signal && signal.aborted) throw err;
+      if (typeof isAbortError === 'function' && isAbortError(err)) return false;
       if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
       if (silent) return false;
       const skeleton = document.getElementById('library-skeleton');
@@ -2319,6 +2393,9 @@
       if (scrollTop) window.scrollTo({ top: 0, behavior: 'auto' });
       return false;
     } finally {
+      if (onOuterSignalAbort && signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onOuterSignalAbort);
+      }
       if (silent && state.shelfRefreshAbort === shelfAbort) state.shelfRefreshAbort = null;
     }
   }
@@ -2717,7 +2794,7 @@
     };
   }
 
-  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, throwOnAccessError = false, throwOnError = false, booksLimit } = {}) {
+  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, throwOnAccessError = false, throwOnError = false, booksLimit, signal = null } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
     const uid = currentUserId();
@@ -2728,7 +2805,7 @@
       renderShell('libraries', `<div class="boot-splash" style="min-height:45vh"><div class="spinner"></div><p>正在读取作品详情…</p></div>`);
     }
     const isCurrent = () => reqSeq === state.seriesDetailReqSeq && seq === routeSeq && uid === currentUserId();
-    const opts = { isCurrent };
+    const opts = signal ? { isCurrent, signal } : { isCurrent };
     if (typeof Image === 'function') new Image().src = coverThumbURL('series', seriesID);
     try {
       const visibleCount = booksLimit ?? (silent && state.seriesBooks?.seriesId === seriesID
@@ -2787,14 +2864,21 @@
     const meta = s.metadata || {};
     const booksMeta = s.booksMetadata || {};
     const rawMeta = detail.rawMeta || {};
-    const books = detail.books || [];
+    const rawBooks = detail.books || [];
+    const mergeBook = (book) => (typeof mergePendingBookProgress === 'function' ? mergePendingBookProgress(book) : book);
+    const books = rawBooks.map(mergeBook);
     const extras = detail.bookExtras || {};
     let bookMaint = {};
     const booksTotal = detail.booksTotal ?? books.length;
     let hasMoreBooks = Boolean(detail.hasMoreBooks);
     let booksLoading = false;
-    let startTarget = detail.startTarget;
     let readBooksCount = detail.readBooksCount ?? books.filter((book) => book.readProgress?.completed).length;
+    let startTarget = detail.startTarget;
+    if (typeof mergePendingSeriesDetailTarget === 'function') {
+      const merged = mergePendingSeriesDetailTarget(seriesID, books, rawBooks, detail.startTarget, readBooksCount, booksTotal, hasMoreBooks);
+      startTarget = merged.startTarget;
+      readBooksCount = merged.readBooksCount;
+    }
     const lib = detail.library || {};
     const title = meta.title || detail.originalName;
     document.title = `${title} · MangaAlpha`;
@@ -2806,7 +2890,8 @@
     const isOneShotView = effectiveOneShot && books.length === 1;
     const oneShotBook = isOneShotView ? books[0] : null;
     const oneShotBookDetail = isOneShotView ? (detail.oneShotBookDetail || null) : null;
-    const oneShotBookObj = isOneShotView ? ((oneShotBookDetail && oneShotBookDetail.book) || oneShotBook) : null;
+    const rawOneShotBookObj = isOneShotView ? ((oneShotBookDetail && oneShotBookDetail.book) || oneShotBook) : null;
+    const oneShotBookObj = rawOneShotBookObj ? mergeBook(rawOneShotBookObj) : null;
     const oneShotBookMeta = (oneShotBookObj && oneShotBookObj.metadata) || {};
     const oneShotExtra = oneShotBook ? (extras[oneShotBook.id] || {}) : {};
     const oneShotRawBookMeta = isOneShotView
@@ -3009,9 +3094,12 @@
     const oneShotReadBadgeHTML = (() => {
       if (!isOneShotView || !oneShotBookObj) return '';
       const rp = oneShotBookObj.readProgress;
-      if (rp && rp.completed) return '<span class="badge badge-success" data-oneshot-read-badge>已读完</span>';
-      if (rp && rp.page > 0) return `<span class="badge badge-accent" data-oneshot-read-badge>阅读中 · 第 ${rp.page}${oneShotPagesCount > 0 ? ` / ${oneShotPagesCount}` : ''} 页</span>`;
-      return '<span class="badge" data-oneshot-read-badge>未读</span>';
+      const pendingBadge = oneShotBookObj._pendingSync
+        ? `<span class="badge badge-warn" data-pending-sync-book="${esc(oneShotBookObj.id)}">待同步</span>`
+        : '';
+      if (rp && rp.completed) return `<span class="badge badge-success" data-oneshot-read-badge>已读完</span>${pendingBadge}`;
+      if (rp && rp.page > 0) return `<span class="badge badge-accent" data-oneshot-read-badge>阅读中 · 第 ${rp.page}${oneShotPagesCount > 0 ? ` / ${oneShotPagesCount}` : ''} 页</span>${pendingBadge}`;
+      return `<span class="badge" data-oneshot-read-badge>未读</span>${pendingBadge}`;
     })();
 
     const oneShotFactsHTML = (() => {
@@ -3308,6 +3396,7 @@
                   <div class="poster-body">
                     <a href="/book/${encodeURIComponent(b.id)}" data-nav class="poster-title" title="${esc(bookTitle)}">${esc(bookTitle)}</a>
                     <div class="poster-sub" title="${esc(b.name)}">${esc(b.size)}${pgCount > 0 ? ` · ${pgCount} 页` : ''}${ex.comicInfoStatus === 'parsed' ? ' · ComicInfo' : ''}</div>
+                    ${b._pendingSync ? `<div style="margin-top:4px"><span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">待同步</span></div>` : ''}
                     <div class="book-poster-actions">${volumeActions(b)}</div>
                   </div>
                 </div>`;
@@ -3335,6 +3424,7 @@
                     </div>
                     <div class="volume-meta">
                       ${stateBadge}
+                      ${b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">待同步</span>` : ''}
                       ${bookTitle !== b.name ? `<span title="原始文件名">${esc(b.name)}</span>` : ''}
                       ${ex.comicInfoStatus === 'parsed' ? `<span class="badge badge-success">ComicInfo</span>` : ''}
                       ${ex.hasCustomCover ? `<span class="badge badge-accent">自定义封面</span>` : ''}
@@ -3374,6 +3464,9 @@
         const initiatorUserId = currentUserId();
         if (!initiatorUserId || !onCurrentSeries() || seriesBooks.batchBusy || selectedBookIds.size === 0) return;
         const ids = Array.from(selectedBookIds);
+        if (typeof clearPendingProgressForBooks === 'function') {
+          clearPendingProgressForBooks(initiatorUserId, ids);
+        }
         let contextMismatch = false;
         const canDispatch = () => !contextMismatch && onCurrentSeries() && currentUserId() === initiatorUserId;
         const opts = {
@@ -3396,6 +3489,9 @@
         seriesBooks.batchBusy = false;
         if (contextMismatch || !onSameSeries()) return;
         const succeeded = new Set(results.filter((r) => r.ok).map((r) => r.bid));
+        if (typeof clearPendingProgressForBooks === 'function' && succeeded.size > 0) {
+          clearPendingProgressForBooks(initiatorUserId, Array.from(succeeded));
+        }
         const okCount = succeeded.size;
         const failCount = results.length - okCount;
         if (okCount > 0) seriesBooks.progressVersion += 1;
@@ -3473,7 +3569,7 @@
                 hasMoreBooks = false;
                 break;
               }
-              books.push(...slice.books);
+              books.push(...slice.books.map(mergeBook));
               Object.assign(extras, slice.bookExtras);
               for (const { id } of slice.books) {
                 if (bookMaint[id]) Object.assign(extras[id] ??= {}, bookMaint[id]);
@@ -3498,12 +3594,19 @@
 
       const setBookRead = async (bid, completed) => {
         if (!onCurrentSeries()) return;
+        const activeUid = currentUserId();
+        if (typeof clearPendingProgressForBook === 'function') {
+          clearPendingProgressForBook(activeUid, bid);
+        }
         try {
           await api(`/api/v1/books/${encodeURIComponent(bid)}/read-progress`, {
             method: completed ? 'PATCH' : 'DELETE',
             body: completed ? { completed: true } : undefined,
             isCurrent: onCurrentSeries,
           });
+          if (typeof clearPendingProgressForBook === 'function') {
+            clearPendingProgressForBook(activeUid, bid);
+          }
           if (!onCurrentSeries()) return;
           await renderSeriesDetail(seriesID, {
             silent: true, booksLimit: Math.max(SERIES_BOOKS_BATCH_SIZE, books.length),
@@ -3804,8 +3907,16 @@
       const markSeriesReadBtn = document.getElementById('btn-mark-series-read');
       if (markSeriesReadBtn) {
         markSeriesReadBtn.onclick = async () => {
+          const activeUid = currentUserId();
+          const seriesBookIds = books.map((b) => b.id);
+          if (typeof clearPendingProgressForSeries === 'function') {
+            clearPendingProgressForSeries(activeUid, seriesID, seriesBookIds);
+          }
           try {
             await api(`/api/v1/series/${encodeURIComponent(seriesID)}/read-progress`, { method: 'POST' });
+            if (typeof clearPendingProgressForSeries === 'function') {
+              clearPendingProgressForSeries(activeUid, seriesID, seriesBookIds);
+            }
             if (!onCurrentSeries()) return;
             toast(isOneShotView ? '已标记为已读' : '已将整部作品标记为已读');
             renderSeriesDetail(seriesID);
@@ -3820,8 +3931,16 @@
         resetSeriesReadBtn.onclick = async () => {
           if (!(await confirmModal(isOneShotView ? '确认清空该单篇的阅读进度？' : '确认清空整部作品的阅读进度？', { title: '清空阅读进度', confirmText: '确认清空' }))) return;
           if (!onCurrentSeries() || !resetSeriesReadBtn.isConnected) return;
+          const activeUid = currentUserId();
+          const seriesBookIds = books.map((b) => b.id);
+          if (typeof clearPendingProgressForSeries === 'function') {
+            clearPendingProgressForSeries(activeUid, seriesID, seriesBookIds);
+          }
           try {
             await api(`/api/v1/series/${encodeURIComponent(seriesID)}/read-progress`, { method: 'DELETE' });
+            if (typeof clearPendingProgressForSeries === 'function') {
+              clearPendingProgressForSeries(activeUid, seriesID, seriesBookIds);
+            }
             if (!onCurrentSeries()) return;
             toast('阅读进度已重置');
             renderSeriesDetail(seriesID);
@@ -5400,7 +5519,7 @@
     });
   }
 
-  async function renderBookDetail(bookID, { boundNSFW = false, silent = false, throwOnAccessError = false, throwOnError = false } = {}) {
+  async function renderBookDetail(bookID, { boundNSFW = false, silent = false, signal = null, throwOnAccessError = false, throwOnError = false } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.bookDetailReqSeq = (state.bookDetailReqSeq || 0) + 1);
     const uid = state.auth.userId || '';
@@ -5412,7 +5531,7 @@
     }
     const isCurrent = () => reqSeq === state.bookDetailReqSeq && seq === routeSeq &&
       uid === currentUserId() && location.pathname === pathname;
-    const opts = { isCurrent };
+    const opts = signal ? { isCurrent, signal } : { isCurrent };
     if (typeof Image === 'function') new Image().src = coverThumbURL('books', bookID);
     try {
       const detail = await api(`/admin/api/books/${encodeURIComponent(bookID)}/detail`, opts);
@@ -5457,7 +5576,8 @@
 
   function paintBookDetail(bookID, detail, jobs) {
     closeActionMenu();
-    const b = detail.book || {};
+    const rawBook = detail.book || {};
+    const b = typeof mergePendingBookProgress === 'function' ? mergePendingBookProgress(rawBook) : rawBook;
     const meta = b.metadata || {};
     const rawBookMeta = detail.rawBookMeta ||= {};
     const rp = b.readProgress;
@@ -5501,6 +5621,7 @@
               : rp && rp.page > 0
                 ? `<span class="badge badge-accent">阅读中 · 第 ${rp.page}${pgCount > 0 ? ` / ${pgCount}` : ''} 页</span>`
                 : `<span class="badge">未读</span>`}
+            ${b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(bookID)}">待同步</span>` : ''}
             ${detail.encrypted
               ? `<span class="badge ${detail.unlocked ? 'badge-success' : 'badge-warn'}">${detail.unlocked ? '加密归档 · 已解锁' : '加密归档 · 未解锁'}</span>`
               : ''}
@@ -5628,15 +5749,29 @@
     }
     const markBookReadBtn = document.getElementById('bk-mark-read');
     if (markBookReadBtn) markBookReadBtn.onclick = async () => {
+      const activeUid = currentUserId();
+      if (typeof clearPendingProgressForBook === 'function') {
+        clearPendingProgressForBook(activeUid, bookID);
+      }
       try {
         await api(`/api/v1/books/${encodeURIComponent(bookID)}/read-progress`, { method: 'PATCH', body: { completed: true } });
+        if (typeof clearPendingProgressForBook === 'function') {
+          clearPendingProgressForBook(activeUid, bookID);
+        }
         renderBookDetail(bookID);
       } catch (err) { toast(err.message, 'error'); }
     };
     const markBookUnreadBtn = document.getElementById('bk-mark-unread');
     if (markBookUnreadBtn) markBookUnreadBtn.onclick = async () => {
+      const activeUid = currentUserId();
+      if (typeof clearPendingProgressForBook === 'function') {
+        clearPendingProgressForBook(activeUid, bookID);
+      }
       try {
         await api(`/api/v1/books/${encodeURIComponent(bookID)}/read-progress`, { method: 'DELETE' });
+        if (typeof clearPendingProgressForBook === 'function') {
+          clearPendingProgressForBook(activeUid, bookID);
+        }
         renderBookDetail(bookID);
       } catch (err) { toast(err.message, 'error'); }
     };
@@ -11325,13 +11460,14 @@
     }
   }
 
-  async function renderCollectionDetail(collectionID, { throwOnAccessError = false, throwOnError = false } = {}) {
+  async function renderCollectionDetail(collectionID, { signal = null, throwOnAccessError = false, throwOnError = false } = {}) {
     const seq = routeSeq;
     renderShell('collections', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载收藏夹…</p></div>`);
     try {
+      const reqOpts = signal ? { signal } : undefined;
       const [col, seriesPage] = await Promise.all([
-        api(`/api/v1/collections/${encodeURIComponent(collectionID)}`),
-        api(`/api/v1/collections/${encodeURIComponent(collectionID)}/series?unpaged=true`),
+        api(`/api/v1/collections/${encodeURIComponent(collectionID)}`, reqOpts),
+        api(`/api/v1/collections/${encodeURIComponent(collectionID)}/series?unpaged=true`, reqOpts),
         ensureLibrariesLoaded(),
       ]);
       if (seq !== routeSeq) return;
@@ -11372,9 +11508,11 @@
                 const title = meta.title || s.name || '未命名';
                 const origDiff = s.name && s.name !== title ? s.name : '';
                 const isOneShot = Boolean(s.oneshot);
+                const pendingOverlay = typeof pendingSeriesCardOverlay === 'function' ? pendingSeriesCardOverlay(s) : null;
                 const total = Number(s.booksCount || 0);
-                const unread = Number(s.booksUnreadCount || 0);
-                const read = Number(s.booksReadCount || 0);
+                const unread = pendingOverlay ? pendingOverlay.unread : Number(s.booksUnreadCount || 0);
+                const read = pendingOverlay ? pendingOverlay.read : Number(s.booksReadCount || 0);
+                const hasPendingSync = Boolean(pendingOverlay && pendingOverlay.hasPending);
                 const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
                 const subText = isOneShot
                   ? (origDiff ? `单篇 · ${origDiff}` : '单篇')
@@ -11390,6 +11528,7 @@
                         ${col.ordered ? `<span class="poster-badge-top-left">#${idx + 1}</span>` : ''}
                         ${unread > 0 ? `<span class="poster-badge-top-right" title="${unread} 册未读">${unread}</span>` : ''}
                         ${isOneShot ? `<span class="poster-badge-bottom-left" title="单篇 (One-shot)">单篇</span>` : ''}
+                        ${hasPendingSync ? `<span class="poster-badge-bottom-right" data-pending-sync-series="${esc(s.id)}">待同步</span>` : ''}
                         ${read > 0 ? `<div class="poster-progress-bar" title="已读 ${read} / ${total} 册"><span style="width:${pct}%"></span></div>` : ''}
                       </div>
                       <div class="poster-body">
@@ -11532,7 +11671,7 @@
   }
 
   let readListRenderSeq = 0;
-  async function renderReadListDetail(readListID, { silent = false, throwOnAccessError = false, throwOnError = false } = {}) {
+  async function renderReadListDetail(readListID, { silent = false, signal = null, throwOnAccessError = false, throwOnError = false } = {}) {
     const seq = routeSeq;
     const rlSeq = ++readListRenderSeq;
     const startPath = location.pathname;
@@ -11541,9 +11680,10 @@
     const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
     if (!silent) renderShell('readlists', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读列表…</p></div>`);
     try {
+      const reqOpts = signal ? { signal } : undefined;
       const [rl, booksPage] = await Promise.all([
-        api(`/api/v1/readlists/${encodeURIComponent(readListID)}`),
-        api(`/api/v1/readlists/${encodeURIComponent(readListID)}/books?unpaged=true`),
+        api(`/api/v1/readlists/${encodeURIComponent(readListID)}`, reqOpts),
+        api(`/api/v1/readlists/${encodeURIComponent(readListID)}/books?unpaged=true`, reqOpts),
         ensureLibrariesLoaded(),
       ]);
       if (!isCurrent()) return false;
@@ -11583,7 +11723,8 @@
           </div>
           ${books.length ? `
             <div class="volume-list">
-              ${books.map((b, idx) => {
+              ${books.map((rawB, idx) => {
+                const b = typeof mergePendingBookProgress === 'function' ? mergePendingBookProgress(rawB) : rawB;
                 const rp = b.readProgress;
                 const pgCount = (b.media && b.media.pagesCount) || 0;
                 const startPg = rp && !rp.completed && rp.page > 0 ? rp.page : 1;
@@ -11599,6 +11740,7 @@
                       </div>
                       <div class="volume-meta">
                         ${stateBadge}
+                        ${b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">待同步</span>` : ''}
                         ${librarySourceText(b.libraryId) ? `<span class="badge">${esc(librarySourceText(b.libraryId))}</span>` : ''}
                         <a href="/series/${encodeURIComponent(b.seriesId)}" data-nav style="color:var(--accent)">${esc(b.seriesTitle || '查看系列')}</a>
                         <span>${esc(b.size || '')}</span>
@@ -11740,8 +11882,9 @@
   }
 
   function renderHistoryEntryHTML(entry) {
-    const b = entry.primary;
-    const others = Array.isArray(entry.others) ? entry.others : [];
+    const mergeBook = (book) => (typeof mergePendingBookProgress === 'function' ? mergePendingBookProgress(book) : book);
+    const b = mergeBook(entry.primary);
+    const others = Array.isArray(entry.others) ? entry.others.map(mergeBook) : [];
     const entryKey = entry.groupKey
       ? `${entry.dayKey || 'unknown'}::${entry.groupKey}`
       : (entry.key || `${entry.dayKey || 'unknown'}::${b.seriesId || b.id}`);
@@ -11789,6 +11932,7 @@
               <span class="history-sub-meta">
                 ${oSource ? `<span class="history-sub-source" title="${esc(oSource)}">${esc(oSource)}</span>` : ''}
                 ${odone ? `<span class="badge badge-success">已读完</span>` : `<span class="badge badge-accent">第 ${opg}${ototal > 0 ? ` / ${ototal}` : ''} 页</span>`}
+                ${ob._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(ob.id)}">待同步</span>` : ''}
                 ${oTime ? `<span>${esc(oTime)}</span>` : ''}
               </span>
             </a>`;
@@ -11806,6 +11950,7 @@
             <div class="history-sub">
               <span class="history-vol" title="${esc(bookLabel)}">${esc(bookLabel)}</span>
               ${statusBadge}
+              ${b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">待同步</span>` : ''}
               ${timeStr ? `<span class="history-time">${esc(timeStr)}</span>` : ''}
             </div>
             ${sourceText ? `<div class="history-source">${esc(sourceText)}</div>` : ''}
@@ -11817,7 +11962,7 @@
 
   let historyRenderSeq = 0;
 
-  async function renderHistory({ silent = false, throwOnAccessError = false, throwOnError = false } = {}) {
+  async function renderHistory({ silent = false, signal = null, throwOnAccessError = false, throwOnError = false } = {}) {
     const seq = routeSeq;
     const hSeq = ++historyRenderSeq;
     const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
@@ -11860,7 +12005,7 @@
       if (nextPage >= totalPages) return true;
       const tzOffset = -new Date().getTimezoneOffset();
       const url = `/admin/api/bookshelf/history?page=${nextPage}&size=${PAGE_SIZE}&tz_offset=${tzOffset}&merge_bangumi=${mergedWorks() ? '1' : '0'}${search ? '&search=' + encodeURIComponent(search) : ''}`;
-      const page = await api(url);
+      const page = await api(url, signal ? { signal } : undefined);
       if (seq !== routeSeq || hSeq !== historyRenderSeq) return false;
       const rows = (page && Array.isArray(page.content)) ? page.content : [];
       totalBooks = Number((page && (page.totalBooks ?? page.totalElements)) || 0);
@@ -13454,6 +13599,311 @@
     return curr.some((id, index) => id !== prev[index]);
   }
 
+  const PENDING_PROGRESS_PREFIX = 'fk115_reader_pending_progress_v1:';
+  const PENDING_WRITER_PREFIX = 'fk115_reader_progress_writer_v1:';
+  const PENDING_MAX = 50;
+  const PENDING_GRACE_MS = 500;
+  const pendingInFlight = new Map();
+  let pendingGraceTimer = null;
+
+  function pendingProgressStorageKey(uid) {
+    return uid ? `${PENDING_PROGRESS_PREFIX}${encodeURIComponent(String(uid))}` : '';
+  }
+
+  function isValidPendingRecord(r, bid) {
+    return Boolean(
+      r && typeof r === 'object' && !Array.isArray(r) &&
+      typeof r.bookId === 'string' && r.bookId && (bid === undefined || r.bookId === bid) &&
+      typeof r.seriesId === 'string' && typeof r.writerId === 'string' && /^[a-f0-9]{32}$/i.test(r.writerId) &&
+      Number.isSafeInteger(r.sequence) && r.sequence > 0 && typeof r.completed === 'boolean' &&
+      (r.deleted ? r.page === 0 : (Number.isSafeInteger(r.page) && r.page > 0)),
+    );
+  }
+
+  function writePendingProgressMap(uid, map) {
+    const key = pendingProgressStorageKey(uid);
+    if (!key || typeof localStorage === 'undefined') return;
+    const entries = Object.entries(map || {}).filter(([bid, r]) => isValidPendingRecord(r, bid));
+    try {
+      if (!entries.length) {
+        if (typeof localStorage.removeItem === 'function') localStorage.removeItem(key);
+        else localStorage.setItem?.(key, '{}');
+        return;
+      }
+      if (entries.length > PENDING_MAX) {
+        entries.sort(([, a], [, b]) => (Number(b.updatedAt || 0) - Number(a.updatedAt || 0)) || (b.sequence - a.sequence));
+        entries.length = PENDING_MAX;
+      }
+      localStorage.setItem?.(key, JSON.stringify(Object.fromEntries(entries)));
+    } catch (_) {}
+  }
+
+  function readPendingProgressMap(uid = currentUserId()) {
+    const key = pendingProgressStorageKey(uid);
+    if (!key) return {};
+    const out = {};
+    try {
+      const parsed = typeof localStorage !== 'undefined' ? JSON.parse(localStorage.getItem?.(key) || 'null') : null;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [bid, r] of Object.entries(parsed)) {
+          if (isValidPendingRecord(r, bid)) out[bid] = { ...r, writerId: r.writerId.toLowerCase() };
+        }
+      }
+    } catch (_) {}
+    if (typeof sessionStorage !== 'undefined') {
+      const pfx = `${key}:`;
+      try {
+        const keys = typeof sessionStorage.key === 'function'
+          ? Array.from({ length: sessionStorage.length || 0 }, (_, i) => sessionStorage.key(i))
+          : Object.keys(sessionStorage);
+        let migrated = false;
+        let writer = '';
+        for (const k of keys) {
+          if (!k || !k.startsWith(pfx)) continue;
+          try {
+            const leg = JSON.parse(sessionStorage.getItem(k) || 'null');
+            const bookId = decodeURIComponent(k.slice(pfx.length));
+            const p = leg?.payload;
+            if (bookId && Number.isSafeInteger(leg?.sequence) && leg.sequence > 0 &&
+              (p === null || (p && Number.isSafeInteger(p.page) && p.page > 0 && typeof p.completed === 'boolean'))) {
+              if (!writer) {
+                const swRaw = sessionStorage.getItem?.(`${PENDING_WRITER_PREFIX}${encodeURIComponent(String(uid))}`) || '';
+                let parsedWriter = '';
+                if (/^[a-f0-9]{32}$/i.test(swRaw)) {
+                  parsedWriter = swRaw;
+                } else if (swRaw) {
+                  try {
+                    const swObj = JSON.parse(swRaw);
+                    if (typeof swObj?.id === 'string' && /^[a-f0-9]{32}$/i.test(swObj.id)) parsedWriter = swObj.id;
+                  } catch (_) {}
+                }
+                writer = (parsedWriter || Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')).toLowerCase();
+              }
+              if (!out[bookId] || out[bookId].sequence < leg.sequence) {
+                out[bookId] = {
+                  bookId,
+                  seriesId: '',
+                  page: p ? p.page : 0,
+                  totalPages: 0,
+                  completed: Boolean(p?.completed),
+                  writerId: writer,
+                  sequence: leg.sequence,
+                  updatedAt: Number(leg.updatedAt) || Date.now(),
+                  ...(p === null ? { deleted: true } : {}),
+                };
+                migrated = true;
+              }
+            }
+          } catch (_) {}
+          sessionStorage.removeItem?.(k);
+        }
+        if (migrated) writePendingProgressMap(uid, out);
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  function serverProgressMatchesPending(rp, p) {
+    if (!p) return true;
+    if (p.deleted) return !rp || (!rp.completed && !(Number(rp.page) > 0));
+    return Boolean(rp && Number(rp.page || 0) === p.page && Boolean(rp.completed) === p.completed);
+  }
+
+  function mergePendingBookProgress(book, uid = currentUserId()) {
+    if (!book?.id) return book;
+    const p = readPendingProgressMap(uid)[String(book.id)];
+    if (!p || serverProgressMatchesPending(book.readProgress, p)) return book;
+    if (p.deleted) return { ...book, readProgress: null, _pendingSync: true };
+    const totalPages = Number(book.media?.pagesCount || p.totalPages || 0);
+    return {
+      ...book,
+      ...(totalPages > 0 && !book.media?.pagesCount ? { media: { ...(book.media || {}), pagesCount: totalPages } } : {}),
+      readProgress: {
+        ...(book.readProgress || {}),
+        page: p.page,
+        completed: p.completed,
+        readDate: new Date(Number(p.updatedAt) || Date.now()).toISOString(),
+      },
+      _pendingSync: true,
+    };
+  }
+
+  function pendingSeriesCardOverlay(s, uid = currentUserId()) {
+    if (!s?.id) return null;
+    const list = Object.values(readPendingProgressMap(uid)).filter((r) => r?.seriesId === String(s.id));
+    if (!list.length) return null;
+    const total = Number(s.booksCount || 0);
+    let read = Number(s.booksReadCount || 0);
+    let unread = Number(s.booksUnreadCount || 0);
+    if (total === 1) {
+      list.sort((a, b) => (Number(b.updatedAt || 0) - Number(a.updatedAt || 0)) || (b.sequence - a.sequence));
+      read = (!list[0].deleted && list[0].completed) ? 1 : 0;
+      unread = 1 - read;
+    } else if (total > 1) {
+      const done = list.filter((r) => !r.deleted && r.completed).length;
+      if (done > 0 && read < done) {
+        read = Math.min(total, done);
+        unread = Math.max(0, total - read);
+      }
+    }
+    return { unread, read, hasPending: true };
+  }
+
+  function mergePendingSeriesDetailTarget(seriesID, books, rawBooks, startTarget, readBooksCount, booksTotal, hasMoreBooks) {
+    if (!Array.isArray(books) || !books.some((b) => b?._pendingSync)) return { startTarget, readBooksCount };
+    const pMap = readPendingProgressMap(currentUserId());
+    let delta = 0;
+    for (let i = 0; i < books.length; i += 1) {
+      if (Boolean(books[i]?.readProgress?.completed) !== Boolean(rawBooks[i]?.readProgress?.completed)) {
+        delta += books[i]?.readProgress?.completed ? 1 : -1;
+      }
+    }
+    const nextRead = !hasMoreBooks
+      ? books.filter((b) => b?.readProgress?.completed).length
+      : Math.max(0, Math.min(Number(booksTotal || books.length), Number(readBooksCount || 0) + delta));
+    const pendingBooks = books.filter((b) => b?._pendingSync && pMap[String(b.id)])
+      .sort((a, b) => (Number(pMap[String(b.id)].updatedAt || 0) - Number(pMap[String(a.id)].updatedAt || 0)) || (pMap[String(b.id)].sequence - pMap[String(a.id)].sequence));
+    if (!pendingBooks.length) return { startTarget, readBooksCount: nextRead };
+    const latest = pendingBooks[0];
+    const rec = pMap[String(latest.id)];
+    const label = (b) => b.metadata?.title || b.name || '';
+    const inProg = (!rec.deleted && latest.readProgress && !latest.readProgress.completed && Number(latest.readProgress.page) > 0)
+      ? latest
+      : books.find((b) => b?.readProgress && !b.readProgress.completed && Number(b.readProgress.page) > 0);
+    let nextTarget = startTarget;
+    if (inProg) {
+      nextTarget = { bookId: inProg.id, bookName: label(inProg), page: Number(inProg.readProgress.page), completed: false, inProgress: true };
+    } else {
+      const nextUnread = books.slice(Math.max(0, books.indexOf(latest))).find((b) => b && !b.readProgress?.completed)
+        || books.find((b) => b && !b.readProgress?.completed);
+      if (nextUnread) {
+        nextTarget = { bookId: nextUnread.id, bookName: label(nextUnread), page: 1, completed: false, inProgress: false };
+      } else if (books.length && !hasMoreBooks) {
+        nextTarget = { bookId: books[0].id, bookName: label(books[0]), page: 1, completed: true, inProgress: false };
+      }
+    }
+    return { startTarget: nextTarget, readBooksCount: nextRead };
+  }
+
+  function syncPendingProgressBadgesInDom(uid = currentUserId()) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const pMap = uid ? readPendingProgressMap(uid) : {};
+    const pSeries = new Set(Object.values(pMap).map((r) => r?.seriesId).filter(Boolean));
+    const drop = (el) => (el.parentNode?.removeChild ? el.parentNode.removeChild(el) : el.remove?.());
+    document.querySelectorAll('[data-pending-sync-book]').forEach((el) => {
+      const bid = el.getAttribute?.('data-pending-sync-book');
+      if (!bid || !pMap[bid]) drop(el);
+    });
+    document.querySelectorAll('[data-pending-sync-series]').forEach((el) => {
+      const sid = el.getAttribute?.('data-pending-sync-series');
+      if (!sid || !pSeries.has(sid)) drop(el);
+    });
+  }
+
+  function clearPendingProgress(uid, { bookIds = [], seriesId = '' } = {}) {
+    const id = uid ? String(uid) : currentUserId();
+    if (!id) return;
+    const bSet = new Set(bookIds.map((x) => String(x || '')).filter(Boolean));
+    const map = readPendingProgressMap(id);
+    let changed = false;
+    for (const [bid, rec] of Object.entries(map)) {
+      if (bSet.has(bid) || (seriesId && rec?.seriesId === String(seriesId))) {
+        delete map[bid];
+        changed = true;
+      }
+    }
+    if (changed) writePendingProgressMap(id, map);
+    if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.removeItem === 'function') {
+      const pfx = `${pendingProgressStorageKey(id)}:`;
+      bSet.forEach((bid) => {
+        try { sessionStorage.removeItem(pfx + encodeURIComponent(bid)); } catch (_) {}
+      });
+    }
+    syncPendingProgressBadgesInDom(id);
+  }
+
+  function clearPendingProgressForBook(uid, bookId) { clearPendingProgress(uid, { bookIds: [bookId] }); }
+  function clearPendingProgressForBooks(uid, bookIds) { clearPendingProgress(uid, { bookIds }); }
+  function clearPendingProgressForSeries(uid, seriesId, bookIds = []) { clearPendingProgress(uid, { bookIds, seriesId }); }
+
+  function removePendingIfUnchanged(uid, bookId, writerId, sequence) {
+    const map = readPendingProgressMap(uid);
+    const cur = map[bookId];
+    if (!cur || cur.writerId !== String(writerId || '').toLowerCase() || cur.sequence > Number(sequence || 0)) return false;
+    delete map[bookId];
+    writePendingProgressMap(uid, map);
+    syncPendingProgressBadgesInDom(uid);
+    return true;
+  }
+
+  async function replayPendingProgressQueue({ immediate = false } = {}) {
+    const uid = currentUserId();
+    if (!uid || !state?.auth?.authenticated) return 0;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return 0;
+    const recs = Object.values(readPendingProgressMap(uid))
+      .filter((r) => r?.bookId)
+      .sort((a, b) => (Number(a.updatedAt || 0) - Number(b.updatedAt || 0)) || (a.sequence - b.sequence));
+    if (!recs.length) return 0;
+    const now = Date.now();
+    let minDelay = 0;
+    const ready = recs.filter((r) => {
+      const age = Number(r.updatedAt) > 0 ? now - Number(r.updatedAt) : PENDING_GRACE_MS;
+      if (!immediate && age >= 0 && age < PENDING_GRACE_MS) {
+        const w = PENDING_GRACE_MS - age;
+        if (!minDelay || w < minDelay) minDelay = w;
+        return false;
+      }
+      return true;
+    });
+    if (minDelay > 0 && typeof setTimeout === 'function') {
+      if (pendingGraceTimer !== null && typeof clearTimeout === 'function') clearTimeout(pendingGraceTimer);
+      pendingGraceTimer = setTimeout(() => {
+        pendingGraceTimer = null;
+        if (currentUserId() === uid) void replayPendingProgressQueue({ immediate: true });
+      }, minDelay);
+    }
+    let synced = 0;
+    let lastRec = null;
+    for (const r of ready) {
+      if (currentUserId() !== uid || !state.auth?.authenticated) break;
+      const key = `${uid}:${r.bookId}`;
+      if (pendingInFlight.get(key)) {
+        await pendingInFlight.get(key);
+        continue;
+      }
+      const job = (async () => {
+        const headers = { 'X-FK115-User-Id': uid, 'X-FK115-Progress-Order': `${r.writerId}:${r.sequence}` };
+        try {
+          await api(`/api/v1/books/${encodeURIComponent(r.bookId)}/read-progress`, r.deleted
+            ? { method: 'DELETE', headers }
+            : { method: 'PATCH', body: { page: r.page, completed: Boolean(r.completed) }, headers });
+          if (currentUserId() === uid) {
+            removePendingIfUnchanged(uid, r.bookId, r.writerId, r.sequence);
+            synced += 1;
+            lastRec = r;
+          }
+        } catch (err) {
+          if (err?.status === 404 || err?.status === 400) removePendingIfUnchanged(uid, r.bookId, r.writerId, r.sequence);
+          else if (err?.status === 401 || err?.status === 403 || err?.recovered) throw err;
+        }
+      })();
+      const settled = job.finally(() => {
+        if (pendingInFlight.get(key) === settled) pendingInFlight.delete(key);
+      });
+      pendingInFlight.set(key, settled);
+      try {
+        await settled;
+      } catch (_) {
+        break;
+      }
+    }
+    if (synced > 0 && currentUserId() === uid && typeof handleReaderReturn === 'function') {
+      syncPendingProgressBadgesInDom(uid);
+      if (lastRec) void handleReaderReturn({ userId: uid, seriesId: lastRec.seriesId || '', bookId: lastRec.bookId || '' }, { skipReplay: true });
+    }
+    return synced;
+  }
+
   function patchSeriesCardProgress(cardEl, seriesObj) {
     if (!cardEl || !seriesObj) return;
     const thumb = cardEl.querySelector('.poster-thumb');
@@ -13466,9 +13916,11 @@
         el.remove();
       }
     };
-    const unread = Number(seriesObj.booksUnreadCount || 0);
+    const pendingOverlay = pendingSeriesCardOverlay(seriesObj);
+    const unread = pendingOverlay ? pendingOverlay.unread : Number(seriesObj.booksUnreadCount || 0);
     const total = Number(seriesObj.booksCount || 0);
-    const read = Number(seriesObj.booksReadCount || 0);
+    const read = pendingOverlay ? pendingOverlay.read : Number(seriesObj.booksReadCount || 0);
+    const hasPendingSync = Boolean(pendingOverlay && pendingOverlay.hasPending);
     const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
 
     let unreadBadge = thumb.querySelector('.poster-badge-top-right');
@@ -13482,6 +13934,19 @@
       unreadBadge.setAttribute('title', `${unread} 册未读`);
     } else if (unreadBadge) {
       removeEl(unreadBadge);
+    }
+
+    let pendingBadge = thumb.querySelector('.poster-badge-bottom-right');
+    if (hasPendingSync && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      if (!pendingBadge) {
+        pendingBadge = document.createElement('span');
+        pendingBadge.className = 'poster-badge-bottom-right';
+        pendingBadge.setAttribute('data-pending-sync-series', String(seriesObj.id || ''));
+        pendingBadge.textContent = '待同步';
+        thumb.appendChild(pendingBadge);
+      }
+    } else if (pendingBadge) {
+      removeEl(pendingBadge);
     }
 
     let progressBar = thumb.querySelector('.poster-progress-bar');
@@ -13533,17 +13998,28 @@
     }
   }
 
-  async function handleReaderReturn(detail, { failOnAccessError = false } = {}) {
+  async function handleReaderReturn(detail, { failOnAccessError = false, timeoutMs = 0, skipReplay = false } = {}) {
     const uid = currentUserId();
     if (!uid) return;
     const payload = detail && typeof detail === 'object' ? detail : {};
     if (payload.userId && String(payload.userId) !== uid) return;
+    if (!skipReplay && typeof replayPendingProgressQueue === 'function') {
+      void replayPendingProgressQueue();
+    }
 
     const rrSeq = ++readerReturnSeq;
     const seq = routeSeq;
     const pathname = location.pathname;
     const isStillCurrent = () => rrSeq === readerReturnSeq && seq === routeSeq && currentUserId() === uid && location.pathname === pathname;
-    const opts = { headers: { 'X-FK115-User-Id': uid } };
+    const explicitTimeoutMs = Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : (failOnAccessError && typeof AbortController === 'function'
+        ? (typeof resolveAuthTimeoutMs === 'function' ? resolveAuthTimeoutMs() : 8000)
+        : 0);
+    const timeoutController = explicitTimeoutMs > 0 && typeof AbortController === 'function' ? new AbortController() : null;
+    const opts = timeoutController
+      ? { headers: { 'X-FK115-User-Id': uid }, signal: timeoutController.signal }
+      : { headers: { 'X-FK115-User-Id': uid } };
     const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
     const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
     const restoreScroll = () => {
@@ -13569,7 +14045,7 @@
       }
     };
     const silentOpts = failOnAccessError
-      ? { silent: true, throwOnAccessError: true, throwOnError: true }
+      ? { silent: true, ...(timeoutController ? { signal: timeoutController.signal } : {}), throwOnAccessError: true, throwOnError: true }
       : { silent: true, throwOnAccessError: true };
     let failedClosed = false;
     const scheduleSyncRecheck = () => {
@@ -13588,7 +14064,7 @@
       }, 450);
     };
 
-    try {
+    const runReaderReturnTasks = async () => {
       // 1. Home (/): silently refresh Continue Reading + matching poster cards without resetting scroll
       if (pathname === '/' || pathname === '') {
         if (failOnAccessError) {
@@ -13753,7 +14229,11 @@
             return Boolean(sid) && !visibleIds.has(sid);
           });
           if (hasStaleCard && typeof renderCollectionDetail === 'function') {
-            await renderCollectionDetail(cid, { throwOnAccessError: true, throwOnError: true });
+            await renderCollectionDetail(cid, {
+              ...(timeoutController ? { signal: timeoutController.signal } : {}),
+              throwOnAccessError: true,
+              throwOnError: true,
+            });
             restoreScroll();
             return;
           }
@@ -13780,9 +14260,29 @@
         await renderHistory(silentOpts);
         return;
       }
+    };
+
+    try {
+      if (explicitTimeoutMs > 0 && typeof withRequestTimeout === 'function') {
+        await withRequestTimeout(runReaderReturnTasks, {
+          timeoutMs: explicitTimeoutMs,
+          controller: timeoutController,
+          code: 'BFCACHE_REFRESH_TIMEOUT',
+          message: '连接超时，无法刷新页面内容',
+        });
+      } else {
+        await runReaderReturnTasks();
+      }
     } catch (err) {
       if (!isStillCurrent()) return;
-      if (err && (err.status === 401 || err.status === 409)) return;
+      const isSessionRecovery = Boolean(
+        err && (
+          err.status === 401 ||
+          err.recovered ||
+          (err.status === 409 && err.code === 'USER_CONTEXT_MISMATCH')
+        ),
+      );
+      if (isSessionRecovery) return;
       if (isAccessRevokedError(err)) {
         failedClosed = true;
         clearProtectedDom();
@@ -13792,7 +14292,7 @@
       if (failOnAccessError) {
         failedClosed = true;
         clearProtectedDom();
-        renderBfcacheVisibilityRetry(err);
+        renderBfcacheVisibilityRetry(err, explicitTimeoutMs);
         return;
       }
       // Silent refresh must never disrupt reading flow with error toasts.
@@ -13868,34 +14368,121 @@
 
   let bfcacheMaskSeq = 0;
 
-  async function fetchBfcacheAuthStatus(authTimeoutMs) {
-    const ms = Number(authTimeoutMs) > 0 ? Number(authTimeoutMs) : 8000;
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const reqOpts = controller ? { allow401: true, signal: controller.signal } : { allow401: true };
-    if (typeof setTimeout !== 'function') {
-      return api('/admin/api/auth/status', reqOpts);
+  function resolveAuthTimeoutMs(overrideMs) {
+    if (Number(overrideMs) > 0) return Number(overrideMs);
+    if (typeof state !== 'undefined' && state && Number(state.authTimeoutMs) > 0) {
+      return Number(state.authTimeoutMs);
+    }
+    return 8000;
+  }
+
+  function createTimeoutError(code = 'REQUEST_TIMEOUT', message = '连接超时，请稍后重试') {
+    const err = new Error(message || '连接超时，请稍后重试');
+    err.code = code || 'REQUEST_TIMEOUT';
+    err.isTimeout = true;
+    return err;
+  }
+
+  async function withRequestTimeout(taskOrFn, {
+    timeoutMs = 8000,
+    controller = null,
+    code = 'REQUEST_TIMEOUT',
+    message = '连接超时，请稍后重试',
+  } = {}) {
+    const ms = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+    const activeController = controller || (ms > 0 && typeof AbortController === 'function' ? new AbortController() : null);
+    const signal = activeController ? activeController.signal : undefined;
+    const runTask = () => {
+      try {
+        return Promise.resolve(typeof taskOrFn === 'function' ? taskOrFn(signal) : taskOrFn);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    if (ms <= 0 || typeof setTimeout !== 'function') {
+      return runTask();
     }
     let timer = null;
+    let timedOut = false;
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
-        if (controller) {
-          try { controller.abort(); } catch (_) { /* ignore */ }
+        timedOut = true;
+        const timeoutErr = createTimeoutError(code, message);
+        if (activeController && typeof activeController.abort === 'function') {
+          try { activeController.abort(); } catch (_) { /* ignore */ }
         }
-        const err = new Error('auth status check timed out');
-        err.code = 'AUTH_STATUS_TIMEOUT';
-        err.isTimeout = true;
-        reject(err);
+        reject(timeoutErr);
       }, ms);
     });
+    const taskPromise = runTask().catch((err) => {
+      if (timedOut) {
+        throw createTimeoutError(code, message);
+      }
+      throw err;
+    });
     try {
-      return await Promise.race([api('/admin/api/auth/status', reqOpts), timeoutPromise]);
+      return await Promise.race([taskPromise, timeoutPromise]);
     } finally {
       if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
     }
   }
 
-  function renderBfcacheVisibilityRetry(err) {
-    const rawMsg = (err && err.message) ? String(err.message) : '网络异常';
+  function unauthAuthState(claimed, recovered) {
+    return {
+      claimed: Boolean(claimed),
+      authenticated: false,
+      userId: '',
+      username: '',
+      isAdmin: false,
+      allowNsfw: false,
+      showNsfw: false,
+      ...(recovered ? { recoveredUnauthorized: true } : {}),
+    };
+  }
+
+  function isAdminAuth(auth) {
+    return Boolean(auth && (auth.isAdmin === true || auth.role === 'admin'));
+  }
+
+  function isReaderReturnCoveredPath(pathname) {
+    const p = String(pathname || '/');
+    return p === '/' || p === '' || p === '/libraries' || p.startsWith('/libraries/') ||
+      /^\/(series|collections|readlists)\/[^/]+$/.test(p) || /^\/books?\/[^/]+$/.test(p) || p === '/history';
+  }
+
+  function renderRetryActionsLock(retryBtn, run) {
+    if (!retryBtn) return;
+    let busy = false;
+    retryBtn.disabled = false;
+    retryBtn.textContent = '重试';
+    retryBtn.onclick = () => {
+      if (busy || retryBtn.disabled) return;
+      busy = true;
+      retryBtn.disabled = true;
+      retryBtn.textContent = '重试中…';
+      return Promise.resolve(run()).finally(() => {
+        busy = false;
+        if (retryBtn.isConnected !== false) {
+          retryBtn.disabled = false;
+          retryBtn.textContent = '重试';
+        }
+      });
+    };
+  }
+
+  async function fetchBfcacheAuthStatus(authTimeoutMs) {
+    const hasExplicit = Number(authTimeoutMs) > 0 || (typeof state !== 'undefined' && Number(state?.authTimeoutMs) > 0);
+    const ms = hasExplicit ? resolveAuthTimeoutMs(authTimeoutMs) : (typeof AbortController === 'function' ? resolveAuthTimeoutMs() : 0);
+    if (ms <= 0) return api('/admin/api/auth/status', { allow401: true });
+    return withRequestTimeout(
+      (signal) => api('/admin/api/auth/status', signal ? { allow401: true, signal } : { allow401: true }),
+      { timeoutMs: ms, code: 'AUTH_STATUS_TIMEOUT', message: '登录状态复核超时，请稍后重试。' },
+    );
+  }
+
+  function renderBfcacheVisibilityRetry(err, authTimeoutMs) {
+    const isTimeout = Boolean(err && (err.isTimeout || err.code === 'BFCACHE_REFRESH_TIMEOUT' || err.code === 'REQUEST_TIMEOUT'));
+    const rawMsg = isTimeout ? '连接超时，请稍后重试' : (err?.message ? String(err.message) : '网络异常');
     const safeMsg = typeof esc === 'function' ? esc(rawMsg) : rawMsg;
     const body = `
       <section class="section">
@@ -13907,7 +14494,7 @@
           </div>
         </div>
       </section>`;
-    if (typeof renderShell === 'function' && state.auth && state.auth.authenticated) {
+    if (typeof renderShell === 'function' && state.auth?.authenticated) {
       renderShell('', body);
     } else {
       const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
@@ -13917,16 +14504,25 @@
       unmaskApp();
     }
     if (typeof document !== 'undefined') document.title = 'MangaAlpha';
-    const retryBtn = typeof document !== 'undefined' ? document.getElementById('btn-bfcache-retry') : null;
-    if (retryBtn) {
-      retryBtn.disabled = false;
-      retryBtn.textContent = '重试';
-      retryBtn.onclick = () => route();
+    renderRetryActionsLock(
+      typeof document !== 'undefined' ? document.getElementById('btn-bfcache-retry') : null,
+      () => (Number(authTimeoutMs) > 0 ? route({ reuseAuth: false, authTimeoutMs }) : route()),
+    );
+  }
+
+  function redirectUnauthLocation(claimed) {
+    if (typeof navigate === 'function' && typeof location !== 'undefined' && location) {
+      const target = claimed
+        ? (location.pathname !== '/login' ? `/login?redirect=${encodeURIComponent((location.pathname || '/') + (location.search || ''))}` : '/login')
+        : '/setup';
+      navigate(target, true);
+    } else {
+      return route();
     }
   }
 
   function renderBfcacheAuthRetry(err, authTimeoutMs, expectedSeq) {
-    const isTimeout = Boolean(err && (err.isTimeout || err.code === 'AUTH_STATUS_TIMEOUT'));
+    const isTimeout = Boolean(err && (err.isTimeout || err.code === 'AUTH_STATUS_TIMEOUT' || err.code === 'REQUEST_TIMEOUT'));
     const msg = isTimeout
       ? '登录状态复核超时，请稍后重试。'
       : '暂时无法验证登录状态，请检查网络或稍后重试。';
@@ -13939,6 +14535,7 @@
             <p style="margin:0 0 16px;color:var(--text-secondary)">${msg}</p>
             <div style="display:flex;flex-wrap:wrap;gap:8px">
               <button type="button" class="btn btn-primary" id="btn-bfcache-retry">重试</button>
+              <a href="/" data-nav class="btn">返回首页</a>
               <a href="/login" data-nav class="btn">前往登录</a>
             </div>
           </div>
@@ -13948,10 +14545,12 @@
     if (typeof document !== 'undefined') document.title = 'MangaAlpha';
     const retryBtn = typeof document !== 'undefined' ? document.getElementById('btn-bfcache-retry') : null;
     if (retryBtn) {
+      let busy = false;
       retryBtn.disabled = false;
       retryBtn.textContent = '重试';
       retryBtn.onclick = async () => {
-        if (retryBtn.disabled) return;
+        if (busy || retryBtn.disabled) return;
+        busy = true;
         retryBtn.disabled = true;
         retryBtn.textContent = '复核中…';
         try {
@@ -13960,44 +14559,48 @@
           if (st && typeof st === 'object') {
             state.auth = st;
             state.authCheckedAt = Date.now();
+            if (st.authenticated && typeof bumpCoverVersion === 'function') bumpCoverVersion();
           }
           clearProtectedDom();
-          await route();
+          await route({ reuseAuth: true, ...(Number(authTimeoutMs) > 0 ? { authTimeoutMs } : {}) });
         } catch (retryErr) {
           if (expectedSeq !== routeSeq) return;
           state.authCheckedAt = 0;
-          state.auth = {
-            claimed: Boolean(state.auth && state.auth.claimed),
-            authenticated: false,
-            userId: '',
-            username: '',
-          };
+          const isAuthDenied = Boolean(retryErr && (retryErr.status === 401 || retryErr.status === 403));
+          state.auth = unauthAuthState(state.auth?.claimed, isAuthDenied);
           clearProtectedDom();
+          if (isAuthDenied) return redirectUnauthLocation(state.auth.claimed);
           renderBfcacheAuthRetry(retryErr, authTimeoutMs, expectedSeq);
+        } finally {
+          busy = false;
         }
       };
     }
   }
 
-  async function handleBfcacheReturn({ authTimeoutMs = 8000 } = {}) {
+  async function handleBfcacheReturn({ authTimeoutMs } = {}) {
+    const effectiveTimeoutMs = Number(authTimeoutMs) > 0 || (typeof state !== 'undefined' && Number(state?.authTimeoutMs) > 0)
+      ? resolveAuthTimeoutMs(authTimeoutMs)
+      : (typeof AbortController === 'function' ? resolveAuthTimeoutMs() : 0);
     const seq = routeSeq;
     const prevUid = currentUserId();
-    const prevAuth = Boolean(state.auth && state.auth.authenticated);
-    const prevShowNsfw = Boolean(state.auth && state.auth.showNsfw);
+    const prevAuthObj = state?.auth || {};
+    const prevIsAdmin = isAdminAuth(prevAuthObj);
+    const prevAllowNsfw = Boolean(prevAuthObj.allowNsfw);
+    const prevShowNsfw = Boolean(prevAuthObj.showNsfw);
     const returnHint = prevUid ? consumeWebReaderReturnHint(prevUid) : null;
     state.authCheckedAt = 0;
-    if (!prevAuth) {
+    if (!prevAuthObj.authenticated) {
       clearProtectedDom();
       await route();
       return;
     }
     const maskToken = ++bfcacheMaskSeq;
-    // Synchronously hide the old bfcache DOM until the account and permissions are
-    // re-verified. The scroll height is preserved so a legitimate restore does not jump.
+    // Synchronously hide the old bfcache DOM until the account and permissions are re-verified.
     maskApp();
     let st;
     try {
-      st = await fetchBfcacheAuthStatus(authTimeoutMs);
+      st = await fetchBfcacheAuthStatus(effectiveTimeoutMs);
     } catch (err) {
       if (seq !== routeSeq || maskToken !== bfcacheMaskSeq) {
         if (maskToken === bfcacheMaskSeq) unmaskApp();
@@ -14005,33 +14608,97 @@
       }
       clearProtectedDom();
       state.authCheckedAt = 0;
-      // Keep `claimed` so a transient 503 or timeout does not bounce a configured server to /setup.
-      state.auth = {
-        claimed: Boolean(state.auth && state.auth.claimed),
-        authenticated: false,
-        userId: '',
-        username: '',
-      };
-      renderBfcacheAuthRetry(err, authTimeoutMs, seq);
+      if (err?.status === 401 || err?.status === 403) {
+        state.auth = unauthAuthState(prevAuthObj.claimed, true);
+        await redirectUnauthLocation(state.auth.claimed);
+        return;
+      }
+      state.auth = unauthAuthState(prevAuthObj.claimed);
+      renderBfcacheAuthRetry(err, effectiveTimeoutMs, seq);
       return;
     }
     if (seq !== routeSeq || maskToken !== bfcacheMaskSeq) {
-      // A newer route is already painting; only restore visibility if no newer mask owns #app.
       if (maskToken === bfcacheMaskSeq) unmaskApp();
       return;
     }
-    if (!st || !st.claimed || !st.authenticated ||
-        String(st.userId || '') !== prevUid || Boolean(st.showNsfw) !== prevShowNsfw) {
+    if (!st?.claimed || !st?.authenticated || String(st.userId || '') !== prevUid) {
+      state.auth = (st && typeof st === 'object') ? st : unauthAuthState(false);
+      if (st?.authenticated && typeof bumpCoverVersion === 'function') bumpCoverVersion();
       clearProtectedDom();
       await route();
       return;
     }
+    const permChanged = isAdminAuth(st) !== prevIsAdmin || Boolean(st.allowNsfw) !== prevAllowNsfw || Boolean(st.showNsfw) !== prevShowNsfw;
+    const routeUncovered = typeof location !== 'undefined' && typeof location?.pathname === 'string' && !isReaderReturnCoveredPath(location.pathname);
     state.auth = st;
     state.authCheckedAt = Date.now();
+    if (permChanged || routeUncovered) {
+      if (permChanged && typeof bumpCoverVersion === 'function') bumpCoverVersion();
+      clearProtectedDom();
+      if (typeof replayPendingProgressQueue === 'function') void replayPendingProgressQueue();
+      await route({ reuseAuth: true });
+      return;
+    }
     try {
-      await handleReaderReturn(returnHint || {}, { failOnAccessError: true });
+      await handleReaderReturn(returnHint || {}, effectiveTimeoutMs > 0 ? { failOnAccessError: true, timeoutMs: effectiveTimeoutMs } : { failOnAccessError: true });
     } finally {
       if (maskToken === bfcacheMaskSeq) unmaskApp();
+    }
+  }
+
+  let lastVisibilityAuthCheckAt = 0;
+  let visibilityAuthCheckInFlight = null;
+
+  async function handleVisibilityAuthCheck({ authTimeoutMs, minIntervalMs = 5000 } = {}) {
+    if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') return;
+    const prevAuthObj = state?.auth || {};
+    const prevUid = currentUserId();
+    if (!prevAuthObj.authenticated || !prevUid) return;
+    if (typeof location !== 'undefined' && /^\/(login|setup)\/?$/.test(location?.pathname || '')) return;
+    if (visibilityAuthCheckInFlight) return visibilityAuthCheckInFlight;
+    const now = Date.now();
+    const gap = Number(minIntervalMs) >= 0 ? Number(minIntervalMs) : 5000;
+    if (gap > 0 && lastVisibilityAuthCheckAt > 0 && (now - lastVisibilityAuthCheckAt) < gap) return;
+    lastVisibilityAuthCheckAt = now;
+    const seq = routeSeq;
+    const prevIsAdmin = isAdminAuth(prevAuthObj);
+    const prevAllowNsfw = Boolean(prevAuthObj.allowNsfw);
+    const prevShowNsfw = Boolean(prevAuthObj.showNsfw);
+    const runCheck = (async () => {
+      let st;
+      try {
+        st = await fetchBfcacheAuthStatus(authTimeoutMs);
+      } catch (err) {
+        if (seq !== routeSeq || !err || err.status !== 401) return;
+        clearProtectedDom();
+        if (err.recovered) return;
+        if (typeof recoverUnauthorized === 'function') {
+          recoverUnauthorized({ error: err.code || 'UNAUTHORIZED' });
+          return;
+        }
+        state.auth = unauthAuthState(prevAuthObj.claimed);
+        await route();
+        return;
+      }
+      if (seq !== routeSeq) return;
+      const unauthOrSwitched = !st?.claimed || !st?.authenticated || String(st.userId || '') !== prevUid;
+      const downgraded = isAdminAuth(st) !== prevIsAdmin || Boolean(st.allowNsfw) !== prevAllowNsfw || Boolean(st.showNsfw) !== prevShowNsfw;
+      if (unauthOrSwitched || downgraded) {
+        state.authCheckedAt = unauthOrSwitched ? 0 : Date.now();
+        state.auth = (!st?.claimed || !st?.authenticated) ? unauthAuthState(st?.claimed, true) : st;
+        if (st?.authenticated && typeof bumpCoverVersion === 'function') bumpCoverVersion();
+        clearProtectedDom();
+        await route({ reuseAuth: Boolean(st?.authenticated) });
+        return;
+      }
+      state.auth = st;
+      state.authCheckedAt = Date.now();
+    })();
+    visibilityAuthCheckInFlight = runCheck;
+    try {
+      await runCheck;
+    } finally {
+      if (visibilityAuthCheckInFlight === runCheck) visibilityAuthCheckInFlight = null;
     }
   }
 
@@ -14041,7 +14708,11 @@
         handleReaderReturn(event && event.detail ? event.detail : {});
       });
       window.addEventListener('pageshow', (event) => {
-        if (event && event.persisted) void handleBfcacheReturn();
+        if (event && event.persisted) {
+          void handleBfcacheReturn();
+        } else if (typeof replayPendingProgressQueue === 'function') {
+          void replayPendingProgressQueue();
+        }
       });
     }
     window.__mangaalphaOnReaderReturn = (detail) => handleReaderReturn(detail || {});
@@ -14080,7 +14751,7 @@
   }
 
   let routeSeq = 0;
-  async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = undefined } = {}) {
+  async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = undefined, authTimeoutMs = undefined } = {}) {
     if (shelfAnchor === undefined) {
       try {
         shelfAnchor = (typeof history !== 'undefined' && history.state) ? (history.state.shelfAnchor ?? null) : null;
@@ -14112,13 +14783,91 @@
     const needsAuth = !reuseAuth || !prevAuthenticated || !state.authCheckedAt ||
       Date.now() - state.authCheckedAt >= 60000 || /^\/(login|setup|account|admin)\/?$/.test(p);
     if (needsAuth) {
+      let authErr = null;
+      const wasUnauthRecovery = Boolean(state.auth?.recoveredUnauthorized);
+      if (state.auth?.recoveredUnauthorized) delete state.auth.recoveredUnauthorized;
+      const ms = Number(authTimeoutMs) > 0
+        ? Number(authTimeoutMs)
+        : (Number(state?.authTimeoutMs) > 0 ? Number(state.authTimeoutMs) : (typeof AbortController === 'function' ? 8000 : 0));
       try {
-        const st = await api('/admin/api/auth/status', { allow401: true });
+        let st;
+        if (typeof fetchBfcacheAuthStatus === 'function' && ms > 0) {
+          st = await fetchBfcacheAuthStatus(ms);
+        } else if (ms > 0 && typeof setTimeout === 'function') {
+          const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+          let timer = null;
+          let timedOut = false;
+          const mkTimeout = () => Object.assign(new Error('登录状态复核超时，请稍后重试。'), { code: 'AUTH_STATUS_TIMEOUT', isTimeout: true });
+          const tp = new Promise((_, rej) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              ctrl?.abort?.();
+              rej(mkTimeout());
+            }, ms);
+          });
+          const rp = Promise.resolve(api('/admin/api/auth/status', ctrl ? { allow401: true, signal: ctrl.signal } : { allow401: true }))
+            .catch((e) => {
+              if (timedOut) throw mkTimeout();
+              throw e;
+            });
+          try {
+            st = await Promise.race([rp, tp]);
+          } finally {
+            if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+          }
+        } else {
+          st = await api('/admin/api/auth/status', { allow401: true });
+        }
         if (seq !== routeSeq) return;
         state.auth = st || { claimed: false, authenticated: false, username: '' };
         state.authCheckedAt = Date.now();
-      } catch (_) {
-        if (seq === routeSeq) state.authCheckedAt = 0;
+      } catch (err) {
+        if (seq !== routeSeq) return;
+        state.authCheckedAt = 0;
+        if (err?.status === 401 || err?.status === 403) {
+          state.auth = typeof unauthAuthState === 'function'
+            ? unauthAuthState(state.auth?.claimed)
+            : { claimed: Boolean(state.auth?.claimed), authenticated: false, userId: '', username: '' };
+        } else if (!(p === '/login' && state.auth?.claimed === true && !state.auth.authenticated && wasUnauthRecovery)) {
+          authErr = err;
+        }
+      }
+      if (seq !== routeSeq) return;
+      if (authErr) {
+        if (typeof clearProtectedDom === 'function') clearProtectedDom();
+        state.auth = typeof unauthAuthState === 'function'
+          ? unauthAuthState(state.auth?.claimed)
+          : { claimed: Boolean(state.auth?.claimed), authenticated: false, userId: '', username: '' };
+        if (typeof renderBfcacheAuthRetry === 'function') {
+          renderBfcacheAuthRetry(authErr, ms || 8000, seq);
+        } else {
+          const msg = (authErr.isTimeout || authErr.code === 'AUTH_STATUS_TIMEOUT' || authErr.code === 'REQUEST_TIMEOUT')
+            ? '连接超时，请稍后重试。'
+            : '暂时无法验证登录状态，请检查网络或稍后重试。';
+          const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+          if (appEl) {
+            appEl.innerHTML = `<div class="auth-screen"><div class="auth-card"><h2>登录状态复核失败</h2><p>${msg}</p><button type="button" class="btn btn-primary" id="btn-bfcache-retry">重试</button><a href="/" data-nav class="btn">返回首页</a></div></div>`;
+            if (appEl.style) appEl.style.visibility = '';
+            appEl.removeAttribute?.('inert');
+          }
+          if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+          const btn = typeof document !== 'undefined' ? document.getElementById('btn-bfcache-retry') : null;
+          if (btn) {
+            let busy = false;
+            btn.disabled = false;
+            btn.onclick = () => {
+              if (!busy && !btn.disabled) {
+                busy = true;
+                btn.disabled = true;
+                btn.textContent = '复核中…';
+                return Promise.resolve(route({ reuseAuth: false, scrollTop, shelfAnchor, authTimeoutMs })).finally(() => {
+                  busy = false;
+                });
+              }
+            };
+          }
+        }
+        return;
       }
     }
 
@@ -14167,6 +14916,9 @@
           void handleReaderReturn(hint);
         }, 450);
       }
+    }
+    if (state.auth && state.auth.authenticated && nextUserId && typeof replayPendingProgressQueue === 'function') {
+      void replayPendingProgressQueue();
     }
     if (state.seriesBooks && !isSeriesPath(state.seriesBooks.seriesId)) state.seriesBooks = null;
     if (!state.auth.claimed) {

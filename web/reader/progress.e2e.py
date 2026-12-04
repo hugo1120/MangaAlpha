@@ -238,16 +238,19 @@ def parallel_startup(fixture):
     first_page = base + "/pages/3"
     api_paths = {
         "/api/v2/users/me", "/api/v1/client-settings/user/list", series, base,
-        base + "/pages", base + "/previous", base + "/next", first_page,
+        base + "/pages", first_page,
     }
+    neighbor_paths = {base + "/previous", base + "/next"}
     with reader_page(fixture) as page:
-        held, full_list, requests = {}, [], []
+        held, neighbors, full_list, requests = {}, {}, [], []
         chunks = set()
 
         def hold(route):
             url = urlsplit(route.request.url)
             if url.path in api_paths and url.path not in held:
                 held[url.path] = route
+            elif url.path in neighbor_paths and url.path not in neighbors:
+                neighbors[url.path] = route
             elif url.path == series + "/books" and parse_qs(url.query).get("unpaged") == ["true"]:
                 full_list.append(route)
             else:
@@ -269,11 +272,20 @@ def parallel_startup(fixture):
         while set(held) != api_paths or not expected_chunks <= chunks:
             assert time.monotonic() < deadline, (api_paths - set(held), expected_chunks - chunks)
             page.wait_for_timeout(20)
+        assert not neighbors, f"neighbor prefetches started before /pages settled: {set(neighbors)}"
         assert parse_qs(urlsplit(held[first_page].request.url).query)["updateProgress"] == ["false"]
         for route in held.values():
             route.continue_()
         expect(page.get_by_role("img", name="Page #3", exact=True)).to_be_visible()
         expect_page(page, 3)
+        while set(neighbors) != neighbor_paths:
+            assert time.monotonic() < deadline, neighbor_paths - set(neighbors)
+            page.wait_for_timeout(20)
+        for route in neighbors.values():
+            route.continue_()
+        while len(full_list) < 1:
+            assert time.monotonic() < deadline, "full chapter list was not requested after neighbors"
+            page.wait_for_timeout(20)
         assert len(full_list) == 1, "full chapter list must be pending when the page renders"
         first_page_requests = [url.query for url in requests if url.path == first_page]
         assert len(first_page_requests) == 1, first_page_requests
@@ -511,7 +523,9 @@ def unload_while_patch_in_flight(fixture):
             fixture.assert_saved(book, 4)
             rows = fixture.progress_rows(book)
             assert len(rows) == 1 and rows[0][3:5] == (0, 4), rows
-            page.wait_for_function("""() => !Object.keys(sessionStorage)
+            page.wait_for_function("""() => !Object.keys(localStorage)
+                .some(key => key.startsWith('fk115_reader_pending_progress_v1:')) &&
+                !Object.keys(sessionStorage)
                 .some(key => key.startsWith('fk115_reader_pending_progress_v1:'))""")
     print("PASS real navigation with an older PATCH held (latest keepalive and reload replay both saved page 4)")
 

@@ -109,8 +109,10 @@ func TestPrecompressedStaticAssetsAndSizes(t *testing.T) {
 		combinedBestCompression, float64(combinedBestCompression)/1024,
 		rawSizes["/ui/app.js"]+rawSizes["/ui/app.css"],
 	)
-	if combinedBestCompression >= 185*1024 {
-		t.Fatalf("combined app.js + app.css gzipped size = %d B, want < %d B", combinedBestCompression, 185*1024)
+	// Budget increased from 185 KiB to 210 KiB to accommodate v3.4~v3.8 Kobo/e-ink,
+	// multi-source dictionary, and reader resilience/bfcache/pending-progress features.
+	if combinedBestCompression >= 210*1024 {
+		t.Fatalf("combined app.js + app.css gzipped size = %d B, want < %d B", combinedBestCompression, 210*1024)
 	}
 	if combinedBestCompression >= combinedBestSpeed {
 		t.Fatalf("expected BestCompression (%d B) < BestSpeed (%d B)", combinedBestCompression, combinedBestSpeed)

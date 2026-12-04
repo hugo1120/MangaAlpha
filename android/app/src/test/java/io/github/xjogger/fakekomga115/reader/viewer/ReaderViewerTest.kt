@@ -11,15 +11,19 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
+import io.github.xjogger.fakekomga115.readerHalfNumber
+import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
@@ -31,9 +35,14 @@ import io.github.xjogger.fakekomga115.reader.model.TapAction
 import io.github.xjogger.fakekomga115.reader.model.TapInvert
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
+import io.github.xjogger.fakekomga115.reader.ui.SmartOsWaterRipple
+import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
@@ -47,6 +56,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -152,6 +162,457 @@ class ReaderViewerTest {
     }
 
     @Test
+    fun standardModeWithoutTransitionsSnapsForHorizontalAndVerticalInput() {
+        val pages = (1..3).map { ReaderPage(it, null) }
+        for (mode in listOf(ReadingMode.LEFT_TO_RIGHT, ReadingMode.RIGHT_TO_LEFT, ReadingMode.VERTICAL)) {
+            withViewer(mode, pages = pages, pageTransitions = false) { viewer, events, _ ->
+                val pager = pager(viewer)
+                assertFalse(pager.isUserInputEnabled)
+                swipe(viewer.view, right = mode == ReadingMode.RIGHT_TO_LEFT, settle = false, vertical = mode == ReadingMode.VERTICAL)
+                assertEquals(2, events.selectedPage)
+                assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager.scrollState)
+                tap(viewer.view, if (mode == ReadingMode.RIGHT_TO_LEFT) .9f else .1f, .15f)
+                assertEquals(1, events.selectedPage)
+                val forward = readerKeyDirection(KeyEvent.KEYCODE_VOLUME_DOWN, mode, false, true, false)
+                viewer.move(checkNotNull(forward))
+                assertEquals(2, events.selectedPage)
+                assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager.scrollState)
+            }
+        }
+    }
+
+    @Test
+    fun allHorizontalTapLayoutsAndVolumeKeysPanImmediatelyBeforeTurningThePage() {
+        val pages = (1..2).map { ReaderPage(it, PageSize(1600, 600)) }
+        for (eink in listOf(false, true)) {
+            withViewer(
+                ReadingMode.LEFT_TO_RIGHT, pages = pages, pageTransitions = false, einkMode = eink,
+                configure = { it.copy(navigateToPan = true) },
+            ) { viewer, events, _ ->
+                val image = tiledImage(viewer, 1)
+                val bitmap = Bitmap.createBitmap(1600, 600, Bitmap.Config.ARGB_8888)
+                val frame = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(frame)
+                try {
+                    image.setImage(ImageSource.cachedBitmap(bitmap))
+                    for (layout in listOf(TapLayout.DEFAULT, TapLayout.KINDLISH, TapLayout.L_SHAPED, TapLayout.EDGE)) {
+                        events.tapLayout = layout
+                        image.setScaleAndCenter(1f, PointF(300f, 300f))
+                        image.draw(canvas)
+                        tap(viewer.view, .9f, .8f)
+                        image.draw(canvas)
+                        assertEquals(1, events.selectedPage)
+                        assertEquals("$layout in eink=$eink", 300f + image.width, checkNotNull(image.center).x, 1f)
+                        assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager(viewer).scrollState)
+                    }
+                    val forward = checkNotNull(readerKeyDirection(KeyEvent.KEYCODE_VOLUME_DOWN, ReadingMode.LEFT_TO_RIGHT, eink, true, false))
+                    viewer.move(forward)
+                    image.draw(canvas)
+                    assertEquals(300f + 2 * image.width, checkNotNull(image.center).x, 1f)
+                    assertEquals(1, events.selectedPage)
+                    image.setScaleAndCenter(1f, PointF(1600f, 300f))
+                    image.draw(canvas)
+                    viewer.move(forward)
+                    assertEquals(2, events.selectedPage)
+                    assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager(viewer).scrollState)
+                } finally {
+                    image.recycle()
+                    frame.recycle()
+                    bitmap.recycle()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun instantSwipeLeavesPinchAndZoomedDragWithTheImage() {
+        val pages = (1..2).map { ReaderPage(it, PageSize(1600, 600)) }
+        withViewer(ReadingMode.LEFT_TO_RIGHT, pages = pages, pageTransitions = false) { viewer, events, _ ->
+            val image = tiledImage(viewer, 1)
+            val bitmap = Bitmap.createBitmap(1600, 600, Bitmap.Config.ARGB_8888)
+            val frame = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(frame)
+            try {
+                image.setImage(ImageSource.cachedBitmap(bitmap))
+                image.setScaleAndCenter(.6f, PointF(800f, 300f))
+                image.draw(canvas)
+                val before = image.scale
+                pinch(viewer.view)
+                image.draw(canvas)
+                assertTrue(image.scale > before)
+                assertEquals(1, events.selectedPage)
+                val center = checkNotNull(image.center).x
+                swipe(viewer.view, right = false, distance = .35f, settle = false)
+                assertTrue(checkNotNull(image.center).x > center)
+                assertEquals(1, events.selectedPage)
+                assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager(viewer).scrollState)
+            } finally {
+                image.recycle()
+                frame.recycle()
+                bitmap.recycle()
+            }
+        }
+    }
+
+    @Test
+    fun rippleIsSentBeforeValidTurnsAndFullRefreshTakesItsPlaceAtTheInterval() {
+        val effects = mutableListOf<String>()
+        lateinit var pager: ViewPager2
+        val ripple = SmartOsWaterRipple { effects += "$it at ${pager.currentItem}" }
+        val pages = listOf(ReaderPage(1, PageSize(1200, 900)), ReaderPage(2, PageSize(600, 900)))
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT, pages = pages, pageTransitions = true, ripple = ripple,
+            configure = { it.copy(waterRippleMode = WaterRippleMode.STANDARD, dualPageSplit = true) },
+        ) { viewer, events, _ ->
+            pager = pager(viewer)
+            events.refreshEvery = 2
+            events.onRefresh = { effects += "refresh at ${pager.currentItem}" }
+            assertTrue(effects.isEmpty())
+            assertFalse(pager.isUserInputEnabled)
+
+            swipe(viewer.view, right = false, settle = false)
+            assertEquals(ReaderPosition(1, PageHalf.RIGHT), viewer.position)
+            assertEquals(listOf("next-effect-type 65 at 1"), effects)
+            viewer.move(true)
+            assertEquals(ReaderPosition(2), viewer.position)
+            assertEquals(listOf("next-effect-type 65 at 1", "refresh at 3"), effects)
+            viewer.move(true)
+            viewer.move(false)
+            viewer.seek(1)
+            assertEquals(2, events.validTurns)
+            assertEquals(2, effects.size)
+            assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager.scrollState)
+        }
+    }
+
+    @Test
+    fun neighborSplitKeepsTheCurrentHolderAndZoomCenter() {
+        val gate = CompletableDeferred<Unit>()
+        val wide = png(1200, 600)
+        val pages = listOf(ReaderPage(1, PageSize(400, 800)), ReaderPage(2, null), ReaderPage(3, PageSize(400, 800)))
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT, pages = pages,
+            configure = { it.copy(dualPageSplit = true) },
+            fetchImage = { number ->
+                if (number != 2) awaitCancellation()
+                gate.await()
+                wide
+            },
+        ) { viewer, _, _ ->
+            val pager = pager(viewer)
+            val holder = row(viewer, 1)
+            val image = tiledImage(viewer, 1)
+            val bitmap = Bitmap.createBitmap(400, 800, Bitmap.Config.ARGB_8888)
+            val frame = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
+            try {
+                image.setImage(ImageSource.cachedBitmap(bitmap))
+                image.setScaleAndCenter(2f, PointF(180f, 425f))
+                image.draw(Canvas(frame))
+                val center = checkNotNull(image.center)
+                val scale = image.scale
+                gate.complete(Unit)
+                eventually {
+                    layout(viewer.view)
+                    pager.adapter?.itemCount == 6
+                }
+                assertSame(holder, row(viewer, 1))
+                assertSame(image, tiledImage(viewer, 1))
+                assertEquals(scale, image.scale)
+                assertEquals(center, image.center)
+                assertEquals(1, pager.currentItem)
+            } finally {
+                image.recycle()
+                frame.recycle()
+                bitmap.recycle()
+            }
+        }
+    }
+
+    @Test
+    fun rebuiltPagerRestoresTheExactHalfAndBackwardTurnStartsOnTheSecondHalf() {
+        val pages = listOf(ReaderPage(1, PageSize(1200, 900)), ReaderPage(2, PageSize(600, 900)), ReaderPage(3, null))
+        for (mode in listOf(ReadingMode.LEFT_TO_RIGHT, ReadingMode.RIGHT_TO_LEFT)) {
+            val configure: (ViewerSpec) -> ViewerSpec = { it.copy(dualPageSplit = true) }
+            val first = if (mode == ReadingMode.RIGHT_TO_LEFT) PageHalf.RIGHT else PageHalf.LEFT
+            val second = if (first == PageHalf.LEFT) PageHalf.RIGHT else PageHalf.LEFT
+            lateinit var saved: ReaderPosition
+            withViewer(mode, pages = pages, pageTransitions = false, configure = configure) { viewer, _, _ ->
+                assertEquals(ReaderPosition(1, first), viewer.position)
+                viewer.move(true)
+                assertEquals(ReaderPosition(1, second), viewer.position)
+                viewer.move(true)
+                assertEquals(ReaderPosition(2), viewer.position)
+                viewer.move(false)
+                saved = checkNotNull(viewer.position)
+                assertEquals(ReaderPosition(1, second), saved)
+            }
+            withViewer(mode, pages = pages, start = saved, configure = configure) { viewer, _, _ ->
+                assertEquals(saved, viewer.position)
+                assertEquals(2, pager(viewer).currentItem)
+            }
+        }
+    }
+
+    @Test
+    fun restoredHalfWaitsForDimensionsWithoutEmittingAPageTurnEffect() {
+        val gate = CompletableDeferred<Unit>()
+        val wide = png(1200, 600)
+        val pages = listOf(ReaderPage(1, null), ReaderPage(2, PageSize(400, 800)))
+        val effects = mutableListOf<String>()
+        val saved = ReaderPosition(1, PageHalf.RIGHT)
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT, pages = pages, start = saved, ripple = SmartOsWaterRipple { effects += it },
+            configure = { it.copy(dualPageSplit = true, waterRippleMode = WaterRippleMode.FAST) },
+            fetchImage = { number ->
+                if (number != 1) awaitCancellation()
+                gate.await()
+                wide
+            },
+        ) { viewer, events, _ ->
+            val pager = pager(viewer)
+            assertEquals(saved, viewer.position)
+            assertEquals(1, pager.currentItem)
+            gate.complete(Unit)
+            eventually {
+                layout(viewer.view)
+                pager.currentItem == 2
+            }
+            assertEquals(saved, viewer.position)
+            assertEquals(0, events.validTurns)
+            assertTrue(effects.isEmpty())
+        }
+    }
+
+    @Test
+    fun doublePagesRepageKeepsFocusOnSpreadStart() {
+        val gate = CompletableDeferred<Unit>()
+        val regular = png(400, 800)
+        val wide = png(1200, 600)
+        val pages = listOf(ReaderPage(1, PageSize(400, 800)), ReaderPage(2, null), ReaderPage(3, PageSize(400, 800)))
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT, pages = pages,
+            configure = { it.copy(doublePages = true) },
+            fetchImage = { number ->
+                when (number) {
+                    1 -> regular
+                    2 -> {
+                        gate.await()
+                        wide
+                    }
+                    else -> awaitCancellation()
+                }
+            },
+        ) { viewer, _, _ ->
+            val pager = pager(viewer)
+            assertEquals(1, pager.currentItem)
+            assertEquals(ReaderPosition(1), viewer.position)
+            gate.complete(Unit)
+            eventually {
+                layout(viewer.view)
+                pager.adapter?.itemCount == 5
+            }
+            assertEquals(ReaderPosition(1), viewer.position)
+            assertEquals(1, pager.currentItem)
+        }
+    }
+
+    @Test
+    fun einkLiveFilterSwitchingAppliesAndClearsResampledBaseWithoutStallingDeferredLoad() {
+        val pageBytes = png(800, 1200)
+        val rendered = mutableListOf<DownsampleFilter>()
+        val renderBase: (InputStream, Rect?, Boolean, Int, Int, DownsampleFilter, Int) -> Bitmap? =
+            { _, _, _, width, height, filter, _ ->
+                synchronized(rendered) { rendered += filter }
+                Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            }
+        fun tiledPage(viewer: ReaderViewer): ViewGroup {
+            val holder = checkNotNull(row(viewer, 1)) as ViewGroup
+            val spread = holder.getChildAt(0) as ViewGroup
+            return spread.getChildAt(0) as ViewGroup
+        }
+        fun field(target: Any, name: String): Any? =
+            target.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(target)
+        fun setReadyImage(image: SubsamplingScaleImageView, bitmap: Bitmap) {
+            val frame = Bitmap.createBitmap(image.width.coerceAtLeast(1), image.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            try {
+                image.setImage(ImageSource.cachedBitmap(bitmap))
+                image.draw(Canvas(frame))
+            } finally {
+                frame.recycle()
+            }
+        }
+
+        // Case 1: Start in e-ink mode with OFF -> live switch to MITCHELL -> back to OFF -> to AREA.
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT, einkMode = true, pages = listOf(ReaderPage(1, PageSize(800, 1200))),
+            configure = { it.copy(downsampleFilter = DownsampleFilter.OFF) },
+            fetchImage = { pageBytes },
+            renderBase = renderBase,
+        ) { viewer, events, _ ->
+            eventually { row(viewer, 1)?.let { (it as ViewGroup).getChildAt(0) } != null && ((row(viewer, 1) as ViewGroup).getChildAt(0) as ViewGroup).childCount > 0 }
+            val tile = tiledPage(viewer)
+            val image = tile.getChildAt(0) as SubsamplingScaleImageView
+            val loading = (checkNotNull(row(viewer, 1)) as ViewGroup).getChildAt(1)
+            val bitmap = Bitmap.createBitmap(800, 1200, Bitmap.Config.ARGB_8888)
+            try {
+                setReadyImage(image, bitmap)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(View.GONE, loading.visibility)
+                assertEquals(listOf(1), events.viewedPages)
+                assertNull(field(tile, "base"))
+
+                viewer.updateDownsampleFilter(DownsampleFilter.MITCHELL)
+                eventually { field(tile, "base") != null }
+                assertEquals(listOf(DownsampleFilter.MITCHELL), synchronized(rendered) { rendered.toList() })
+
+                viewer.updateDownsampleFilter(DownsampleFilter.OFF)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertNull(field(tile, "base"))
+                assertNull(field(tile, "baseRequest"))
+
+                viewer.updateDownsampleFilter(DownsampleFilter.AREA)
+                eventually { field(tile, "base") != null }
+                assertEquals(listOf(DownsampleFilter.MITCHELL, DownsampleFilter.AREA), synchronized(rendered) { rendered.toList() })
+            } finally {
+                image.recycle()
+                bitmap.recycle()
+            }
+        }
+
+        // Case 2: Start in e-ink mode with MITCHELL, switch to OFF after onImageLoaded deferred callback
+        // before baseRequest has been issued; loading must complete rather than stall.
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT, einkMode = true, pages = listOf(ReaderPage(1, PageSize(800, 1200))),
+            configure = { it.copy(downsampleFilter = DownsampleFilter.MITCHELL) },
+            fetchImage = { pageBytes },
+            renderBase = renderBase,
+        ) { viewer, events, _ ->
+            eventually { ((row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup)?.childCount == 1 }
+            val tile = tiledPage(viewer)
+            val image = tile.getChildAt(0) as SubsamplingScaleImageView
+            val loading = (checkNotNull(row(viewer, 1)) as ViewGroup).getChildAt(1)
+            val bitmap = Bitmap.createBitmap(800, 1200, Bitmap.Config.ARGB_8888)
+            try {
+                setReadyImage(image, bitmap)
+                assertNull(field(tile, "baseRequest"))
+                assertNotNull(field(tile, "deferredLoaded"))
+                assertEquals(View.VISIBLE, loading.visibility)
+
+                viewer.updateDownsampleFilter(DownsampleFilter.OFF)
+                assertEquals(View.GONE, loading.visibility)
+                assertNull(field(tile, "deferredLoaded"))
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(listOf(1), events.viewedPages)
+            } finally {
+                image.recycle()
+                bitmap.recycle()
+            }
+        }
+
+        // Case 3: Zoom fallback during onDraw must not synchronously finishPresentation;
+        // posted showNative clears deferredLoaded, discards late first-frame resample,
+        // and a subsequent filter change still succeeds.
+        val startedLatch = CountDownLatch(1)
+        val releaseLatch = CountDownLatch(1)
+        val gateCalls = AtomicInteger(0)
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT, einkMode = true, pages = listOf(ReaderPage(1, PageSize(800, 1200))),
+            configure = { it.copy(downsampleFilter = DownsampleFilter.MITCHELL) },
+            fetchImage = { pageBytes },
+            renderBase = { _, _, _, width, height, _, _ ->
+                if (gateCalls.incrementAndGet() == 1) {
+                    startedLatch.countDown()
+                    releaseLatch.await(5, TimeUnit.SECONDS)
+                }
+                Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            },
+        ) { viewer, _, _ ->
+            eventually { ((row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup)?.childCount == 1 }
+            val tile = tiledPage(viewer)
+            val image = tile.getChildAt(0) as SubsamplingScaleImageView
+            val loading = (checkNotNull(row(viewer, 1)) as ViewGroup).getChildAt(1)
+            val bitmap = Bitmap.createBitmap(800, 1200, Bitmap.Config.ARGB_8888)
+            val frame = Bitmap.createBitmap(image.width.coerceAtLeast(1), image.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            try {
+                setReadyImage(image, bitmap)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(startedLatch.await(5, TimeUnit.SECONDS))
+                assertEquals(View.VISIBLE, loading.visibility)
+                assertNotNull(field(tile, "deferredLoaded"))
+
+                image.setScaleAndCenter(image.minScale * 2f, PointF(400f, 600f))
+                image.draw(Canvas(frame))
+                val presentation = checkNotNull(field(tile, "presentation")) as EinkPagePresentation
+                assertFalse(presentation.waiting)
+                // Must still be deferred until after onDraw finishes.
+                assertEquals(View.VISIBLE, loading.visibility)
+                assertNotNull(field(tile, "deferredLoaded"))
+
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(View.GONE, loading.visibility)
+                assertNull(field(tile, "deferredLoaded"))
+
+                releaseLatch.countDown()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertNull(field(tile, "base"))
+
+                viewer.updateDownsampleFilter(DownsampleFilter.LANCZOS3)
+                eventually { field(tile, "base") != null }
+                assertEquals(2, gateCalls.get())
+            } finally {
+                releaseLatch.countDown()
+                image.recycle()
+                frame.recycle()
+                bitmap.recycle()
+            }
+        }
+    }
+
+    @Test
+    fun rebuiltWebtoonRestoresTheExactSplitHalf() {
+        val pages = listOf(ReaderPage(1, PageSize(1200, 900)), ReaderPage(2, PageSize(600, 900)))
+        for (invert in listOf(false, true)) {
+            val configure: (ViewerSpec) -> ViewerSpec = { it.copy(dualPageSplit = true, dualPageInvert = invert) }
+            val first = if (invert) PageHalf.RIGHT else PageHalf.LEFT
+            val second = if (invert) PageHalf.LEFT else PageHalf.RIGHT
+            lateinit var saved: ReaderPosition
+            withViewer(ReadingMode.WEBTOON, pages = pages, configure = configure) { viewer, _, _ ->
+                assertEquals(ReaderPosition(1, first), viewer.position)
+                val list = (viewer.view as ViewGroup).getChildAt(0) as RecyclerView
+                (list.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(2, 0)
+                layout(viewer.view)
+                saved = checkNotNull(viewer.position)
+                assertEquals(ReaderPosition(1, second), saved)
+            }
+            withViewer(ReadingMode.WEBTOON, pages = pages, start = saved, configure = configure) { viewer, _, _ ->
+                assertEquals(saved, viewer.position)
+                val list = (viewer.view as ViewGroup).getChildAt(0) as RecyclerView
+                val manager = list.layoutManager as LinearLayoutManager
+                assertEquals(2, manager.findFirstVisibleItemPosition())
+            }
+        }
+    }
+
+    @Test
+    fun readerHalfNumberRequiresDualPageSplit() {
+        val base = ViewerSpec(
+            ReadingMode.LEFT_TO_RIGHT, ScaleType.FIT_SCREEN, ZoomStart.AUTOMATIC, false, false, false,
+            dualPageSplit = false, dualPageInvert = false, dualPageRotateToFit = false, dualPageRotateToFitInvert = false,
+            doublePages = false, shiftDoublePages = false, webtoonSidePadding = 0, webtoonDoubleTapZoom = false,
+            webtoonDisableZoomOut = false, pageTransitions = true, alwaysShowChapterTransition = true, autoBackground = false,
+        )
+        assertNull(readerHalfNumber(null, PageHalf.LEFT))
+        assertNull(readerHalfNumber(base, PageHalf.LEFT))
+        assertNull(readerHalfNumber(base.copy(dualPageSplit = true), PageHalf.FULL))
+        assertEquals(1, readerHalfNumber(base.copy(dualPageSplit = true), PageHalf.LEFT))
+        assertEquals(2, readerHalfNumber(base.copy(dualPageSplit = true), PageHalf.RIGHT))
+        assertEquals(1, readerHalfNumber(base.copy(effectiveMode = ReadingMode.RIGHT_TO_LEFT, dualPageSplit = true), PageHalf.RIGHT))
+        assertEquals(2, readerHalfNumber(base.copy(effectiveMode = ReadingMode.RIGHT_TO_LEFT, dualPageSplit = true), PageHalf.LEFT))
+        assertEquals(1, readerHalfNumber(base.copy(effectiveMode = ReadingMode.WEBTOON, dualPageSplit = true), PageHalf.LEFT))
+        assertNull(readerHalfNumber(base.copy(effectiveMode = ReadingMode.WEBTOON, dualPageSplit = false), PageHalf.RIGHT))
+    }
+
+    @Test
     fun zoomedWidePagePansAndHandsOffTheSameSwipeAtEitherPhysicalEdge() {
         for (rtl in listOf(false, true)) {
             val mode = if (rtl) ReadingMode.RIGHT_TO_LEFT else ReadingMode.LEFT_TO_RIGHT
@@ -217,7 +678,7 @@ class ReaderViewerTest {
                         assertEquals(1, events.selectedPage)
                         assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager.scrollState)
                     }
-                    if (eink) assertEquals(4, events.turns)
+                    assertEquals(0, events.validTurns)
                 }
             }
         }
@@ -395,7 +856,7 @@ class ReaderViewerTest {
                 image.showRegion(Rect(0, top, width, top + 750))
             }
             fun add(plan: StripImageView.Plan, index: Int) {
-                image.put(index, plan, Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+                image.put(index, plan, StripTile(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)))
             }
 
             reflow(200, 0)
@@ -428,23 +889,42 @@ class ReaderViewerTest {
         fetch: suspend () -> Unit = { awaitCancellation() },
         einkMode: Boolean = false,
         pages: List<ReaderPage> = listOf(page),
+        pageTransitions: Boolean = !einkMode,
+        configure: (ViewerSpec) -> ViewerSpec = { it },
+        ripple: SmartOsWaterRipple = SmartOsWaterRipple.process,
+        fetchImage: (suspend (Int) -> ByteArray)? = null,
+        start: ReaderPosition = ReaderPosition(1),
+        renderBase: ((InputStream, Rect?, Boolean, Int, Int, DownsampleFilter, Int) -> Bitmap?)? = null,
         exercise: (ReaderViewer, TestEvents, Context) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        val store = ReaderPageStore(temporary.newFolder(), { true }) { _, _, _ -> fetch() }
-        val spec = ViewerSpec(
+        val store = ReaderPageStore(temporary.newFolder(), { true }) { key, _, transfer ->
+            if (fetchImage == null) fetch() else {
+                val bytes = fetchImage(key.number)
+                transfer(bytes.inputStream(), bytes.size.toLong())
+            }
+        }
+        val spec = configure(ViewerSpec(
             mode, scale, ZoomStart.AUTOMATIC, false, false, false,
-            false, false, false, false, false, false, 0, false, false, einkMode, true, false,
+            false, false, false, false, false, false, 0, false, false, pageTransitions, true, false,
             einkMode = einkMode,
-        )
-        val events = TestEvents()
-        val viewer = createReaderViewer(activity, scope, store, ReaderBook("book", "series", "Volume", "1", pages.size),
-            pages, spec, events, 1)
+        ))
+        val events = TestEvents(mode)
+        val book = ReaderBook("book", "series", "Volume", "1", pages.size)
+        val viewer = if (mode.isWebtoonType) {
+            createReaderViewer(activity, scope, store, book, pages, spec, events, start.page, start.half)
+        } else if (renderBase != null) {
+            PagerViewer(activity, scope, store, book, pages, spec, events, start.page, start.half, ripple, renderBase)
+        } else {
+            PagerViewer(activity, scope, store, book, pages, spec, events, start.page, start.half, ripple)
+        }
         events.viewer = viewer
         try {
-            activity.setContentView(viewer.view)
+            activity.setContentView(FrameLayout(activity).apply {
+                addView(viewer.view, FrameLayout.LayoutParams(393, 720))
+            })
             layout(viewer.view)
             exercise(viewer, events, activity)
         } finally {
@@ -462,6 +942,15 @@ class ReaderViewerTest {
             is RecyclerView -> (child.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(position, 0)
         }
         layout(viewer.view)
+    }
+
+    private fun pager(viewer: ReaderViewer) = (viewer.view as ViewGroup).getChildAt(0) as ViewPager2
+
+    private fun tiledImage(viewer: ReaderViewer, position: Int): SubsamplingScaleImageView {
+        val row = checkNotNull(row(viewer, position)) as ViewGroup
+        val spread = row.getChildAt(0) as ViewGroup
+        val tile = spread.getChildAt(0) as ViewGroup
+        return tile.getChildAt(0) as SubsamplingScaleImageView
     }
 
     private fun row(viewer: ReaderViewer, position: Int): View? {
@@ -489,10 +978,10 @@ class ReaderViewerTest {
         layout(view)
     }
 
-    private fun swipe(view: View, right: Boolean, distance: Float = .8f, settle: Boolean = true) {
+    private fun swipe(view: View, right: Boolean, distance: Float = .8f, settle: Boolean = true, vertical: Boolean = false) {
         val looper = shadowOf(Looper.getMainLooper())
         val start = SystemClock.uptimeMillis()
-        val span = view.width * distance * if (right) 1 else -1
+        val span = (if (vertical) view.height else view.width) * distance * if (right) 1 else -1
         val steps = 12
         for (step in 0..steps) {
             if (step > 0) looper.idleFor(Duration.ofMillis(30))
@@ -501,8 +990,10 @@ class ReaderViewerTest {
                 steps -> MotionEvent.ACTION_UP
                 else -> MotionEvent.ACTION_MOVE
             }
-            val x = view.width / 2f + span * (step.toFloat() / steps - .5f)
-            val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, view.height * .15f, 0)
+            val offset = span * (step.toFloat() / steps - .5f)
+            val x = view.width / 2f + if (vertical) 0f else offset
+            val y = if (vertical) view.height / 2f + offset else view.height * .15f
+            val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, y, 0)
             try {
                 view.dispatchTouchEvent(event)
             } finally {
@@ -511,6 +1002,40 @@ class ReaderViewerTest {
         }
         if (settle) looper.idleFor(Duration.ofSeconds(1))
         layout(view)
+    }
+
+    private fun pinch(view: View) {
+        val start = SystemClock.uptimeMillis()
+        fun dispatch(action: Int, vararg horizontal: Float) {
+            val pointers = Array(horizontal.size) { index ->
+                MotionEvent.PointerProperties().apply {
+                    id = index
+                    toolType = MotionEvent.TOOL_TYPE_FINGER
+                }
+            }
+            val coordinates = Array(horizontal.size) { index ->
+                MotionEvent.PointerCoords().apply {
+                    x = horizontal[index] * view.width
+                    y = .5f * view.height
+                    pressure = 1f
+                    size = .1f
+                }
+            }
+            val event = MotionEvent.obtain(
+                start, SystemClock.uptimeMillis(), action, pointers.size, pointers, coordinates,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+            )
+            try {
+                view.dispatchTouchEvent(event)
+            } finally {
+                event.recycle()
+            }
+        }
+        dispatch(MotionEvent.ACTION_DOWN, .4f)
+        dispatch(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), .4f, .6f)
+        for (step in 1..6) dispatch(MotionEvent.ACTION_MOVE, .4f - step * .04f, .6f + step * .04f)
+        dispatch(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), .16f, .84f)
+        dispatch(MotionEvent.ACTION_UP, .16f)
     }
 
     private fun eventually(condition: () -> Boolean) {
@@ -524,18 +1049,25 @@ class ReaderViewerTest {
 
     private fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
 
-    private class TestEvents : ViewerEvents {
+    private class TestEvents(private val mode: ReadingMode) : ViewerEvents {
         lateinit var viewer: ReaderViewer
         val advances = mutableListOf<Boolean>()
         var menuTaps = 0
         var turns = 0
+        var validTurns = 0
+        var refreshEvery = Int.MAX_VALUE
+        var onRefresh: () -> Unit = {}
+        var tapLayout = TapLayout.DEFAULT
+        override fun shouldRefreshOnPageTurn() = ++validTurns % refreshEvery == 0
+        override fun refreshAfterPageTurn() = onRefresh()
         override fun turned() { turns++ }
         var selectedPage: Int? = null
+        val viewedPages = mutableListOf<Int>()
         override val transitionAppearance = ChapterTransitionAppearance(Color.BLACK, false)
         override fun selected(page: Int?) { selectedPage = page }
-        override fun viewed(page: Int, pageFinished: Boolean) = Unit
+        override fun viewed(page: Int, pageFinished: Boolean, half: PageHalf) { viewedPages += page }
         override fun tap(x: Float, y: Float) {
-            when (TapLayout.DEFAULT.action(x, y, TapInvert.NONE)) {
+            when (tapLayout.action(x, y, TapInvert.NONE, rtl = mode == ReadingMode.RIGHT_TO_LEFT)) {
                 TapAction.LEFT -> viewer.moveSide(false)
                 TapAction.RIGHT -> viewer.moveSide(true)
                 TapAction.MENU -> toggleControls()

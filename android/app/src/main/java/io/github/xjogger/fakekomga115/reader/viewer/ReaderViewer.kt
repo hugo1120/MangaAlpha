@@ -24,6 +24,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.ScaleType
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
+import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import kotlinx.coroutines.CoroutineScope
 
 internal data class LongPressPageTarget(
@@ -31,6 +32,8 @@ internal data class LongPressPageTarget(
     val secondaryPage: Int? = null,
     val half: PageHalf = PageHalf.FULL,
 )
+
+internal data class ReaderPosition(val page: Int, val half: PageHalf = PageHalf.FULL)
 
 internal data class ChapterTransitionInfo(val currentTitle: String, val adjacentTitle: String?, val forward: Boolean)
 
@@ -57,7 +60,14 @@ internal data class ViewerSpec(
     val autoBackground: Boolean,
     val downsampleFilter: DownsampleFilter = DownsampleFilter.MITCHELL,
     val einkMode: Boolean = false,
+    val waterRippleMode: WaterRippleMode = WaterRippleMode.OFF,
 ) {
+    fun usesWaterRipple(supported: Boolean): Boolean =
+        supported && effectiveMode.isHorizontalPaged && waterRippleMode != WaterRippleMode.OFF
+
+    fun instantPageTurns(waterRippleSupported: Boolean): Boolean =
+        einkMode || !pageTransitions || usesWaterRipple(waterRippleSupported)
+
     fun pageHalves(): List<PageHalf> =
         if ((effectiveMode == ReadingMode.RIGHT_TO_LEFT) != dualPageInvert) {
             listOf(PageHalf.RIGHT, PageHalf.LEFT)
@@ -86,6 +96,7 @@ internal fun readerKeyDirection(
 
 internal interface ReaderViewer {
     val view: View
+    val position: ReaderPosition? get() = null
     fun move(forward: Boolean)
     fun moveSide(right: Boolean)
     fun seek(page: Int)
@@ -98,8 +109,12 @@ internal interface ReaderViewer {
 internal interface ViewerEvents {
     val transitionAppearance: ChapterTransitionAppearance
     fun selected(page: Int?) = Unit
-    fun turned() = Unit
-    fun viewed(page: Int, pageFinished: Boolean = true)
+    fun shouldRefreshOnPageTurn(): Boolean = false
+    fun refreshAfterPageTurn() = Unit
+    fun turned() {
+        if (shouldRefreshOnPageTurn()) refreshAfterPageTurn()
+    }
+    fun viewed(page: Int, pageFinished: Boolean = true, half: PageHalf = PageHalf.FULL)
     fun tap(x: Float, y: Float)
     fun longPress(target: LongPressPageTarget)
     fun toggleControls()
@@ -121,9 +136,10 @@ internal fun createReaderViewer(
     spec: ViewerSpec,
     events: ViewerEvents,
     startPage: Int,
+    startHalf: PageHalf = PageHalf.FULL,
 ): ReaderViewer =
-    if (spec.effectiveMode.isWebtoonType) WebtoonViewer(context, scope, store, book, pages, spec, events, startPage)
-    else PagerViewer(context, scope, store, book, pages, spec, events, startPage)
+    if (spec.effectiveMode.isWebtoonType) WebtoonViewer(context, scope, store, book, pages, spec, events, startPage, startHalf)
+    else PagerViewer(context, scope, store, book, pages, spec, events, startPage, startHalf)
 
 internal fun Context.dp(value: Int): Int = (resources.displayMetrics.density * value + .5f).toInt()
 

@@ -26,7 +26,7 @@ func BenchmarkPerf(b *testing.B) {
 					continue
 				}
 				benchmarkHTTPCase(b, server, c, false)
-				if c.kind == archiveIndex {
+				if c.kind == archiveIndex || c.scenario == "library" {
 					benchmarkHTTPCase(b, server, c, true)
 				}
 			}
@@ -36,11 +36,10 @@ func BenchmarkPerf(b *testing.B) {
 
 func benchmarkHTTPCase(b *testing.B, server *benchServer, c httpCase, cold bool) {
 	name := c.name
-	if c.kind == archiveIndex {
+	if cold {
+		name += "-cold"
+	} else if c.kind == archiveIndex {
 		name += "-hot"
-		if cold {
-			name = c.name + "-cold"
-		}
 	}
 	b.Run(name, func(b *testing.B) {
 		if !cold {

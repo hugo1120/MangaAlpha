@@ -95,6 +95,7 @@ internal fun ReaderSettingsSheet(
     lowBandwidthState: LowBandwidthState? = null,
     savingLowBandwidth: Boolean = false,
     onLowBandwidthChange: (Boolean) -> Unit = {},
+    waterRippleSupported: Boolean = SmartOsWaterRipple.process.isSupported,
 ) {
     val einkMode = LocalReaderEinkMode.current
     val colorPreview = selectedTab == ReaderColorTab
@@ -106,7 +107,7 @@ internal fun ReaderSettingsSheet(
                 if (showLowBandwidth) {
                     lowBandwidthBlocks(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
                 }
-                generalSettingsPage(config, controls)
+                generalSettingsPage(config, controls, waterRippleSupported && effectiveMode.isHorizontalPaged)
             }
             ReaderColorTab -> colorFilterPage(config, controls)
         }
@@ -400,14 +401,21 @@ private fun LowBandwidthDescription(text: String) {
     Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
-private fun SettingBlocks.generalSettingsPage(config: ReaderConfigSnapshot, controls: ReaderSettingControls) {
+private fun SettingBlocks.generalSettingsPage(
+    config: ReaderConfigSnapshot,
+    controls: ReaderSettingControls,
+    showWaterRipple: Boolean,
+) {
     if (!einkMode) choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
     choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
+    if (!einkMode) toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
+    if (showWaterRipple) {
+        choices("水波纹翻页", "waterRippleMode", config.waterRippleMode, WaterRippleMode.entries, { it.label }, controls)
+    }
     toggle("显示底部页码", "showPageNumber", config.showPageNumber, controls)
     toggle("全屏沉浸模式", "fullscreen", config.fullscreen, controls)
     if (config.fullscreen) toggle("延伸至刘海/挖孔区域", "drawUnderCutout", config.drawUnderCutout, controls)
     toggle("保持屏幕常亮", "keepScreenOn", config.keepScreenOn, controls)
-    if (!einkMode) toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
     toggle("始终显示切卷过渡页", "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
     toggle(if (einkMode) "显示点击区引导" else "显示点击区彩色引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
     choices(if (einkMode) "页码按钮位置" else "进度滑块位置", "navBarMode", config.navBarMode, NavBarMode.entries, { it.label }, controls)

@@ -176,6 +176,7 @@ function createSelfUpdateHarness(options = {}) {
 
   const ctx = {
     document: doc,
+    URLSearchParams,
     Date: options.now ? { now: options.now } : Date,
     navigator: { userAgent: options.userAgent || 'Mozilla/5.0' },
     location: {

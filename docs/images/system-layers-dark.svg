@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 696" width="1140" height="696" role="img" aria-label="MangaAlpha 四层系统架构全景图">
+  <title>MangaAlpha 四层系统架构全景图</title>
+  <defs>
+    <linearGradient id="canvasBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1424"/>
+      <stop offset="100%" stop-color="#111b2e"/>
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#172d54"/>
+      <stop offset="100%" stop-color="#281d4a"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#09111f" flood-opacity="0.36"/>
+    </filter>
+    <marker id="arrowAccent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#60a5fa"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#526b91"/>
+    </marker>
+    <style>
+      text { font-family: 'LXGW WenKai Screen', 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif; }
+      .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, 'LXGW WenKai Screen', monospace; }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="1138" height="694" rx="18" fill="url(#canvasBg)" stroke="#26354d" stroke-width="1.5"/>
+
+  <text x="32" y="42" font-size="19" font-weight="700" fill="#f1f5f9">MangaAlpha 四层纯 Go 系统架构全景（CGO_ENABLED=0）</text>
+  <text x="32" y="66" font-size="12.5" fill="#7f93b0">全链路遵守「零隐式拆包」架构铁律：扫库、刮削与浏览仅读目录与本地 SQLite，翻页阅读与显式任务才按需流式读取归档</text>
+
+  <!-- Layer 1 Container -->
+  <rect x="30" y="88" width="1080" height="106" rx="14" fill="#121c2e" stroke="#3b537a" stroke-width="1.4"/>
+  <text x="48" y="114" font-size="13.5" font-weight="700" fill="#93c5fd">L1 · 接入客户端与多协议生态层</text>
+  <text x="1092" y="114" font-size="11.5" fill="#7f93b0" text-anchor="end">Cookie · Basic Auth · Bearer / X-API-Key · Kobo Token</text>
+  
+  <g class="box-group">
+    <rect x="48" y="128" width="166" height="54" rx="9" fill="#162238" stroke="#2c3e5e" stroke-width="1.2"/>
+    <text x="131" y="150" font-size="12.5" font-weight="700" fill="#f1f5f9" text-anchor="middle">Web 书架 &amp; 双页阅读器</text>
+    <text x="131" y="170" font-size="11" fill="#7f93b0" text-anchor="middle" class="mono">/ · /history · /reader/*</text>
+  </g>
+  <g class="box-group">
+    <rect x="224" y="128" width="166" height="54" rx="9" fill="#162238" stroke="#2c3e5e" stroke-width="1.2"/>
+    <text x="307" y="150" font-size="12.5" font-weight="700" fill="#f1f5f9" text-anchor="middle">电纸书零滚动壳</text>
+    <text x="307" y="170" font-size="11" fill="#7f93b0" text-anchor="middle" class="mono">/eink · 纯黑白 ES5</text>
+  </g>
+  <g class="box-group">
+    <rect x="400" y="128" width="166" height="54" rx="9" fill="#162238" stroke="#2c3e5e" stroke-width="1.2"/>
+    <text x="483" y="150" font-size="12.5" font-weight="700" fill="#f1f5f9" text-anchor="middle">官方 Android 客户端</text>
+    <text x="483" y="170" font-size="11" fill="#7f93b0" text-anchor="middle" class="mono">远端双模式 + gomobile 本机</text>
+  </g>
+  <g class="box-group">
+    <rect x="576" y="128" width="166" height="54" rx="9" fill="#162238" stroke="#2c3e5e" stroke-width="1.2"/>
+    <text x="659" y="150" font-size="12.5" font-weight="700" fill="#f1f5f9" text-anchor="middle">Kobo 无线同步 &amp; 推送</text>
+    <text x="659" y="170" font-size="11" fill="#7f93b0" text-anchor="middle" class="mono">/kobo/* · /kobo-send</text>
+  </g>
+  <g class="box-group">
+    <rect x="752" y="128" width="166" height="54" rx="9" fill="#162238" stroke="#2c3e5e" stroke-width="1.2"/>
+    <text x="835" y="150" font-size="12.5" font-weight="700" fill="#f1f5f9" text-anchor="middle">Komga &amp; 双入口 OPDS</text>
+    <text x="835" y="170" font-size="11" fill="#7f93b0" text-anchor="middle" class="mono">Mihon · Koharia · KOReader</text>
+  </g>
+  <g class="box-group">
+    <rect x="928" y="128" width="166" height="54" rx="9" fill="#162238" stroke="#2c3e5e" stroke-width="1.2"/>
+    <text x="1011" y="150" font-size="12.5" font-weight="700" fill="#f1f5f9" text-anchor="middle">AI Agent 治理接口</text>
+    <text x="1011" y="170" font-size="11" fill="#7f93b0" text-anchor="middle" class="mono">/api/agent/v1 · 批处理</text>
+  </g>
+
+  <!-- Arrow L1 -> L2 -->
+  <line x1="570" y1="194" x2="570" y2="226" stroke="#60a5fa" stroke-width="2.2" marker-end="url(#arrowAccent)"/>
+
+  <!-- Layer 2 Container -->
+  <rect x="30" y="230" width="1080" height="120" rx="14" fill="#121c2e" stroke="#3b537a" stroke-width="1.4"/>
+  <text x="48" y="256" font-size="13.5" font-weight="700" fill="#5eead4">L2 · 鉴权分权 · 路由网关 · 省流重采样 · ShelfCache 热缓存层（internal/httpserver）</text>
+  
+  <g class="box-group">
+    <rect x="48" y="270" width="253" height="68" rx="10" fill="#162238" stroke="#3b82f6" stroke-width="1.3"/>
+    <text x="62" y="292" font-size="13.5" font-weight="700" fill="#93c5fd">强鉴权与多用户分权</text>
+    <text x="62" y="311" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">authMiddleware · UserScope</text>
+    <text x="62" y="328" font-size="11.5" fill="#7f93b0">书库白名单 · NSFW 双重隔离</text>
+  </g>
+  <g class="box-group">
+    <rect x="313" y="270" width="253" height="68" rx="10" fill="#162238" stroke="#14b8a6" stroke-width="1.3"/>
+    <text x="327" y="292" font-size="13.5" font-weight="700" fill="#5eead4">大库秒开热缓存</text>
+    <text x="327" y="311" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">groupedShelfCache (32 MiB)</text>
+    <text x="327" y="328" font-size="11.5" fill="#7f93b0">WarmShelf 防抖预热 · 单次 CTE</text>
+  </g>
+  <g class="box-group">
+    <rect x="578" y="270" width="253" height="68" rx="10" fill="#162238" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="592" y="292" font-size="13.5" font-weight="700" fill="#fcd34d">三态省流 &amp; 冷封面预算</text>
+    <text x="592" y="311" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">low_bandwidth · thumbnail</text>
+    <text x="592" y="328" font-size="11.5" fill="#7f93b0">1280px 重采样 · 4s/20s 预算</text>
+  </g>
+  <g class="box-group">
+    <rect x="843" y="270" width="253" height="68" rx="10" fill="#162238" stroke="#8b5cf6" stroke-width="1.3"/>
+    <text x="857" y="292" font-size="13.5" font-weight="700" fill="#c4b5fd">Gzip 预压缩与路由网关</text>
+    <text x="857" y="311" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">go-chi · Level-9 内存预压</text>
+    <text x="857" y="328" font-size="11.5" fill="#7f93b0">内容哈希 immutable · 脱敏校验</text>
+  </g>
+
+  <!-- Arrow L2 -> L3 -->
+  <line x1="570" y1="350" x2="570" y2="366" stroke="#60a5fa" stroke-width="2.2" marker-end="url(#arrowAccent)"/>
+
+  <!-- Layer 3 Container -->
+  <rect x="30" y="370" width="1080" height="138" rx="14" fill="#121c2e" stroke="#3b537a" stroke-width="1.4"/>
+  <text x="48" y="396" font-size="13.5" font-weight="700" fill="#c4b5fd">L3 · 纯 Go 流式归档 / PDFium Wasm 渲染 &amp; 多源离线 Sidecar 元数据引擎层</text>
+  
+  <g class="box-group">
+    <rect x="48" y="410" width="253" height="86" rx="10" fill="#162238" stroke="#3b82f6" stroke-width="1.3"/>
+    <text x="62" y="432" font-size="13.5" font-weight="700" fill="#93c5fd">纯 Go 流式归档 &amp; 双层 PDF</text>
+    <text x="62" y="451" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">internal/archive · wazero</text>
+    <text x="62" y="469" font-size="11.5" fill="#7f93b0">ZIP 延迟偏移 · RAR4/5 加密包</text>
+    <text x="62" y="486" font-size="11.5" fill="#7f93b0">单图直抽 + PDFium Wasm 渲染</text>
+  </g>
+  <g class="box-group">
+    <rect x="313" y="410" width="253" height="86" rx="10" fill="#162238" stroke="#8b5cf6" stroke-width="1.3"/>
+    <text x="327" y="432" font-size="13.5" font-weight="700" fill="#c4b5fd">多源离线 Sidecar 元数据中心</text>
+    <text x="327" y="451" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">bangumi · extmeta · cjk</text>
+    <text x="327" y="469" font-size="11.5" fill="#7f93b0">中文增强镜像 · 只读 FTS5 Sidecar</text>
+    <text x="327" y="486" font-size="11.5" fill="#7f93b0">OpenCC 4,543 组 · 顺延链与映射包</text>
+  </g>
+  <g class="box-group">
+    <rect x="578" y="410" width="253" height="86" rx="10" fill="#162238" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="592" y="432" font-size="13.5" font-weight="700" fill="#fcd34d">Kobo 同步与纯 Go KePub 引擎</text>
+    <text x="592" y="451" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">internal/kobo · 19 款预设</text>
+    <text x="592" y="469" font-size="11.5" fill="#7f93b0">裁边/双页切分/彩墨消彩虹纹</text>
+    <text x="592" y="486" font-size="11.5" fill="#7f93b0">拆页进度双向映射 · 10 GiB LRU</text>
+  </g>
+  <g class="box-group">
+    <rect x="843" y="410" width="253" height="86" rx="10" fill="#162238" stroke="#14b8a6" stroke-width="1.3"/>
+    <text x="857" y="432" font-size="13.5" font-weight="700" fill="#5eead4">多源扫描 · 流水线 · 脱敏自升级</text>
+    <text x="857" y="451" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">scanner · pipeline · updater</text>
+    <text x="857" y="469" font-size="11.5" fill="#7f93b0">空根目录防误删 · 联合库短事务</text>
+    <text x="857" y="486" font-size="11.5" fill="#7f93b0">diagnostics 脱敏 · netguard 蜂窝保护</text>
+  </g>
+
+  <!-- Arrow L3 -> L4 -->
+  <line x1="570" y1="508" x2="570" y2="524" stroke="#60a5fa" stroke-width="2.2" marker-end="url(#arrowAccent)"/>
+
+  <!-- Layer 4 Container -->
+  <rect x="30" y="528" width="1080" height="142" rx="14" fill="#121c2e" stroke="#3b537a" stroke-width="1.4"/>
+  <text x="48" y="554" font-size="13.5" font-weight="700" fill="#fcd34d">L4 · 多源只读存储驱动 &amp; SQLite WAL 持久化层</text>
+  
+  <g class="box-group">
+    <rect x="48" y="568" width="253" height="86" rx="10" fill="#162238" stroke="#3b82f6" stroke-width="1.3"/>
+    <text x="62" y="590" font-size="13.5" font-weight="700" fill="#93c5fd">SQLite WAL 主库与并发护栏</text>
+    <text x="62" y="609" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">modernc.org/sqlite (无 CGO)</text>
+    <text x="62" y="627" font-size="11.5" fill="#7f93b0">WAL + _txlock=immediate · 30s 重试</text>
+    <text x="62" y="644" font-size="11.5" fill="#7f93b0">无 sqlite_stat1 索引护栏 · FTS5</text>
+  </g>
+  <g class="box-group">
+    <rect x="313" y="568" width="253" height="86" rx="10" fill="#162238" stroke="#14b8a6" stroke-width="1.3"/>
+    <text x="327" y="590" font-size="13.5" font-weight="700" fill="#5eead4">115 网盘流式驱动</text>
+    <text x="327" y="609" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">internal/oneonefive + cache</text>
+    <text x="327" y="627" font-size="11.5" fill="#7f93b0">downurl 短期缓存 + HTTP Range</text>
+    <text x="327" y="644" font-size="11.5" fill="#7f93b0">分块磁盘缓存 + 1.5s 写盘宽限</text>
+  </g>
+  <g class="box-group">
+    <rect x="578" y="568" width="253" height="86" rx="10" fill="#162238" stroke="#8b5cf6" stroke-width="1.3"/>
+    <text x="592" y="590" font-size="13.5" font-weight="700" fill="#c4b5fd">WebDAV 限速退避驱动</text>
+    <text x="592" y="609" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">internal/webdav + cache</text>
+    <text x="592" y="627" font-size="11.5" fill="#7f93b0">PROPFIND / FetchRange 共享令牌桶</text>
+    <text x="592" y="644" font-size="11.5" fill="#7f93b0">429 / 5xx 退避重试 · 保留 Range</text>
+  </g>
+  <g class="box-group">
+    <rect x="843" y="568" width="253" height="86" rx="10" fill="#162238" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="857" y="590" font-size="13.5" font-weight="700" fill="#fcd34d">本地 / SMB / SAF 原生直读</text>
+    <text x="857" y="609" font-size="11.5" font-weight="600" fill="#b4c3d8" class="mono">internal/localfs + mobile</text>
+    <text x="857" y="627" font-size="11.5" fill="#7f93b0">*os.File io.ReaderAt 免分块写盘</text>
+    <text x="857" y="644" font-size="11.5" fill="#7f93b0">空挂载点防误删 · Android SAF 桥接</text>
+  </g>
+
+</svg>

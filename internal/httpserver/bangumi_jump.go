@@ -240,6 +240,9 @@ func (s *Server) createUserscriptPairKey(w http.ResponseWriter, r *http.Request)
 		s.writeDBError(w, r, err)
 		return
 	}
+	if revoked > 0 {
+		s.clearClientConnectionThrottleForUser(principal.UserID)
+	}
 	keyName := fmt.Sprintf("%s (%s)", userscriptKeyNamePrefix, time.Now().UTC().Format("2006-01-02"))
 	createdKey, info, err := s.store.CreateAPIKeyForUser(r.Context(), principal.UserID, keyName)
 	if err != nil {

@@ -442,7 +442,7 @@ test('bfcache return dismisses the book dialog, clears the reader link and reloa
 });
 
 test('account re-registers the browser without overwriting its saved profile', async () => {
-  const start = app.indexOf('  function browserDeviceLabel()');
+  const start = app.indexOf('  function friendlyUALabel(');
   const end = app.indexOf('  async function renderAccountPage()', start);
   assert.ok(start >= 0 && end > start);
   const calls = [];
@@ -456,13 +456,16 @@ test('account re-registers the browser without overwriting its saved profile', a
   const remote = { ...current, deviceId: 'remote-id', label: 'Remote', current: false };
   const context = {
     panel, current, state, navigator: { userAgent: 'Android Chrome/66' }, window: {},
-    document: { cookie: 'other=x; fk115_device_id=browser-id' },
+    document: { cookie: 'other=x; fk115_device_id=browser-id', getElementById: () => panel },
     sessionStorage: { removeItem() {} },
-    esc: (text) => text.replace(/</g, '&lt;'),
+    esc: (text) => String(text).replace(/</g, '&lt;'),
     fmtTime: (value) => String(value),
     api: async (url, { method = 'GET', body } = {}) => {
       calls.push({ url, method, body: body && JSON.parse(JSON.stringify(body)) });
-      if (method === 'GET') return [current, remote];
+      if (url === '/admin/api/me/devices') return [current, remote];
+      if (url === '/admin/api/auth/sessions') return [];
+      if (url === '/admin/api/me/client-connections') throw new Error('unsupported');
+
       if (method === 'PATCH') return { ...current, ...body };
     },
   };
@@ -474,10 +477,10 @@ test('account re-registers the browser without overwriting its saved profile', a
   assert.equal(calls[1].url, '/admin/api/me/devices');
   assert.equal(state.auth.einkDevice, true);
   assert.match(panel.innerHTML, /&lt;Tablet/);
-  assert.match(panel.innerHTML, /remote-id/);
-  assert.match(panel.innerHTML, /href="\/eink"/);
+  assert.match(panel.innerHTML, /Remote/);
+  assert.equal(controls['#acc-eink-toggle'].textContent, '将本设备设为标准版');
   await controls['#acc-eink-toggle'].onclick();
-  assert.deepEqual(calls[2], {
+  assert.deepEqual(calls.at(-1), {
     url: '/admin/api/me/devices/browser-id', method: 'PATCH', body: { isEink: false },
   });
   assert.equal(state.auth.einkDevice, false);

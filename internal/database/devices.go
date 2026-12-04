@@ -24,8 +24,9 @@ type DeviceProfile struct {
 
 type UserDevice struct {
 	DeviceProfile
-	LastSeenAt int64 `json:"lastSeenAt"`
-	Current    bool  `json:"current"`
+	UserAgent  string `json:"userAgent"`
+	LastSeenAt int64  `json:"lastSeenAt"`
+	Current    bool   `json:"current"`
 }
 
 func NormalizeDeviceID(raw string) string {
@@ -62,7 +63,7 @@ func (s *Store) UserDeviceProfile(ctx context.Context, userID, deviceID string) 
 
 func (s *Store) ListUserDevices(ctx context.Context, userID, currentID string) ([]UserDevice, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT device_id,label,is_eink,last_seen_at FROM user_devices
+SELECT device_id,label,is_eink,user_agent,last_seen_at FROM user_devices
 WHERE user_id=? ORDER BY last_seen_at DESC, device_id`, userID)
 	if err != nil {
 		return nil, err
@@ -71,7 +72,7 @@ WHERE user_id=? ORDER BY last_seen_at DESC, device_id`, userID)
 	devices := make([]UserDevice, 0)
 	for rows.Next() {
 		var device UserDevice
-		if err := rows.Scan(&device.DeviceID, &device.Label, &device.IsEink, &device.LastSeenAt); err != nil {
+		if err := rows.Scan(&device.DeviceID, &device.Label, &device.IsEink, &device.UserAgent, &device.LastSeenAt); err != nil {
 			return nil, err
 		}
 		device.Current = device.DeviceID == currentID
@@ -100,9 +101,9 @@ ON CONFLICT(user_id,device_id) DO UPDATE SET
   user_agent=excluded.user_agent,
   last_seen_at=excluded.last_seen_at,
   updated_at=excluded.updated_at
-RETURNING label,is_eink,last_seen_at`,
+RETURNING label,is_eink,user_agent,last_seen_at`,
 		userID, deviceID, *cleanLabel, isEink, userAgent, now, now, now, isEink).
-		Scan(&device.Label, &device.IsEink, &device.LastSeenAt)
+		Scan(&device.Label, &device.IsEink, &device.UserAgent, &device.LastSeenAt)
 	return device, err
 }
 
@@ -118,9 +119,9 @@ func (s *Store) UpdateUserDevice(ctx context.Context, userID, deviceID string, l
 	device := UserDevice{DeviceProfile: DeviceProfile{DeviceID: deviceID}}
 	err = s.db.QueryRowContext(ctx, `
 UPDATE user_devices SET label=coalesce(?,label), is_eink=coalesce(?,is_eink), updated_at=?
-WHERE user_id=? AND device_id=? RETURNING label,is_eink,last_seen_at`,
+WHERE user_id=? AND device_id=? RETURNING label,is_eink,user_agent,last_seen_at`,
 		label, isEink, time.Now().Unix(), userID, deviceID).
-		Scan(&device.Label, &device.IsEink, &device.LastSeenAt)
+		Scan(&device.Label, &device.IsEink, &device.UserAgent, &device.LastSeenAt)
 	return device, err
 }
 
@@ -129,13 +130,25 @@ func (s *Store) DeleteUserDevice(ctx context.Context, userID, deviceID string) e
 	if deviceID == "" {
 		return ErrInvalidDeviceID
 	}
-	result, err := s.db.ExecContext(ctx, `DELETE FROM user_devices WHERE user_id=? AND device_id=?`, userID, deviceID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `DELETE FROM user_devices WHERE user_id=? AND device_id=?`, userID, deviceID)
 	if err != nil {
 		return err
 	}
 	n, err := result.RowsAffected()
-	if err == nil && n == 0 {
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return sql.ErrNoRows
 	}
-	return err
+	if _, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET device_id='' WHERE user_id=? AND device_id=?`, userID, deviceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

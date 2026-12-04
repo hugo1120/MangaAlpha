@@ -2,7 +2,9 @@ package httpserver
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -38,6 +40,8 @@ type authPrincipal struct {
 	HiddenLibraryIDs  []string
 	Method            string // "session", "apikey", "basic"
 	RawSession        string
+	SessionDeviceID   string
+	APIKeyID          string
 	Refreshed         bool
 }
 
@@ -236,6 +240,18 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		switch principal.Method {
+		case "session":
+			if devID := requestDeviceID(r); devID != "" && principal.SessionDeviceID != devID {
+				_ = s.store.BindSessionDeviceID(r.Context(), principal.RawSession, principal.UserID, devID)
+			}
+		case "apikey", "basic":
+			s.recordClientConnectionThrottled(
+				r.Context(), principal.UserID, principal.Method, principal.APIKeyID,
+				clientConnectionFingerprint(r), r.UserAgent(), classifyRequestPathKind(r.URL.Path),
+			)
+		}
+
 		if r.Header.Get("X-FK115-Reader-Boot") == "1" && r.Method == http.MethodGet {
 			w.Header().Set("X-FK115-User-Id", principal.UserID)
 			w.Header().Set("Cache-Control", "private, no-store")
@@ -254,7 +270,9 @@ func (s *Server) authenticateRequest(r *http.Request) (authPrincipal, bool, bool
 	for _, token := range candidateSessionTokens(r) {
 		if sess, ok, err := s.store.ValidateSession(r.Context(), token); err == nil && ok {
 			if user, uErr := s.store.UserByID(r.Context(), sess.UserID); uErr == nil && user.Enabled {
-				return principalFromUser(user, "session", token, sess.Refreshed), true, false, 0
+				principal := principalFromUser(user, "session", token, sess.Refreshed)
+				principal.SessionDeviceID = sess.DeviceID
+				return principal, true, false, 0
 			}
 		}
 	}
@@ -262,7 +280,9 @@ func (s *Server) authenticateRequest(r *http.Request) (authPrincipal, bool, bool
 	for _, rawKey := range candidateAPIKeys(r) {
 		if keyRec, ok, err := s.store.ValidateAPIKey(r.Context(), rawKey); err == nil && ok {
 			if user, uErr := s.store.UserByID(r.Context(), keyRec.UserID); uErr == nil && user.Enabled {
-				return principalFromUser(user, "apikey", "", false), true, false, 0
+				principal := principalFromUser(user, "apikey", "", false)
+				principal.APIKeyID = keyRec.ID
+				return principal, true, false, 0
 			}
 		}
 	}
@@ -282,6 +302,118 @@ func (s *Server) authenticateRequest(r *http.Request) (authPrincipal, bool, bool
 		}
 	}
 	return authPrincipal{}, false, false, 0
+}
+
+const (
+	clientConnThrottleWindow = 5 * time.Minute
+	clientConnThrottleMax    = 4096
+	clientConnNewPerWindow   = 16
+)
+
+type clientConnWindow struct {
+	start time.Time
+	count int
+}
+
+func classifyRequestPathKind(p string) string {
+	switch {
+	case p == "/api/agent" || strings.HasPrefix(p, "/api/agent/"):
+		return "agent"
+	case strings.HasPrefix(p, "/bgm/") || strings.HasPrefix(p, "/admin/api/bangumi/userscript"):
+		return "userscript"
+	case p == "/opds" || strings.HasPrefix(p, "/opds/") || p == "/api/opds" || strings.HasPrefix(p, "/api/opds/"):
+		return "opds"
+	case strings.HasPrefix(p, "/api/v1/") || strings.HasPrefix(p, "/api/v2/"):
+		return "komga"
+	default:
+		return "api"
+	}
+}
+
+func clientConnectionFingerprint(r *http.Request) string {
+	if devID := requestDeviceID(r); devID != "" {
+		return "dev:" + devID
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(r.UserAgent())))
+	return "ua:" + hex.EncodeToString(sum[:])[:24]
+}
+
+func (s *Server) recordClientConnectionThrottled(ctx context.Context, userID, authKind, apiKeyID, fingerprint, userAgent, lastPathKind string) {
+	if s == nil || s.store == nil || authKind == "" || fingerprint == "" {
+		return
+	}
+	key := userID + "\x00" + authKind + "\x00" + apiKeyID + "\x00" + fingerprint
+	s.clientConnSeenMu.Lock()
+	now := time.Now()
+	if s.clientConnSeen == nil {
+		s.clientConnSeen = make(map[string]time.Time)
+	}
+	last, seen := s.clientConnSeen[key]
+	if seen && now.Sub(last) < clientConnThrottleWindow {
+		s.clientConnSeenMu.Unlock()
+		return
+	}
+	if !seen {
+		window := s.clientConnNewWindows[userID]
+		if now.Sub(window.start) >= clientConnThrottleWindow {
+			window = clientConnWindow{start: now}
+		}
+		if window.count >= clientConnNewPerWindow {
+			s.clientConnSeenMu.Unlock()
+			return
+		}
+		if s.clientConnNewWindows == nil {
+			s.clientConnNewWindows = make(map[string]clientConnWindow)
+		}
+		if len(s.clientConnNewWindows) >= clientConnThrottleMax {
+			for uid, w := range s.clientConnNewWindows {
+				if now.Sub(w.start) >= clientConnThrottleWindow {
+					delete(s.clientConnNewWindows, uid)
+				}
+			}
+		}
+		window.count++
+		s.clientConnNewWindows[userID] = window
+	}
+	if !seen && len(s.clientConnSeen) >= clientConnThrottleMax {
+		for k, ts := range s.clientConnSeen {
+			if now.Sub(ts) >= clientConnThrottleWindow {
+				delete(s.clientConnSeen, k)
+			}
+		}
+		if len(s.clientConnSeen) >= clientConnThrottleMax {
+			clear(s.clientConnSeen)
+		}
+	}
+	s.clientConnSeen[key] = now
+	s.clientConnSeenMu.Unlock()
+
+	if err := s.store.RecordClientConnection(ctx, userID, authKind, apiKeyID, fingerprint, userAgent, lastPathKind); err != nil {
+		s.clientConnSeenMu.Lock()
+		if ts, ok := s.clientConnSeen[key]; ok && ts.Equal(now) {
+			if seen {
+				s.clientConnSeen[key] = last
+			} else {
+				delete(s.clientConnSeen, key)
+			}
+		}
+		s.clientConnSeenMu.Unlock()
+	}
+}
+
+func (s *Server) clearClientConnectionThrottleForUser(userID string) {
+	if s == nil || userID == "" {
+		return
+	}
+	prefix := userID + "\x00"
+	s.clientConnSeenMu.Lock()
+	delete(s.clientConnNewWindows, userID)
+	for k := range s.clientConnSeen {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.clientConnSeen, k)
+		}
+	}
+	s.clientConnSeenMu.Unlock()
 }
 
 func candidateSessionTokens(r *http.Request) []string {
@@ -491,6 +623,9 @@ func (s *Server) authSetupHandler(w http.ResponseWriter, r *http.Request) {
 		remember = *req.Remember
 	}
 	if rawToken, _, sErr := s.store.CreateSessionForUser(r.Context(), database.PrimaryAdminUserID, admin.Username, remember, r.UserAgent()); sErr == nil {
+		if devID := requestDeviceID(r); devID != "" {
+			_ = s.store.BindSessionDeviceID(r.Context(), rawToken, database.PrimaryAdminUserID, devID)
+		}
 		s.setSessionCookies(w, r, rawToken, remember)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -545,6 +680,9 @@ func (s *Server) authLoginHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "SESSION_ERROR", err.Error())
 		return
+	}
+	if devID := requestDeviceID(r); devID != "" {
+		_ = s.store.BindSessionDeviceID(r.Context(), rawToken, user.ID, devID)
 	}
 	s.setSessionCookies(w, r, rawToken, req.Remember)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -669,6 +807,7 @@ func (s *Server) deleteAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	s.clearClientConnectionThrottleForUser(principal.UserID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -734,6 +873,9 @@ func (s *Server) komgaSetCookie(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "SESSION_ERROR", err.Error())
 		return
+	}
+	if devID := requestDeviceID(r); devID != "" {
+		_ = s.store.BindSessionDeviceID(r.Context(), rawToken, principal.UserID, devID)
 	}
 	s.setSessionCookies(w, r, rawToken, remember)
 	w.WriteHeader(http.StatusNoContent)

@@ -214,6 +214,7 @@ function createShelfHarness({
     Boolean,
     Math,
     setTimeout,
+    clearTimeout,
     document: doc,
     window: win,
     location: { pathname: '/libraries/lib1', search },
@@ -244,6 +245,8 @@ function createShelfHarness({
     },
     routeSeq: 1,
     teardownShelfObserver() {
+      ctx.state.shelfResizeCleanup?.();
+      ctx.state.shelfResizeCleanup = null;
       if (ctx.state.shelfObserver) {
         ctx.state.shelfObserver.disconnect();
         ctx.state.shelfObserver = null;
@@ -271,9 +274,11 @@ function createShelfHarness({
       return `<a class="poster-card" data-id="${s.id}" data-series-id="${s.id}">${s.name}${src ? `<div class="poster-source">${src}</div>` : ''}</a>`;
     },
     renderShell(_nav, html) {
+      const clientWidth = doc.getElementById('page-content')?.clientWidth;
       rootEl.innerHTML = `<main id="page-content">${html}</main>`;
       const pc = doc.getElementById('page-content');
       assert.ok(pc);
+      pc.clientWidth = clientWidth;
       for (const id of ['f-q', 'f-sort', 'f-read', 'f-scrape', 'f-oneshot', 'f-status', 'f-genre', 'f-tag', 'f-pub', 'f-author', 'f-merge-bgm', 'f-reset', 'filter-form']) {
         if (!elements.has(id)) elements.set(id, createFakeElement(id, doc));
       }
@@ -2838,4 +2843,105 @@ test('P3A main site merges per-user localStorage pending progress, replays idemp
   }));
   ctx.clearPendingProgressForSeries('u1', 's_reset', ['b_reset']);
   assert.equal(localMap.has('fk115_reader_pending_progress_v1:u1'), false, 'manual reset clears series pending records');
+});
+
+test('shelf and cover volume batch sizes fill rows with a headless fallback', () => {
+  const h = createShelfHarness({ apiHandler: async () => [] });
+  for (const [cols, expected] of [[7, 35], [6, 36], [5, 35], [4, 36], [3, 36], [2, 36], [1, 36], [0, 36], [NaN, 36]]) {
+    assert.equal(h.ctx.alignedGridPageSize(36, cols), expected);
+  }
+  assert.equal(h.ctx.alignedGridPageSize(2, 7), 7);
+  assert.equal(h.ctx.pageGridColumns({ clientWidth: 0 }), 1);
+  vm.runInContext('const SERIES_BOOKS_BATCH_SIZE = 60;\n' + extractSlice(
+    '  function seriesBooksBatchSize(', '  async function renderSeriesDetail(',
+  ), h.ctx);
+  assert.equal(h.ctx.seriesBooksBatchSize('cover', { clientWidth: 1250 }), 56);
+  assert.equal(h.ctx.seriesBooksBatchSize('cover', { clientWidth: 1100 }), 60);
+  assert.equal(h.ctx.seriesBooksBatchSize('cover', { clientWidth: 0 }), 60);
+  assert.equal(h.ctx.seriesBooksBatchSize('list', { clientWidth: 1250 }), 60);
+});
+
+test('paged shelf refreshes at the same offset on a debounced resize and keeps pager requests contiguous', async () => {
+  const pages = [];
+  const h = createShelfHarness({
+    search: '?page=3', pageSize: 36, infinite: false,
+    apiHandler: async (url) => {
+      if (!url.startsWith('/admin/api/bookshelf/series?')) return [];
+      const params = new URLSearchParams(url.split('?')[1]);
+      const page = Number(params.get('page'));
+      const size = Number(params.get('size'));
+      pages.push([page, size]);
+      const content = Array.from({ length: size }, (_, i) => ({ id: `s${page * size + i}`, name: '作品' }));
+      return { content, totalElements: 260, totalPages: Math.ceil(260 / size) };
+    },
+  });
+  h.ctx.mergedWorks = () => true;
+  h.doc.getElementById('page-content').clientWidth = 1286;
+  h.win.innerWidth = 1350;
+  await h.ctx.renderLibraries('lib1');
+  assert.deepEqual(pages, [[3, 35]]);
+
+  h.doc.getElementById('page-content').clientWidth = 1140;
+  const resize = h.win.events.get('resize');
+  resize();
+  resize();
+  await new Promise((resolve) => setTimeout(resolve, 225));
+  assert.deepEqual(pages, [[3, 35], [2, 36]]);
+  assert.equal(h.replacedURLs.at(-1), '/libraries/lib1?page=2');
+  assert.equal(h.doc.getElementById('library-cards').querySelectorAll('[data-series-id]')[0].getAttribute('data-series-id'), 's72');
+
+  h.doc.getElementById('page-content').clientWidth = 1286;
+  h.win.events.get('resize')();
+  await new Promise((resolve) => setTimeout(resolve, 225));
+  assert.deepEqual(pages, [[3, 35], [2, 36], [3, 35]]);
+  assert.equal(h.replacedURLs.at(-1), '/libraries/lib1?page=3');
+  assert.equal(h.doc.getElementById('library-cards').querySelectorAll('[data-series-id]')[0].getAttribute('data-series-id'), 's105');
+
+  h.doc.getElementById('pg-next-top').onclick();
+  assert.equal(h.navigated.at(-1), '/libraries/lib1?page=4');
+  h.ctx.location.search = '?page=4';
+  await h.ctx.renderLibraries('lib1');
+  assert.deepEqual(pages.at(-1), [4, 35]);
+  assert.equal(h.doc.getElementById('library-cards').querySelectorAll('[data-series-id]')[0].getAttribute('data-series-id'), 's140');
+  h.ctx.teardownShelfObserver();
+  assert.equal(h.win.events.has('resize'), false);
+});
+
+test('infinite shelf backfills and appends contiguous pages after a change in column count', async () => {
+  const pages = [];
+  const h = createShelfHarness({
+    pageSize: 36, withObserver: false,
+    apiHandler: async (url) => {
+      if (!url.startsWith('/api/v1/series?')) return [];
+      const params = new URLSearchParams(url.split('?')[1]);
+      const page = Number(params.get('page'));
+      const size = Number(params.get('size'));
+      pages.push([page, size]);
+      return {
+        content: Array.from({ length: size }, (_, i) => ({ id: `s${page * size + i}`, name: '作品' })),
+        totalElements: 260, totalPages: Math.ceil(260 / size),
+      };
+    },
+  });
+  h.doc.getElementById('page-content').clientWidth = 1286;
+  h.win.innerWidth = 1350;
+  await h.ctx.renderLibraries('lib1');
+  await h.doc.getElementById('shelf-load-more').onclick();
+  assert.deepEqual(pages, [[0, 35], [1, 35]]);
+  const gridCards = () => h.doc.getElementById('library-cards').querySelectorAll('[data-series-id]');
+  h.ctx.recordShelfAnchor(gridCards()[51]);
+  const anchor = h.ctx.history.state.shelfAnchor;
+
+  h.doc.getElementById('page-content').clientWidth = 1140;
+  await h.ctx.renderLibraries('lib1', { shelfAnchor: anchor });
+  assert.deepEqual(pages.slice(-2), [[0, 36], [1, 36]]);
+  await h.doc.getElementById('shelf-load-more').onclick();
+  assert.deepEqual(pages.at(-1), [2, 36]);
+  assert.deepEqual(gridCards().map((card) => card.getAttribute('data-series-id')), Array.from({ length: 108 }, (_, i) => `s${i}`));
+
+  h.doc.getElementById('page-content').clientWidth = 1286;
+  h.win.events.get('resize')();
+  await new Promise((resolve) => setTimeout(resolve, 225));
+  assert.deepEqual(pages.slice(-4), [[0, 35], [1, 35], [2, 35], [3, 35]]);
+  assert.deepEqual(gridCards().map((card) => card.getAttribute('data-series-id')), Array.from({ length: 140 }, (_, i) => `s${i}`));
 });

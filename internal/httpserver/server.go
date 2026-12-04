@@ -72,13 +72,16 @@ type Server struct {
 	bgmOAuthStates *bangumiOAuthStateStore
 	agentAuth      *agentAuthStore
 
-	placeholder        []byte
-	kobo               *kobo.Service
-	koboSettingsMu     sync.Mutex
-	koboUploadAccounts sync.Map // user ID -> *koboUploadAccount
-	koboHints          chan struct{}
-	chunkUploads       *chunkUploadStore
-	chunkUploadsOnce   sync.Once
+	placeholder          []byte
+	kobo                 *kobo.Service
+	koboSettingsMu       sync.Mutex
+	koboUploadAccounts   sync.Map // user ID -> *koboUploadAccount
+	koboHints            chan struct{}
+	chunkUploads         *chunkUploadStore
+	chunkUploadsOnce     sync.Once
+	clientConnSeenMu     sync.Mutex
+	clientConnSeen       map[string]time.Time
+	clientConnNewWindows map[string]clientConnWindow
 }
 
 type RuntimeInfo struct {
@@ -118,6 +121,7 @@ func New(
 		placeholder:    makePlaceholder(),
 		koboHints:      make(chan struct{}, 4),
 		chunkUploads:   newChunkUploadStore(),
+		clientConnSeen: make(map[string]time.Time),
 		web:            template.Must(template.ParseFS(staticFiles, "static/web_*.html")),
 	}
 	s.router = s.routes()

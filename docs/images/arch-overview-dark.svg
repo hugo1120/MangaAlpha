@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 560" width="1140" height="560" role="img" aria-label="MangaAlpha 整体数据流与多端接入架构图">
+  <title>MangaAlpha 整体数据流与多端接入架构图</title>
+  <defs>
+    <linearGradient id="canvasBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1424"/>
+      <stop offset="100%" stop-color="#111b2e"/>
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#172d54"/>
+      <stop offset="100%" stop-color="#281d4a"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#09111f" flood-opacity="0.36"/>
+    </filter>
+    <marker id="arrowAccent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#60a5fa"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#526b91"/>
+    </marker>
+    <style>
+      text { font-family: 'LXGW WenKai Screen', 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif; }
+      .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, 'LXGW WenKai Screen', monospace; }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="1138" height="558" rx="18" fill="url(#canvasBg)" stroke="#26354d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="42" font-size="19" font-weight="700" fill="#f1f5f9">MangaAlpha 多源只读存储与全平台阅读数据流</text>
+  <text x="32" y="66" font-size="12.5" fill="#7f93b0">只读挂载本地 / SMB、115 网盘与 WebDAV · 纯 Go 单文件核心按需流式读取 · 统一输出多端阅读与治理协议</text>
+
+  <!-- Column headers -->
+  <text x="185" y="94" font-size="12.5" font-weight="700" fill="#7f93b0" text-anchor="middle">只读物理存储源</text>
+  <text x="955" y="84" font-size="12.5" font-weight="700" fill="#7f93b0" text-anchor="middle">全平台阅读与管理终端</text>
+
+  <!-- Left -> Center connectors -->
+  <path d="M 340 161 C 368 161, 368 245, 394 245" fill="none" stroke="#60a5fa" stroke-width="2" marker-end="url(#arrowAccent)"/>
+  <path d="M 340 285 L 394 285" fill="none" stroke="#60a5fa" stroke-width="2" marker-end="url(#arrowAccent)"/>
+  <path d="M 340 409 C 368 409, 368 325, 394 325" fill="none" stroke="#60a5fa" stroke-width="2" marker-end="url(#arrowAccent)"/>
+
+  <!-- Center -> Right connectors -->
+  <path d="M 744 250 C 770 250, 770 123, 796 123" fill="none" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrowAccent)"/>
+  <path d="M 744 265 C 770 265, 770 187, 796 187" fill="none" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrowAccent)"/>
+  <path d="M 744 280 C 770 280, 770 251, 796 251" fill="none" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrowAccent)"/>
+  <path d="M 744 295 C 770 295, 770 315, 796 315" fill="none" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrowAccent)"/>
+  <path d="M 744 310 C 770 310, 770 379, 796 379" fill="none" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrowAccent)"/>
+  <path d="M 744 325 C 770 325, 770 443, 796 443" fill="none" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrowAccent)"/>
+
+  <!-- Center Core Container -->
+  <g class="box-group">
+    <rect x="398" y="96" width="344" height="378" rx="16" fill="url(#coreGrad)" stroke="#3b82f6" stroke-width="1.8" filter="url(#cardShadow)"/>
+    <rect x="414" y="114" width="312" height="66" rx="10" fill="#1c2b46" stroke="#3b537a" stroke-width="1.2"/>
+    <text x="570" y="140" font-size="17" font-weight="700" fill="#f1f5f9" text-anchor="middle">MangaAlpha 核心服务端</text>
+    <text x="570" y="164" font-size="12" font-weight="600" fill="#93c5fd" text-anchor="middle" class="mono">100% 纯 Go · CGO_ENABLED=0 单文件</text>
+    
+  <g class="box-group">
+    <rect x="414" y="194" width="312" height="50" rx="9" fill="#162238" stroke="#f59e0b" stroke-width="1.2"/>
+    <circle cx="432" cy="219" r="5" fill="#f59e0b"/>
+    <text x="446" y="215" font-size="13.5" font-weight="700" fill="#fcd34d">零隐式拆包铁律</text>
+    <text x="446" y="233" font-size="11.5" fill="#b4c3d8">扫库与浏览绝不读包内字节</text>
+  </g>
+  <g class="box-group">
+    <rect x="414" y="256" width="312" height="50" rx="9" fill="#162238" stroke="#3b82f6" stroke-width="1.2"/>
+    <circle cx="432" cy="281" r="5" fill="#3b82f6"/>
+    <text x="446" y="277" font-size="13.5" font-weight="700" fill="#93c5fd">按需流式解压 &amp; PDF</text>
+    <text x="446" y="295" font-size="11.5" fill="#b4c3d8">ZIP / RAR4-5 / PDFium Wasm</text>
+  </g>
+  <g class="box-group">
+    <rect x="414" y="318" width="312" height="50" rx="9" fill="#162238" stroke="#8b5cf6" stroke-width="1.2"/>
+    <circle cx="432" cy="343" r="5" fill="#8b5cf6"/>
+    <text x="446" y="339" font-size="13.5" font-weight="700" fill="#c4b5fd">多源离线元数据链</text>
+    <text x="446" y="357" font-size="11.5" fill="#b4c3d8">Bangumi 镜像 · 只读 Sidecar</text>
+  </g>
+  <g class="box-group">
+    <rect x="414" y="380" width="312" height="50" rx="9" fill="#162238" stroke="#14b8a6" stroke-width="1.2"/>
+    <circle cx="432" cy="405" r="5" fill="#14b8a6"/>
+    <text x="446" y="401" font-size="13.5" font-weight="700" fill="#5eead4">分层联合库 &amp; 秒开缓存</text>
+    <text x="446" y="419" font-size="11.5" fill="#b4c3d8">OverlayFS 叠加 · ShelfCache</text>
+  </g>
+    <text x="570" y="458" font-size="11.5" font-weight="600" fill="#b4c3d8" text-anchor="middle">SQLite WAL · 1 主管理员 + N 用户 UserScope 隔离</text>
+  </g>
+
+  
+  <g class="box-group">
+    <rect x="30" y="108" width="310" height="106" rx="12" fill="#162238" stroke="#2c3e5e" stroke-width="1.4" filter="url(#cardShadow)"/>
+    <rect x="30" y="108" width="6" height="106" rx="3" fill="#14b8a6"/>
+    <rect x="48" y="123" width="44" height="22" rx="6" fill="#113336" stroke="#14b8a6" stroke-width="1"/>
+    <text x="70" y="138" font-size="11.5" font-weight="700" fill="#5eead4" text-anchor="middle" class="mono">NAS</text>
+    <text x="102" y="139" font-size="15.5" font-weight="700" fill="#f1f5f9">本地磁盘 / SMB 挂载</text>
+    <text x="48" y="168" font-size="12.5" font-weight="600" fill="#b4c3d8" class="mono">local · 原生 io.ReaderAt 直读</text>
+    <text x="48" y="192" font-size="12" fill="#7f93b0">免 Range 分块写盘 · 空挂载点防误删</text>
+  </g>
+  <g class="box-group">
+    <rect x="30" y="232" width="310" height="106" rx="12" fill="#162238" stroke="#2c3e5e" stroke-width="1.4" filter="url(#cardShadow)"/>
+    <rect x="30" y="232" width="6" height="106" rx="3" fill="#3b82f6"/>
+    <rect x="48" y="247" width="44" height="22" rx="6" fill="#172d54" stroke="#3b82f6" stroke-width="1"/>
+    <text x="70" y="262" font-size="11.5" font-weight="700" fill="#93c5fd" text-anchor="middle" class="mono">115</text>
+    <text x="102" y="263" font-size="15.5" font-weight="700" fill="#f1f5f9">115 网盘存储源</text>
+    <text x="48" y="292" font-size="12.5" font-weight="600" fill="#b4c3d8" class="mono">115 · Open API downurl + Range</text>
+    <text x="48" y="316" font-size="12" fill="#7f93b0">分块磁盘缓存 · 短期链接 TTL 与限速</text>
+  </g>
+  <g class="box-group">
+    <rect x="30" y="356" width="310" height="106" rx="12" fill="#162238" stroke="#2c3e5e" stroke-width="1.4" filter="url(#cardShadow)"/>
+    <rect x="30" y="356" width="6" height="106" rx="3" fill="#8b5cf6"/>
+    <rect x="48" y="371" width="44" height="22" rx="6" fill="#281d4a" stroke="#8b5cf6" stroke-width="1"/>
+    <text x="70" y="386" font-size="11.5" font-weight="700" fill="#c4b5fd" text-anchor="middle" class="mono">DAV</text>
+    <text x="102" y="387" font-size="15.5" font-weight="700" fill="#f1f5f9">WebDAV 多账号挂载</text>
+    <text x="48" y="416" font-size="12.5" font-weight="600" fill="#b4c3d8" class="mono">webdav · PROPFIND + HTTP Range</text>
+    <text x="48" y="440" font-size="12" fill="#7f93b0">CloudDrive2 / OpenList · 双通道限速</text>
+  </g>
+  
+  <g class="box-group">
+    <rect x="800" y="96" width="310" height="54" rx="10" fill="#162238" stroke="#2c3e5e" stroke-width="1.3" filter="url(#cardShadow)"/>
+    <circle cx="819" cy="123" r="4.5" fill="#3b82f6"/>
+    <text x="833" y="119" font-size="14" font-weight="700" fill="#f1f5f9">网页书架 &amp; 双页阅读器</text>
+    <text x="833" y="138" font-size="11.5" fill="#7f93b0">/ · /history · /reader (前端裁白边)</text>
+  </g>
+  <g class="box-group">
+    <rect x="800" y="160" width="310" height="54" rx="10" fill="#162238" stroke="#2c3e5e" stroke-width="1.3" filter="url(#cardShadow)"/>
+    <circle cx="819" cy="187" r="4.5" fill="#14b8a6"/>
+    <text x="833" y="183" font-size="14" font-weight="700" fill="#f1f5f9">零滚动电纸书分页壳</text>
+    <text x="833" y="202" font-size="11.5" fill="#7f93b0">/eink · 纯黑白 ES5 · 设备自动引导</text>
+  </g>
+  <g class="box-group">
+    <rect x="800" y="224" width="310" height="54" rx="10" fill="#162238" stroke="#2c3e5e" stroke-width="1.3" filter="url(#cardShadow)"/>
+    <circle cx="819" cy="251" r="4.5" fill="#f59e0b"/>
+    <text x="833" y="247" font-size="14" font-weight="700" fill="#f1f5f9">Kobo 原生无线同步</text>
+    <text x="833" y="266" font-size="11.5" fill="#7f93b0">/kobo/* · /kobo-send · 纯 Go 转 KePub</text>
+  </g>
+  <g class="box-group">
+    <rect x="800" y="288" width="310" height="54" rx="10" fill="#162238" stroke="#2c3e5e" stroke-width="1.3" filter="url(#cardShadow)"/>
+    <circle cx="819" cy="315" r="4.5" fill="#8b5cf6"/>
+    <text x="833" y="311" font-size="14" font-weight="700" fill="#f1f5f9">官方 Android 三模式</text>
+    <text x="833" y="330" font-size="11.5" fill="#7f93b0">远端电纸书 / 远端阅读器 / 本机服务</text>
+  </g>
+  <g class="box-group">
+    <rect x="800" y="352" width="310" height="54" rx="10" fill="#162238" stroke="#2c3e5e" stroke-width="1.3" filter="url(#cardShadow)"/>
+    <circle cx="819" cy="379" r="4.5" fill="#3b82f6"/>
+    <text x="833" y="375" font-size="14" font-weight="700" fill="#f1f5f9">Komga &amp; KOReader OPDS</text>
+    <text x="833" y="394" font-size="11.5" fill="#7f93b0">Mihon · Koharia · 双入口 OPDS-PSE</text>
+  </g>
+  <g class="box-group">
+    <rect x="800" y="416" width="310" height="54" rx="10" fill="#162238" stroke="#2c3e5e" stroke-width="1.3" filter="url(#cardShadow)"/>
+    <circle cx="819" cy="443" r="4.5" fill="#f43f5e"/>
+    <text x="833" y="439" font-size="14" font-weight="700" fill="#f1f5f9">AI Agent 书库治理接口</text>
+    <text x="833" y="458" font-size="11.5" fill="#7f93b0">/api/agent/v1 · 批量校准与脱敏反馈</text>
+  </g>
+
+  <!-- Bottom Auth & Zero Implicit Unpack Bar -->
+  <g class="box-group">
+    <rect x="30" y="494" width="1080" height="44" rx="10" fill="#121c2e" stroke="#2c3e5e" stroke-width="1.2"/>
+    <text x="570" y="521" font-size="12.5" font-weight="600" fill="#b4c3d8" text-anchor="middle">鉴权与承诺：Session Cookie · Basic Auth · Bearer / X-API-Key · Kobo Token  ｜  全存储源严守只读访问与零隐式拆包</text>
+  </g>
+
+</svg>

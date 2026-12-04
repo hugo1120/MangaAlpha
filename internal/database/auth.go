@@ -364,12 +364,12 @@ func (s *Store) ValidateSession(ctx context.Context, rawToken string) (AuthSessi
 		liveName    sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT s.user_id,s.username,s.remember,s.user_agent,s.created_at,s.last_seen_at,s.expires_at,
+SELECT s.user_id,s.username,s.remember,s.user_agent,s.device_id,s.created_at,s.last_seen_at,s.expires_at,
  u.enabled,u.username
 FROM auth_sessions s
 LEFT JOIN users u ON u.id=s.user_id
 WHERE s.token_hash=?`, tokenHash).Scan(
-		&session.UserID, &session.Username, &rememberInt, &session.UserAgent,
+		&session.UserID, &session.Username, &rememberInt, &session.UserAgent, &session.DeviceID,
 		&session.CreatedAt, &session.LastSeenAt, &session.ExpiresAt,
 		&userEnabled, &liveName,
 	)
@@ -408,6 +408,19 @@ UPDATE auth_sessions SET remember=1,last_seen_at=?,expires_at=? WHERE token_hash
 		session.Refreshed = true
 	}
 	return session, true, nil
+}
+
+func (s *Store) BindSessionDeviceID(ctx context.Context, rawToken, userID, deviceID string) error {
+	rawToken = strings.TrimSpace(rawToken)
+	deviceID = NormalizeDeviceID(deviceID)
+	if rawToken == "" || deviceID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE auth_sessions SET device_id=? WHERE token_hash=? AND user_id=? AND device_id!=?`,
+		deviceID, sha256Hex(rawToken), normalizeUserID(userID), deviceID,
+	)
+	return err
 }
 
 func (s *Store) DeleteSession(ctx context.Context, rawToken string) error {
@@ -452,7 +465,7 @@ func (s *Store) ListSessionsForUser(ctx context.Context, userID, currentRawToken
 		currentHash = sha256Hex(strings.TrimSpace(currentRawToken))
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT token_hash,user_id,username,remember,user_agent,created_at,last_seen_at,expires_at
+SELECT token_hash,user_id,username,remember,user_agent,device_id,created_at,last_seen_at,expires_at
 FROM auth_sessions WHERE user_id=? ORDER BY last_seen_at DESC`, normalizeUserID(userID))
 	if err != nil {
 		return nil, err
@@ -466,7 +479,7 @@ FROM auth_sessions WHERE user_id=? ORDER BY last_seen_at DESC`, normalizeUserID(
 			rememberInt int
 		)
 		if err := rows.Scan(
-			&tokenHash, &item.UserID, &item.Username, &rememberInt, &item.UserAgent,
+			&tokenHash, &item.UserID, &item.Username, &rememberInt, &item.UserAgent, &item.DeviceID,
 			&item.CreatedAt, &item.LastSeenAt, &item.ExpiresAt,
 		); err != nil {
 			return nil, err
@@ -601,15 +614,26 @@ func (s *Store) DeleteAPIKey(ctx context.Context, id string) error {
 }
 
 func (s *Store) DeleteAPIKeyForUser(ctx context.Context, userID, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_api_keys WHERE user_id=? AND id=?`,
-		normalizeUserID(userID), strings.TrimSpace(id))
+	userID = normalizeUserID(userID)
+	id = strings.TrimSpace(id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM auth_api_keys WHERE user_id=? AND id=?`,
+		userID, id)
 	if err != nil {
 		return err
 	}
 	if affected, _ := res.RowsAffected(); affected == 0 {
 		return sql.ErrNoRows
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_client_connections WHERE user_id=? AND api_key_id=?`,
+		userID, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteAPIKeysByNamePrefix removes API keys owned by the current user whose name equals prefix or starts with prefix + " ".
@@ -622,15 +646,33 @@ func (s *Store) DeleteAPIKeysByNamePrefixForUser(ctx context.Context, userID, pr
 	if prefix == "" {
 		return 0, nil
 	}
-	res, err := s.db.ExecContext(ctx, `
+	userID = normalizeUserID(userID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
 DELETE FROM auth_api_keys
 WHERE user_id=? AND (name=? OR name LIKE ? ESCAPE '\')`,
-		normalizeUserID(userID), prefix, escapeLike(prefix)+" %",
+		userID, prefix, escapeLike(prefix)+" %",
 	)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM auth_client_connections
+WHERE user_id=? AND auth_kind='apikey' AND api_key_id NOT IN (SELECT id FROM auth_api_keys WHERE user_id=?)`,
+			userID, userID,
+		); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
 	return n, nil
 }
 

@@ -19,12 +19,12 @@ test('Kobo send is linked from account settings and uses its navigation highligh
   assert.doesNotMatch(topnav, /href="\/kobo-send"/);
 
   const account = app.slice(app.indexOf('  async function renderAccountPage()'));
-  const header = account.match(/<div class="section-head"[^>]*>([\s\S]*?)<div class="grid-2">/)[1];
-  const koboCard = account.match(/<section class="card" id="kobo">([\s\S]*?)<\/section>/)[1];
+  const devicesCard = account.match(/<section class="card" id="devices">([\s\S]*?)<\/section>/)[1];
   const sendLink = /<a href="\/kobo-send" data-nav class="btn btn-sm">发送到 Kobo<\/a>/;
-  assert.match(header, sendLink);
-  assert.match(header, /<div class="kobo-actions">[\s\S]*?href="\/kobo-send"[\s\S]*?\$\{isAdmin \? `<a href="\/admin"/);
-  assert.match(koboCard, sendLink);
+  assert.match(devicesCard, /我的设备与连接/);
+  assert.match(devicesCard, sendLink);
+  assert.match(devicesCard, /<div id="kobo" class="account-kobo">/);
+  assert.match(devicesCard, /<details>\s*<summary>离线\/屏蔽官方服务器（高级实验功能）<\/summary>/);
 
   const panel = {};
   let shell;
@@ -67,7 +67,7 @@ test('Kobo opt-in restores the checkbox after a failed write and preconverts the
   const calls = [];
   const panel = { querySelector: key => key === '#kobo-list-sync' ? toggle : convert };
   let fail = true;
-  const { bindKoboListControls } = load('  function bindKoboListControls', '  function browserDeviceLabel', {
+  const { bindKoboListControls } = load('  function bindKoboListControls', '  function friendlyUALabel', {
     api: async (url, { method, body }) => {
       calls.push({ url, method, body: JSON.parse(JSON.stringify(body)) });
       if (fail) throw new Error('write failed');
@@ -88,4 +88,29 @@ test('Kobo opt-in restores the checkbox after a failed write and preconverts the
   assert.deepEqual(calls.at(-1), {
     url: '/admin/api/me/kobo/preconvert', method: 'POST', body: { readListId: 'fixture' },
   });
+});
+
+test('new Kobo device form starts collapsed for empty and populated device lists', async () => {
+  const css = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
+  assert.match(css, /\.field :where\(input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="file"\]\):not\(\[type="range"\]\)\)/);
+  assert.match(css, /\.inline-action-bar input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\)\s*\{[\s\S]*?height: 34px;/);
+  for (const devices of [[], [{ id: 'k1', name: 'Kobo', tokenPreview: 'fixture' }]]) {
+    const deviceList = { querySelector: () => null, querySelectorAll: () => [] };
+    const expected = {
+      '[data-kobo-devices]': deviceList,
+      '#kobo-wizard': {},
+      '[name="apiEndpoint"]': {},
+    };
+    const { renderKoboDevices } = load('  function koboDeviceFormHTML(', '  function koboListControls(', {
+      koboDeviceAPI: '/admin/api/me/kobo/devices',
+      api: async () => ({ devices }),
+      esc: (value) => String(value || ''),
+    });
+    const counts = [];
+    await renderKoboDevices({ querySelector: (selector) => expected[selector] }, () => true, (count) => counts.push(count));
+    assert.match(deviceList.innerHTML, /<details><summary>新增 Kobo 设备<\/summary><form class="kobo-form"/);
+    assert.doesNotMatch(deviceList.innerHTML, /<details[^>]*\bopen\b/);
+    assert.equal(deviceList.innerHTML.includes('尚未配置 Kobo 同步设备'), devices.length === 0);
+    assert.deepEqual(counts, [devices.length]);
+  }
 });

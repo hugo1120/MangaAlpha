@@ -12,21 +12,22 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/showcase-bookshelf.jpg" alt="MangaAlpha 网页书架首页与手机端阅读历史时间线实景" width="920">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase-bookshelf-dark.jpg">
+    <img src="docs/images/showcase-bookshelf.jpg" alt="MangaAlpha 网页书架首页与手机端阅读历史时间线实景" width="920">
+  </picture>
 </p>
 
 **MangaAlpha**（原名 `fake-komga-115`）是一个 **100% 纯 Go（`CGO_ENABLED=0`）单文件自包含**的 Komga 兼容漫画书库与阅读服务端，并提供支持**远端连接与本机独立运行**的**官方 Android 客户端**，内置原生阅读器。
 
 它把 **115 网盘**、**服务器本地 / SMB 挂载目录** 与 **WebDAV（CloudDrive2 / OpenList / NAS）** 统一汇入同一个书库（支持多源分层叠加联合库），内置 **响应式网页书架与阅读历史时间线**、**零滚动电纸书分页壳（`/eink`）**、**支持自动裁切白边的简体中文双页网页阅读器**、**Kobo 书库同步与发送到 Kobo（`/kobo-send`）**、**多源元数据刮削中心（内置 Bangumi 中文简介增强镜像与声明式元数据市场）**、**跨平台更新检测** 与 **AI Agent 书库治理接口**，并完整兼容 **Mihon（Komga 扩展）**、**Koharia** 与 **KOReader（OPDS v1.2 + OPDS-PSE）** 客户端。
 
-```text
-内置网页书架 (/) · 电纸书壳 (/eink) · 阅读历史 (/history) · 阅读器 (/reader/*) · 官方 Android 客户端 · Kobo (/kobo/*, /kobo-send) · Mihon / Koharia · KOReader OPDS · AI Agent (/api/agent/v1)
-                       ↓ (Session Cookie / HTTP Basic Auth / Bearer & X-API-Key / Kobo Token)
-                                     MangaAlpha
-               ├── 115 Open API ──────────────→ downurl + HTTP Range 分块按需流式解压
-               ├── WebDAV (CloudDrive2/OpenList) ─→ PROPFIND + 令牌桶限速 + HTTP Range 按需解压
-               └── 本地 / SMB 挂载目录 ────────→ 原生 io.ReaderAt 随机直读（免分块缓存 + 空挂载点保护）
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/arch-overview-dark.svg">
+    <img src="docs/images/arch-overview-light.svg" alt="MangaAlpha 多源只读存储与全平台阅读数据流架构图" width="920">
+  </picture>
+</p>
 
 > **零隐式拆包与按需流式承诺**：启动、目录扫描、离线元数据刮削与书架/详情浏览阶段仅读取目录层级及已落库元数据，**绝不隐式打开或读取漫画归档内部字节**；仅当读者实际打开某一卷翻页、管理员显式触发维护任务，或主动触发 Kobo KePub 转换时，才按需读取对应归档字节。
 
@@ -37,7 +38,10 @@
 ### 1. 内置简体中文阅读器（自动裁切白边 · 双页拼合 · 串流进度）
 
 <p align="center">
-  <img src="docs/images/showcase-reader.jpg" alt="MangaAlpha 桌面端双页对开与手机端自动裁切白边实拍" width="920">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase-reader-dark.jpg">
+    <img src="docs/images/showcase-reader.jpg" alt="MangaAlpha 桌面端双页对开与手机端自动裁切白边实拍" width="920">
+  </picture>
 </p>
 
 - **纯前端自动裁切白边 / 黑边**：基于 `Suwayomi-WebUI`（无 GraphQL/WebSocket 纯 REST 宿主适配）打造，浏览器端本地采样边界并经 `OffscreenCanvas` 实时裁切缓存，**零服务端 CPU 占用**。手机/窄屏（`< 900px`）默认开启实现满屏沉浸阅读，桌面/宽屏（`>= 900px`）默认关闭保留原版比例，均可按全局默认或单部作品随时开关。
@@ -63,7 +67,10 @@
 ### 3. 多存储源共存、分层联合库与自动化流水线
 
 <p align="center">
-  <img src="docs/images/showcase-admin.jpg" alt="MangaAlpha 管理后台多源联合书库与 Bangumi 中文刮削中心实景" width="920">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase-admin-dark.jpg">
+    <img src="docs/images/showcase-admin.jpg" alt="MangaAlpha 管理后台多源联合书库与 Bangumi 中文刮削中心实景" width="920">
+  </picture>
 </p>
 
 - **115 网盘直连**：基于 115 Open API 获取目录与短期 `downurl`，通过 `Range` 分块缓存按页流式读取；从 `v1.x` 原地升级可 **100% 保留原有书库 ID、系列记录、阅读进度、归档索引与封面缓存**。

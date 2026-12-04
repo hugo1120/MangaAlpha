@@ -57,6 +57,9 @@ func (s *Server) adminRoutes(r chi.Router) {
 	r.Post("/me/devices/register", s.registerMyDevice)
 	r.Patch("/me/devices/{deviceID}", s.patchMyDevice)
 	r.Delete("/me/devices/{deviceID}", s.deleteMyDevice)
+	r.Get("/me/client-connections", s.listMyClientConnections)
+	r.Patch("/me/client-connections/{connID}", s.patchMyClientConnection)
+	r.Delete("/me/client-connections/{connID}", s.deleteMyClientConnection)
 
 	// Built-in bookshelf & reader endpoints available to any authorized user (library & NSFW visibility enforced per user)
 	r.Get("/bookshelf/series", s.bookshelfSeries)

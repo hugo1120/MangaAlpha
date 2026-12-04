@@ -258,7 +258,7 @@ func shelfCachedByKey[T any](ctx context.Context, s *Store, key string, progress
 
 // The caller holds the shelf cache lock.
 func (c *shelfCache) putItem(key string, rev shelfRevision, value any) {
-	if len(c.items) >= 96 {
+	if len(c.items) >= 192 {
 		clear(c.items)
 	}
 	if c.items == nil {
@@ -451,7 +451,7 @@ func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64,
 	sort := strings.ToLower(strings.TrimSpace(q.Sort))
 	commonSort := sort == "" || sort == "lastmodifieddate,desc" || sort == "createddate,desc" ||
 		sort == "bgmrank,asc" || sort == "metadata.titlesort,asc"
-	commonSize := q.Size == 12 || q.Size == 18 || q.Size == 20 || q.Size == 25 || q.Size == 26 || q.Size == 36 || q.Size == 50
+	commonSize := q.Size >= 6 && q.Size <= 80
 	if !common || q.GroupBangumi || !commonSort || q.Page != 0 || !commonSize {
 		return s.querySeriesPage(ctx, q)
 	}
@@ -552,6 +552,8 @@ func (s *Store) warmShelfQueries(ctx context.Context, catalog bool) {
 		_, _, _ = s.SeriesPage(ctx, q)
 		q.GroupBangumi = false
 		_, _, _ = s.SeriesPage(ctx, q)
+		q.Size = 35
+		_, _, _ = s.SeriesPage(ctx, q)
 	}
 	for _, q := range []SeriesQuery{
 		{Size: 18, Sort: "lastModifiedDate,desc"},
@@ -559,7 +561,9 @@ func (s *Store) warmShelfQueries(ctx context.Context, catalog bool) {
 		{Size: 26, Sort: "lastModifiedDate,desc"},
 		{Size: 20, Sort: "createdDate,desc"},
 		{Size: 36, Sort: "lastModifiedDate,desc"},
+		{Size: 35, Sort: "lastModifiedDate,desc"},
 		{Size: 36, Sort: "bgmRank,asc"},
+		{Size: 35, Sort: "bgmRank,asc"},
 	} {
 		if ctx.Err() != nil {
 			return

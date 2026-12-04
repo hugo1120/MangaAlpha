@@ -594,6 +594,9 @@ func (s *Store) ResetUserPassword(ctx context.Context, userID, newPassword strin
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_api_keys WHERE user_id=?`, userID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_client_connections WHERE user_id=?`, userID); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -737,6 +740,7 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 	stmts := []string{
 		`DELETE FROM auth_sessions WHERE user_id=?`,
 		`DELETE FROM auth_api_keys WHERE user_id=?`,
+		`DELETE FROM auth_client_connections WHERE user_id=?`,
 		`DELETE FROM book_read_progress WHERE user_id=?`,
 		`DELETE FROM book_page_progress WHERE user_id=?`,
 		`DELETE FROM book_read_progress_tombstones WHERE user_id=?`,

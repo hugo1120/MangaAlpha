@@ -548,3 +548,109 @@ func TestWarmShelfPreloadsFirst16TopLevelLibraries(t *testing.T) {
 		t.Fatal("all-library grouped browsing was not warmed")
 	}
 }
+
+func TestShelfCacheDynamicPageSizesAndWarmup(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "dynamic-sizes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	for n := range 18 {
+		id := fmt.Sprintf("lib-%02d", n)
+		name := fmt.Sprintf("Library %02d", 17-n)
+		if err := s.UpsertLibrary(ctx, Library{ID: id, Name: name, RootCID: id, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertCatalogSeries(t, s, "lib-17", "s1", "Series 1", []catalogBookTime{{modified: "2026-01-01T00:00:00Z"}})
+	insertCatalogSeries(t, s, "lib-17", "s2", "Series 2", []catalogBookTime{{modified: "2026-01-02T00:00:00Z"}})
+
+	// Ungrouped first-page queries for any dynamic size in [6, 80] must cache.
+	for _, size := range []int{6, 28, 35, 42, 56, 80} {
+		q := SeriesQuery{Size: size, Sort: "lastModifiedDate,desc"}
+		items, total, err := s.SeriesPage(ctx, q)
+		if err != nil || total != 2 || len(items) != 2 {
+			t.Fatalf("SeriesPage(size=%d): len=%d total=%d err=%v", size, len(items), total, err)
+		}
+		key := fmt.Sprintf(`series:["lastmodifieddate,desc","",%d]|v=all:0`, size)
+		s.shelf.mu.Lock()
+		entry, ok := s.shelf.items[key]
+		s.shelf.mu.Unlock()
+		if !ok {
+			t.Fatalf("expected shelf cache entry for size=%d (key=%s)", size, key)
+		}
+		// Sentinel verifies the second call returns from cache.
+		s.shelf.mu.Lock()
+		s.shelf.items[key] = shelfCacheEntry{entry.revision, seriesPageResult{items: items[:1], total: 99}}
+		s.shelf.mu.Unlock()
+		cachedItems, cachedTotal, err := s.SeriesPage(ctx, q)
+		if err != nil || cachedTotal != 99 || len(cachedItems) != 1 {
+			t.Fatalf("SeriesPage(size=%d) did not hit shelf cache: len=%d total=%d err=%v", size, len(cachedItems), cachedTotal, err)
+		}
+		s.shelf.mu.Lock()
+		s.shelf.items[key] = entry
+		s.shelf.mu.Unlock()
+	}
+
+	// Sizes outside [6, 80] bypass shelf cache.
+	for _, size := range []int{5, 81} {
+		q := SeriesQuery{Size: size, Sort: "lastModifiedDate,desc"}
+		if _, _, err := s.SeriesPage(ctx, q); err != nil {
+			t.Fatalf("SeriesPage(size=%d): %v", size, err)
+		}
+		key := fmt.Sprintf(`series:["lastmodifieddate,desc","",%d]|v=all:0`, size)
+		s.shelf.mu.Lock()
+		_, ok := s.shelf.items[key]
+		s.shelf.mu.Unlock()
+		if ok {
+			t.Fatalf("unexpected shelf cache entry for out-of-range size=%d", size)
+		}
+	}
+
+	// Clear cache and run full warmShelfQueries across 18 libraries: must warm both
+	// Size: 36 and Size: 35 across top 16 libraries + global sorts without evicting.
+	s.shelf.mu.Lock()
+	clear(s.shelf.items)
+	s.shelf.mu.Unlock()
+
+	s.warmShelfQueries(ctx, true)
+	rev, err := s.shelfRevision(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.shelf.mu.Lock()
+	defer s.shelf.mu.Unlock()
+	if len(s.shelf.items) >= 192 {
+		t.Fatalf("warmShelfQueries exceeded 192-item cap: got %d", len(s.shelf.items))
+	}
+	for n := range 18 {
+		id := fmt.Sprintf("lib-%02d", n)
+		wantWarm := n >= 2
+		for _, size := range []int{36, 35} {
+			key := fmt.Sprintf(`series:["lastmodifieddate,desc",%q,%d]|v=all:0`, id, size)
+			entry, ok := s.shelf.items[key]
+			if ok != wantWarm || (ok && entry.revision != rev) {
+				t.Fatalf("library %s size=%d: hit=%v revMatch=%v, wantWarm=%v", id, size, ok, ok && entry.revision == rev, wantWarm)
+			}
+		}
+		countKey := fmt.Sprintf(`library-series-count:["all:0",%q,"exclude"]`, id)
+		entry, ok := s.shelf.items[countKey]
+		if ok != wantWarm || (ok && entry.revision != rev) {
+			t.Fatalf("library %s count: hit=%v revMatch=%v, wantWarm=%v", id, ok, ok && entry.revision == rev, wantWarm)
+		}
+	}
+	for _, wantKey := range []string{
+		`series:["lastmodifieddate,desc","",36]|v=all:0`,
+		`series:["lastmodifieddate,desc","",35]|v=all:0`,
+		`series:["bgmrank,asc","",36]|v=all:0`,
+		`series:["bgmrank,asc","",35]|v=all:0`,
+	} {
+		entry, ok := s.shelf.items[wantKey]
+		if !ok || entry.revision != rev {
+			t.Fatalf("missing or stale global warmup key %s: hit=%v", wantKey, ok)
+		}
+	}
+}

@@ -631,11 +631,17 @@ function createV34Harness(options = {}) {
 
   if (options.includeAccount) vm.runInContext(accountSlice, ctx);
   if (options.includeHome) vm.runInContext(homeHelperSlice + '\n' + homeSlice, ctx);
-  if (options.includeSeriesDetail) vm.runInContext(seriesDetailSlice, ctx);
+  if (options.includeSeriesDetail) {
+    const gridHelpers = options.includeHome ? '' : extractSlice('  function measureGridColumns(', '  function calcHomePosterVisibleCount(');
+    vm.runInContext(gridHelpers + '\n' + seriesDetailSlice, ctx);
+  }
   else vm.runInContext(extractSlice('  function currentUserId()', '  function isSeriesPath('), ctx);
   if (options.includeBookDetail) vm.runInContext(bookDetailSlice, ctx);
   if (options.includeAdminOverview) vm.runInContext(adminOverviewSlice, ctx);
-  if (options.includeAdminLibraries) vm.runInContext(adminLibsSlice, ctx);
+  if (options.includeAdminLibraries) {
+    const chainHelper = options.includeScraper ? '' : extractSlice('  function extNormalizeChain(', '  function extDeriveRepoPRURL(');
+    vm.runInContext(chainHelper + '\n' + adminLibsSlice, ctx);
+  }
   if (options.includeScraper) vm.runInContext(scraperSlice, ctx);
   if (options.includeAdminJobs) vm.runInContext(adminJobsSlice, ctx);
   if (options.includeRouter) {
@@ -985,7 +991,51 @@ test('series cover mode renders 60 books per batch with IntersectionObserver laz
 
 for (const [cause, method] of [['account change', 'PATCH'], ['logout', 'DELETE'],
   ['route change', 'PATCH'], ['series change', 'DELETE'], ['409', 'DELETE']]) {
-  test('batch read progress stops dispatch on ' + cause, async () => {
+  test('seven-column series cover grids fetch and reveal full rows', async () => {
+  const books = Array.from({ length: 130 }, (_, i) => ({
+    id: `book-${i}`, name: `Vol.${i + 1}`, number: i + 1, media: { pagesCount: 40 },
+  }));
+  const detailRequests = [];
+  const h = createV34Harness({
+    includeSeriesDetail: true,
+    pathname: '/series/wide',
+    apiHandler: async (url) => {
+      if (!url.startsWith('/admin/api/series/wide/detail?')) return [];
+      const params = new URLSearchParams(url.split('?')[1]);
+      const offset = Number(params.get('booksOffset'));
+      const limit = Number(params.get('booksLimit'));
+      detailRequests.push([offset, limit]);
+      const slice = { books: books.slice(offset, offset + limit), bookExtras: {}, hasMoreBooks: offset + limit < books.length };
+      if (params.has('booksOnly')) return slice;
+      return {
+        ...slice,
+        booksTotal: books.length,
+        series: { id: 'wide', booksCount: books.length, metadata: { title: '长篇' } },
+        library: { id: 'lib-1', name: '主库', providerType: 'local' },
+      };
+    },
+  });
+  const renderShell = h.ctx.renderShell;
+  h.ctx.window.innerWidth = 1350;
+  h.ctx.renderShell = (nav, html) => {
+    renderShell(nav, html);
+    h.doc.getElementById('page-content').clientWidth = 1324;
+    const measure = h.doc.getElementById('series-books-measure');
+    if (measure) measure.clientWidth = 1250;
+  };
+  h.state.displayPrefs.seriesBooksView = 'cover';
+  assert.equal(await h.ctx.renderSeriesDetail('wide'), true);
+  const count = () => h.doc.getElementById('series-books-body').querySelectorAll('.book-poster-card').length;
+  assert.equal(count(), 56);
+  assert.match(h.doc.getElementById('btn-books-load-more').textContent, /加载更多 56 卷/);
+  await h.doc.getElementById('btn-books-load-more').onclick();
+  assert.equal(count(), 112);
+  await h.doc.getElementById('btn-books-load-more').onclick();
+  assert.equal(count(), 130);
+  assert.deepEqual(detailRequests, [[0, 56], [56, 56], [112, 18]]);
+});
+
+test('batch read progress stops dispatch on ' + cause, async () => {
     const h = createV34Harness({ includeSeriesDetail: true, pathname: '/series/work' });
     let refreshes = 0;
     h.ctx.route = () => { refreshes += 1; };
@@ -1718,7 +1768,8 @@ test('admin libraries supports oneshotsDirectory quick-fill, create/edit payload
   // Library-level batch cover job (explicit archive page-1 extraction)
   const libBatchCoverBtn = body.querySelector('button[data-lib-batch-covers="lib-1"]');
   assert.equal(libBatchCoverBtn.textContent, '提取归档卷封面');
-  assert.equal(body.querySelector('button[data-lib-bgm="lib-1"]').textContent, '刮削元数据');
+  assert.equal(body.querySelectorAll('button[data-lib-scrape="lib-1"]')
+    .find((button) => button.getAttribute('data-scrape-mode') === 'retry_unmatched').textContent, '重试未命中');
   assert.equal(body.querySelector('button[data-lib-cover="lib-1"]').textContent, '提取首卷作为系列封面…');
   libBatchCoverBtn.onclick();
   assert.match(h.modalRoot.innerHTML, /离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配/);
@@ -1994,7 +2045,7 @@ test('app.css v3.4.0 additions use theme CSS variables without hardcoded colors'
 
   const lightTheme = cssSource.match(/\[data-theme="light"\]\s*\{([^}]*)\}/);
   assert.ok(lightTheme && /--warn-text\s*:\s*#[0-9a-fA-F]{6}/.test(lightTheme[1]), 'expected light theme --warn-text variable');
-  assert.match(cssSource, /\.extmeta-batch-empty-hint\s*\{[^}]*color:\s*var\(--warn-text\)/);
+  assert.match(cssSource, /\.extmeta-warn-banner-body strong\s*\{[^}]*color:\s*var\(--warn-text\)/);
   assert.match(slice, /\.extmeta-wal-warning\s*\{[^}]*color:\s*var\(--warn-text\)/);
   assert.match(slice, /\.extmeta-local-wal-hint\s*\{[^}]*color:\s*var\(--warn-text\)/);
 });
@@ -2518,23 +2569,26 @@ test('library batch selection separates scan and scrape targets and survives fol
     checkbox.checked = checked;
     checkbox.onchange();
   };
-  const scan = byID('lib-batch-scan');
-  const scrape = byID('lib-batch-scrape');
-  const selectAll = byID('lib-batch-select-all');
-  const clear = byID('lib-batch-clear');
-  const hint = byID('lib-batch-hint');
+  const getScrape = () => body.querySelector('button[data-lib-batch-scrape="retry_unmatched"]');
   assert.equal(byID('lib-scan-all'), null);
-  assert.equal(selectAll.textContent, '全选');
-  assert.equal(selectAll.disabled, false);
+  assert.equal(byID('lib-batch-select-all').textContent, '全选');
+  assert.equal(byID('lib-batch-select-all').disabled, false);
   assert.equal(box('inactive').disabled, true);
   assert.equal(box('hidden-member').disabled, true);
-  assert.ok(scan.disabled && scrape.disabled);
+  assert.ok(byID('lib-batch-scan').disabled && getScrape().disabled);
 
   select('union');
   assert.equal(box('member-a').checked, false);
-  assert.ok(scan.disabled);
-  assert.equal(scrape.disabled, false);
-  assert.match(hint.textContent, /展开联合库并勾选物理子库/);
+  assert.equal(byID('lib-batch-scan').disabled, false);
+  assert.equal(getScrape().disabled, false);
+  await byID('lib-batch-scan').onclick();
+  assert.ok(h.apiCalls.some(({ url, method }) => url === '/admin/api/libraries/union/union-refresh' && method === 'POST'));
+  assert.equal(box('union').checked, true);
+  const scan = byID('lib-batch-scan');
+  const scrape = getScrape();
+  const selectAll = byID('lib-batch-select-all');
+  const clear = byID('lib-batch-clear');
+  const hint = byID('lib-batch-hint');
   const toggle = body.querySelector('button[data-union-toggle="union"]');
   const tree = body.querySelector('[data-union-children="union"]');
   const badge = body.querySelector('[data-union-selected="union"]');
@@ -2561,8 +2615,8 @@ test('library batch selection separates scan and scrape targets and survives fol
   toggle.onclick();
   assert.equal(box('member-a').checked, true);
   assert.equal(byID('lib-batch-count').textContent, '已选 4 个');
-  assert.equal(scan.textContent, '批量扫描 (3)');
-  assert.equal(scrape.textContent, '批量刮削元数据 (2)');
+  assert.equal(scan.textContent, '批量扫描 (4)');
+  assert.equal(scrape.textContent, '重试未命中');
   assert.match(hint.textContent, /刮削仅提交已选的顶层书库/);
 
   select('union', false);
@@ -2576,7 +2630,7 @@ test('library batch selection separates scan and scrape targets and survives fol
   assert.equal(scans[0].method, 'POST');
   assert.equal(scans[0].opts.headers['X-FK115-User-Id'], 'u-admin');
   assert.deepEqual(Array.from(scans[0].opts.body.libraryIds), ['standalone', 'member-a', 'member-b']);
-  assert.match(h.toasts.at(-1).msg, /成功 1 个，已在队列或运行 1 个，失败 1 个/);
+  assert.match(h.toasts.at(-1).msg, /已提交 1 个书库扫描，已在队列或运行 1 个，失败 1 个/);
 
   selectAll.onclick();
   select('member-b', false);

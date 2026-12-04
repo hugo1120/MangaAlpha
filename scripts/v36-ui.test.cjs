@@ -19,6 +19,10 @@ function extractSlice(startMarker, endMarker) {
   return appSource.slice(start, end);
 }
 
+const gridHelpers = extractSlice('  function measureGridColumns(', '  function calcHomePosterVisibleCount(');
+const seriesBatchHelper = extractSlice('  function seriesBooksBatchSize(', '  async function renderSeriesDetail(');
+const chainHelper = extractSlice('  function extNormalizeChain(', '  function extDeriveRepoPRURL(');
+
 function createFakeDOM() {
   const byId = new Map();
 
@@ -92,6 +96,13 @@ function createFakeDOM() {
       this.attrs.id = String(v || '');
       if (this.attrs.id) byId.set(this.attrs.id, this);
     }
+
+    get dataset() {
+      return Object.fromEntries(Object.entries(this.attrs).filter(([key]) => key.startsWith('data-'))
+        .map(([key, value]) => [key.slice(5).replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase()), value]));
+    }
+
+    focus() {}
 
     get className() { return this.attrs.class || ''; }
     set className(v) { this.attrs.class = String(v || ''); }
@@ -422,9 +433,7 @@ test('v3.6.0 sitewide button audit: zero btn-bgm/btn-ghost, btn-danger only in c
   assert.match(cssSource, /\.detail-cta\s*\{[^}]*align-items:\s*center;/);
 
   // Batch auto scrape buttons must all be neutral .btn (no btn-primary)
-  assert.match(appSource, /<button type="button" class="btn" id="extmeta-batch-start-incremental"/);
-  assert.match(appSource, /<button type="button" class="btn" id="extmeta-batch-start-retry"/);
-  assert.match(appSource, /<button type="button" class="btn" id="extmeta-batch-start-force"/);
+  assert.match(appSource, /<button type="button" class="btn btn-sm" data-lib-batch-scrape=/);
 
   // Account Bangumi tracker action row uses 30px neutral btn-sm, save button is sole btn-primary
   assert.match(appSource, /<button type="button" class="btn btn-sm" id="acc-bgm-oauth-start"/);
@@ -454,6 +463,8 @@ test('v3.6.0 Bangumi tracker shows volume and episode progress on series and acc
   }));
   const ctx = vm.createContext({
     document: doc,
+    window: {},
+    navigator: { userAgent: 'Firefox/1' },
     location: { origin: 'https://manga.example', search: '' },
     URLSearchParams,
     routeSeq: 1,
@@ -537,7 +548,7 @@ test('v3.6.0 detail-cta buttons on series and book pages share uniform 36px .btn
     renderSeriesDetail: () => {},
     renderBookDetail: () => {},
   });
-  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + seriesSlice + '\n' + bookSlice, ctx);
+  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + gridHelpers + '\n' + seriesBatchHelper + '\n' + seriesSlice + '\n' + bookSlice, ctx);
 
   // 1. Series detail .detail-cta
   ctx.paintSeriesDetail('s1', {
@@ -637,7 +648,7 @@ test('v3.6.0 create-library modal replaces permanent form, places sole primary C
       return {};
     },
   });
-  vm.runInContext(actionMenuSlice + '\n' + libSlice, ctx);
+  vm.runInContext(actionMenuSlice + '\n' + chainHelper + '\n' + libSlice, ctx);
 
   // 1. 0-library empty state shows primary "+ 新增书库" button and no permanent inline form
   await ctx.renderAdminLibraries(body);
@@ -669,9 +680,11 @@ test('v3.6.0 create-library modal replaces permanent form, places sole primary C
   assert.equal(batchBar.querySelector('.btn-primary').id, 'lib-create-open-btn');
   const batchActions = batchBar.querySelector('.series-books-batch-actions');
   assert.ok(batchActions);
-  assert.deepEqual(batchActions.children.slice(-2).map((button) => button.id), ['lib-batch-scrape', 'lib-create-open-btn']);
+  const scrapeButtons = batchActions.querySelectorAll('button[data-lib-batch-scrape]');
+  assert.deepEqual(scrapeButtons.map((button) => button.getAttribute('data-lib-batch-scrape')), ['incremental', 'retry_unmatched', 'force']);
+  assert.equal(batchActions.children.at(-1).id, 'lib-create-open-btn');
   assert.equal(doc.getElementById('lib-batch-scan').classList.contains('btn-primary'), false);
-  assert.equal(doc.getElementById('lib-batch-scrape').classList.contains('btn-bgm'), false);
+  assert.equal(scrapeButtons[1].classList.contains('btn-bgm'), false);
   assert.equal(body.querySelectorAll('.lib-card .btn-primary').length, 0);
   assert.equal(body.querySelectorAll('.lib-card .btn-danger').length, 0);
   assert.equal(body.querySelectorAll('.lib-card .btn-bgm').length, 0);
@@ -680,8 +693,8 @@ test('v3.6.0 create-library modal replaces permanent form, places sole primary C
   const cb = body.querySelector('input[data-lib-select="lib-1"]');
   cb.checked = true;
   cb.onchange();
-  await doc.getElementById('lib-batch-scrape').onclick();
-  assert.equal(navigated.at(-1), '/admin?tab=jobs');
+  await scrapeButtons[1].onclick();
+  assert.equal(navigated.at(-1), '/admin?tab=jobs&section=scrapes');
 });
 
 test('v3.6.0 browse filter bar stays compact and keeps advanced filters collapsed by default even with URL params', async () => {
@@ -718,7 +731,7 @@ test('v3.6.0 browse filter bar stays compact and keeps advanced filters collapse
       return [];
     },
   });
-  vm.runInContext(chipsSlice + '\n' + libsSlice, ctx);
+  vm.runInContext(chipsSlice + '\n' + gridHelpers + '\n' + libsSlice, ctx);
 
   await ctx.renderLibraries('');
 
@@ -840,6 +853,7 @@ test('v3.6.0 renderAdminBangumi skips scrape-runs fetches and renderAdminJobs pl
     },
     document: doc,
     location: { origin: 'http://127.0.0.1:25600', pathname: '/admin', search: '?tab=jobs' },
+    URLSearchParams,
     state: {
       auth: { authenticated: true, userId: 'u-admin', isAdmin: true },
       adminTab: 'jobs',
@@ -901,18 +915,19 @@ test('v3.6.0 renderAdminBangumi skips scrape-runs fetches and renderAdminJobs pl
 
   const html = body.innerHTML;
   const order = [
-    html.indexOf('id="jobs-pipeline-card"'),
-    html.indexOf('id="jobs-scan-card"'),
-    html.indexOf('id="jobs-scrape-card"'),
-    html.indexOf('id="jobs-cover-card"'),
-    html.indexOf('id="jobs-maint-card"'),
+    html.indexOf('id="job-sec-kobo"'),
+    html.indexOf('id="job-sec-pipelines"'),
+    html.indexOf('id="job-sec-scans"'),
+    html.indexOf('id="job-sec-scrapes"'),
+    html.indexOf('id="job-sec-covers"'),
+    html.indexOf('id="job-sec-maint"'),
   ];
-  assert.ok(order.every((pos) => pos >= 0), 'all 5 job cards must render');
+  assert.ok(order.every((pos) => pos >= 0), 'all 6 job cards must render');
   for (let i = 1; i < order.length; i += 1) {
     assert.ok(order[i] > order[i - 1], `card index ${i} must appear after ${i - 1}`);
   }
 
-  const scrapeHTML = html.slice(order[2], order[3]);
+  const scrapeHTML = html.slice(order[3], order[4]);
   // Single-library runs render storage source badge (both extmeta JSON and legacy bangumi via libMap fallback)
   assert.match(scrapeHTML, /<strong>本地珍藏<\/strong>\s*<span class="badge">本地 \/ SMB<\/span>/);
   assert.match(scrapeHTML, /<strong>云盘漫画<\/strong>\s*<span class="badge">WebDAV · NAS-DAV<\/span>/);
@@ -932,9 +947,9 @@ test('v3.6.0 renderAdminBangumi skips scrape-runs fetches and renderAdminJobs pl
   assert.ok(stopPolls > stopsBefore);
 });
 
-test('v3.6.0 CSS additions use theme CSS variables without hardcoded color literals and support 4-col stats & multi-col chains', () => {
+test('v3.6.0 CSS additions use theme CSS variables without hardcoded color literals and support 4-col stats & wrapping chain badges', () => {
   assert.match(cssSource, /\.stat-grid-4\s*\{\s*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/);
-  assert.match(cssSource, /\.extmeta-chain-list\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(320px,\s*1fr\)\);/);
+  assert.match(cssSource, /\.extmeta-chain-badges\s*\{[^}]*flex-wrap:\s*wrap;/);
   assert.match(cssSource, /\.lib-batch-row\s*\{[^}]*justify-content:\s*space-between;/);
   assert.match(cssSource, /\.lib-batch-bar \.series-books-batch-actions\s*\{[^}]*flex:\s*1 1 100%;/);
   assert.match(cssSource, /\.lib-create-trigger\s*\{[^}]*margin-left:\s*0;/);
@@ -946,7 +961,7 @@ test('v3.6.0 CSS additions use theme CSS variables without hardcoded color liter
     /\.lib-batch-row\s*\{[^}]*\}/g,
     /\.lib-batch-bar \.series-books-batch-actions(?: \.btn-sm)?\s*\{[^}]*\}/g,
     /\.lib-create-trigger\s*\{[^}]*\}/g,
-    /\.extmeta-chain-(?:list|row|actions)\s*\{[^}]*\}/g,
+    /\.extmeta-chain-badges\s*\{[^}]*\}/g,
     /\.poster-badge-bottom-left\s*\{[^}]*\}/g,
     /\.detail-summary-source\s*\{[^}]*\}/g,
     /\.oneshot-encrypt-notice\s*\{[^}]*\}/g,
@@ -1000,7 +1015,7 @@ test('v3.6.0 #7A series detail renders first-volume summary fallback with source
     api: async () => ({}),
     renderSeriesDetail: () => {},
   });
-  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + seriesSlice, ctx);
+  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + gridHelpers + '\n' + seriesBatchHelper + '\n' + seriesSlice, ctx);
 
   // 1. Series summary present -> no fallback note; book tags merged & deduplicated case-insensitively
   ctx.paintSeriesDetail('s-agg', {
@@ -1162,7 +1177,7 @@ test('v3.6.0 #7B one-shot poster cards keep badge + subtitle even with origDiff 
       return {};
     },
   });
-  const koboControls = extractSlice('  function koboListControls(', '  function browserDeviceLabel(');
+  const koboControls = extractSlice('  function koboListControls(', '  function friendlyUALabel(');
   vm.runInContext([coverURLSource, koboControls, colSlice].join('\n'), colCtx);
   await colCtx.renderCollectionDetail('c1');
   const colCard = colPage.querySelector('[data-series-id="os-1"]');
@@ -1237,7 +1252,7 @@ test('v3.6.0 #7B one-shot integrated /series/{id} view hides volume list, honors
       return {};
     },
   });
-  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + seriesSlice + '\n' + bookSlice, ctx);
+  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + gridHelpers + '\n' + seriesSlice + '\n' + bookSlice, ctx);
 
   const oneShotDetailFixture = {
     series: {
@@ -1615,7 +1630,7 @@ test('v3.6.0 #6 mangaalpha:reader-return and __mangaalphaOnReaderReturn silently
       return {};
     },
   });
-  vm.runInContext([coverURLSource, cardSlice, homeSlice, actionMenuSlice, seriesSlice, bookSlice, returnSlice].join('\n'), ctx);
+  vm.runInContext([coverURLSource, cardSlice, homeSlice, gridHelpers, actionMenuSlice, seriesSlice, bookSlice, returnSlice].join('\n'), ctx);
 
   const dispatchReturn = listeners.get('mangaalpha:reader-return');
   assert.equal(typeof dispatchReturn, 'function', 'must register mangaalpha:reader-return listener');
@@ -1797,7 +1812,7 @@ test('v3.6.0 Review-1 P1-4/P2-1/P1-3: one-shot async callbacks guard route/user 
       return {};
     },
   });
-  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + seriesSlice + '\n' + bookSlice, ctx);
+  vm.runInContext(coverURLSource + '\n' + actionMenuSlice + '\n' + gridHelpers + '\n' + seriesSlice + '\n' + bookSlice, ctx);
 
   // 1. P1-3 UI: uploading/saving custom book cover on a one-shot with series coverSource='bangumi' switches series coverSource to 'auto'
   ctx.paintSeriesDetail('s-os', baseDetail('bangumi'), []);
@@ -1985,7 +2000,7 @@ test('v3.6.0 Review-1 P2-2: detail silent refresh rejects out-of-order stale res
       return [];
     },
   });
-  vm.runInContext([coverURLSource, cardSlice, chipsSlice, homeSlice, libsSlice, actionMenuSlice, seriesSlice, bookSlice, returnSlice].join('\n'), ctx);
+  vm.runInContext([coverURLSource, cardSlice, chipsSlice, homeSlice, gridHelpers, libsSlice, actionMenuSlice, seriesSlice, bookSlice, returnSlice].join('\n'), ctx);
 
   // 1. Out-of-order concurrent silent refreshes on /series/:id must NOT let older slow response overwrite newer fast response
   curPath = '/series/s-os';
@@ -2062,4 +2077,77 @@ test('v3.6.0 Review-1 P2-2: detail silent refresh rejects out-of-order stale res
   assert.ok(pageContent.querySelector('.shelf-empty-box'), 'must render .shelf-empty-box empty state');
   assert.ok(doc.getElementById('empty-reset'), 'must render #empty-reset button when filters active');
   assert.match(pageContent.innerHTML, /id="shelf-count">共 <strong>0<\/strong> 部作品/);
+});
+
+test('account groups registered devices, browser sessions and API clients with row-specific actions', async () => {
+  const { doc, makeContainer } = createFakeDOM();
+  const card = makeContainer('devices');
+  card.innerHTML = '<button id="acc-eink-toggle"></button><a id="acc-eink-open"></a><div id="acc-devices"></div>';
+  const panel = doc.getElementById('acc-devices');
+  const calls = [];
+  const counts = [];
+  const devices = [
+    { deviceId: 'device-a', label: '墨水屏', current: true, isEink: true, lastSeenAt: 4 },
+    { deviceId: 'device-b', label: '', userAgent: 'Linux Firefox/7', lastSeenAt: 5 },
+  ];
+  const sessions = [
+    { id: 'current', current: true, lastSeenAt: '1970-01-01T00:00:06Z', userAgent: 'Android Chrome/1' },
+    { id: 'same-device', deviceId: 'device-a', lastSeenAt: '1970-01-01T00:00:08Z' },
+    { id: 'another', deviceId: 'device-a', lastSeenAt: '1970-01-01T00:00:07Z' },
+    { id: 'old', lastSeenAt: '1970-01-01T00:00:03Z', userAgent: 'Windows Chrome/1' },
+  ];
+  const clients = [
+    { id: 'cc-1', authKind: 'apikey', label: 'Koharia', apiKeyId: 'ak-1', apiKeyName: '平板 Koharia', apiKeyPrefix: 'fixture', lastPathKind: 'komga', userAgent: 'Koharia/1.2', lastSeenAt: '1970-01-01T00:00:10Z' },
+    { id: 'cc-2', authKind: 'basic', label: 'KOReader', lastPathKind: 'opds', lastSeenAt: '1970-01-01T00:00:09Z' },
+  ];
+  let refreshed = 0;
+  const ctx = vm.createContext({
+    document: doc, window: {}, state: { auth: { userId: 'reader' } },
+    esc: (value) => String(value ?? ''), fmtTime: (value) => String(value),
+    confirmModal: async () => true, toast() {},
+    renderAccountPage: async () => { refreshed += 1; },
+    api: async (url, { method = 'GET', body } = {}) => {
+      calls.push([url, method, body && JSON.parse(JSON.stringify(body))]);
+      if (url === '/admin/api/me/devices') return devices;
+      if (url === '/admin/api/auth/sessions') return sessions;
+      if (url === '/admin/api/me/client-connections') return clients;
+      if (method === 'PATCH') return { ...clients[0], ...body };
+    },
+  });
+  vm.runInContext(extractSlice('  function friendlyUALabel(', '  function lowBandwidthPolicyLabel('), ctx);
+  await ctx.renderAccountDevices(panel, devices[0], () => true, (count) => counts.push(count));
+  assert.deepEqual(calls.map(([url]) => url), [
+    '/admin/api/me/devices/register', '/admin/api/me/devices', '/admin/api/auth/sessions', '/admin/api/me/client-connections',
+  ]);
+  assert.deepEqual(counts, [5]);
+  const rows = () => panel.querySelectorAll('[data-account-connection]');
+  const name = (row) => row.querySelector('strong').textContent;
+  assert.deepEqual(rows().map(name), ['墨水屏', 'Koharia', 'KOReader', 'Linux · Firefox', 'Windows · Chrome']);
+  assert.match(rows()[0].textContent, /当前设备[\s\S]*?网页 \/ App 登录[\s\S]*?墨水屏模式[\s\S]*?3 个会话[\s\S]*?8000/);
+  assert.match(rows()[1].textContent, /🔑 Key：平板 Koharia \(fixture…\)[\s\S]*?Komga/);
+  assert.match(rows()[2].textContent, /🔐 账号密码 · OPDS/);
+  assert.equal(panel.querySelector('[data-connection-rename-form]'), null);
+
+  rows()[0].querySelector('[data-connection-rename]').onclick();
+  assert.equal(panel.querySelectorAll('[data-connection-rename-form]').length, 1);
+  rows()[1].querySelector('[data-connection-rename]').onclick();
+  const rename = rows()[1].querySelector('[data-connection-rename-form]');
+  assert.equal(panel.querySelectorAll('[data-connection-rename-form]').length, 1);
+  rename.querySelector('input').value = '已改名';
+  await rename.onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls.at(-1), ['/admin/api/me/client-connections/cc-1', 'PATCH', { label: '已改名' }]);
+  assert.equal(name(rows()[1]), '已改名');
+  assert.equal(panel.querySelector('[data-connection-rename-form]'), null);
+
+  await rows()[0].querySelector('[data-connection-offline]').onclick();
+  assert.deepEqual(calls.slice(-2).map(([url]) => url), [
+    '/admin/api/auth/sessions/same-device', '/admin/api/auth/sessions/another',
+  ]);
+  assert.equal(rows()[0].querySelector('[data-connection-offline]'), null);
+  await rows()[2].querySelector('[data-client-remove]').onclick();
+  assert.deepEqual(calls.at(-1).slice(0, 2), ['/admin/api/me/client-connections/cc-2', 'DELETE']);
+  assert.equal(rows().length, 4);
+  await rows()[1].querySelector('[data-client-revoke]').onclick();
+  assert.deepEqual(calls.at(-1).slice(0, 2), ['/admin/api/auth/api-keys/ak-1', 'DELETE']);
+  assert.equal(refreshed, 1);
 });

@@ -365,6 +365,7 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
   username TEXT NOT NULL,
   remember INTEGER NOT NULL DEFAULT 0,
   user_agent TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   expires_at TEXT NOT NULL
@@ -379,8 +380,27 @@ CREATE TABLE IF NOT EXISTS auth_api_keys (
   created_at TEXT NOT NULL,
   last_used_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS auth_client_connections (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  auth_kind TEXT NOT NULL,
+  api_key_id TEXT NOT NULL DEFAULT '',
+  client_fingerprint TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT '',
+  last_path_kind TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  UNIQUE(user_id, auth_kind, api_key_id, client_fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_auth_client_conn_user ON auth_client_connections(user_id, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_client_conn_key ON auth_client_connections(api_key_id);
 `)
 	if err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(db, "auth_sessions", "device_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	_, err = db.Exec(`

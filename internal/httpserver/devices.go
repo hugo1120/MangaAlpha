@@ -58,6 +58,9 @@ func (s *Server) registerMyDevice(w http.ResponseWriter, r *http.Request) {
 		s.writeDeviceError(w, r, err)
 		return
 	}
+	if principal.Method == "session" && principal.RawSession != "" {
+		_ = s.store.BindSessionDeviceID(r.Context(), principal.RawSession, principal.UserID, device.DeviceID)
+	}
 	s.setDeviceCookie(w, r, device.DeviceID, 31536000)
 	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, http.StatusOK, device)
@@ -92,6 +95,44 @@ func (s *Server) deleteMyDevice(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie(deviceCookieName); err == nil && database.NormalizeDeviceID(id) == cookie.Value {
 		s.setDeviceCookie(w, r, "", -1)
 	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) listMyClientConnections(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	principal, _ := s.currentPrincipal(r)
+	items, err := s.store.ListClientConnectionsForUser(r.Context(), principal.UserID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) patchMyClientConnection(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Label string `json:"label"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	principal, _ := s.currentPrincipal(r)
+	item, err := s.store.UpdateClientConnectionLabel(r.Context(), principal.UserID, chi.URLParam(r, "connID"), req.Label)
+	if err != nil {
+		s.writeDeviceError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) deleteMyClientConnection(w http.ResponseWriter, r *http.Request) {
+	principal, _ := s.currentPrincipal(r)
+	if err := s.store.DeleteClientConnection(r.Context(), principal.UserID, chi.URLParam(r, "connID")); err != nil {
+		s.writeDeviceError(w, r, err)
+		return
+	}
+	s.clearClientConnectionThrottleForUser(principal.UserID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

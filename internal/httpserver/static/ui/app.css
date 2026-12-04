@@ -538,11 +538,7 @@ button, input, select, textarea {
   color: var(--text-secondary);
 }
 
-.field input[type="text"],
-.field input[type="search"],
-.field input[type="password"],
-.field input[type="number"],
-.field input[type="url"],
+.field :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"])),
 .field select,
 .field textarea {
   width: 100%;
@@ -1924,6 +1920,23 @@ table.data-table .btn {
   flex: 1 1 200px;
   min-width: 0;
   max-width: 100%;
+}
+
+.inline-action-bar input:not([type="checkbox"]):not([type="radio"]) {
+  height: 34px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.inline-action-bar input:not([type="checkbox"]):not([type="radio"]):focus {
+  border-color: var(--accent);
+  outline: none;
 }
 
 .field-label-row {
@@ -3822,15 +3835,8 @@ table.data-table .btn {
   gap: 10px;
 }
 
-.extmeta-chain-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 12px;
-}
-
 .extmeta-repo-item,
-.extmeta-source-card,
-.extmeta-chain-row {
+.extmeta-source-card {
   padding: 12px 14px;
   border-radius: var(--radius-sm);
   background: var(--bg-elevated);
@@ -3847,22 +3853,9 @@ table.data-table .btn {
   gap: 10px 14px;
 }
 
-.extmeta-chain-row {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  justify-content: space-between;
-  gap: 10px;
-}
-
 .extmeta-repo-info,
 .extmeta-source-info {
   flex: 1 1 240px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.extmeta-chain-info {
   min-width: 0;
   max-width: 100%;
 }
@@ -3882,16 +3875,6 @@ table.data-table .btn {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-.extmeta-chain-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--border);
 }
 
 .extmeta-source-head {
@@ -3942,16 +3925,6 @@ table.data-table .btn {
   border: 1px solid var(--border);
 }
 
-.extmeta-chain-steps {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 6px;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-}
-
 .extmeta-chain-arrow {
   color: var(--text-muted);
   font-size: 11px;
@@ -3989,33 +3962,8 @@ table.data-table .btn {
   overflow-wrap: anywhere;
 }
 
-.extmeta-batch-select-all-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 12px;
-  margin-bottom: 8px;
-  padding-bottom: 8px;
-  border-bottom: 1px dashed var(--border);
-}
 
-.extmeta-batch-count {
-  font-size: 12px;
-  color: var(--text-muted);
-}
 
-.extmeta-batch-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.extmeta-batch-empty-hint {
-  color: var(--warn-text);
-  margin-top: 6px;
-}
 
 .extmeta-warn-banner {
   display: flex;
@@ -4114,27 +4062,15 @@ table.data-table .btn {
   .extmeta-guide-body {
     padding: 0 14px 14px;
   }
-  .extmeta-chain-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .extmeta-repo-item,
   .extmeta-source-head,
-  .extmeta-chain-row {
-    flex-direction: column;
-    align-items: stretch;
-  }
   .extmeta-repo-info,
-  .extmeta-chain-info,
   .extmeta-source-info {
     flex: 0 0 auto;
     width: 100%;
   }
   .extmeta-repo-actions,
   .extmeta-source-actions,
-  .extmeta-chain-actions {
-    width: 100%;
-    justify-content: flex-start;
-  }
   .extmeta-source-switcher select {
     width: 100%;
     flex-basis: 100%;
@@ -4149,6 +4085,13 @@ table.data-table .btn {
   flex-wrap: wrap;
   gap: 8px 12px;
   margin-bottom: 12px;
+}
+
+.series-books-measure {
+  visibility: hidden;
+  padding-block: 0;
+  border-block: 0;
+  margin: 0;
 }
 
 .series-books-toolbar {
@@ -4436,9 +4379,6 @@ table.data-table .btn {
   .book-meta-facts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .extmeta-batch-actions .btn {
-    flex: 1 1 auto;
-  }
   .extmeta-warn-banner {
     flex-direction: column;
     align-items: stretch;
@@ -4609,5 +4549,179 @@ table.data-table .btn {
 }
 
 #kobo-preconvert[hidden] {
+  display: none;
+}
+
+.extmeta-chain-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 8px;
+}
+
+.extmeta-chain-badges .badge,
+.account-connection-badges .badge {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.lib-more-menu {
+  position: relative;
+}
+
+.lib-more-menu > summary {
+  list-style: none;
+}
+
+.lib-more-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lib-more-panel {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: calc(100% + 5px);
+  inset-inline-start: 0;
+  display: grid;
+  gap: 6px;
+  min-width: max-content;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  box-shadow: var(--shadow);
+}
+
+#extmeta-export-card > summary,
+.account-kobo summary,
+.kobo-device summary {
+  cursor: pointer;
+  color: var(--text);
+}
+
+#extmeta-export-card > summary .field-hint {
+  display: block;
+  margin: 4px 0 0 16px;
+}
+
+.extmeta-export-body,
+.account-kobo details > .kobo-form {
+  margin-top: 12px;
+}
+
+html:has(.jobs-subnav) {
+  scroll-padding-top: 36px;
+}
+
+.jobs-subnav {
+  position: sticky;
+  top: var(--header-h);
+  z-index: 4;
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  margin: 0 0 14px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+}
+
+.jobs-subnav .lib-pill {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+[data-job-section], #admin-low-bandwidth-card, #kobo {
+  scroll-margin-top: 84px;
+}
+
+.section-jump-flash {
+  animation: section-jump-flash 1.8s ease-out;
+}
+
+@keyframes section-jump-flash {
+  0%, 20% { box-shadow: inset 0 0 0 2px var(--accent); }
+  100% { box-shadow: inset 0 0 0 2px transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .section-jump-flash {
+    animation: none;
+    box-shadow: inset 0 0 0 2px var(--accent);
+  }
+}
+
+#admin-low-bandwidth-form .field {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+}
+
+.acc-bandwidth-actions {
+  margin-top: 4px;
+}
+
+.account-devices-head {
+  flex-wrap: wrap;
+}
+
+#devices h4 {
+  margin: 0 0 10px;
+}
+
+.account-connections table {
+  min-width: 650px;
+}
+
+.account-connection-ua {
+  display: block;
+  max-width: 26ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.account-connection-badges .badge {
+  margin: 2px 0;
+}
+
+.account-connection-rename {
+  margin-top: 6px;
+}
+
+.account-kobo {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.account-kobo > details,
+.account-kobo #kobo-wizard {
+  margin-top: 12px;
+}
+
+.account-kobo .kobo-device {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+}
+
+.kobo-form .field {
+  margin-bottom: 0;
+}
+
+.kobo-form .grid-2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+
+[id="acc-eink-toggle"][hidden],
+[id="acc-low-bandwidth-reset"][hidden] {
   display: none;
 }

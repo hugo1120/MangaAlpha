@@ -120,6 +120,7 @@ func (s *Server) adminResetUserPassword(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
+	s.clearClientConnectionThrottleForUser(userID)
 	s.sse.DisconnectUser(userID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -156,6 +157,7 @@ func (s *Server) adminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.clearClientConnectionThrottleForUser(userID)
 	s.sse.DisconnectUser(userID)
 	w.WriteHeader(http.StatusNoContent)
 }

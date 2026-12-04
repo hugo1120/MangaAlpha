@@ -109,10 +109,11 @@
     extSourceNames: {},
     extMetaGuideOpen: false,
     extMetaRepoDraft: null,
-    extMetaBatchDraft: null,
+    extMetaBatchSubmitting: false,
     extMetaBatchSubmitting: false,
     extMetaExportDraft: null,
     shelfObserver: null,
+    shelfResizeCleanup: null,
     shelfAbort: null,
   };
 
@@ -130,6 +131,8 @@
   // Called on every route change so a stale page response can never render over
   // the new view (and can never trigger a global 401 redirect after navigation).
   function teardownShelfObserver() {
+    state.shelfResizeCleanup?.();
+    state.shelfResizeCleanup = null;
     if (state.shelfObserver) {
       try { state.shelfObserver.disconnect(); } catch (_) {}
       state.shelfObserver = null;
@@ -1994,6 +1997,19 @@
     return Math.max(1, Math.floor((width + gap) / (minCol + gap)));
   }
 
+  function alignedGridPageSize(targetSize, cols) {
+    return Number.isFinite(cols) && cols > 1
+      ? Math.max(cols, Math.round(targetSize / cols) * cols)
+      : targetSize;
+  }
+
+  function pageGridColumns(grid, container = document.getElementById('page-content')) {
+    if (grid?.clientWidth > 0) return measureGridColumns(grid, 'poster');
+    if (!(container?.clientWidth > 0)) return 1;
+    const narrow = (window.innerWidth || container.clientWidth) <= 780;
+    return measureGridColumns({ clientWidth: Math.max(1, container.clientWidth - (narrow ? 24 : 36)) }, 'poster');
+  }
+
   function calcHomePosterVisibleCount(available, targetSize, cols) {
     const avail = Math.max(0, Math.floor(Number(available) || 0));
     const n = Math.max(0, Math.floor(Number(targetSize) || 0));
@@ -2181,7 +2197,7 @@
 
   // --- Libraries Browse View ---
 
-  async function renderLibraries(libraryID, { silent = false, prefetchedRes = null, scrollTop = false, shelfAnchor = null, throwOnAccessError = false, throwOnError = false, signal = null } = {}) {
+  async function renderLibraries(libraryID, { silent = false, scrollTop = false, shelfAnchor = null, resize = false, throwOnAccessError = false, throwOnError = false, signal = null } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.shelfReqSeq = (state.shelfReqSeq || 0) + 1);
     const startPathname = location.pathname || '';
@@ -2226,8 +2242,8 @@
     const infiniteEnabled = Boolean(displayPref('shelfInfiniteScroll'));
     const infinite = infiniteEnabled && !isRandomSort;
     const rawPage = Math.max(0, parseInt(sp.get('page') || '0', 10) || 0);
-    const page = infinite ? 0 : rawPage;
-    const size = displayPref('shelfPageSize');
+    let page = infinite ? 0 : rawPage;
+    const targetSize = displayPref('shelfPageSize');
 
     const buildURL = (overrides = {}) => {
       const nextLib = overrides.libraryID !== undefined ? overrides.libraryID : libraryID;
@@ -2261,6 +2277,11 @@
         : `<p id="library-list-status" class="visually-hidden" role="status">正在加载漫画列表…</p><div id="library-skeleton" class="poster-grid" aria-hidden="true">${posterSkeletonHTML(12)}</div>`, q);
     }
 
+    const gridColumns = () => pageGridColumns(document.getElementById('library-cards')
+      || document.getElementById('library-skeleton') || document.getElementById('library-updating'));
+    const size = silent && !resize && previousView?.size
+      ? previousView.size : alignedGridPageSize(targetSize, gridColumns());
+
     // Abort the request when the route or the filters change, so a slow page
     // cannot land on a newer view (or trip the global 401 redirect) after the
     // user has already navigated away.
@@ -2289,8 +2310,6 @@
 
     try {
       const apiParams = new URLSearchParams();
-      apiParams.set('page', String(page));
-      apiParams.set('size', String(size));
       apiParams.set('sort', sort);
       if (libraryID) apiParams.set('library_id', libraryID);
       if (q) apiParams.set('search', q);
@@ -2307,10 +2326,18 @@
       if (mergedWorks()) apiParams.set('merge_bangumi', '1');
       const queryKey = `${infinite ? 'infinite' : 'paged'}:${apiParams.toString()}`;
       const matchingView = (view) => Boolean(shelfUserId && view?.userId === shelfUserId && view.key === queryKey);
-      const anchor = matchingView(shelfAnchor) ? shelfAnchor : null;
+      const anchor = matchingView(shelfAnchor) && (infinite || shelfAnchor.page === rawPage) ? shelfAnchor : null;
+      const resizeView = !infinite && resize && matchingView(previousView) ? previousView : null;
+      if (resizeView) {
+        page = Math.floor(resizeView.anchorOffset / size);
+      } else if (!infinite && anchor && anchor.size !== size) {
+        page = Math.floor((rawPage * anchor.size + anchor.index) / size);
+      }
+      const replacePage = page !== rawPage || (infinite && sp.has('page'));
       const readPage = (pageIndex) => {
         const params = new URLSearchParams(apiParams);
         params.set('page', String(pageIndex));
+        params.set('size', String(size));
         return api(`${seriesPath}?${params.toString()}`, apiOpts);
       };
       const filterSpecs = [
@@ -2321,10 +2348,7 @@
       const libsPromise = silent && Array.isArray(state.libraries) && state.libraries.length > 0
         ? Promise.resolve(state.libraries)
         : api('/api/v1/libraries', apiOpts);
-      const resPromise = silent && prefetchedRes
-        ? Promise.resolve(prefetchedRes)
-        : readPage(page);
-      const [libs, res] = await Promise.all([libsPromise, resPromise]);
+      const [libs, res] = await Promise.all([libsPromise, readPage(page)]);
       if (!isStillCurrent()) return false;
       const items = [...((res && res.content) || [])];
       let totalElements = Number((res && res.totalElements) || 0);
@@ -2333,10 +2357,11 @@
       if (infinite) {
         // History replay is bounded. A silent refresh keeps the loaded range
         // and only replaces the grid after all of its pages have been fetched.
-        const historyPages = anchor ? Math.min(5, anchor.loadedPages) : 1;
+        const historyPages = anchor ? Math.min(5, Math.ceil(anchor.loadedPages * anchor.size / size)) : 1;
         const refreshView = silent && matchingView(previousView) ? previousView : null;
         const seen = new Set(items.map((item) => item.id));
-        while (loadedPages < totalPages && loadedPages < (refreshView?.loadedPages || historyPages)) {
+        const wantedPages = () => refreshView ? Math.ceil(refreshView.loadedPages * refreshView.size / size) : historyPages;
+        while (loadedPages < totalPages && loadedPages < wantedPages()) {
           let extra;
           try {
             extra = await readPage(loadedPages);
@@ -2362,8 +2387,8 @@
 
       const content = document.getElementById('page-content');
       if (!content) return false;
-      if (infinite && sp.has('page') && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-        history.replaceState(history.state, '', buildURL({}));
+      if (replacePage && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+        history.replaceState(history.state, '', buildURL({ page: page || null }));
         startSearch = location.search || '';
       }
       if (silent) {
@@ -2372,7 +2397,9 @@
         state.shelfAbort?.abort();
         state.shelfAbort = shelfAbort;
       }
-      renderedView = { userId: shelfUserId, key: queryKey, loadedPages, pathname: startPathname, search: startSearch };
+      const samePageRefresh = silent && matchingView(previousView) && previousView.page === page && previousView.size === size;
+      const anchorOffset = resizeView || samePageRefresh ? previousView.anchorOffset : page * size;
+      renderedView = { userId: shelfUserId, key: queryKey, page, size, anchorOffset, loadedPages, pathname: startPathname, search: startSearch };
       state.shelfView = renderedView;
       state.libraries = libs || [];
       const activeLib = state.libraries.find((l) => l.id === libraryID);
@@ -2396,6 +2423,7 @@
       const modeLabel = infinite
         ? '无限滚动'
         : (isRandomSort && infiniteEnabled ? '随机漫游 · 分页浏览' : '分页浏览');
+      const resizeAnchor = resize && infinite && matchingView(previousView) ? captureShelfAnchor(previousView) : null;
       const prevScrollX = silent ? window.scrollX : 0;
       const prevScrollY = silent ? window.scrollY : 0;
       content.innerHTML = `
@@ -2661,7 +2689,9 @@
       }
 
       if (anchor) {
-        restoreShelfAnchor(anchor);
+        restoreShelfAnchor({ ...anchor, index: infinite ? anchor.index : rawPage * anchor.size + anchor.index - page * size });
+      } else if (resizeAnchor) {
+        restoreShelfAnchor(resizeAnchor);
       } else if (scrollTop) {
         window.scrollTo({ top: 0, behavior: 'auto' });
       } else if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
@@ -2840,6 +2870,24 @@
           }
         }
       }
+      state.shelfResizeCleanup?.();
+      if (typeof window.addEventListener === 'function') {
+        let timer;
+        const onResize = () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (isStillCurrent() && alignedGridPageSize(targetSize, gridColumns()) !== size) {
+              void renderLibraries(libraryID, { silent: true, resize: true });
+            }
+          }, 200);
+        };
+        window.addEventListener('resize', onResize);
+        state.shelfResizeCleanup = () => {
+          clearTimeout(timer);
+          window.removeEventListener('resize', onResize);
+        };
+        if (alignedGridPageSize(targetSize, gridColumns()) !== size) onResize();
+      }
       return true;
     } catch (err) {
       if (!isStillCurrent()) return false;
@@ -2892,18 +2940,22 @@
     return Array.from(document.getElementById('library-cards')?.querySelectorAll('[data-series-id]') || []);
   }
 
-  function recordShelfAnchor(seriesCard) {
-    const view = state.shelfView;
-    if (!view?.userId || view.userId !== state.auth?.userId || view.pathname !== location.pathname || view.search !== location.search) return;
+  function captureShelfAnchor(view, seriesCard) {
+    if (!view?.userId || view.userId !== state.auth?.userId || view.pathname !== location.pathname || view.search !== location.search) return null;
     const cards = shelfCards();
     const selected = cards.includes(seriesCard)
       ? seriesCard
       : cards.find((card) => card.getBoundingClientRect().bottom > 0) || cards[cards.length - 1];
-    const shelfAnchor = {
-      userId: view.userId, key: view.key, loadedPages: view.loadedPages,
+    return {
+      userId: view.userId, key: view.key, page: view.page, size: view.size, loadedPages: view.loadedPages,
       seriesId: selected?.getAttribute('data-series-id'), index: Math.max(0, cards.indexOf(selected)),
       offset: selected?.getBoundingClientRect().top || 0, scrollY: window.scrollY,
     };
+  }
+
+  function recordShelfAnchor(seriesCard) {
+    const shelfAnchor = captureShelfAnchor(state.shelfView, seriesCard);
+    if (!shelfAnchor) return;
     history.replaceState({ ...history.state, shelfAnchor }, '');
     if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   }
@@ -3260,6 +3312,15 @@
     };
   }
 
+  function seriesBooksBatchSize(mode, grid) {
+    if (mode !== 'cover') return SERIES_BOOKS_BATCH_SIZE;
+    const cols = pageGridColumns(grid || document.getElementById('series-books-body')
+      || document.getElementById('series-books-measure'));
+    const alignedSize = alignedGridPageSize(SERIES_BOOKS_BATCH_SIZE, cols);
+    // Keep cover batches within the existing fetch budget.
+    return alignedSize > SERIES_BOOKS_BATCH_SIZE && alignedSize > cols ? alignedSize - cols : alignedSize;
+  }
+
   async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, throwOnAccessError = false, throwOnError = false, booksLimit, signal = null } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
@@ -3268,15 +3329,18 @@
     const prevScrollY = silent && typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
     const maintOpen = silent ? Boolean(document.getElementById('series-maint-panel')?.open) : false;
     if (!silent) {
-      renderShell('libraries', `<div class="boot-splash" style="min-height:45vh"><div class="spinner"></div><p>正在读取作品详情…</p></div>`);
+      renderShell('libraries', `
+        <div class="boot-splash" style="min-height:45vh"><div class="spinner"></div><p>正在读取作品详情…</p></div>
+        <div class="card series-books-measure" aria-hidden="true"><div class="poster-grid" id="series-books-measure"></div></div>`);
     }
     const isCurrent = () => reqSeq === state.seriesDetailReqSeq && seq === routeSeq && uid === currentUserId();
     const opts = signal ? { isCurrent, signal } : { isCurrent };
     if (typeof Image === 'function') new Image().src = coverThumbURL('series', seriesID);
     try {
+      const batchSize = seriesBooksBatchSize(resolveSeriesBooksViewMode(seriesID));
       const visibleCount = booksLimit ?? (silent && state.seriesBooks?.seriesId === seriesID
-        ? state.seriesBooks.seriesBooksBatchLimit : SERIES_BOOKS_BATCH_SIZE);
-      const limit = Math.min(500, Math.max(SERIES_BOOKS_BATCH_SIZE, visibleCount));
+        ? state.seriesBooks.seriesBooksBatchLimit : batchSize);
+      const limit = Math.min(500, Math.max(batchSize, visibleCount));
       const detail = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?booksLimit=${limit}&booksOffset=0&includeMaint=0`, opts);
       while (isCurrent() && detail.hasMoreBooks && detail.books.length < visibleCount) {
         const offset = detail.books.length;
@@ -3480,7 +3544,8 @@
       state.seriesBooks = {
         seriesId: seriesID,
         userId,
-        seriesBooksBatchLimit: SERIES_BOOKS_BATCH_SIZE,
+        seriesBooksBatchLimit: seriesBooksBatchSize(initialViewMode),
+        userLoadedMore: false,
         batchSelectMode: false,
         batchBusy: false,
         selectedBookIds: new Set(),
@@ -3797,7 +3862,7 @@
       if (selAllBtn) selAllBtn.disabled = seriesBooks.batchBusy || visibleBooks.length === 0;
     };
 
-    const renderSeriesBooksBody = () => {
+    const renderSeriesBooksBody = (fillBatch = false) => {
       if (!booksBody) return;
       disconnectBookCoverObserver();
       const { seriesBooksBatchLimit, batchSelectMode, batchBusy } = seriesBooks;
@@ -3816,7 +3881,8 @@
       const visibleCount = visibleBooks.length;
       const available = hasMoreBooks ? booksTotal : books.length;
       const remaining = Math.max(0, available - visibleCount);
-      const nextStep = Math.min(SERIES_BOOKS_BATCH_SIZE, remaining);
+      const batchSize = seriesBooksBatchSize(mode, booksBody.querySelector('.series-books-cover-grid') || booksBody);
+      const nextStep = Math.min(batchSize, remaining);
 
       const batchBarHTML = batchSelectMode ? `
         <div class="series-books-batch-bar" id="series-books-batch-bar">
@@ -3915,7 +3981,7 @@
           <span>已显示 <strong>${visibleCount}</strong> / ${available} 卷</span>
           <button type="button" class="btn btn-sm btn-primary" id="btn-books-load-more" ${booksLoading ? 'disabled' : ''}>${booksLoading ? '加载中…' : `加载更多 ${nextStep} 卷`}</button>
           <button type="button" class="btn btn-sm" id="btn-books-show-all" ${booksLoading ? 'disabled' : ''}>显示全部</button>
-        </div>` : (books.length > SERIES_BOOKS_BATCH_SIZE ? `
+        </div>` : (books.length > batchSize ? `
         <div class="series-books-more-bar" id="series-books-more-bar">
           <span>已显示全部 <strong>${books.length}</strong> 卷</span>
         </div>` : '');
@@ -4018,17 +4084,19 @@
         };
       }
 
-      const showBooks = async (wanted) => {
+      const showBooks = async (wanted, userRequested = true) => {
         const isCurrent = () => onCurrentSeries() && booksBody.isConnected;
         if (!isCurrent() || booksLoading) return;
+        if (userRequested) seriesBooks.userLoadedMore = true;
+        const targetCount = () => userRequested ? wanted : seriesBooks.seriesBooksBatchLimit;
         if (hasMoreBooks && books.length < wanted) {
           booksLoading = true;
           loadMoreBtn.disabled = showAllBtn.disabled = true;
           loadMoreBtn.textContent = '加载中…';
           try {
-            while (hasMoreBooks && books.length < wanted && isCurrent()) {
+            while (hasMoreBooks && books.length < targetCount() && isCurrent()) {
               const offset = books.length;
-              const limit = Math.min(500, wanted - offset);
+              const limit = Math.min(500, targetCount() - offset);
               const slice = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/detail?booksOnly=1&booksLimit=${limit}&booksOffset=${offset}`, { isCurrent });
               if (!isCurrent()) return;
               if (!slice.books?.length) {
@@ -4049,7 +4117,7 @@
           }
         }
         if (isCurrent()) {
-          seriesBooks.seriesBooksBatchLimit = Math.min(books.length, wanted);
+          if (userRequested) seriesBooks.seriesBooksBatchLimit = Math.min(books.length, wanted);
           renderSeriesBooksBody();
         }
       };
@@ -4057,6 +4125,9 @@
       const showAllBtn = document.getElementById('btn-books-show-all');
       if (loadMoreBtn) loadMoreBtn.onclick = () => showBooks(visibleCount + nextStep);
       if (showAllBtn) showAllBtn.onclick = () => showBooks(available);
+      if (fillBatch && hasMoreBooks && books.length < seriesBooksBatchLimit) {
+        void showBooks(seriesBooksBatchLimit, false);
+      }
 
       const setBookRead = async (bid, completed) => {
         if (!onCurrentSeries()) return;
@@ -4154,10 +4225,14 @@
       btn.onclick = () => {
         const nextMode = btn.getAttribute('data-books-view') === 'cover' ? 'cover' : 'list';
         setSeriesBooksViewOverride(seriesID, nextMode);
+        if (!seriesBooks.userLoadedMore) {
+          const grid = booksBody?.querySelector('.series-books-cover-grid') || booksBody;
+          seriesBooks.seriesBooksBatchLimit = seriesBooksBatchSize(nextMode, grid);
+        }
         content.querySelectorAll('button[data-books-view]').forEach((other) => {
           if (other.classList) other.classList.toggle('active', other === btn);
         });
-        renderSeriesBooksBody();
+        renderSeriesBooksBody(!seriesBooks.userLoadedMore);
       };
     });
 
@@ -4188,9 +4263,8 @@
         targetName: title,
         onStarted: () => {
           if (!onCurrentSeries()) return;
-          const panel = document.getElementById('series-maint-panel');
-          if (panel) panel.open = true;
-          pollSeriesMaint(seriesID);
+          navigate(operation === 'batch_book_covers'
+            ? '/admin?tab=jobs&section=covers' : '/admin?tab=jobs&section=maint');
         },
       });
     };
@@ -4336,10 +4410,8 @@
                 body: { operation: 'series_index', seriesId: seriesID, force: true },
               });
               if (!onCurrentSeries()) return;
-              const panel = document.getElementById('series-maint-panel');
-              if (panel) panel.open = true;
               toast('归档索引重建任务已加入队列');
-              pollSeriesMaint(seriesID);
+              navigate('/admin?tab=jobs&section=maint');
             } catch (err) {
               if (!onCurrentSeries()) return;
               if (rebuildIdxBtn.isConnected) rebuildIdxBtn.disabled = false;
@@ -4435,10 +4507,9 @@
             body: { operation, seriesId: seriesID, force },
           });
           if (!onCurrentSeries() || !btn.isConnected) return;
-          const panel = document.getElementById('series-maint-panel');
-          if (panel) panel.open = true;
-          toast(operation === 'series_thumbnail' ? '首卷封面任务已加入队列' : '维护任务已加入队列');
-          pollSeriesMaint(seriesID);
+          const isCover = operation === 'series_thumbnail';
+          toast(isCover ? '首卷封面任务已加入队列' : '维护任务已加入队列');
+          navigate(isCover ? '/admin?tab=jobs&section=covers' : '/admin?tab=jobs&section=maint');
         } catch (err) {
           if (!onCurrentSeries()) return;
           if (btn.isConnected) btn.disabled = false;
@@ -6291,7 +6362,7 @@
           await api('/admin/api/maintenance-jobs', { method: 'POST', body: { operation: 'book_index', bookId: bookID, force } });
           if (seq !== routeSeq || uid !== currentUserId()) return;
           toast('归档索引任务已提交');
-          pollBookMaint(bookID);
+          navigate('/admin?tab=jobs&section=maint');
         } catch (err) { toast(err.message, 'error'); }
       };
       const btnBuild = document.getElementById('bk-idx-build');
@@ -6782,10 +6853,13 @@
   // --- Admin Libraries Tab ---
 
   async function renderAdminLibraries(body) {
-    const [libs, webdavs, schedRes] = await Promise.all([
+    const [libs, webdavs, schedRes, extOverview] = await Promise.all([
       api('/admin/api/libraries'),
       api('/admin/api/webdav-accounts'),
       api('/admin/api/schedules').catch(() => ({ timezone: '', schedules: {} })),
+      api('/admin/api/metadata/overview').catch((err) => err && err.status === 404
+        ? api('/admin/api/ext-meta/overview').catch(() => ({}))
+        : ({})),
     ]);
     const allLibs = libs || [];
     const schedulesMap = (schedRes && schedRes.schedules) || {};
@@ -6814,7 +6888,38 @@
     });
     const topLibs = allLibs.filter((l) => !l.unionParentId || !unionIDs.has(l.unionParentId));
 
-    const selectedLibIds = new Set();
+    const extSources = Array.isArray(extOverview?.sources) ? extOverview.sources : [];
+    const libraryChains = extOverview?.libraryChains || {};
+    const chainCandidates = extOverview?.chainCandidates || [
+      { id: 'bangumi', name: '内置 Bangumi 源', kind: 'bangumi_archive', ready: Boolean(extOverview?.archive?.ready), enabled: true },
+      ...extSources.filter((source) => source.kind === 'offline_sqlite'),
+    ];
+    const hasOnlineCapable = extOverview?.hasOnlineCapable
+      ?? extSources.some((source) => source.enabled && source.onlineEnabled);
+    const sourcesByID = new Map([...extSources, ...chainCandidates].map((source) => [source.id, source]));
+    const chainNeedsRematchForLib = (lib) => Boolean(lib.metadataChainNeedsRematch);
+    const rematchLibsCount = topLibs.filter((lib) => !lib.unionParentId && chainNeedsRematchForLib(lib)).length;
+    const scrapeModes = [
+      ['incremental', '增量匹配'],
+      ['retry_unmatched', '重试未命中'],
+      ['force', '全量重匹配'],
+    ];
+    const onlineScrapeHTML = (attrs) => hasOnlineCapable
+      ? `<label class="check-row"><input type="checkbox" ${attrs}><span>允许低速在线补全</span></label>` : '';
+    const chainBadgesHTML = (lib) => {
+      const chain = extNormalizeChain(libraryChains[lib.id]);
+      if (!chain.length) return '<span class="badge badge-bgm">顺延链：默认（内置 Bangumi）</span>';
+      return chain.map((id, index) => {
+        const source = sourcesByID.get(id);
+        return `<span class="badge ${source?.enabled === false ? '' : 'badge-accent'}">#${index + 1} ${esc(source?.name || id)}</span>
+          ${source?.enabled === false ? '<span class="badge badge-warn">已停用</span>' : ''}`;
+      }).join('<span class="extmeta-chain-arrow">→</span>');
+    };
+
+    const selectedLibIds = new Set(Array.from(body.querySelectorAll('input[data-lib-select]'))
+      .filter((box) => box.checked && libByID.get(box.getAttribute('data-lib-select'))?.enabled)
+      .map((box) => box.getAttribute('data-lib-select')));
+    const batchOnlineChecked = Boolean(body.querySelector('#lib-batch-scrape-online')?.checked);
     const oneshotRule = (lib) => ({
       oneShot: Boolean(lib.oneShot),
       oneshotsDirectory: (lib.oneshotsDirectory || '').replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ''),
@@ -6886,7 +6991,7 @@
     const renderLibCardHTML = (l, nested = false, layerRank = 0) => {
       const isUnion = l.providerType === 'union';
       const isSub = Boolean(l.unionParentId);
-      const batchSubmitting = Boolean(typeof state === 'object' && state && state.extMetaBatchSubmitting);
+      const batchSubmitting = Boolean(state.extMetaBatchSubmitting);
       const sched = schedulesMap[l.id];
       const schedText = formatScheduleSummary(sched);
       const subChildren = isUnion ? (subsByUnion.get(l.id) || []) : [];
@@ -6910,7 +7015,6 @@
               <span class="badge ${isUnion ? 'badge-accent' : ''}">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
               ${oneshotBadges(l)}
               ${isSub && !nested ? `<span class="badge">子库 · 归属：${esc(l.unionParentName)} (#${Number(l.unionPriority || 0) + 1})</span>` : ''}
-              ${!isSub && l.metadataChainNeedsRematch ? `<span class="badge badge-warn">顺延链已变更</span>` : ''}
               ${!l.enabled ? `<span class="badge badge-warn">已隐藏</span>` : ''}
               ${schedText ? `<span class="badge badge-success" title="服务器本机时区：${esc(serverTZ || 'Local')}">⏰ ${esc(schedText)}</span>` : ''}
             </div>
@@ -6926,17 +7030,29 @@
               ${isUnion ? '最近合并' : '最近扫描'}：${esc(l.lastScanStatus || '从未')} ${l.lastScanCompletedAt ? `(${fmtTime(l.lastScanCompletedAt)})` : ''}
               ${l.lastScanError ? `<span style="color:var(--danger)"> · ${esc(l.lastScanError)}</span>` : ''}
             </div>
+            ${!isSub ? `<div class="extmeta-chain-badges">
+              ${chainBadgesHTML(l)}
+              ${chainNeedsRematchForLib(l) ? '<span class="badge badge-warn">顺延链已变更 · 需全量重匹配</span>' : ''}
+            </div>` : ''}
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px">
+            ${!isSub ? `
+              ${l.enabled ? `<details class="lib-more-menu">
+                <summary class="btn btn-sm">刮削 ▾</summary>
+                <div class="lib-more-panel">
+                  ${scrapeModes.map(([mode, label]) => `<button type="button" class="btn btn-sm" data-lib-scrape="${id}" data-scrape-mode="${mode}" ${batchSubmitting ? 'disabled' : ''}>${label}</button>`).join('')}
+                  ${onlineScrapeHTML('data-lib-scrape-online')}
+                </div>
+              </details>` : '<button type="button" class="btn btn-sm" disabled title="书库已隐藏，取消隐藏后可刮削">刮削 ▾</button>'}
+              <button type="button" class="btn btn-sm" data-lib-chain-edit="${id}">顺延链</button>
+            ` : ''}
             ${isSub ? `
               <button type="button" class="btn btn-sm" data-lib-scan="${id}" ${l.enabled ? '' : 'disabled'}>独立扫描</button>
               ${scheduleButton}
               ${editButton}
               <button type="button" class="btn btn-sm" disabled title="请先从所属联合库中移出后再删除">删除</button>
             ` : l.enabled ? `
-              ${!isUnion ? `<button type="button" class="btn btn-sm" data-lib-scan="${id}">扫描</button>` : ''}
-              <button type="button" class="btn btn-sm" data-lib-bgm="${id}"${batchSubmitting ? ' disabled' : ''}>刮削元数据</button>
-              ${l.metadataChainNeedsRematch ? `<button type="button" class="btn btn-sm" data-lib-rematch="${id}"${batchSubmitting ? ' disabled' : ''}>按新链重匹配</button>` : ''}
+              <button type="button" class="btn btn-sm" data-lib-scan="${id}">${isUnion ? '合并刷新' : '扫描'}</button>
               ${scheduleButton}
               ${renderActionMenu('更多 ▾', `
                 <div class="action-menu-group-label">批处理</div>
@@ -6973,6 +7089,9 @@
         <div class="section-head">
           <h3>已配置书库（${topLibs.length}${subLibCount > 0 ? ` · 含 ${subLibCount} 个联合子库` : ''}${hiddenLibCount > 0 ? ` · 已隐藏 ${hiddenLibCount}` : ''}）</h3>
         </div>
+        ${rematchLibsCount ? `<div class="extmeta-warn-banner" role="status">
+          <div class="extmeta-warn-banner-body"><strong>有 ${rematchLibsCount} 个书库的顺延链已变更</strong>，请通过书库卡片「刮削 ▾ → 全量重匹配」或多选后点击「全量重匹配」使新顺延链生效。</div>
+        </div>` : ''}
         ${topLibs.length ? `
           <div class="lib-batch-bar" role="group" aria-label="批量操作已选书库">
             <div class="lib-batch-row">
@@ -6981,7 +7100,8 @@
                 <button type="button" class="btn btn-sm" id="lib-batch-select-all">全选</button>
                 <button type="button" class="btn btn-sm" id="lib-batch-clear" disabled>清空选择</button>
                 <button type="button" class="btn btn-sm" id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled>批量扫描 (0)</button>
-                <button type="button" class="btn btn-sm" id="lib-batch-scrape" aria-describedby="lib-batch-hint" disabled>批量刮削元数据 (0)</button>
+                ${scrapeModes.map(([mode, label]) => `<button type="button" class="btn btn-sm" data-lib-batch-scrape="${mode}" disabled>${label}</button>`).join('')}
+                ${onlineScrapeHTML(`id="lib-batch-scrape-online" ${batchOnlineChecked ? 'checked' : ''}`)}
                 <button type="button" class="btn btn-sm btn-primary lib-create-trigger" id="lib-create-open-btn">+ 新增书库</button>
               </div>
             </div>
@@ -7419,7 +7539,7 @@
                   if (!isCurrent()) return;
                   toast('任务已启动');
                   closeModal();
-                  navigate('/admin?tab=jobs');
+                  navigate('/admin?tab=jobs&section=pipelines');
                 } else {
                   closeModal();
                   renderAdminLibraries(body);
@@ -7527,17 +7647,32 @@
       };
     });
 
+    const refreshUnion = (id, headers) => api(`/admin/api/libraries/${encodeURIComponent(id)}/union-refresh`, { method: 'POST', headers });
     body.querySelectorAll('button[data-lib-scan]').forEach((btn) => {
       btn.onclick = async () => {
+        const lib = libByID.get(btn.getAttribute('data-lib-scan'));
+        const userId = state.auth?.userId;
+        if (!lib?.enabled || btn.disabled || !userId) return;
+        const headers = { 'X-FK115-User-Id': userId };
+        const active = () => btn.isConnected && state.auth?.userId === userId;
+        btn.disabled = true;
         try {
-          await api('/admin/api/scans', { method: 'POST', body: { libraryId: btn.getAttribute('data-lib-scan') } });
-          toast('扫描任务已启动');
-          navigate('/admin?tab=jobs');
-        } catch (err) { toast(err.message, 'error'); }
+          if (lib.providerType === 'union') await refreshUnion(lib.id, headers);
+          else await api('/admin/api/scans', { method: 'POST', headers, body: { libraryId: lib.id } });
+          if (!active()) return;
+          toast(lib.providerType === 'union' ? '联合库已完成合并刷新' : '扫描任务已启动');
+          navigate('/admin?tab=jobs&section=scans');
+        } catch (err) {
+          if (active()) toast(err.message, 'error');
+        } finally {
+          btn.disabled = false;
+        }
       };
     });
     const batchScan = document.getElementById('lib-batch-scan');
-    const batchScrape = document.getElementById('lib-batch-scrape');
+    const batchScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-batch-scrape]'));
+    const libraryScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-scrape]'));
+    const batchOnline = document.getElementById('lib-batch-scrape-online');
     const batchSelectAll = document.getElementById('lib-batch-select-all');
     const batchClear = document.getElementById('lib-batch-clear');
     const batchCount = document.getElementById('lib-batch-count');
@@ -7547,18 +7682,18 @@
     let scanning = false;
     const selectedLibraries = () => Array.from(selectedLibIds, (id) => libByID.get(id)).filter((lib) => lib.enabled);
     const scannable = (lib) => lib.providerType !== 'union';
-    const scrapable = (lib) => !lib.unionParentId;
+    const selectedTopLevelIDs = () => selectedLibraries().filter((lib) => !lib.unionParentId).map((lib) => lib.id);
     const syncLibBatch = () => {
       if (!batchScan) return;
       const selected = selectedLibraries();
-      const scanCount = selected.filter(scannable).length;
-      const scrapeCount = selected.filter(scrapable).length;
+      const scrapeCount = selectedTopLevelIDs().length;
       batchCount.textContent = `已选 ${selected.length} 个`;
-      batchScan.textContent = `批量扫描 (${scanCount})`;
-      batchScrape.textContent = `批量刮削元数据 (${scrapeCount})`;
+      batchScan.textContent = `批量扫描 (${selected.length})`;
       const busy = scanning || Boolean(state.extMetaBatchSubmitting);
-      batchScan.disabled = busy || scanCount === 0;
-      batchScrape.disabled = busy || scrapeCount === 0;
+      batchScan.disabled = busy || selected.length === 0;
+      batchScrapeButtons.forEach((btn) => { btn.disabled = busy || scrapeCount === 0; });
+      libraryScrapeButtons.forEach((btn) => { btn.disabled = busy; });
+      if (batchOnline) batchOnline.disabled = busy || scrapeCount === 0;
       batchSelectAll.disabled = busy || selected.length === enabledLibs.length;
       batchClear.disabled = busy || selected.length === 0;
       libraryBoxes.forEach((box) => {
@@ -7567,7 +7702,6 @@
         box.disabled = busy || !libByID.get(id).enabled;
       });
       if (!selected.length) batchHint.textContent = '勾选书库后可批量扫描或刮削元数据。';
-      else if (!scanCount) batchHint.textContent = '展开联合库并勾选物理子库以扫描。';
       else if (!scrapeCount) batchHint.textContent = '请选择联合库或独立物理库以刮削。';
       else batchHint.textContent = selected.some((lib) => lib.unionParentId)
         ? '刮削仅提交已选的顶层书库，物理子库可单独扫描。'
@@ -7602,17 +7736,38 @@
     if (batchScan) batchScan.onclick = async () => {
       const userId = state.auth?.userId;
       if (batchScan.disabled || !userId) return;
-      const libraries = selectedLibraries().filter(scannable);
+      const libraries = selectedLibraries();
       const headers = { 'X-FK115-User-Id': userId };
       const active = () => batchScan.isConnected && state.auth?.userId === userId;
       scanning = true;
       syncLibBatch();
       try {
-        const { started, alreadyQueued, failed } = await api('/admin/api/scans', {
-          method: 'POST', headers, body: { libraryIds: libraries.map((lib) => lib.id) },
-        });
-        if (active()) {
-          toast(`批量扫描提交完成：成功 ${started} 个，已在队列或运行 ${alreadyQueued} 个，失败 ${failed} 个`, failed ? 'error' : 'ok');
+        const physicalIDs = libraries.filter(scannable).map((lib) => lib.id);
+        const batch = physicalIDs.length
+          ? await api('/admin/api/scans', { method: 'POST', headers, body: { libraryIds: physicalIDs } })
+          : {};
+        const { started = 0, alreadyQueued = 0 } = batch;
+        let failed = batch.failed ?? 0;
+        let refreshed = 0;
+        for (const lib of libraries.filter((item) => !scannable(item))) {
+          if (!active()) return;
+          try {
+            await refreshUnion(lib.id, headers);
+            refreshed += 1;
+          } catch (_) {
+            failed += 1;
+          }
+        }
+        if (!active()) return;
+        if (started || alreadyQueued) {
+          const unions = refreshed ? `，已刷新 ${refreshed} 个联合库合并视图` : '';
+          toast(`已提交 ${started} 个书库扫描，已在队列或运行 ${alreadyQueued} 个${unions}，失败 ${failed} 个`, failed ? 'error' : 'ok');
+          navigate('/admin?tab=jobs&section=scans');
+        } else if (refreshed) {
+          toast(`已刷新 ${refreshed} 个联合库合并视图${failed ? `，失败 ${failed} 个` : ''}`, failed ? 'error' : 'ok');
+          await renderAdminLibraries(body);
+        } else {
+          toast(`批量扫描失败 ${failed} 个`, 'error');
         }
       } catch (err) {
         if (active() && err.code !== 'USER_CONTEXT_MISMATCH') toast(err.message, 'error');
@@ -7622,48 +7777,45 @@
       }
     };
 
-    const syncLibScrapeButtons = () => {
-      const busy = Boolean(state.extMetaBatchSubmitting);
-      body.querySelectorAll('button[data-lib-bgm], button[data-lib-rematch]').forEach((btn) => {
-        btn.disabled = busy;
-      });
-      body.syncLibraryBatch();
-    };
-    const triggerLibScrape = async (btn, libraryIds, mode, okMsg, libraryId) => {
+    const triggerLibScrape = async (btn, libraryIds, mode, allowOnline, libraryId) => {
       const userId = state.auth?.userId;
       if (!userId || !libraryIds.length || btn.disabled || state.extMetaBatchSubmitting) return;
-      const active = () => btn.isConnected && state.auth?.userId === userId;
+      const active = () => body.isConnected && state.auth?.userId === userId;
       state.extMetaBatchSubmitting = true;
-      syncLibScrapeButtons();
+      syncLibBatch();
       try {
+        if (mode === 'force' && !(await confirmModal(
+          `按当前顺延链重新匹配所选 ${libraryIds.length} 个书库的全部作品？手动绑定与锁定字段将保留。`,
+          { title: '全量重匹配', confirmText: '开始全量重匹配' },
+        ))) return;
+        if (!active()) return;
         await api('/admin/api/metadata/scrape', {
           method: 'POST',
           headers: { 'X-FK115-User-Id': userId },
-          body: { libraryIds, ...(libraryId ? { libraryId } : {}), mode, allowOnline: false },
+          body: { libraryIds, ...(libraryId ? { libraryId } : {}), mode, allowOnline },
         });
+        if (active()) {
+          toast(`已启动 ${libraryIds.length} 个书库的元数据刮削`);
+          navigate('/admin?tab=jobs&section=scrapes');
+        }
       } catch (err) {
         if (active()) toast(err.message, 'error');
-        return;
       } finally {
         state.extMetaBatchSubmitting = false;
-        syncLibScrapeButtons();
-      }
-      if (active()) {
-        toast(okMsg);
-        navigate('/admin?tab=jobs');
+        body.syncLibraryBatch?.();
       }
     };
-    if (batchScrape) batchScrape.onclick = () => {
-      const ids = selectedLibraries().filter(scrapable).map((lib) => lib.id);
-      return triggerLibScrape(batchScrape, ids, 'retry_unmatched', `已启动 ${ids.length} 个书库的元数据刮削`);
-    };
-    body.querySelectorAll('button[data-lib-bgm]').forEach((btn) => {
-      const id = btn.getAttribute('data-lib-bgm');
-      btn.onclick = () => triggerLibScrape(btn, [id], 'retry_unmatched', '已启动本库元数据刮削', id);
+    batchScrapeButtons.forEach((btn) => {
+      btn.onclick = () => triggerLibScrape(btn, selectedTopLevelIDs(), btn.getAttribute('data-lib-batch-scrape'), Boolean(batchOnline?.checked));
     });
-    body.querySelectorAll('button[data-lib-rematch]').forEach((btn) => {
-      const id = btn.getAttribute('data-lib-rematch');
-      btn.onclick = () => triggerLibScrape(btn, [id], 'force', '已启动按新链重匹配', id);
+    libraryScrapeButtons.forEach((btn) => {
+      const id = btn.getAttribute('data-lib-scrape');
+      btn.onclick = () => triggerLibScrape(btn, [id], btn.getAttribute('data-scrape-mode'),
+        Boolean(hasOnlineCapable && btn.closest('details')?.querySelector('[data-lib-scrape-online]')?.checked), id);
+    });
+    body.querySelectorAll('button[data-lib-chain-edit]').forEach((btn) => {
+      const id = btn.getAttribute('data-lib-chain-edit');
+      btn.onclick = () => openLibraryChainModal(libByID.get(id), chainCandidates, libraryChains[id], () => renderAdminLibraries(body));
     });
     body.syncLibraryBatch = syncLibBatch;
     syncLibBatch();
@@ -7707,7 +7859,7 @@
                   limit: all.checked ? 0 : Number(limit.value),
                 } });
                 toast('首卷封面提取任务已启动');
-                navigate('/admin?tab=jobs');
+                navigate('/admin?tab=jobs&section=covers');
               } catch (err) { start.disabled = false; toast(err.message, 'error'); }
             };
           },
@@ -7720,7 +7872,7 @@
         targetType: 'library',
         targetId: btn.getAttribute('data-lib-batch-covers'),
         targetName: btn.getAttribute('data-lib-name') || '书库',
-        onStarted: () => navigate('/admin?tab=jobs'),
+        onStarted: () => navigate('/admin?tab=jobs&section=covers'),
       });
     });
     body.querySelectorAll('button[data-lib-batch-comicinfo]').forEach((btn) => {
@@ -7729,7 +7881,7 @@
         targetType: 'library',
         targetId: btn.getAttribute('data-lib-batch-comicinfo'),
         targetName: btn.getAttribute('data-lib-name') || '书库',
-        onStarted: () => navigate('/admin?tab=jobs'),
+        onStarted: () => navigate('/admin?tab=jobs&section=maint'),
       });
     });
     body.querySelectorAll('button[data-lib-edit]').forEach((btn) => {
@@ -8813,7 +8965,7 @@
             });
             const needsRematch = Boolean(res && res.chainState && res.chainState.needsRematch);
             toast(needsRematch
-              ? '顺延链已保存，请点击「按新顺延链重匹配」或使用下方全量重匹配应用新优先级'
+              ? '顺延链已保存，请通过「刮削 ▾ → 全量重匹配」应用新优先级'
               : '顺延链已保存');
             closeModal();
             if (onSaved) onSaved();
@@ -8947,8 +9099,6 @@
     const recommendedRepoUrl = ov.recommendedRepoUrl || DEFAULT_RECOMMENDED_META_REPO_URL;
     const repos = Array.isArray(ov.repos) ? ov.repos : [];
     const extSources = Array.isArray(ov.sources) ? ov.sources : [];
-    const libraryChains = (ov.libraryChains && typeof ov.libraryChains === 'object') ? ov.libraryChains : {};
-    const chainStates = (ov.libraryChainStates && typeof ov.libraryChainStates === 'object') ? ov.libraryChainStates : {};
     const ovArch = (ov.archive && typeof ov.archive === 'object') ? ov.archive : {};
     const archReady = Boolean(arch.ready !== undefined ? arch.ready : ovArch.ready);
     const archNeedsTankobonReimport = Boolean(
@@ -8991,23 +9141,7 @@
       openDictStatus.textContent = extGalleryDictionaryStatus(sourceByID.get(dictID), activeSyncBySource.has(dictID));
     }
     const tagDictSources = extSources.filter((s) => s.kind === 'tag_dictionary');
-    const chainCandidates = [
-      { id: 'bangumi', name: '内置 Bangumi 源', kind: 'bangumi_archive', ready: archReady, enabled: true },
-      ...extSources.filter((s) => s.kind === 'offline_sqlite'),
-    ];
-    const hasOnlineCapableSource = extSources.some((s) => s && s.kind === 'offline_sqlite' && s.enabled && s.onlineEnabled && String(s.onlineApiUrl || '').trim() !== '');
-    const topLevelLibs = (libs || []).filter((l) => !l.unionParentId);
-    const selectableLibs = (libs || []).filter((l) => l.enabled !== false && !l.unionParentId);
-    const libMap = new Map((libs || []).map((l) => [l.id, l]));
-    const chainNeedsRematchForLib = (lib) => {
-      if (!lib) return false;
-      const cs = chainStates[lib.id];
-      if (cs && typeof cs === 'object' && cs.needsRematch !== undefined) {
-        return Boolean(cs.needsRematch);
-      }
-      return Boolean(lib.metadataChainNeedsRematch);
-    };
-    const rematchLibsCount = topLevelLibs.filter(chainNeedsRematchForLib).length;
+    const topLevelLibs = libs.filter((l) => !l.unionParentId);
     const onlineEnrichRunning = Boolean(onlineEnrich && (onlineEnrich.running || onlineEnrich.status === 'running'));
     const onlineEnrichCooldown = Boolean(onlineEnrich && (onlineEnrich.circuitOpen || onlineEnrich.status === 'cooldown'));
     const onlineTotal = Number((onlineEnrich && onlineEnrich.total) || 0);
@@ -9033,39 +9167,10 @@
     const repoSelStart = editingRepo ? prevRepoEl.selectionStart : null;
     const repoSelEnd = editingRepo ? prevRepoEl.selectionEnd : null;
 
-    const prevBatchLibEls = Array.from(document.querySelectorAll('input[data-extmeta-batch-lib]'));
-    const prevBatchOnline = document.getElementById('extmeta-batch-online');
-    const prevBatchDraft = (typeof state === 'object' && state && state.extMetaBatchDraft) ? state.extMetaBatchDraft : null;
-    const selectableIDs = selectableLibs.map((l) => l.id);
-    const selectableSet = new Set(selectableIDs);
-    let selectedBatchLibIDs;
-    if (prevBatchLibEls.length > 0) {
-      selectedBatchLibIDs = prevBatchLibEls.filter((c) => c.checked).map((c) => c.value).filter((id) => selectableSet.has(id));
-    } else if (prevBatchDraft && Array.isArray(prevBatchDraft.libraryIds)) {
-      selectedBatchLibIDs = prevBatchDraft.libraryIds.filter((id) => selectableSet.has(id));
-    } else {
-      selectedBatchLibIDs = selectableIDs.slice();
-    }
-    const hadBatchSelectionInit = prevBatchLibEls.length > 0 || Boolean(prevBatchDraft && Array.isArray(prevBatchDraft.libraryIds));
-    const batchSubmitting = Boolean(typeof state === 'object' && state && state.extMetaBatchSubmitting);
-    const batchDraft = {
-      libraryIds: selectableLibs.length > 0
-        ? selectedBatchLibIDs.slice()
-        : (hadBatchSelectionInit ? [] : null),
-      allowOnline: hasOnlineCapableSource
-        ? (prevBatchOnline ? Boolean(prevBatchOnline.checked) : Boolean(prevBatchDraft && prevBatchDraft.allowOnline))
-        : false,
-    };
-    if (typeof state === 'object' && state) {
-      state.extMetaBatchDraft = {
-        libraryIds: Array.isArray(batchDraft.libraryIds) ? batchDraft.libraryIds.slice() : null,
-        allowOnline: batchDraft.allowOnline,
-      };
-    }
-
     const prevGuideEl = document.getElementById('extmeta-guide-details');
     const guideOpen = prevGuideEl ? Boolean(prevGuideEl.open) : Boolean(state && state.extMetaGuideOpen);
 
+    const exportOpen = Boolean(document.getElementById('extmeta-export-card')?.open);
     const prevExportAllLibsEl = document.getElementById('extmeta-export-all-libs');
     const prevExportIncludeNsfwEl = document.getElementById('extmeta-export-include-nsfw');
     const prevExportOriginsEls = Array.from(document.querySelectorAll('input[data-extmeta-export-origin]'));
@@ -9152,164 +9257,143 @@
         <div class="extmeta-guide-body">
           <ol class="extmeta-guide-list">
             <li><strong>内置 Bangumi 离线索引库</strong>：在下方「Bangumi 离线索引库」拉取中文简介增强镜像或官方原版快照，即可本地毫秒级完成常规漫画匹配，并支持 <code>api.bgm.tv</code> 实时搜索与 AI Agent 协助。</li>
-            <li><strong>启动批量自动刮削</strong>：在右侧「启动批量自动刮削」选择目标书库与刮削范围即可一键执行；默认纯离线极速匹配（零外部限流风险），仅当显式开启「允许低速在线补全」时，才对未命中条目启用单线程限速补全与自动熔断冷却。</li>
-            <li><strong>元数据市场与源管理</strong>：在「元数据市场与源管理」输入仓库 <code>repo.json</code> 地址（或点击「填入社区推荐仓库地址」预填，确认后点「订阅仓库」），按需启用并下载扩展离线 SQLite 图库、标签中文翻译词典或社区脱敏映射包。</li>
-            <li><strong>书库多源顺延优先级链</strong>：在「书库多源顺延优先级链」为每个顶层书库（含联合书库）勾选并排序 <code>#1 → #2 → ...</code>；未配置时默认使用内置 Bangumi 源，所有离线源均未命中时自动由已启用的社区映射包兜底。</li>
+            <li><strong>元数据市场与源管理</strong>。订阅仓库 <code>repo.json</code>，按需启用并下载扩展离线 SQLite 图库、标签翻译词典或社区脱敏映射包。</li>
+            <li><strong>在书库管理刮削并配置顺延链</strong>。可在书库卡片或多选工具栏启动刮削，通过「顺延链」为每个顶层书库设置 <code>#1 → #2 → ...</code>。默认使用内置 Bangumi 源，所有离线源均未命中时由已启用的社区映射包兜底。 <a href="/admin?tab=libraries" data-nav style="color:var(--accent);font-weight:600">前往书库管理 →</a></li>
           </ol>
         </div>
       </details>
 
-      <div class="card" id="bgm-nsfw-info-card">
-        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
-          <div>
-            <h3 style="margin:0 0 4px">NSFW 分级识别与按账号隔离</h3>
-            <div style="font-size:12.5px;color:var(--text-secondary)">
-              系统自动识别 Bangumi <code>nsfw: true</code> 条目、扩展源 NSFW 条目及含成人目录特征的作品（非 <code>nsfw: true</code> 的普通受限标签作品不受影响），当前未隐藏书库中共识别 <strong>${Number(st.nsfwCount || 0).toLocaleString()}</strong> 部 NSFW 作品。默认对前台书架、Komga 客户端与 OPDS 隐藏；账号授权在「<a href="/admin?tab=users" data-nav style="color:var(--accent)">用户管理</a>」配置，个人显示开关在「<a href="/account" data-nav style="color:var(--accent)">账号设置</a>」调整。
+      <div class="card" id="extmeta-agent-card">
+        <div class="section-head" style="margin-bottom:8px">
+          <h3>使用 AI Agent 协助匹配未命中作品</h3>
+          <span class="badge ${Number(st.unmatchedCount || 0) > 0 ? 'badge-accent' : 'badge-success'}">未命中 ${Number(st.unmatchedCount || 0).toLocaleString()} 部 · 待刮削 ${Number(st.pendingCount || 0).toLocaleString()} 部</span>
+        </div>
+        <p style="margin:0 0 10px;font-size:12.5px;color:var(--text-secondary);line-height:1.65">
+          无需在服务器配置大模型 Key：直接将下方提示词复制给你手头的 <strong>Claude Code / Codex / Cursor / Antigravity / OpenClaw</strong> 等 AI Agent。
+          Agent 会自动读取公开内置指引（不含任何私密书库数据），发给你一个带<strong>核对码</strong>的一键授权链接；你点击批准后，Agent 自动按防幻觉 SOP 核实候选并批量绑定。
+        </p>
+        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px">
+          <button type="button" class="btn btn-primary btn-sm" id="bgm-agent-copy-btn">复制给 AI Agent</button>
+          <a class="btn btn-sm" href="/api/agent/v1/guide" target="_blank" rel="noopener noreferrer">查看内置匹配指引 ↗</a>
+          <label class="check-row" style="font-size:12.5px;color:var(--text-secondary)">
+            <input type="checkbox" id="bgm-agent-include-nsfw" ${agentIncludeNsfw ? 'checked' : ''}>
+            <span>本次包含 NSFW 作品（默认排除）</span>
+          </label>
+        </div>
+        <pre id="bgm-agent-prompt-box" class="code-box" style="margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;user-select:all">${esc(agentPromptText)}</pre>
+      </div>
+
+      <div class="grid-2" style="align-items:start">
+        <div class="card" id="bgm-nsfw-info-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
+            <div>
+              <h3 style="margin:0 0 4px">NSFW 分级识别与按账号隔离</h3>
+              <div style="font-size:12.5px;color:var(--text-secondary);overflow-wrap:anywhere">
+                系统自动识别 Bangumi <code>nsfw: true</code> 条目、扩展源 NSFW 条目及含成人目录特征的作品（非 <code>nsfw: true</code> 的普通受限标签作品不受影响），当前未隐藏书库中共识别 <strong>${Number(st.nsfwCount || 0).toLocaleString()}</strong> 部 NSFW 作品。默认对前台书架、Komga 客户端与 OPDS 隐藏；账号授权在「<a href="/admin?tab=users" data-nav style="color:var(--accent)">用户管理</a>」配置，个人显示开关在「<a href="/account" data-nav style="color:var(--accent)">账号设置</a>」调整。
+              </div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px">
+              <a href="/admin?tab=users" data-nav class="btn btn-sm">前往用户管理</a>
+              <a href="/account" data-nav class="btn btn-sm">前往账号设置</a>
             </div>
           </div>
-          <div style="display:flex;flex-wrap:wrap;gap:8px">
-            <a href="/admin?tab=users" data-nav class="btn btn-sm">前往用户管理</a>
-            <a href="/account" data-nav class="btn btn-sm">前往账号设置</a>
+        </div>
+
+        <div class="card">
+          <div class="section-head" style="margin-bottom:8px">
+            <h3>网络代理设置（Bangumi 与扩展元数据通用）</h3>
+            <span class="badge ${st.proxyUrl ? 'badge-success' : ''}">${st.proxyUrl ? '已启用代理' : '当前为直连'}</span>
           </div>
+          <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">
+            统一加速 GitHub 离线快照与元数据市场下载（中文简介增强版 / <code>bangumi/Archive</code> / 扩展源仓库）、软件版本更新检测与下载、<code>api.bgm.tv</code> 检索与封面抓取。<strong>仅作用于元数据与 GitHub 相关请求，绝不影响 115 网盘与 WebDAV 流量。</strong>
+          </p>
+          <div class="inline-action-bar">
+            <input type="text" id="bgm-proxy-url" value="${esc(proxyInputVal)}" placeholder="留空直连；支持 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+            <button type="button" class="btn btn-primary" id="bgm-proxy-save">保存代理</button>
+            <button type="button" class="btn" id="bgm-proxy-test">测试连通性与延迟</button>
+            ${st.proxyUrl ? `<button type="button" class="btn" id="bgm-proxy-clear">清空改回直连</button>` : ''}
+          </div>
+          <div id="bgm-proxy-probe-result" style="margin-top:10px;font-size:12.5px">${state.bgmProxyProbeHTML || ''}</div>
         </div>
       </div>
 
       <div class="card">
-        <div class="section-head" style="margin-bottom:8px">
-          <h3>网络代理设置（Bangumi 与扩展元数据通用）</h3>
-          <span class="badge ${st.proxyUrl ? 'badge-success' : ''}">${st.proxyUrl ? '已启用代理' : '当前为直连'}</span>
-        </div>
-        <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">
-          统一加速 GitHub 离线快照与元数据市场下载（中文简介增强版 / <code>bangumi/Archive</code> / 扩展源仓库）、软件版本更新检测与下载、<code>api.bgm.tv</code> 检索与封面抓取。<strong>仅作用于元数据与 GitHub 相关请求，绝不影响 115 网盘与 WebDAV 流量。</strong>
+        <h3>Bangumi 离线索引库</h3>
+        <p style="font-size:12.5px;color:var(--text-secondary)">
+          支持默认<strong>中文简介增强镜像</strong>（全站非 NSFW 外文简介 AI 翻译为简体中文，与官方 100% 同构）或切换回 <code>bangumi/Archive</code> 官方原版 / 自定义源。拉取快照并校验 SHA256 后流式导入全量书籍主条目，几万部漫画可在本地 SQLite 毫秒级完成匹配，零 API 限流风险。
         </p>
-        <div class="inline-action-bar">
-          <input type="text" id="bgm-proxy-url" value="${esc(proxyInputVal)}" placeholder="留空直连；支持 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
-          <button type="button" class="btn btn-primary" id="bgm-proxy-save">保存代理</button>
-          <button type="button" class="btn" id="bgm-proxy-test">测试连通性与延迟</button>
-          ${st.proxyUrl ? `<button type="button" class="btn" id="bgm-proxy-clear">清空改回直连</button>` : ''}
+        <form id="bgm-arch-source-form" style="margin:10px 0 12px;padding:10px 12px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border)">
+          <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">离线快照数据源</div>
+          <div class="inline-action-bar">
+            <select id="bgm-arch-source" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
+              <option value="zh_cn" ${srcState.source === 'zh_cn' ? 'selected' : ''}>中文简介增强镜像（默认 · xJogger/bangumi-archive-zh）</option>
+              <option value="official" ${srcState.source === 'official' ? 'selected' : ''}>Bangumi 官方原版（bangumi/Archive）</option>
+              <option value="custom" ${srcState.source === 'custom' ? 'selected' : ''}>自定义兼容源（aux/latest.json）</option>
+            </select>
+            <button type="submit" class="btn btn-sm" ${arch.updating ? 'disabled' : ''}>保存源</button>
+          </div>
+          <div id="bgm-arch-custom-wrap" style="margin-top:8px;display:${srcState.source === 'custom' ? '' : 'none'}">
+            <input type="url" id="bgm-arch-custom-url" value="${esc(srcState.customUrl)}" placeholder="https://raw.githubusercontent.com/.../aux/latest.json" style="width:100%;height:30px;padding:0 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
+          </div>
+          ${archSrc.metaUrl ? `<div style="margin-top:6px;font-size:11.5px;color:var(--text-muted);word-break:break-all">当前元数据地址：<code>${esc(archSrc.metaUrl)}</code></div>` : ''}
+        </form>
+        <div style="font-size:13px;margin:12px 0;display:grid;gap:4px">
+          <div>状态：${archReady ? `<span class="badge badge-success">已就绪 · ${Number(arch.subjectCount || 0).toLocaleString()} 条书籍条目</span>` : `<span class="badge badge-warn">尚未建立离线索引</span>`}</div>
+          ${arch.dumpName ? `<div style="color:var(--text-muted);font-size:12px">快照版本：${esc(arch.dumpName)} · 导入于 ${fmtTime(arch.importedAt)}</div>` : ''}
+          ${(arch.lastCheckAt || sched.lastCheckedAt) ? `<div style="color:var(--text-muted);font-size:12px">最近检查：${fmtTime(arch.lastCheckAt || sched.lastCheckedAt)}${checkResultLabel(arch.lastCheckResult || sched.lastResult) ? ` · ${esc(checkResultLabel(arch.lastCheckResult || sched.lastResult))}` : ''}</div>` : ''}
+          ${arch.lastSyncAt ? `<div style="color:var(--text-muted);font-size:12px">最近元数据自动同步：${fmtTime(arch.lastSyncAt)} · 增量更新 ${Number(arch.lastSyncUpdatedSeries || 0).toLocaleString()} 部作品</div>` : ''}
+          ${arch.updating ? `
+            <div style="margin-top:6px">
+              <div style="font-size:12px;color:var(--accent);margin-bottom:4px">正在更新：${esc(arch.phase || '下载/解析中')} ${arch.totalBytes > 0 ? `(${fmtBytes(arch.downloadedBytes)} / ${fmtBytes(arch.totalBytes)} · ${dlPct}%)` : ''}</div>
+              <div class="progress-track"><span style="width:${dlPct || 35}%"></span></div>
+            </div>` : ''}
+          ${arch.lastError ? `<div style="color:var(--danger);font-size:12px">最近错误：${esc(arch.lastError)}</div>` : ''}
+          ${arch.lastSyncError ? `<div style="color:var(--danger);font-size:12px">最近同步错误：${esc(arch.lastSyncError)}</div>` : ''}
         </div>
-        <div id="bgm-proxy-probe-result" style="margin-top:10px;font-size:12.5px">${state.bgmProxyProbeHTML || ''}</div>
+        ${archNeedsTankobonReimport ? `
+        <div class="extmeta-warn-banner" id="bgm-arch-tankobon-banner" role="alert">
+          <div class="extmeta-warn-banner-body">
+            <strong>⚠ 需要重新导入：</strong>
+            <span>当前 Bangumi 离线库版本早于 v6。重新导入后即可使用完整书籍关联，并自动补匹配番外、画集和第 0 卷。</span>
+          </div>
+          <button type="button" class="btn btn-sm" id="bgm-arch-reimport-tankobon-btn" ${arch.updating ? 'disabled' : ''}>重新导入离线库</button>
+        </div>` : ''}
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn btn-primary" id="bgm-arch-update" ${arch.updating ? 'disabled' : ''}>${archReady ? '检查并更新离线索引库' : '一键下载并构建离线索引库'}</button>
+          ${arch.updating ? `<button type="button" class="btn" id="bgm-arch-cancel">取消下载</button>` : ''}
+        </div>
+
+        <form id="bgm-arch-sched-form" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <strong style="font-size:13px">定时检查更新（服务器本机时区）</strong>
+            <label class="check-row" style="font-size:12.5px">
+              <input type="checkbox" id="bgm-arch-sched-enabled" ${schedState.enabled ? 'checked' : ''}>
+              <span>启用定时更新</span>
+            </label>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <select id="bgm-arch-sched-freq" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+              <option value="weekly" ${schedState.frequency === 'weekly' ? 'selected' : ''}>每周</option>
+              <option value="monthly" ${schedState.frequency === 'monthly' ? 'selected' : ''}>每月</option>
+            </select>
+            <select id="bgm-arch-sched-dow" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'weekly' ? '' : 'none'}">
+              ${weekdays.map((lbl, idx) => `<option value="${idx}" ${schedState.dayOfWeek === idx ? 'selected' : ''}>${lbl}</option>`).join('')}
+            </select>
+            <select id="bgm-arch-sched-dom" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'monthly' ? '' : 'none'}">
+              ${Array.from({ length: 28 }, (_, i) => i + 1).map((d) => `<option value="${d}" ${schedState.dayOfMonth === d ? 'selected' : ''}>每月 ${d} 日</option>`).join('')}
+            </select>
+            <input type="time" id="bgm-arch-sched-time" value="${esc(schedState.timeOfDay)}" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+            <button type="submit" class="btn btn-sm">保存定时</button>
+          </div>
+          <div style="margin-top:6px;font-size:11.5px;color:var(--text-muted);line-height:1.5">
+            ${sched.enabled && sched.nextRunAt ? `下次计划检查：<strong>${fmtTime(sched.nextRunAt)}</strong> · ` : ''}${archSrc.source === 'official'
+              ? '官方原版每周三约 05:04 发布新快照（默认推荐周三 06:00）；'
+              : '上游每周三约 05:04 发布，中文增强镜像于周三上午完成增量翻译发布（默认推荐周四 06:00，切换数据源时若未自定义时间会自动同步对应默认日）；'}快照未更新自动跳过下载，导入新版后自动本地增量同步已匹配作品的未锁定元数据（不重下封面、不覆盖手动锁定字段）。
+          </div>
+        </form>
       </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <h3>Bangumi 离线索引库</h3>
-          <p style="font-size:12.5px;color:var(--text-secondary)">
-            支持默认<strong>中文简介增强镜像</strong>（全站非 NSFW 外文简介 AI 翻译为简体中文，与官方 100% 同构）或切换回 <code>bangumi/Archive</code> 官方原版 / 自定义源。拉取快照并校验 SHA256 后流式导入全量书籍主条目，几万部漫画可在本地 SQLite 毫秒级完成匹配，零 API 限流风险。
-          </p>
-          <form id="bgm-arch-source-form" style="margin:10px 0 12px;padding:10px 12px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border)">
-            <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">离线快照数据源</div>
-            <div class="inline-action-bar">
-              <select id="bgm-arch-source" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
-                <option value="zh_cn" ${srcState.source === 'zh_cn' ? 'selected' : ''}>中文简介增强镜像（默认 · xJogger/bangumi-archive-zh）</option>
-                <option value="official" ${srcState.source === 'official' ? 'selected' : ''}>Bangumi 官方原版（bangumi/Archive）</option>
-                <option value="custom" ${srcState.source === 'custom' ? 'selected' : ''}>自定义兼容源（aux/latest.json）</option>
-              </select>
-              <button type="submit" class="btn btn-sm" ${arch.updating ? 'disabled' : ''}>保存源</button>
-            </div>
-            <div id="bgm-arch-custom-wrap" style="margin-top:8px;display:${srcState.source === 'custom' ? '' : 'none'}">
-              <input type="url" id="bgm-arch-custom-url" value="${esc(srcState.customUrl)}" placeholder="https://raw.githubusercontent.com/.../aux/latest.json" style="width:100%;height:30px;padding:0 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
-            </div>
-            ${archSrc.metaUrl ? `<div style="margin-top:6px;font-size:11.5px;color:var(--text-muted);word-break:break-all">当前元数据地址：<code>${esc(archSrc.metaUrl)}</code></div>` : ''}
-          </form>
-          <div style="font-size:13px;margin:12px 0;display:grid;gap:4px">
-            <div>状态：${archReady ? `<span class="badge badge-success">已就绪 · ${Number(arch.subjectCount || 0).toLocaleString()} 条书籍条目</span>` : `<span class="badge badge-warn">尚未建立离线索引</span>`}</div>
-            ${arch.dumpName ? `<div style="color:var(--text-muted);font-size:12px">快照版本：${esc(arch.dumpName)} · 导入于 ${fmtTime(arch.importedAt)}</div>` : ''}
-            ${(arch.lastCheckAt || sched.lastCheckedAt) ? `<div style="color:var(--text-muted);font-size:12px">最近检查：${fmtTime(arch.lastCheckAt || sched.lastCheckedAt)}${checkResultLabel(arch.lastCheckResult || sched.lastResult) ? ` · ${esc(checkResultLabel(arch.lastCheckResult || sched.lastResult))}` : ''}</div>` : ''}
-            ${arch.lastSyncAt ? `<div style="color:var(--text-muted);font-size:12px">最近元数据自动同步：${fmtTime(arch.lastSyncAt)} · 增量更新 ${Number(arch.lastSyncUpdatedSeries || 0).toLocaleString()} 部作品</div>` : ''}
-            ${arch.updating ? `
-              <div style="margin-top:6px">
-                <div style="font-size:12px;color:var(--accent);margin-bottom:4px">正在更新：${esc(arch.phase || '下载/解析中')} ${arch.totalBytes > 0 ? `(${fmtBytes(arch.downloadedBytes)} / ${fmtBytes(arch.totalBytes)} · ${dlPct}%)` : ''}</div>
-                <div class="progress-track"><span style="width:${dlPct || 35}%"></span></div>
-              </div>` : ''}
-            ${arch.lastError ? `<div style="color:var(--danger);font-size:12px">最近错误：${esc(arch.lastError)}</div>` : ''}
-            ${arch.lastSyncError ? `<div style="color:var(--danger);font-size:12px">最近同步错误：${esc(arch.lastSyncError)}</div>` : ''}
-          </div>
-          ${archNeedsTankobonReimport ? `
-          <div class="extmeta-warn-banner" id="bgm-arch-tankobon-banner" role="alert">
-            <div class="extmeta-warn-banner-body">
-              <strong>⚠ 需要重新导入：</strong>
-              <span>当前 Bangumi 离线库版本早于 v6。重新导入后即可使用完整书籍关联，并自动补匹配番外、画集和第 0 卷。</span>
-            </div>
-            <button type="button" class="btn btn-sm" id="bgm-arch-reimport-tankobon-btn" ${arch.updating ? 'disabled' : ''}>重新导入离线库</button>
-          </div>` : ''}
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn btn-primary" id="bgm-arch-update" ${arch.updating ? 'disabled' : ''}>${archReady ? '检查并更新离线索引库' : '一键下载并构建离线索引库'}</button>
-            ${arch.updating ? `<button type="button" class="btn" id="bgm-arch-cancel">取消下载</button>` : ''}
-          </div>
-
-          <form id="bgm-arch-sched-form" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-              <strong style="font-size:13px">定时检查更新（服务器本机时区）</strong>
-              <label class="check-row" style="font-size:12.5px">
-                <input type="checkbox" id="bgm-arch-sched-enabled" ${schedState.enabled ? 'checked' : ''}>
-                <span>启用定时更新</span>
-              </label>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-              <select id="bgm-arch-sched-freq" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
-                <option value="weekly" ${schedState.frequency === 'weekly' ? 'selected' : ''}>每周</option>
-                <option value="monthly" ${schedState.frequency === 'monthly' ? 'selected' : ''}>每月</option>
-              </select>
-              <select id="bgm-arch-sched-dow" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'weekly' ? '' : 'none'}">
-                ${weekdays.map((lbl, idx) => `<option value="${idx}" ${schedState.dayOfWeek === idx ? 'selected' : ''}>${lbl}</option>`).join('')}
-              </select>
-              <select id="bgm-arch-sched-dom" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'monthly' ? '' : 'none'}">
-                ${Array.from({ length: 28 }, (_, i) => i + 1).map((d) => `<option value="${d}" ${schedState.dayOfMonth === d ? 'selected' : ''}>每月 ${d} 日</option>`).join('')}
-              </select>
-              <input type="time" id="bgm-arch-sched-time" value="${esc(schedState.timeOfDay)}" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
-              <button type="submit" class="btn btn-sm">保存定时</button>
-            </div>
-            <div style="margin-top:6px;font-size:11.5px;color:var(--text-muted);line-height:1.5">
-              ${sched.enabled && sched.nextRunAt ? `下次计划检查：<strong>${fmtTime(sched.nextRunAt)}</strong> · ` : ''}${archSrc.source === 'official'
-                ? '官方原版每周三约 05:04 发布新快照（默认推荐周三 06:00）；'
-                : '上游每周三约 05:04 发布，中文增强镜像于周三上午完成增量翻译发布（默认推荐周四 06:00，切换数据源时若未自定义时间会自动同步对应默认日）；'}快照未更新自动跳过下载，导入新版后自动本地增量同步已匹配作品的未锁定元数据（不重下封面、不覆盖手动锁定字段）。
-            </div>
-          </form>
-        </div>
-
-        <div class="card" id="extmeta-batch-card">
-          <h3>启动批量自动刮削</h3>
-          <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0">
-            按各书库顺延链执行<strong>多源顺延链全链并集匹配</strong>：查询链中所有已启用离线源（默认使用内置 Bangumi 源），按 <code>#1 → #2 → ...</code> 优先级合并系列与分卷元数据及封面，自动保护手动绑定与锁定字段；支持 <code>[标题][作者]</code> 与 <code>[作者][标题]</code> 双序识别、通用子目录回溯与繁简异体字归一。
-          </p>
-          <div class="field">
-            <label>选择目标书库</label>
-            <div class="extmeta-batch-select-all-row">
-              <label class="check-row">
-                <input type="checkbox" id="extmeta-batch-select-all" ${selectableLibs.length > 0 && selectedBatchLibIDs.length === selectableLibs.length ? 'checked' : ''} ${selectableLibs.length === 0 ? 'disabled' : ''}>
-                <span><strong>全选</strong></span>
-              </label>
-              <span class="extmeta-batch-count" id="extmeta-batch-selected-count">已选 ${selectedBatchLibIDs.length} / ${selectableLibs.length}</span>
-            </div>
-            <div class="extmeta-export-checks" id="extmeta-batch-libs">
-              ${selectableLibs.length === 0
-                ? `<div class="empty-box" style="padding:10px 12px;width:100%">暂无未隐藏的顶层书库，请先在「书库管理」创建或取消隐藏书库。</div>`
-                : selectableLibs.map((l) => `
-                  <label class="check-row">
-                    <input type="checkbox" data-extmeta-batch-lib="${esc(l.id)}" value="${esc(l.id)}" ${selectedBatchLibIDs.includes(l.id) ? 'checked' : ''}>
-                    <span>${esc(l.name)}</span>
-                  </label>`).join('')}
-            </div>
-            <div class="field-hint extmeta-batch-empty-hint" id="extmeta-batch-empty-hint" ${selectedBatchLibIDs.length > 0 ? 'style="display:none"' : ''}>请至少勾选一个目标书库</div>
-          </div>
-          ${hasOnlineCapableSource ? `
-          <div class="field">
-            <label class="check-row">
-              <input type="checkbox" id="extmeta-batch-online" ${batchDraft.allowOnline ? 'checked' : ''}>
-              <span>允许低速在线补全（单线程防封熔断）</span>
-            </label>
-            <div class="field-hint">默认关闭（纯离线极速匹配）；仅当开启后，对离线未命中作品才调用已启用在线 API 的数据源，单线程限速并在 403/429/503 时自动熔断冷却。</div>
-          </div>` : ''}
-          <div class="extmeta-batch-actions">
-            <button type="button" class="btn" id="extmeta-batch-start-incremental" data-extmeta-batch-mode="incremental" ${(batchSubmitting || selectedBatchLibIDs.length === 0) ? 'disabled' : ''}>增量匹配</button>
-            <button type="button" class="btn" id="extmeta-batch-start-retry" data-extmeta-batch-mode="retry_unmatched" ${(batchSubmitting || selectedBatchLibIDs.length === 0) ? 'disabled' : ''}>重试未命中</button>
-            <button type="button" class="btn" id="extmeta-batch-start-force" data-extmeta-batch-mode="force" ${(batchSubmitting || selectedBatchLibIDs.length === 0) ? 'disabled' : ''}>全量重匹配</button>
-          </div>
-          <div class="field-hint" style="margin-top:8px">
-            增量匹配仅处理尚未匹配的新作品；重试未命中额外重查之前未匹配的作品；全量重匹配对所选书库全部作品按当前顺延链重新合并（保留手动绑定与锁定字段）。任务进度请在「后台任务」页签查看。
-          </div>
-          ${showOnlineEnrichBanner ? `
+      ${showOnlineEnrichBanner ? `
             <div class="extmeta-enrich-banner">
               <span class="badge ${onlineEnrichCooldown ? 'badge-danger' : onlineEnrichRunning ? 'badge-accent' : ''}">
                 ${onlineEnrichCooldown ? '在线补全已熔断保护' : onlineEnrichRunning ? '在线补全运行中' : onlineEnrich.status === 'canceled' ? '在线补全已取消' : onlineEnrich.status === 'success' ? '在线补全已完成' : '在线补全状态'}
@@ -9319,8 +9403,6 @@
               ${onlineEnrich.cooldownUntil ? `<span class="badge badge-warn">冷却至：${fmtTime(onlineEnrich.cooldownUntil)}</span>` : ''}
               ${onlineEnrich.lastError ? `<span style="color:var(--danger)">${esc(onlineEnrich.lastError)}</span>` : ''}
             </div>` : ''}
-        </div>
-      </div>
 
       <div class="card" id="extmeta-market-card">
         <div class="section-head" style="margin-bottom:8px">
@@ -9455,116 +9537,51 @@
         </div>
       </div>
 
-      <div class="card" id="extmeta-chains-card">
-        <h3>书库多源顺延优先级链</h3>
-        <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0">
-          每个顶层书库（含联合书库）默认使用内置 Bangumi 源；可自定义多个离线源按 <code>#1 → #2 → ...</code> 顺序匹配，<strong>离线源全部未命中时自动由已启用的社区映射包兜底</strong>。
-        </p>
-        ${rematchLibsCount > 0 ? `
-          <div class="extmeta-warn-banner" id="extmeta-chains-rematch-banner" role="alert">
-            <div class="extmeta-warn-banner-body">
-              <strong>⚠ 顺延链变更提醒：</strong>
-              <span>有 ${rematchLibsCount} 个书库的顺延链或源数据已变更，建议点击「按新顺延链重匹配」合并最新元数据与封面。</span>
-            </div>
-          </div>` : ''}
-        ${topLevelLibs.length === 0
-          ? `<div class="empty-box" style="padding:18px">暂无顶层书库。</div>`
-          : `<div class="extmeta-chain-list">
-              ${topLevelLibs.map((l) => {
-                const chainIDs = extNormalizeChain(libraryChains[l.id]);
-                const needsRematch = chainNeedsRematchForLib(l);
-                return `
-                  <div class="extmeta-chain-row">
-                    <div class="extmeta-chain-info">
-                      <div class="extmeta-source-title-row">
-                        <strong>${esc(l.name)}</strong>
-                        <span class="badge">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
-                        ${l.unionParentId ? `<span class="badge">联合子库</span>` : ''}
-                        ${l.enabled === false ? `<span class="badge badge-warn">已隐藏</span>` : ''}
-                        ${needsRematch ? `<span class="badge badge-warn">顺延链已变更 · 待重匹配</span>` : ''}
-                      </div>
-                      <div class="extmeta-chain-steps">
-                        ${chainIDs.length === 0
-                          ? `<span class="badge badge-bgm">默认：内置 Bangumi 源</span>`
-                          : chainIDs.map((sid, idx) => {
-                              const src = sourceByID.get(sid);
-                              const label = (src && src.name) || (sid === 'bangumi' ? '内置 Bangumi 源' : sid);
-                              const isDisabled = Boolean(src && src.enabled === false);
-                              return `${idx > 0 ? `<span class="extmeta-chain-arrow">→</span>` : ''}<span class="badge ${isDisabled ? '' : 'badge-accent'}">#${idx + 1} ${esc(label)}</span>${isDisabled ? `<span class="badge badge-warn">已停用（不生效）</span>` : ''}`;
-                            }).join('')}
-                      </div>
-                    </div>
-                    <div class="extmeta-chain-actions">
-                      ${needsRematch ? `<button type="button" class="btn btn-sm" data-extmeta-chain-rematch="${esc(l.id)}"${l.enabled === false ? ' data-lib-hidden="true" title="书库已隐藏，取消隐藏后可执行重匹配"' : ''}${(l.enabled === false || batchSubmitting) ? ' disabled' : ''}>按新顺延链重匹配</button>` : ''}
-                      <button type="button" class="btn btn-sm" data-extmeta-chain-edit="${esc(l.id)}">调整顺延链</button>
-                    </div>
-                  </div>`;
-              }).join('')}
-            </div>`}
-      </div>
-
-      <div class="card" id="extmeta-export-card">
-        <div class="section-head" style="margin-bottom:8px">
-          <h3>社区脱敏映射包导出（mangaalpha_mapping_v1）</h3>
-          <a href="${esc(extSafeHttpURL(extDeriveRepoPRURL(recommendedRepoUrl)))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">前往社区仓库提 PR ↗</a>
-        </div>
-        <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">
-          将手动校对或 AI Agent 确认的高质量作品绑定导出为脱敏 <code>.ndjson</code> 映射包（仅含清洗标题、作者、目标源与条目 ID，自动过滤本地路径、IP、Token 与 URL），供自己备份或向社区仓库提 PR 共建共享。
-        </p>
-        <div class="field">
-          <label>导出书库范围</label>
-          <div class="extmeta-export-checks">
-            <label class="check-row">
-              <input type="checkbox" id="extmeta-export-all-libs" ${exportDraft.allLibs ? 'checked' : ''}>
-              <span><strong>全部书库</strong></span>
-            </label>
-            ${topLevelLibs.map((l) => `
+      <details class="card" id="extmeta-export-card">
+        <summary>
+          <strong>社区脱敏映射包导出（mangaalpha_mapping_v1）</strong>
+          <span class="field-hint">展开可按书库脱敏导出 .ndjson 映射包或向社区提 PR</span>
+        </summary>
+        <div class="extmeta-export-body">
+          <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">
+            将手动校对或 AI Agent 确认的高质量作品绑定导出为脱敏 <code>.ndjson</code> 映射包（仅含清洗标题、作者、目标源与条目 ID，自动过滤本地路径、IP、Token 与 URL），供自己备份或向社区仓库提 PR 共建共享。
+          </p>
+          <div class="field">
+            <label>导出书库范围</label>
+            <div class="extmeta-export-checks">
               <label class="check-row">
-                <input type="checkbox" data-extmeta-export-lib="${esc(l.id)}" value="${esc(l.id)}" ${!exportDraft.allLibs && exportDraft.libraryIds.includes(l.id) ? 'checked' : ''}>
-                <span>${esc(l.name)}${l.enabled === false ? ' <span class="badge badge-warn">已隐藏</span>' : ''}</span>
-              </label>`).join('')}
+                <input type="checkbox" id="extmeta-export-all-libs" ${exportDraft.allLibs ? 'checked' : ''}>
+                <span><strong>全部书库</strong></span>
+              </label>
+              ${topLevelLibs.map((l) => `
+                <label class="check-row">
+                  <input type="checkbox" data-extmeta-export-lib="${esc(l.id)}" value="${esc(l.id)}" ${!exportDraft.allLibs && exportDraft.libraryIds.includes(l.id) ? 'checked' : ''}>
+                  <span>${esc(l.name)}${l.enabled === false ? ' <span class="badge badge-warn">已隐藏</span>' : ''}</span>
+                </label>`).join('')}
+            </div>
+          </div>
+          <div class="field">
+            <label>包含的绑定来源</label>
+            <div class="extmeta-export-checks">
+              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="manual" value="manual" ${exportDraft.origins.includes('manual') ? 'checked' : ''}><span>手动绑定 (manual)</span></label>
+              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="agent" value="agent" ${exportDraft.origins.includes('agent') ? 'checked' : ''}><span>AI Agent 绑定 (agent)</span></label>
+              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="auto" value="auto" ${exportDraft.origins.includes('auto') ? 'checked' : ''}><span>自动刮削命中 (auto)</span></label>
+              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="mapping" value="mapping" ${exportDraft.origins.includes('mapping') ? 'checked' : ''}><span>社区映射命中 (mapping)</span></label>
+            </div>
+          </div>
+          <div class="field">
+            <label class="check-row">
+              <input type="checkbox" id="extmeta-export-include-nsfw" ${exportDraft.includeNsfw ? 'checked' : ''}>
+              <span>包含 NSFW 条目（默认严格排除；公开共享前请先核对社区仓库收录规范）</span>
+            </label>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+            <button type="button" class="btn btn-primary" id="extmeta-export-preview-btn">预览脱敏结果</button>
+            <a href="${esc(extSafeHttpURL(extDeriveRepoPRURL(recommendedRepoUrl)))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">前往社区仓库提 PR ↗</a>
+            <span class="field-hint">将先在弹窗展示脱敏条数、已排除 NSFW 数与前 30 条样本，确认无误后再下载 <code>.ndjson</code>。</span>
           </div>
         </div>
-        <div class="field">
-          <label>包含的绑定来源</label>
-          <div class="extmeta-export-checks">
-            <label class="check-row"><input type="checkbox" data-extmeta-export-origin="manual" value="manual" ${exportDraft.origins.includes('manual') ? 'checked' : ''}><span>手动绑定 (manual)</span></label>
-            <label class="check-row"><input type="checkbox" data-extmeta-export-origin="agent" value="agent" ${exportDraft.origins.includes('agent') ? 'checked' : ''}><span>AI Agent 绑定 (agent)</span></label>
-            <label class="check-row"><input type="checkbox" data-extmeta-export-origin="auto" value="auto" ${exportDraft.origins.includes('auto') ? 'checked' : ''}><span>自动刮削命中 (auto)</span></label>
-            <label class="check-row"><input type="checkbox" data-extmeta-export-origin="mapping" value="mapping" ${exportDraft.origins.includes('mapping') ? 'checked' : ''}><span>社区映射命中 (mapping)</span></label>
-          </div>
-        </div>
-        <div class="field">
-          <label class="check-row">
-            <input type="checkbox" id="extmeta-export-include-nsfw" ${exportDraft.includeNsfw ? 'checked' : ''}>
-            <span>包含 NSFW 条目（默认严格排除；公开共享前请先核对社区仓库收录规范）</span>
-          </label>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-          <button type="button" class="btn btn-primary" id="extmeta-export-preview-btn">预览脱敏结果</button>
-          <span class="field-hint">将先在弹窗展示脱敏条数、已排除 NSFW 数与前 30 条样本，确认无误后再下载 <code>.ndjson</code>。</span>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="section-head" style="margin-bottom:8px">
-          <h3>使用 AI Agent 协助匹配未命中作品</h3>
-          <span class="badge ${Number(st.unmatchedCount || 0) > 0 ? 'badge-accent' : 'badge-success'}">未命中 ${Number(st.unmatchedCount || 0).toLocaleString()} 部 · 待刮削 ${Number(st.pendingCount || 0).toLocaleString()} 部</span>
-        </div>
-        <p style="margin:0 0 10px;font-size:12.5px;color:var(--text-secondary);line-height:1.65">
-          无需在服务器配置大模型 Key：直接将下方提示词复制给你手头的 <strong>Claude Code / Codex / Cursor / Antigravity / OpenClaw</strong> 等 AI Agent。
-          Agent 会自动读取公开内置指引（不含任何私密书库数据），发给你一个带<strong>核对码</strong>的一键授权链接；你点击批准后，Agent 自动按防幻觉 SOP 核实候选并批量绑定。
-        </p>
-        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px">
-          <button type="button" class="btn btn-primary btn-sm" id="bgm-agent-copy-btn">复制给 AI Agent</button>
-          <a class="btn btn-sm" href="/api/agent/v1/guide" target="_blank" rel="noopener noreferrer">查看内置匹配指引 ↗</a>
-          <label class="check-row" style="font-size:12.5px;color:var(--text-secondary)">
-            <input type="checkbox" id="bgm-agent-include-nsfw" ${agentIncludeNsfw ? 'checked' : ''}>
-            <span>本次包含 NSFW 作品（默认排除）</span>
-          </label>
-        </div>
-        <pre id="bgm-agent-prompt-box" class="code-box" style="margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;user-select:all">${esc(agentPromptText)}</pre>
-      </div>
+      </details>
 
       <div class="card" id="bgm-oauth-app-box">
         <div class="section-head" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
@@ -9763,136 +9780,7 @@
       };
     });
 
-    body.querySelectorAll('button[data-extmeta-chain-edit]').forEach((btn) => {
-      btn.onclick = () => {
-        const libID = btn.getAttribute('data-extmeta-chain-edit');
-        const lib = libMap.get(libID);
-        if (!lib) return;
-        openLibraryChainModal(lib, chainCandidates, libraryChains[libID], () => renderAdminBangumi(body));
-      };
-    });
-
-    const batchSelectAllEl = document.getElementById('extmeta-batch-select-all');
-    const batchLibCbs = Array.from(body.querySelectorAll('input[data-extmeta-batch-lib]'));
-    const batchCountEl = document.getElementById('extmeta-batch-selected-count');
-    const batchEmptyHintEl = document.getElementById('extmeta-batch-empty-hint');
-    const batchOnlineEl = document.getElementById('extmeta-batch-online');
-    const batchActionBtns = Array.from(body.querySelectorAll('button[data-extmeta-batch-mode]'));
-    const chainRematchBtns = Array.from(body.querySelectorAll('button[data-extmeta-chain-rematch]'));
-
-    const syncLiveScrapeActionButtons = () => {
-      const submitting = Boolean(typeof state === 'object' && state && state.extMetaBatchSubmitting);
-      const liveBatchCbs = Array.from(body.querySelectorAll('input[data-extmeta-batch-lib]'));
-      const liveCheckedCount = liveBatchCbs.filter((c) => c.checked).length;
-      body.querySelectorAll('button[data-extmeta-batch-mode]').forEach((b) => {
-        b.disabled = submitting || liveCheckedCount === 0;
-      });
-      body.querySelectorAll('button[data-extmeta-chain-rematch]').forEach((b) => {
-        const isHidden = b.getAttribute('data-lib-hidden') === 'true';
-        b.disabled = isHidden || submitting;
-      });
-    };
-
-    const syncBatchDraft = () => {
-      const picked = batchLibCbs.filter((c) => c.checked).map((c) => c.value);
-      if (typeof state === 'object' && state) {
-        const prevIds = (state.extMetaBatchDraft && Array.isArray(state.extMetaBatchDraft.libraryIds))
-          ? state.extMetaBatchDraft.libraryIds.slice()
-          : null;
-        state.extMetaBatchDraft = {
-          libraryIds: batchLibCbs.length > 0 ? picked.slice() : prevIds,
-          allowOnline: batchOnlineEl ? Boolean(batchOnlineEl.checked) : false,
-        };
-      }
-      return picked;
-    };
-    const updateBatchControls = (disableActions = false) => {
-      const picked = syncBatchDraft();
-      const total = batchLibCbs.length;
-      const count = picked.length;
-      const submitting = Boolean(disableActions) || Boolean(typeof state === 'object' && state && state.extMetaBatchSubmitting);
-      if (batchSelectAllEl) {
-        batchSelectAllEl.checked = total > 0 && count === total;
-        batchSelectAllEl.indeterminate = count > 0 && count < total;
-      }
-      if (batchCountEl) batchCountEl.textContent = `已选 ${count} / ${total}`;
-      if (batchEmptyHintEl) batchEmptyHintEl.style.display = count === 0 ? '' : 'none';
-      batchActionBtns.forEach((b) => { b.disabled = submitting || count === 0; });
-      chainRematchBtns.forEach((b) => {
-        const isHidden = b.getAttribute('data-lib-hidden') === 'true';
-        b.disabled = isHidden || submitting;
-      });
-    };
-
-    const submitMetadataScrape = async (payload, okMsg) => {
-      if (typeof state === 'object' && state) state.extMetaBatchSubmitting = true;
-      syncLiveScrapeActionButtons();
-      let started = false;
-      try {
-        await api('/admin/api/metadata/scrape', {
-          method: 'POST',
-          body: payload,
-        });
-        toast(okMsg);
-        started = true;
-      } catch (err) {
-        toast(err.message, 'error');
-      } finally {
-        if (typeof state === 'object' && state) state.extMetaBatchSubmitting = false;
-        if (body && body.isConnected !== false) {
-          syncLiveScrapeActionButtons();
-        }
-      }
-      if (started) navigate('/admin?tab=jobs');
-    };
-
-    chainRematchBtns.forEach((btn) => {
-      btn.onclick = async () => {
-        const libID = btn.getAttribute('data-extmeta-chain-rematch');
-        if (!libID || btn.disabled || (typeof state === 'object' && state && state.extMetaBatchSubmitting)) return;
-        await submitMetadataScrape(
-          { libraryIds: [libID], libraryId: libID, mode: 'force', allowOnline: false },
-          '已启动按新顺延链重匹配',
-        );
-      };
-    });
-
-    if (batchSelectAllEl) {
-      batchSelectAllEl.indeterminate = selectableLibs.length > 0 && selectedBatchLibIDs.length > 0 && selectedBatchLibIDs.length < selectableLibs.length;
-      batchSelectAllEl.onchange = () => {
-        const nextChecked = Boolean(batchSelectAllEl.checked);
-        batchLibCbs.forEach((c) => { c.checked = nextChecked; });
-        updateBatchControls(false);
-      };
-    }
-    batchLibCbs.forEach((cb) => {
-      cb.onchange = () => updateBatchControls(false);
-    });
-    if (batchOnlineEl) {
-      batchOnlineEl.onchange = () => syncBatchDraft();
-    }
-    batchActionBtns.forEach((btn) => {
-      btn.onclick = async () => {
-        const picked = syncBatchDraft();
-        if (picked.length === 0) {
-          toast('请至少勾选一个目标书库', 'error');
-          updateBatchControls(false);
-          return;
-        }
-        if (btn.disabled || (typeof state === 'object' && state && state.extMetaBatchSubmitting)) return;
-        const mode = btn.getAttribute('data-extmeta-batch-mode') || 'incremental';
-        const allowOnline = batchOnlineEl ? Boolean(batchOnlineEl.checked) : false;
-        const selected = picked.slice();
-        const payload = {
-          libraryIds: selected,
-          libraryId: selected.length === 1 ? selected[0] : '',
-          mode,
-          allowOnline,
-        };
-        await submitMetadataScrape(payload, '多源批量匹配任务已启动');
-      };
-    });
-
+    if (exportOpen) document.getElementById('extmeta-export-card').open = true;
     const expAllLibsEl = document.getElementById('extmeta-export-all-libs');
     const expIncludeNsfwEl = document.getElementById('extmeta-export-include-nsfw');
     const expLibCbs = Array.from(body.querySelectorAll('input[data-extmeta-export-lib]'));
@@ -10159,7 +10047,26 @@
 
   // --- Admin Jobs Tab (Adaptive Polling ONLY when active!) ---
 
+  const sectionFlashTimers = new WeakMap();
+
+  function jumpToSection(card) {
+    if (!card) return;
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    card.scrollIntoView?.({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+    if (sectionFlashTimers.has(card)) {
+      clearTimeout(sectionFlashTimers.get(card));
+      card.classList.remove('section-jump-flash');
+      void card.offsetWidth;
+    }
+    card.classList.add('section-jump-flash');
+    sectionFlashTimers.set(card, setTimeout(() => {
+      card.classList.remove('section-jump-flash');
+      sectionFlashTimers.delete(card);
+    }, 1800));
+  }
+
   async function renderAdminJobs(body) {
+    const uid = currentUserId();
     const [pipelines, scans, bgmRuns, extScrapeRes, covers, maints, libs, kobo] = await Promise.all([
       api('/admin/api/pipelines?limit=20').catch(() => []),
       api('/admin/api/scans?limit=25'),
@@ -10170,6 +10077,7 @@
       api('/admin/api/libraries').catch(() => []),
       api('/admin/api/kobo/queue').catch(() => null),
     ]);
+    if (body.isConnected === false || currentUserId() !== uid) return;
     const extRuns = Array.isArray(extScrapeRes)
       ? extScrapeRes
       : ((extScrapeRes && Array.isArray(extScrapeRes.runs)) ? extScrapeRes.runs : []);
@@ -10192,8 +10100,10 @@
     const coverList = Array.isArray(covers) ? covers : [];
     const maintList = Array.isArray(maints) ? maints : [];
     const isActive = (r) => r && (r.status === 'queued' || r.status === 'running');
-    const coverJobs = [...coverList, ...maintList.filter((job) =>
-      job.operation === 'series_thumbnail' || job.operation === 'batch_book_covers')];
+    const isCoverJob = (job) => job.operation === 'series_thumbnail' || job.operation === 'batch_book_covers';
+    const archiveCoverJobs = maintList.filter(isCoverJob);
+    const archiveMaintJobs = maintList.filter((job) => !isCoverJob(job));
+    const coverJobs = [...coverList, ...archiveCoverJobs];
     const newestCoverCompletion = Math.max(0, ...coverJobs.map((job) => Date.parse(job.completedAt) || 0));
     const coverJobKey = `fk115_cover_job_completion_${currentUserId()}`;
     if (newestCoverCompletion > Number(localStorage.getItem(coverJobKey))) {
@@ -10257,7 +10167,24 @@
       return `<strong>${esc(targetName)}</strong>${provType ? ` <span class="badge">${esc(providerLabel(provType, wdName))}</span>` : ''}`;
     };
 
+    const jobSections = [
+      ['kobo', 'Kobo 书库转换', Number(koboQueue?.queuedCount || 0) + Number(Boolean(koboQueue?.activeJob)), 0],
+      ['pipelines', '自动化流水线', pipelineList.filter(isActive).length, pipelineList.length],
+      ['scans', '书库扫描', scanList.filter(isActive).length, scanList.length],
+      ['scrapes', '元数据刮削', mergedScrapes.filter(isActive).length, mergedScrapes.length],
+      ['covers', '批量封面', coverJobs.filter(isActive).length, coverJobs.length],
+      ['maint', '归档维护', archiveMaintJobs.filter(isActive).length, archiveMaintJobs.length],
+    ];
+    const requestedSection = new URLSearchParams(location.search).get('section');
+
     body.innerHTML = `
+      <nav class="jobs-subnav" aria-label="后台任务分类">
+        ${jobSections.map(([key, label, activeCount, total]) => `
+          <button type="button" class="lib-pill${requestedSection === key ? ' active' : ''}" data-job-jump="${key}"
+            ${requestedSection === key ? 'aria-current="location"' : ''}>
+            ${label} <span class="badge${activeCount ? ' badge-accent' : ''}">${activeCount ? `运行中 ${activeCount}` : total}</span>
+          </button>`).join('')}
+      </nav>
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
         <span style="font-size:13px;color:var(--text-secondary)">
           ${anyActive ? '⚡ 检测到运行中任务，正在自动同步进度…' : '当前无运行中任务（空闲时不会后台轮询刷屏）'}
@@ -10265,17 +10192,17 @@
         <button type="button" class="btn btn-sm" id="jobs-refresh-btn">手动刷新</button>
       </div>
 
-      ${koboQueue ? `<div class="card">
-        <h3>Kobo 后台转换</h3>
-        <dl class="kobo-actions">
+      <div class="card" id="job-sec-kobo" data-job-section="kobo">
+        <h3>Kobo 书库转换</h3>
+        ${koboQueue ? `<dl class="kobo-actions">
           <div><dt>正在转换</dt><dd>${esc(koboQueue.activeJob?.bookId || '空闲')}</dd></div>
           <div><dt>排队</dt><dd>${koboQueue.queuedCount}</dd></div>
           <div><dt>QPS</dt><dd>${koboQueue.qps}</dd></div>
-        </dl>
-      </div>` : ''}
+        </dl>` : '<div class="empty-box">暂无 Kobo 转换任务。</div>'}
+      </div>
 
-      <div class="card" id="jobs-pipeline-card">
-        <h3>自动化流水线任务（定时 / 手动）</h3>
+      <div class="card" id="job-sec-pipelines" data-job-section="pipelines">
+        <h3>自动化流水线记录</h3>
         ${pipelineList.length === 0 ? `<div class="empty-box">暂无流水线运行记录。</div>` : `
           <div class="table-wrap"><table class="data-table">
             <thead><tr><th>书库</th><th>触发</th><th>阶段</th><th>状态</th><th>摘要 / 错误</th><th>开始时间</th><th>操作</th></tr></thead>
@@ -10297,8 +10224,8 @@
           </table></div>`}
       </div>
 
-      <div class="card" id="jobs-scan-card">
-        <h3>书库扫描任务</h3>
+      <div class="card" id="job-sec-scans" data-job-section="scans">
+        <h3>书库扫描记录</h3>
         ${scanList.length === 0 ? `<div class="empty-box">暂无扫描记录。</div>` : `
           <div class="table-wrap"><table class="data-table">
             <thead><tr><th>书库</th><th>状态</th><th>统计</th><th>开始时间</th><th>错误信息</th><th>操作</th></tr></thead>
@@ -10318,8 +10245,8 @@
           </table></div>`}
       </div>
 
-      <div class="card" id="jobs-scrape-card">
-        <h3>元数据刮削任务</h3>
+      <div class="card" id="job-sec-scrapes" data-job-section="scrapes">
+        <h3>元数据刮削记录</h3>
         ${mergedScrapes.length === 0 ? `<div class="empty-box">暂无元数据刮削任务记录。</div>` : `
           <div class="table-wrap"><table class="data-table">
             <thead><tr><th>目标</th><th>模式 / 引擎</th><th>状态</th><th>进度</th><th>命中 / 未匹配 / 跳过</th><th>当前处理 / 开始时间</th><th>操作</th></tr></thead>
@@ -10361,9 +10288,10 @@
           </table></div>`}
       </div>
 
-      <div class="card" id="jobs-cover-card">
-        <h3>批量封面生成任务</h3>
-        ${coverList.length === 0 ? `<div class="empty-box">暂无批量封面任务记录。</div>` : `
+      <div class="card" id="job-sec-covers" data-job-section="covers">
+        <h3>批量首卷封面任务</h3>
+        ${coverList.length === 0
+          ? (archiveCoverJobs.length ? '' : '<div class="empty-box">暂无批量封面任务记录。</div>') : `
           <div class="table-wrap"><table class="data-table">
             <thead><tr><th>书库</th><th>状态</th><th>进度</th><th>生成 / 跳过 / 失败</th><th>当前处理</th><th>操作</th></tr></thead>
             <tbody>
@@ -10378,13 +10306,37 @@
                 </tr>`).join('')}
             </tbody>
           </table></div>`}
+        ${archiveCoverJobs.length ? renderMaintJobRows(archiveCoverJobs) : ''}
       </div>
 
-      <div class="card" id="jobs-maint-card">
-        <h3>归档索引与单部维护任务</h3>
-        ${maintList.length === 0 ? `<div class="empty-box">暂无维护任务记录。</div>` : renderMaintJobRows(maintList)}
+      <div class="card" id="job-sec-maint" data-job-section="maint">
+        <h3>归档健康检查与维护</h3>
+        ${archiveMaintJobs.length === 0 ? `<div class="empty-box">暂无维护任务记录。</div>` : renderMaintJobRows(archiveMaintJobs)}
       </div>
     `;
+
+    const pills = body.querySelectorAll('button[data-job-jump]');
+    const jump = (section) => jumpToSection(body.querySelector(`#job-sec-${section}`));
+    pills.forEach((pill) => {
+      pill.onclick = () => {
+        const section = pill.getAttribute('data-job-jump');
+        const params = new URLSearchParams(location.search);
+        params.set('tab', 'jobs');
+        params.set('section', section);
+        history.replaceState(history.state, '', `/admin?${params}`);
+        pills.forEach((button) => {
+          const active = button === pill;
+          button.classList.toggle('active', active);
+          if (active) button.setAttribute('aria-current', 'location');
+          else button.removeAttribute('aria-current');
+        });
+        jump(section);
+      };
+    });
+    if (!body.jobsInitialJumpDone) {
+      body.jobsInitialJumpDone = true;
+      if (jobSections.some(([key]) => key === requestedSection)) jump(requestedSection);
+    }
 
     document.getElementById('jobs-refresh-btn').onclick = () => renderAdminJobs(body);
     body.querySelectorAll('button[data-cancel-pipeline]').forEach((btn) => {
@@ -10790,6 +10742,7 @@
   }
 
   async function renderAdminSettings(body) {
+    const uid = state.auth?.userId;
     const [cache, settings, diagData, updStatus, apwData] = await Promise.all([
       api('/admin/api/cache'),
       api('/admin/api/settings'),
@@ -10797,6 +10750,7 @@
       api('/admin/api/update/status').catch(() => null),
       api('/admin/api/archive-passwords').catch(() => ({ groups: [], totalPasswords: 0, totalBindings: 0 })),
     ]);
+    if (body.isConnected === false || state.auth?.userId !== uid) return;
     if (updStatus) {
       state.updateStatus = updStatus;
       paintAdminUpdateBanner(updStatus);
@@ -10831,6 +10785,22 @@
     };
 
     body.innerHTML = `
+      <div class="card" id="admin-low-bandwidth-card">
+        <h3>省流模式全服策略</h3>
+        <p class="field-hint">最大宽度 1280px · JPEG 75% · 保留 /raw 原图出口</p>
+        <form class="inline-action-bar" id="admin-low-bandwidth-form">
+          <label class="field">
+            <span class="visually-hidden">省流模式全服策略</span>
+            <select id="low-bandwidth-policy" name="low_bandwidth_policy">
+              <option value="off" ${!settings.low_bandwidth_policy || settings.low_bandwidth_policy === 'off' ? 'selected' : ''}>默认关闭（各账号可自行开启）</option>
+              <option value="default_on" ${settings.low_bandwidth_policy === 'default_on' ? 'selected' : ''}>全服默认开启（各账号可自行关闭）</option>
+              <option value="force_on" ${settings.low_bandwidth_policy === 'force_on' ? 'selected' : ''}>强制全服开启（锁定个人开关，适合窄带公网）</option>
+            </select>
+          </label>
+          <button type="submit" class="btn btn-primary btn-sm">保存省流策略</button>
+        </form>
+      </div>
+
       <div class="card">
         <div class="section-head" style="flex-wrap:wrap;gap:10px">
           <div>
@@ -10935,13 +10905,6 @@
           <div class="field"><label>Range 分块大小 (MiB)</label><input type="number" step="0.25" min="0.25" name="range_block_size_mib" value="${esc(bytesToMiBInput(settings.range_block_size, 1))}"></div>
           <div class="field"><label>Range 缓存上限 (MiB)</label><input type="number" step="1" min="0" name="range_cache_max_mib" value="${esc(bytesToMiBInput(settings.range_cache_max_bytes, 10240))}"></div>
           <div class="field"><label>页面缓存上限 (MiB)</label><input type="number" step="1" min="0" name="page_cache_max_mib" value="${esc(bytesToMiBInput(settings.page_cache_max_bytes, 5120))}"></div>
-          <div class="field"><label for="low-bandwidth-policy">省流模式策略</label>
-            <select id="low-bandwidth-policy" name="low_bandwidth_policy">
-              <option value="off" ${!settings.low_bandwidth_policy || settings.low_bandwidth_policy === 'off' ? 'selected' : ''}>关闭（默认）</option>
-              <option value="default_on" ${settings.low_bandwidth_policy === 'default_on' ? 'selected' : ''}>默认开启（允许个人关闭）</option>
-              <option value="force_on" ${settings.low_bandwidth_policy === 'force_on' ? 'selected' : ''}>强制全服开启</option>
-            </select>
-          </div>
           <div class="field"><label>向后预读页数 (page_prefetch_count)</label><input type="number" name="page_prefetch_count" value="${esc(settings.page_prefetch_count || '2')}"></div>
           <div class="field"><label>单页最大允许体积 (MiB)</label><input type="number" step="1" min="1" name="max_page_size_mib" value="${esc(bytesToMiBInput(settings.max_page_size, 100))}"></div>
           <div class="field"><label>下一卷索引预热阈值（剩余页数 1-100）</label><input type="number" name="volume_index_prefetch_remaining_pages" value="${esc(settings.volume_index_prefetch_remaining_pages || '10')}"></div>
@@ -11111,6 +11074,29 @@
       };
     });
 
+    const bandwidthForm = body.querySelector('#admin-low-bandwidth-form');
+    if (bandwidthForm) bandwidthForm.onsubmit = async (event) => {
+      event.preventDefault();
+      const select = bandwidthForm.elements.low_bandwidth_policy;
+      const save = bandwidthForm.querySelector('button[type="submit"]');
+      if (save.disabled) return;
+      save.disabled = select.disabled = true;
+      try {
+        await api('/admin/api/settings', { method: 'PUT', body: { low_bandwidth_policy: select.value } });
+        if (bandwidthForm.isConnected) toast('省流策略已保存');
+      } catch (err) {
+        if (bandwidthForm.isConnected) toast(err.message, 'error');
+      } finally {
+        save.disabled = select.disabled = false;
+      }
+    };
+    if (!body.settingsInitialJumpDone) {
+      body.settingsInitialJumpDone = true;
+      if (new URLSearchParams(location.search).get('section') === 'low-bandwidth') {
+        jumpToSection(body.querySelector('#admin-low-bandwidth-card'));
+      }
+    }
+
     const koboSettingsForm = body.querySelector('#kobo-settings');
     if (koboSettingsForm) koboSettingsForm.onsubmit = async (event) => {
       event.preventDefault();
@@ -11128,7 +11114,7 @@
       e.preventDefault();
       const fd = new FormData(e.target);
       const payload = {};
-      ['api_rate_per_second', 'downurl_ttl_seconds', 'page_prefetch_count', 'volume_index_prefetch_remaining_pages', 'low_bandwidth_policy']
+      ['api_rate_per_second', 'downurl_ttl_seconds', 'page_prefetch_count', 'volume_index_prefetch_remaining_pages']
         .forEach((k) => { payload[k] = String(fd.get(k) || '').trim(); });
       const mibPairs = [
         ['range_block_size', 'range_block_size_mib', 'Range 分块大小'],
@@ -12887,7 +12873,7 @@
     return payload;
   }
 
-  async function renderKoboDevices(panel, isCurrent) {
+  async function renderKoboDevices(panel, isCurrent, onCount = () => {}) {
     let syncURL = '';
     const deviceList = panel?.querySelector('[data-kobo-devices]');
     const wizard = panel?.querySelector('#kobo-wizard');
@@ -12904,6 +12890,8 @@
     };
     const load = async () => {
       const { devices = [], models = [], koboBaseUrl = '' } = await api(koboDeviceAPI, { isCurrent });
+      if (!isCurrent()) return;
+      onCount(devices.length);
       deviceList.innerHTML = `
         ${syncURL ? `<label class="field">Kobo eReader.conf · [OneStoreServices]
           <input id="kobo-sync-snippet" value="${esc(`api_endpoint=${syncURL}`)}" readonly>
@@ -12920,8 +12908,9 @@
           <div class="kobo-actions"><button type="button" class="btn btn-sm" data-kobo-rotate>重新生成同步链接</button>
             <button type="button" class="btn btn-sm" data-kobo-remove>删除设备</button></div>
         </div>`).join('')}
-        <details ${devices.length ? '' : 'open'}><summary>新增 Kobo 设备</summary>${koboDeviceFormHTML(models)}</details>
-        <p class="kobo-muted">同步服务器 ${esc(koboBaseUrl)}</p>`;
+        ${devices.length ? '' : '<p class="kobo-muted">尚未配置 Kobo 同步设备，展开下方「新增 Kobo 设备」可生成专属同步地址。</p>'}
+        ${koboBaseUrl ? `<p class="kobo-muted">同步服务器 ${esc(koboBaseUrl)}</p>` : ''}
+        <details><summary>新增 Kobo 设备</summary>${koboDeviceFormHTML(models)}</details>`;
       deviceList.querySelector('#kobo-copy-endpoint')?.addEventListener('click', () => copy(`api_endpoint=${syncURL}`));
       for (const form of deviceList.querySelectorAll('[data-kobo-device-form]')) {
         const id = form.closest('[data-kobo-device]')?.dataset.koboDevice;
@@ -13041,115 +13030,240 @@
     return '<a class="btn btn-sm" href="/__android/settings">手机端设置</a>';
   }
 
-  function browserDeviceLabel() {
-    const ua = navigator.userAgent;
+  function friendlyUALabel(ua = '') {
+    if (/FK115Android\//i.test(ua)) return 'MangaAlpha Android';
     const platform = /Android/.test(ua) ? 'Android'
       : /iPad|iPhone|iPod/.test(ua) ? 'iOS'
       : /Windows/.test(ua) ? 'Windows'
       : /Macintosh/.test(ua) ? 'macOS'
       : /Linux/.test(ua) ? 'Linux' : '';
-    const browser = /Edg\//.test(ua) ? 'Edge'
-      : /Firefox\//.test(ua) ? 'Firefox'
-      : /Chrome\//.test(ua) ? 'Chrome'
+    const browser = /Edg(?:A|iOS)?\//.test(ua) ? 'Edge'
+      : /(?:Firefox|FxiOS)\//.test(ua) ? 'Firefox'
+      : /(?:Chrome|CriOS)\//.test(ua) ? 'Chrome'
       : /Safari\//.test(ua) ? 'Safari' : '';
-    if (window.MangaAlphaAndroid) return 'MangaAlpha Android';
     return [platform, browser].filter(Boolean).join(' · ') || '网页浏览器';
   }
 
-  async function renderAccountDevices(panel, currentDevice, isCurrent) {
-    const url = '/admin/api/me/devices';
-    let devices;
-    try {
-      const deviceId = currentDevice?.deviceId ||
-        (document.cookie || '').match(/(?:^|;\s*)fk115_device_id=([A-Za-z0-9._-]{4,64})(?:;|$)/)?.[1];
-      const body = { deviceId, label: currentDevice ? '' : browserDeviceLabel() };
-      await api(url + '/register', { method: 'POST', body, isCurrent });
-      devices = await api(url, { isCurrent });
-      if (!Array.isArray(devices)) throw new Error('设备列表响应格式错误');
-    } catch (err) {
-      if (isCurrent()) panel.textContent = '设备加载失败，请重新打开账号设置。';
-      return;
+  function accountConnectionRows(devices, sessions, clientConnections) {
+    const time = (value) => new Date(value || 0).getTime() || 0;
+    const deviceRows = devices.map((device) => ({
+      device, sessions: [], current: Boolean(device.current), lastSeen: Number(device.lastSeenAt || 0) * 1000,
+    }));
+    const rowsByDevice = new Map(deviceRows.map((row) => [row.device.deviceId, row]));
+    const currentDeviceRow = deviceRows.find((row) => row.current);
+    const sessionRows = [];
+    for (const session of sessions) {
+      const row = (session.deviceId && rowsByDevice.get(session.deviceId))
+        || (session.current ? currentDeviceRow : null);
+      const lastSeen = time(session.lastSeenAt);
+      if (row) {
+        row.sessions.push(session);
+        row.current ||= Boolean(session.current);
+        row.lastSeen = Math.max(row.lastSeen, lastSeen);
+      } else {
+        sessionRows.push({ session, current: Boolean(session.current), lastSeen });
+      }
     }
+    const clientRows = clientConnections.map((conn) => ({ conn, lastSeen: time(conn.lastSeenAt) }));
+    return [...deviceRows, ...sessionRows, ...clientRows].sort((a, b) =>
+      Number(Boolean(b.current)) - Number(Boolean(a.current)) || b.lastSeen - a.lastSeen);
+  }
+
+  async function renderAccountDevices(panel, currentDevice, isCurrent, onCount = () => {}) {
+    if (!panel) return;
+    const deviceURL = '/admin/api/me/devices';
+    const clientURL = '/admin/api/me/client-connections';
+    const sessionURL = '/admin/api/auth/sessions';
+    const deviceId = currentDevice?.deviceId ||
+      (document.cookie || '').match(/(?:^|;\s*)fk115_device_id=([A-Za-z0-9._-]{4,64})(?:;|$)/)?.[1];
+    const defaultLabel = () => window.MangaAlphaAndroid ? 'MangaAlpha Android' : friendlyUALabel(navigator.userAgent);
+    await api(deviceURL + '/register', {
+      method: 'POST', body: { deviceId, label: currentDevice ? '' : defaultLabel() }, isCurrent,
+    }).catch(() => {});
+    if (!isCurrent()) return;
+    let loadFailed = false;
+    const loadList = (url) => api(url, { isCurrent }).catch(() => {
+      loadFailed = true;
+      return [];
+    });
+    let [devices, sessions, clientConnections] = await Promise.all([
+      loadList(deviceURL),
+      loadList(sessionURL),
+      api(clientURL, { isCurrent }).catch(() => []),
+    ]);
+    if (!isCurrent()) return;
+    devices = Array.isArray(devices) ? devices : [];
+    sessions = Array.isArray(sessions) ? sessions : [];
+    clientConnections = Array.isArray(clientConnections) ? clientConnections : [];
 
     const standardKey = 'fk115_standard:' + state.auth.userId;
-    function allowEinkRedirect() {
+    const allowEinkRedirect = () => {
       try { sessionStorage.removeItem(standardKey); } catch (_) {}
-    }
+    };
+    const card = document.getElementById('devices');
+    const toggle = card?.querySelector('#acc-eink-toggle');
+    const einkLink = card?.querySelector('#acc-eink-open');
+    if (einkLink) einkLink.onclick = allowEinkRedirect;
+    const protocolLabels = new Map([['komga', 'Komga'], ['opds', 'OPDS'], ['userscript', '油猴脚本'], ['agent', 'Agent'], ['api', 'API']]);
+    const sessionID = (session) => session.id || session.tokenPrefix;
+    let editing = null;
+    let busy = false;
 
     function render() {
       if (!isCurrent()) return;
-      const current = devices.find((device) => device.current);
-      state.auth.einkDevice = Boolean(current?.isEink);
+      const rows = accountConnectionRows(devices, sessions, clientConnections);
+      const current = rows.find((row) => row.device && row.current)?.device;
+      if (current || !loadFailed) state.auth.einkDevice = Boolean(current?.isEink);
+      if (toggle) {
+        toggle.hidden = !current;
+        toggle.disabled = busy;
+        toggle.textContent = current?.isEink ? '将本设备设为标准版' : '将本设备设为电纸书模式';
+        toggle.onclick = current ? () => updateDevice(current, { isEink: !current.isEink }) : null;
+      }
+      onCount(rows.length);
       panel.innerHTML = `
-        <div class="inline-action-bar">
-          ${current ? `<button type="button" class="btn btn-sm" id="acc-eink-toggle">
-            ${current.isEink ? '将本设备设为标准版' : '将本设备设为电纸书模式'}
-          </button>` : ''}
-          <a href="/eink" class="btn btn-sm" id="acc-eink-open">进入电纸书界面</a>
-        </div>
-        ${devices.length ? `
-          <div class="table-wrap"><table class="data-table">
-            <thead><tr><th>设备名称</th><th>电纸书模式</th><th>最近活跃</th><th>操作</th></tr></thead>
-            <tbody>
-              ${devices.map((device) => `
-                <tr data-device-id="${esc(device.deviceId)}">
-                  <td>
-                    <form class="inline-action-bar" data-device-label>
-                      <input type="text" aria-label="设备名称" value="${esc(device.label)}">
-                      <button type="submit" class="btn btn-sm">保存</button>
-                    </form>
-                    ${device.current ? '<span class="badge badge-accent">当前设备</span>' : ''}
-                  </td>
-                  <td><label class="check-row">
-                    <input type="checkbox" aria-label="电纸书模式" ${device.isEink ? 'checked' : ''}>
-                    ${device.isEink ? '已开启' : '已关闭'}
-                  </label></td>
-                  <td>${fmtTime(device.lastSeenAt * 1000)}</td>
-                  <td><button type="button" class="btn btn-sm" data-device-delete>删除</button></td>
-                </tr>`).join('')}
-            </tbody>
-          </table></div>` : '<p>暂无已注册设备。</p>'}`;
-      panel.querySelector('#acc-eink-open').onclick = allowEinkRedirect;
-      if (current) panel.querySelector('#acc-eink-toggle').onclick = () => update(current, { isEink: !current.isEink });
-      panel.querySelectorAll('[data-device-id]').forEach((row) => {
-        const device = devices.find((item) => item.deviceId === row.dataset.deviceId);
-        const form = row.querySelector('[data-device-label]');
-        form.onsubmit = (event) => {
-          event.preventDefault();
-          update(device, { label: form.querySelector('input').value });
+        ${loadFailed ? '<p class="kobo-muted" role="status">部分设备或会话加载失败，请重新打开账号设置。</p>' : ''}
+        ${rows.length ? `<div class="table-wrap account-connections"><table class="data-table">
+          <thead><tr><th>设备或客户端</th><th>连接 / Key</th><th>电纸书模式</th><th>最近活跃</th><th>操作</th></tr></thead>
+          <tbody>${rows.map(({ device, sessions: linked, session, conn, current, lastSeen }, index) => {
+            const ua = device?.userAgent || linked?.find((item) => item.userAgent)?.userAgent || session?.userAgent || conn?.userAgent;
+            const label = device?.label || conn?.label || friendlyUALabel(ua);
+            const canRename = Boolean(device || conn);
+            const editingRow = canRename && editing === (device || conn);
+            const offlineIDs = (linked || (session ? [session] : [])).filter((item) => !item.current && sessionID(item)).map(sessionID);
+            const protocol = protocolLabels.get(conn?.lastPathKind);
+            const authBadge = conn?.authKind === 'apikey'
+              ? `<span class="badge badge-accent">🔑 Key：${esc(conn.apiKeyName || '未命名')} (${esc(conn.apiKeyPrefix)}…)</span>${protocol ? ` <span class="badge">${protocol}</span>` : ''}`
+              : conn?.authKind === 'basic'
+                ? `<span class="badge">🔐 账号密码${conn.lastPathKind === 'opds' ? ' · OPDS' : ''}</span>`
+                : `<span class="badge">🌐 网页 / App ${device ? '登录' : '会话'}</span>`;
+            return `<tr data-account-connection="${index}">
+              <td>
+                <strong>${esc(label)}</strong>
+                ${ua ? `<span class="account-connection-ua" title="${esc(ua)}">${esc(ua)}</span>` : ''}
+                ${editingRow ? `<form class="inline-action-bar account-connection-rename" data-connection-rename-form>
+                  <input aria-label="设备或客户端名称" value="${esc(label)}" required maxlength="128">
+                  <button type="submit" class="btn btn-sm btn-primary">保存</button>
+                  <button type="button" class="btn btn-sm" data-connection-cancel>取消</button>
+                </form>` : ''}
+              </td>
+              <td class="account-connection-badges">
+                ${current ? '<span class="badge badge-accent">当前设备</span>' : ''}
+                ${authBadge}
+                ${device?.isEink ? '<span class="badge">墨水屏模式</span>' : ''}
+                ${linked?.length > 1 ? `<span class="badge">${linked.length} 个会话</span>` : ''}
+              </td>
+              <td>${device ? `<label class="check-row"><input type="checkbox" data-device-eink aria-label="电纸书模式" ${device.isEink ? 'checked' : ''}>
+                ${device.isEink ? '已开启' : '已关闭'}</label>` : '<span class="kobo-muted">—</span>'}</td>
+              <td>${esc(fmtTime(lastSeen))}</td>
+              <td><div class="inline-action-bar">
+                ${canRename && !editingRow ? '<button type="button" class="btn btn-sm" data-connection-rename>改名</button>' : ''}
+                ${offlineIDs.length ? '<button type="button" class="btn btn-sm" data-connection-offline>强制下线</button>' : ''}
+                ${device ? '<button type="button" class="btn btn-sm" data-device-delete>删除</button>' : ''}
+                ${conn ? '<button type="button" class="btn btn-sm" data-client-remove>移除记录</button>' : ''}
+                ${conn?.authKind === 'apikey' && conn.apiKeyId ? '<button type="button" class="btn btn-sm" data-client-revoke>吊销此 Key</button>' : ''}
+              </div></td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>` : '<p class="kobo-muted">暂无已连接设备与客户端。</p>'}`;
+      for (const el of panel.querySelectorAll('[data-account-connection]')) {
+        const { device, sessions: linked, session, conn } = rows[Number(el.dataset.accountConnection)];
+        const rename = el.querySelector('[data-connection-rename]');
+        if (rename) rename.onclick = () => {
+          editing = device || conn;
+          render();
+          panel.querySelector('[data-connection-rename-form] input')?.focus();
         };
-        const toggle = row.querySelector('input[type="checkbox"]');
-        toggle.onchange = () => update(device, { isEink: toggle.checked });
-        row.querySelector('[data-device-delete]').onclick = async () => {
-          if (await confirmModal(`删除设备「${device.label || device.deviceId}」？`, { confirmText: '删除' })) {
-            await update(device);
+        const form = el.querySelector('[data-connection-rename-form]');
+        if (form) {
+          form.querySelector('[data-connection-cancel]').onclick = () => {
+            editing = null;
+            render();
+          };
+          form.onsubmit = (event) => {
+            event.preventDefault();
+            const input = form.querySelector('input');
+            const label = input.value.trim();
+            if (!label) return;
+            return device ? updateDevice(device, { label }) : updateClient(conn, { label });
+          };
+        }
+        const checkbox = el.querySelector('[data-device-eink]');
+        if (checkbox) checkbox.onchange = () => updateDevice(device, { isEink: checkbox.checked });
+        const removeDevice = el.querySelector('[data-device-delete]');
+        if (removeDevice) removeDevice.onclick = () => mutate(async () => {
+          if (await confirmModal(`删除设备「${device.label || device.deviceId}」？`, { confirmText: '删除' }) && isCurrent()) {
+            await api(deviceURL + '/' + encodeURIComponent(device.deviceId), { method: 'DELETE', isCurrent });
+            devices = devices.filter((item) => item !== device);
           }
-        };
-      });
+        });
+        const offline = el.querySelector('[data-connection-offline]');
+        if (offline) offline.onclick = () => mutate(async () => {
+          for (const item of (linked || [session]).filter((s) => !s.current && sessionID(s))) {
+            await api(sessionURL + '/' + encodeURIComponent(sessionID(item)), { method: 'DELETE', isCurrent });
+            sessions = sessions.filter((s) => s !== item);
+          }
+          if (isCurrent()) toast('已强制下线');
+        });
+        const removeClient = el.querySelector('[data-client-remove]');
+        if (removeClient) removeClient.onclick = () => updateClient(conn);
+        const revoke = el.querySelector('[data-client-revoke]');
+        if (revoke) revoke.onclick = () => mutate(async () => {
+          if (!(await confirmModal('确认吊销该 API Key？', { title: '吊销 API Key', confirmText: '确认吊销' })) || !isCurrent()) return;
+          await api('/admin/api/auth/api-keys/' + encodeURIComponent(conn.apiKeyId), { method: 'DELETE', isCurrent });
+          if (isCurrent()) {
+            toast('API Key 已吊销');
+            await renderAccountPage();
+          }
+        });
+      }
     }
 
-    async function update(device, body) {
-      if (!isCurrent()) return;
+    async function mutate(action) {
+      if (!isCurrent() || busy) return;
+      busy = true;
+      if (toggle) toggle.disabled = true;
       panel.querySelectorAll('button, input').forEach((control) => { control.disabled = true; });
       try {
-        const updated = await api(url + '/' + encodeURIComponent(device.deviceId), {
-          method: body ? 'PATCH' : 'DELETE', body, isCurrent,
-        });
-        if (!isCurrent()) return;
-        if (body) {
-          devices = devices.map((item) => item.deviceId === device.deviceId ? updated : item);
-          if (updated.current && body.isEink === true) allowEinkRedirect();
-        } else {
-          devices = devices.filter((item) => item.deviceId !== device.deviceId);
-        }
+        await action();
       } catch (err) {
         if (isCurrent()) toast(err.message, 'error');
       } finally {
+        busy = false;
         render();
       }
     }
 
+    function updateDevice(device, body) {
+      return mutate(async () => {
+        const updated = await api(deviceURL + '/' + encodeURIComponent(device.deviceId), { method: 'PATCH', body, isCurrent });
+        if (!isCurrent()) return;
+        devices = devices.map((item) => item === device ? updated : item);
+        if (body.label !== undefined) editing = null;
+        if (updated.current && body.isEink === true) allowEinkRedirect();
+      });
+    }
+
+    function updateClient(conn, body) {
+      return mutate(async () => {
+        const updated = await api(clientURL + '/' + encodeURIComponent(conn.id), {
+          method: body ? 'PATCH' : 'DELETE', body, isCurrent,
+        });
+        if (!isCurrent()) return;
+        clientConnections = body
+          ? clientConnections.map((item) => item === conn ? updated : item)
+          : clientConnections.filter((item) => item !== conn);
+        if (editing === conn) editing = null;
+      });
+    }
+
     render();
+  }
+
+  function lowBandwidthPolicyLabel(policy) {
+    if (policy === 'force_on') return '强制开启';
+    if (policy === 'default_on') return '默认开启';
+    return '默认关闭';
   }
 
   async function renderAccountPage() {
@@ -13159,10 +13273,9 @@
     renderShell('account', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载账号设置…</p></div>`);
 
     try {
-      const [me, keys, sessions, tracker] = await Promise.all([
+      const [me, keys, tracker] = await Promise.all([
         api('/admin/api/me'),
         api('/admin/api/auth/api-keys'),
-        api('/admin/api/auth/sessions'),
         api('/admin/api/bangumi/tracker?limit=20').catch(() => null),
       ]);
       if (seq !== routeSeq || (state.auth?.userId || '') !== uid) return;
@@ -13200,7 +13313,6 @@
             <div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px">以下设置仅影响当前登录账号，不会修改其他用户或全服配置。</div>
           </div>
           <div class="kobo-actions">
-            <a href="/kobo-send" data-nav class="btn btn-sm">发送到 Kobo</a>
             ${isAdmin ? `<a href="/admin" data-nav class="btn btn-sm">前往管理后台 →</a>` : ''}
           </div>
         </div>
@@ -13230,6 +13342,10 @@
                   <input type="checkbox" id="acc-low-bandwidth">
                   <span>省流模式（页面缩放至 1280px / JPEG 75% 节省流量）</span>
                 </label>
+                <div class="inline-action-bar acc-bandwidth-actions">
+                  <span class="badge badge-accent" id="acc-low-bandwidth-policy">全服策略：${lowBandwidthPolicyLabel(preferences.lowBandwidthPolicy)}</span>
+                  ${isAdmin ? '<a href="/admin?tab=settings&section=low-bandwidth" data-nav class="btn btn-sm">全服省流设置 →</a>' : ''}
+                </div>
                 <p id="acc-low-bandwidth-hint" class="acc-lib-filter-hint" hidden>管理员已全服强制开启省流模式</p>
                 <button type="button" id="acc-low-bandwidth-reset" class="btn btn-sm" hidden>跟随全服策略</button>
               </div>
@@ -13461,60 +13577,64 @@
             </div>` : ''}
         </div>` : ''}
 
-        <section class="card" id="kobo">
-          <div class="section-head kobo-actions">
-            <h3>Kobo 书库同步</h3><a href="/kobo-send" data-nav class="btn btn-sm">发送到 Kobo</a>
+        <section class="card" id="devices">
+          <div class="section-head account-devices-head">
+            <h3>我的设备与连接 <span class="badge badge-accent" id="acc-connections-count" role="status">正在加载</span></h3>
+            <div class="inline-action-bar">
+              <button type="button" class="btn btn-sm" id="acc-eink-toggle" hidden>将本设备设为电纸书模式</button>
+              <a href="/eink" class="btn btn-sm" id="acc-eink-open">进入电纸书界面</a>
+              <a href="/kobo-send" data-nav class="btn btn-sm">发送到 Kobo</a>
+            </div>
           </div>
-          <div data-kobo-devices>正在加载 Kobo 设备…</div>
-          <details>
-            <summary>离线/屏蔽官方服务器（高级实验功能）</summary>
-            <p class="kobo-warning"><strong>实验功能，需手工配置与数据库备份。</strong></p>
-            <form id="kobo-wizard" class="kobo-form">
-              <div class="grid-2">
-                <label class="field">固件版本<input name="firmwareVersion" required placeholder="4.38.12345" pattern="4[.][0-9]{1,2}[.][0-9]{5}"></label>
-                <label class="field">api_endpoint<input name="apiEndpoint" required type="url"></label>
-              </div>
-              <div><button type="submit" class="btn btn-sm">生成 kobopatch YAML</button></div>
-            </form>
-            <div id="kobo-patch-result" aria-live="polite"></div>
-          </details>
+          <h4>已连接设备与客户端</h4>
+          <div id="acc-devices">正在加载设备与客户端…</div>
+          <div id="kobo" class="account-kobo">
+            <h4>Kobo 无线书库同步设备</h4>
+            <div data-kobo-devices>正在加载 Kobo 设备…</div>
+            <details>
+              <summary>离线/屏蔽官方服务器（高级实验功能）</summary>
+              <p class="kobo-warning"><strong>实验功能，需手工配置与数据库备份。</strong></p>
+              <form id="kobo-wizard" class="kobo-form">
+                <div class="grid-2">
+                  <label class="field">固件版本<input name="firmwareVersion" required placeholder="4.38.12345" pattern="4[.][0-9]{1,2}[.][0-9]{5}"></label>
+                  <label class="field">api_endpoint<input name="apiEndpoint" required type="url"></label>
+                </div>
+                <div><button type="submit" class="btn btn-sm">生成 kobopatch YAML</button></div>
+              </form>
+              <div id="kobo-patch-result" aria-live="polite"></div>
+            </details>
+          </div>
         </section>
-
-        <div class="card">
-          <h3>设备与电纸书模式</h3>
-          <div id="acc-devices">正在加载设备…</div>
-        </div>
-
-        <div class="card">
-          <h3>我的活跃登录会话（${(sessions || []).length}）</h3>
-          <div class="table-wrap"><table class="data-table">
-            <thead><tr><th>会话标识</th><th>浏览器 / 客户端</th><th>最近活跃</th><th>过期时间</th><th>操作</th></tr></thead>
-            <tbody>
-              ${(sessions || []).map((s) => {
-                const sid = s.id || s.tokenPrefix || '';
-                const expTxt = (!s.expiresAt || String(s.expiresAt).startsWith('9999-')) ? '永久有效（自动续期）' : fmtTime(s.expiresAt);
-                return `
-                  <tr>
-                    <td><code>${esc(sid)}</code> ${s.current ? '<span class="badge badge-success">当前设备</span>' : ''}</td>
-                    <td style="font-size:12px;color:var(--text-secondary);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.userAgent || '—')}</td>
-                    <td>${fmtTime(s.lastSeenAt)}</td>
-                    <td>${esc(expTxt)}</td>
-                    <td>${!s.current && sid ? `<button type="button" class="btn btn-sm" data-acc-del-sess="${esc(sid)}">强制下线</button>` : ''}</td>
-                  </tr>`;
-              }).join('')}
-            </tbody>
-          </table></div>
-        </div>
       `;
 
-      void renderKoboDevices(document.getElementById('kobo'), () => seq === routeSeq && state.auth?.userId === uid);
-      if (location.hash === '#kobo') document.getElementById('kobo').scrollIntoView();
-      void renderAccountDevices(document.getElementById('acc-devices'), me?.currentDevice,
-        () => seq === routeSeq && state.auth?.userId === uid);
+      const isCurrent = () => seq === routeSeq && state.auth?.userId === uid && content.isConnected !== false;
+      const kobo = document.getElementById('kobo');
+      const countBadge = document.getElementById('acc-connections-count');
+      let connectionsCount = 0;
+      let koboCount = 0;
+      const updateCount = () => {
+        if (countBadge && isCurrent()) countBadge.textContent = `${connectionsCount + koboCount} 个连接`;
+      };
+      void renderKoboDevices(kobo, isCurrent, (count) => {
+        koboCount = count;
+        updateCount();
+      });
+      const connectionsLoaded = renderAccountDevices(document.getElementById('acc-devices'), me?.currentDevice, isCurrent, (count) => {
+        connectionsCount = count;
+        updateCount();
+      });
+      if (location.hash === '#kobo') {
+        void connectionsLoaded.then(() => {
+          if (!isCurrent()) return;
+          const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+          kobo?.scrollIntoView?.({ block: 'start', behavior: reduceMotion ? 'auto' : 'smooth' });
+        });
+      }
 
       const bandwidthToggle = document.getElementById('acc-low-bandwidth');
       const bandwidthHint = document.getElementById('acc-low-bandwidth-hint');
       const bandwidthReset = document.getElementById('acc-low-bandwidth-reset');
+      const bandwidthPolicy = document.getElementById('acc-low-bandwidth-policy');
       const syncBandwidth = (saving = false) => {
         const locked = preferences.lowBandwidthPolicy === 'force_on';
         bandwidthToggle.checked = locked || Boolean(preferences.lowBandwidthEffective);
@@ -13522,6 +13642,7 @@
         bandwidthHint.hidden = !locked;
         bandwidthReset.hidden = locked || preferences.lowBandwidthMode == null;
         bandwidthReset.disabled = saving;
+        if (bandwidthPolicy) bandwidthPolicy.textContent = `全服策略：${lowBandwidthPolicyLabel(preferences.lowBandwidthPolicy)}`;
       };
       async function saveBandwidth(body) {
         syncBandwidth(true);
@@ -13750,16 +13871,6 @@
           try {
             await api(`/admin/api/auth/api-keys/${encodeURIComponent(btn.getAttribute('data-acc-del-ak'))}`, { method: 'DELETE' });
             toast('API Key 已吊销');
-            renderAccountPage();
-          } catch (err) { toast(err.message, 'error'); }
-        };
-      });
-
-      content.querySelectorAll('button[data-acc-del-sess]').forEach((btn) => {
-        btn.onclick = async () => {
-          try {
-            await api(`/admin/api/auth/sessions/${encodeURIComponent(btn.getAttribute('data-acc-del-sess'))}`, { method: 'DELETE' });
-            toast('会话已移除');
             renderAccountPage();
           } catch (err) { toast(err.message, 'error'); }
         };
@@ -14728,13 +14839,13 @@
         const sort = sp.get('sort') || 'lastModifiedDate,desc';
         const isRandomSort = sort.trim().toLowerCase().includes('random');
         const infinite = Boolean(displayPref('shelfInfiniteScroll')) && !isRandomSort;
-        if (typeof renderLibraries === 'function' && infinite) {
+        if (typeof renderLibraries === 'function') {
           await renderLibraries(libraryID, silentOpts);
           return;
         }
         const rawPage = Math.max(0, parseInt(sp.get('page') || '0', 10) || 0);
         const page = infinite ? 0 : rawPage;
-        const size = displayPref('shelfPageSize');
+        const size = state.shelfView?.size || displayPref('shelfPageSize');
         const apiParams = new URLSearchParams();
         apiParams.set('page', String(page));
         apiParams.set('size', String(size));
@@ -14754,10 +14865,6 @@
         const res = await api(`${seriesPath}?${apiParams.toString()}`, opts);
         if (!isStillCurrent()) return;
         const items = (res && res.content) || [];
-        if (typeof renderLibraries === 'function') {
-          await renderLibraries(libraryID, { ...silentOpts, prefetchedRes: res });
-          return;
-        }
         const liveGrid = document.getElementById('library-cards');
         if (liveGrid) {
           liveGrid.innerHTML = items.map((item) => seriesCardHTML(item, libraryID)).join('');

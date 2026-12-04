@@ -36,6 +36,7 @@ type AuthSession struct {
 	Username   string `json:"username"`
 	Remember   bool   `json:"remember"`
 	UserAgent  string `json:"userAgent"`
+	DeviceID   string `json:"deviceId"`
 	CreatedAt  string `json:"createdAt"`
 	LastSeenAt string `json:"lastSeenAt"`
 	ExpiresAt  string `json:"expiresAt"`

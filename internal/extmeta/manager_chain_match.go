@@ -86,7 +86,10 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 			origin, confidence = "mapping", 1
 		}
 		if entry != nil {
-			hits = append(hits, offlineHit{source: src, sourceID: src.ID, rank: rank, entry: entry, meta: m.externalMetadata(ctx, src, entry, origin, confidence)})
+			if schema == SchemaGalleryV1 {
+				src.SchemaType = schema
+			}
+			hits = append(hits, offlineHit{source: src, sourceID: src.ID, rank: rank, entry: entry, meta: externalMetadata(src, entry, origin, confidence, series.Name, plan.dictionaries[src.TagDictSourceID])})
 		}
 	}
 	// An existing subject is an identity anchor even when Bangumi is absent
@@ -206,9 +209,10 @@ func (m *Manager) buildChainMatch(ctx context.Context, series database.Series, l
 	match := database.ChainSeriesMatch{Replace: replace}
 	books := make(map[string]*database.ChainBookMatch, len(locals))
 	var created []string
-	var defaultTitle, defaultSort, defaultStatus string
+	var defaultTitle, defaultSort, defaultStatus, defaultTitleSource string
 	for _, hit := range hits {
 		meta := hit.meta
+		meta.TitleSourceID = hit.sourceID
 		if hit.entry == nil {
 			if match.Metadata.SubjectID == 0 {
 				match.Metadata.SubjectID, match.Metadata.CoverURL = meta.SubjectID, meta.CoverURL
@@ -237,7 +241,9 @@ func (m *Manager) buildChainMatch(ctx context.Context, series database.Series, l
 				meta.Authors = append(meta.Authors, komgaAuthors(ks.Authors)...)
 				meta.ReleaseDate = firstNonEmpty(meta.ReleaseDate, ks.ReleaseDate)
 				if ks.DefaultTitle {
-					defaultTitle = firstNonEmpty(defaultTitle, meta.Title)
+					if defaultTitle == "" && meta.Title != "" {
+						defaultTitle, defaultTitleSource = meta.Title, hit.sourceID
+					}
 					if strings.EqualFold(strings.TrimSpace(meta.TitleSort), strings.TrimSpace(meta.Title)) {
 						defaultSort = firstNonEmpty(defaultSort, meta.TitleSort)
 						meta.TitleSort = ""
@@ -262,9 +268,17 @@ func (m *Manager) buildChainMatch(ctx context.Context, series database.Series, l
 				mergeChainBook(books, item)
 			}
 		}
+		if meta.TitleFromGallery && match.Metadata.Title != "" && meta.Title != "" && meta.Title != match.Metadata.Title {
+			meta.AlternateTitles = mergeGalleryAliases(meta.AlternateTitles, []database.AlternateTitle{{Title: meta.Title}})
+		}
 		mergeSeriesFields(&match.Metadata, meta)
 	}
-	match.Metadata.Title = firstNonEmpty(match.Metadata.Title, defaultTitle)
+	if match.Metadata.Title == "" {
+		match.Metadata.Title, match.Metadata.TitleSourceID = defaultTitle, defaultTitleSource
+	}
+	if match.Metadata.TitleFromGallery {
+		match.Metadata.TitleSort = match.Metadata.Title
+	}
 	if match.Metadata.TitleSort == "" && match.Metadata.Title == defaultTitle {
 		match.Metadata.TitleSort = defaultSort
 	}
@@ -287,7 +301,9 @@ func seriesCandidate(seriesID string, hit offlineHit, entryID, kind, ref string)
 }
 
 func mergeSeriesFields(dst *database.ScrapedMetadata, src database.ScrapedMetadata) {
-	dst.Title = firstNonEmpty(dst.Title, src.Title)
+	if dst.Title == "" && src.Title != "" {
+		dst.Title, dst.TitleSourceID, dst.TitleFromGallery = src.Title, src.TitleSourceID, src.TitleFromGallery
+	}
 	dst.TitleSort = firstNonEmpty(dst.TitleSort, src.TitleSort)
 	dst.Summary = firstNonEmpty(dst.Summary, src.Summary)
 	dst.Publisher = firstNonEmpty(dst.Publisher, src.Publisher)

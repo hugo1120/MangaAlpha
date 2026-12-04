@@ -922,6 +922,11 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 		t.Fatal(err)
 	}
 
+	const titleProjection = "src_top\n上层标题"
+	if _, err := store.DB().ExecContext(ctx, "UPDATE series_metadata SET title_source_projection=? WHERE series_id='s_top_both'", titleProjection); err != nil {
+		t.Fatal(err)
+	}
+
 	unionLib, stats, err := store.CreateUnionLibrary(ctx, "外源联合库", true, []string{"lib_top", "lib_bot"})
 	if err != nil {
 		t.Fatalf("CreateUnionLibrary: %v", err)
@@ -948,6 +953,11 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 		bothMeta.ExtCoverURL != "https://top.example/100.jpg" || bothMeta.ExtCoverPath != "src_top/top_100.jpg" ||
 		bothMeta.MatchOrigin != "manual" || bothMeta.Title != "上层标题" {
 		t.Fatalf("expected union 'Both' to inherit top layer external fields, got %+v", bothMeta)
+	}
+
+	var inheritedProjection string
+	if err := store.DB().QueryRowContext(ctx, "SELECT title_source_projection FROM series_metadata WHERE series_id=?", bothMeta.SeriesID).Scan(&inheritedProjection); err != nil || inheritedProjection != titleProjection {
+		t.Fatalf("union title source projection = %q, %v", inheritedProjection, err)
 	}
 
 	fallbackMeta := byName["Fallback"]
@@ -1155,5 +1165,94 @@ INSERT INTO series(id,library_id,cid,name,relative_path,one_shot,created_at,upda
 	rows, err = store.ListSeriesForMappingExport(ctx, MappingExportFilter{LibraryIDs: []string{"lib_b"}})
 	if err != nil || len(rows) != 1 || rows[0].LibraryID != "lib_b" {
 		t.Fatalf("explicit export of hidden library: %+v, err = %v", rows, err)
+	}
+}
+
+func TestGalleryTitleModeMigrationPreservesExistingSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	src, err := store.CreateMetadataSource(ctx, MetadataSource{
+		Kind: "offline_sqlite", SchemaType: "gallery_v1", Name: "Legacy Gallery",
+		Enabled: true, Ready: true, TagDictSourceID: "fixture-dictionary",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`ALTER TABLE metadata_sources DROP COLUMN title_mode`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"zh_clean", "jpn_raw"} {
+		store, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, err := store.GetMetadataSource(ctx, src.ID)
+		if err != nil || saved.TitleMode != want || !saved.Ready || !saved.Enabled || saved.TagDictSourceID != src.TagDictSourceID {
+			t.Errorf("source after reopen: %+v, %v", saved, err)
+		}
+		saved.TitleMode = "jpn_raw"
+		if _, err := store.UpdateMetadataSource(ctx, saved); err != nil {
+			t.Error(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDeleteMetadataRepoPreservesSharedGalleryDictionary(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "bundled-gallery.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := t.Context()
+	repo, err := store.UpsertMetadataRepo(ctx, MetadataRepo{Name: "Fixture market", URL: "https://metadata.example.test/repo.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := store.CreateMetadataSource(ctx, MetadataSource{
+		RepoID: repo.ID, SourceKey: "tags", Kind: "tag_dictionary", Name: "Shared dictionary", Enabled: true, Ready: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclusive, err := store.CreateMetadataSource(ctx, MetadataSource{
+		Kind: "tag_dictionary", SourceKey: DefaultGalleryDictionarySourceKey, Name: "Automatic default dictionary",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	independent, err := store.CreateMetadataSource(ctx, MetadataSource{Kind: "tag_dictionary", Name: "Independent dictionary", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []MetadataSource{
+		{RepoID: repo.ID, SourceKey: "gallery", Kind: "offline_sqlite", SchemaType: "gallery_v1", Name: "Gallery", TagDictSourceID: exclusive.ID},
+		{RepoID: repo.ID, SourceKey: "gallery2", Kind: "offline_sqlite", SchemaType: "gallery_v1", Name: "Second gallery", TagDictSourceID: independent.ID},
+		{Kind: "offline_sqlite", SchemaType: "gallery_v1", Name: "Local gallery", TagDictSourceID: shared.ID},
+	} {
+		if _, err := store.CreateMetadataSource(ctx, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.DeleteMetadataRepo(ctx, repo.ID); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := store.GetMetadataSource(ctx, shared.ID); err != nil || saved.RepoID != "" || !saved.Ready || !saved.Enabled {
+		t.Fatalf("shared dictionary = %+v, %v", saved, err)
+	}
+	if _, err := store.GetMetadataSource(ctx, exclusive.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unshared attached dictionary survived: %v", err)
+	}
+	if saved, err := store.GetMetadataSource(ctx, independent.ID); err != nil || !saved.Enabled {
+		t.Fatalf("independent dictionary changed: %+v, %v", saved, err)
 	}
 }

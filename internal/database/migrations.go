@@ -1638,6 +1638,8 @@ func ensureMetadataUnionSchema(db *sql.DB) error {
 		{"books", "effective_number_sort", "REAL GENERATED ALWAYS AS (COALESCE(number_sort_override, number_sort)) VIRTUAL"},
 		{"metadata_sources", "import_covers", "INTEGER NOT NULL DEFAULT 0"},
 		{"metadata_sources", "import_covers_auto", "INTEGER NOT NULL DEFAULT 0"},
+		{"metadata_sources", "title_mode", "TEXT NOT NULL DEFAULT 'zh_clean'"},
+		{"series_metadata", "title_source_projection", "TEXT NOT NULL DEFAULT ''"},
 		{"bangumi_scrape_runs", "library_ids_json", "TEXT NOT NULL DEFAULT ''"},
 		{"libraries", "union_book_metadata_initialized", "INTEGER NOT NULL DEFAULT 0"},
 	} {
@@ -1653,7 +1655,11 @@ FROM book_metadata bm WHERE books.id=bm.book_id AND bm.number_sort IS NOT NULL`)
 		}
 	}
 
-	for _, ddl := range []string{effectiveBookNumberIndexes, bookNumberOverrideTriggers, legacyCoverRefIndexes, metadataUnionSchema, unionBookMetadataDirtySchema} {
+	for _, ddl := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_gallery_titles_legacy ON series_metadata(ext_source_id,series_id) WHERE ext_source_id<>'' AND ext_entry_id<>''`,
+		effectiveBookNumberIndexes, bookNumberOverrideTriggers, legacyCoverRefIndexes, metadataUnionSchema, unionBookMetadataDirtySchema,
+		`CREATE INDEX IF NOT EXISTS idx_gallery_titles_binding ON series_source_bindings(source_id,series_id) WHERE entry_id<>''`,
+	} {
 		if _, err := tx.Exec(ddl); err != nil {
 			return err
 		}

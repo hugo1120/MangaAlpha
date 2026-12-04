@@ -80,6 +80,7 @@ type agentMetadataSourceDTO struct {
 	LastCheckedAt   string `json:"lastCheckedAt,omitempty"`
 	TagDictSourceID string `json:"tagDictSourceId,omitempty"`
 	TagDisplayMode  string `json:"tagDisplayMode,omitempty"`
+	TitleMode       string `json:"titleMode,omitempty"`
 	NSFWRule        string `json:"nsfwRule,omitempty"`
 	AutoUpdate      string `json:"autoUpdate,omitempty"`
 	OnlineEnabled   bool   `json:"onlineEnabled"`
@@ -107,6 +108,7 @@ type agentExtMetaCandidateDTO struct {
 	SourceID         string             `json:"sourceId"`
 	EntryID          string             `json:"entryId"`
 	Title            string             `json:"title"`
+	DisplayTitle     string             `json:"displayTitle,omitempty"`
 	TitleAlt         string             `json:"titleAlt,omitempty"`
 	Authors          []string           `json:"authors,omitempty"`
 	Category         string             `json:"category,omitempty"`
@@ -183,6 +185,7 @@ func toAgentMetadataSourceDTO(view extmeta.SourceView, bangumiReady bool) agentM
 		LastCheckedAt:   src.LastCheckedAt,
 		TagDictSourceID: src.TagDictSourceID,
 		TagDisplayMode:  src.TagDisplayMode,
+		TitleMode:       src.TitleMode,
 		NSFWRule:        src.NSFWRule,
 		AutoUpdate:      src.AutoUpdate,
 		OnlineEnabled:   src.OnlineEnabled,
@@ -439,6 +442,7 @@ func sanitizeAgentExtMetaCandidate(fallbackSourceID string, entry *extmeta.Entry
 		EntryID:          strings.TrimSpace(entry.EntryID),
 		Title:            strings.TrimSpace(entry.Title),
 		TitleAlt:         strings.TrimSpace(entry.TitleAlt),
+		DisplayTitle:     entry.DisplayTitle,
 		Authors:          append([]string(nil), entry.Authors...),
 		Category:         strings.TrimSpace(entry.Category),
 		Genres:           genres,

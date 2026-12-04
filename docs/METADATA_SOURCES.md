@@ -283,6 +283,28 @@ CREATE TABLE gallery_meta (
 - **仅当 `gallery.category` 去除首尾空白并忽略大小写后严格等于 `"Non-H"` 时，判定 `isNsfw = false`**；
 - 其他所有分类（包含 `Manga`、`Doujinshi`、`Artist CG`、`Game CG`、`Image Set`、`Cosplay`、`Western`、`Misc` 或空值）**一律默认标记 `isNsfw = true`**。
 
+### 5.4 标题展示策略
+
+管理员可在图库源配置中选择 `titleMode`。该设置也由数据源管理接口及 Agent 数据源列表返回。
+
+| 值 | 展示行为 |
+| --- | --- |
+| `zh_clean`（默认） | 优先展示中文译名。剥离常见展会、署名和发布标记，保留卷号、章节及副标题。条目没有中文标题时，保留已有中文目录原名。 |
+| `jpn_raw` | 展示完整 `title_jpn`，空时使用完整 `title`。 |
+| `en_raw` | 展示完整 `title`，空时使用完整 `title_jpn`。 |
+
+两个原始字段中与主标题不同的完整文本保留为可检索别名。手动匹配候选返回 `displayTitle` 及完整原文列，方便核对作者、社团和发行版本。同一作品的候选同分时，在有效状态和作者匹配之后优先选带中文线索的版本。
+
+升级后，后台会在各图库源就绪时刷新已绑定系列一次。保存新策略会自动触发刷新，也可点击源配置中的「按当前策略刷新已匹配标题」，或调用 `POST /admin/api/metadata/sources/{id}/refresh-titles`，响应的 `updated` 为实际更新的系列数。刷新遵循字段锁与书库顺延优先级，并同步符合继承条件的联合系列。此操作只读取 SQLite 元数据。
+
+### 5.5 附属中文标签词典
+
+图库源配置支持中文标签（默认）、中英双语和英文原始标签。本机路径或上传的图库，以及升级时已有的图库，在使用翻译模式时会自动复用就绪词典，或关联系统中的词典。系统尚无词典时会创建并尝试下载默认中文词典。词典未就绪时仍可使用图库和原始标签。
+
+社区仓库可在 `gallery_v1` 源中通过 `defaultTagDictId` 引用同一清单里的 `tag_dictionary` 条目。保留该词典条目供旧客户端读取。新版后台将其并入图库卡片，并在同步图库时检查附属词典。仓库也可在附属词典条目中声明 `hiddenInBundle: true`。词典同步失败时，图库仍可独立使用。
+
+默认词典约 1.3 MB，独立按周检查更新。源配置中可单独更新或上传 `db.text.json` / `db.text.json.gz`。对应管理员接口为 `POST /admin/api/metadata/sources/{id}/tag-dict/sync` 和 `POST /admin/api/metadata/sources/{id}/tag-dict/upload`。上传使用 multipart 的 `file` 字段，文件校验通过后立即用于后续候选查询和匹配。[EhTagTranslation/Database 默认词典](https://github.com/EhTagTranslation/Database/releases/latest)
+
 ---
 
 ## 6. 离线标签翻译词典：`tag_translation_text_v1`

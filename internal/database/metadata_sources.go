@@ -50,6 +50,7 @@ type MetadataSource struct {
 	SidecarPath      string `json:"sidecarPath"`
 	TagDictSourceID  string `json:"tagDictSourceId"`
 	TagDisplayMode   string `json:"tagDisplayMode"`
+	TitleMode        string `json:"titleMode"`
 	NSFWRule         string `json:"nsfwRule"`
 	AutoUpdate       string `json:"autoUpdate"`
 	OnlineAPIURL     string `json:"onlineApiUrl"`
@@ -126,13 +127,39 @@ const metadataRepoColumns = `
 id,name,url,schema_version,repo_version,description,homepage,raw_json,
 enabled,last_synced_at,last_error,created_at,updated_at`
 
+const galleryTitlePolicyPrefix = "extmeta.gallery_title_policy."
+
+// GalleryTitlePolicies returns source policy changes that still need reprojection.
+func (s *Store) GalleryTitlePolicies(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT substr(key, ?),value FROM settings WHERE key GLOB ?`,
+		len(galleryTitlePolicyPrefix)+1, galleryTitlePolicyPrefix+"*")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	pending := make(map[string]string)
+	for rows.Next() {
+		var id, token string
+		if err := rows.Scan(&id, &token); err != nil {
+			return nil, err
+		}
+		pending[id] = token
+	}
+	return pending, rows.Err()
+}
+
+func (s *Store) CompleteGalleryTitlePolicy(ctx context.Context, id, token string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM settings WHERE key=? AND value=?`, galleryTitlePolicyPrefix+id, token)
+	return err
+}
+
 const metadataSourceColumns = `
 id,repo_id,source_key,kind,schema_type,name,description,
 download_url,manifest_url,release_api_url,asset_name,compression,
 local_path,sidecar_path,tag_dict_source_id,tag_display_mode,nsfw_rule,auto_update,
 online_api_url,online_enabled,enabled,ready,entry_count,file_size,
 remote_etag,remote_last_mod,remote_updated_at,local_sha256,
-last_checked_at,last_updated_at,last_error,created_at,updated_at,import_covers,import_covers_auto`
+last_checked_at,last_updated_at,last_error,created_at,updated_at,import_covers,import_covers_auto,title_mode`
 
 func scanMetadataRepoRow(scanner interface{ Scan(...any) error }) (MetadataRepo, error) {
 	var (
@@ -163,7 +190,7 @@ func scanMetadataSourceRow(scanner interface{ Scan(...any) error }) (MetadataSou
 		&item.LocalPath, &item.SidecarPath, &item.TagDictSourceID, &item.TagDisplayMode, &item.NSFWRule, &item.AutoUpdate,
 		&item.OnlineAPIURL, &onlineEnabledInt, &enabledInt, &readyInt, &item.EntryCount, &item.FileSize,
 		&item.RemoteETag, &item.RemoteLastMod, &item.RemoteUpdatedAt, &item.LocalSHA256,
-		&item.LastCheckedAt, &item.LastUpdatedAt, &item.LastError, &item.CreatedAt, &item.UpdatedAt, &item.ImportCovers, &item.ImportCoversAuto,
+		&item.LastCheckedAt, &item.LastUpdatedAt, &item.LastError, &item.CreatedAt, &item.UpdatedAt, &item.ImportCovers, &item.ImportCoversAuto, &item.TitleMode,
 	); err != nil {
 		return MetadataSource{}, err
 	}
@@ -318,48 +345,113 @@ SELECT id FROM metadata_sources WHERE repo_id=? AND source_key=? AND kind='tag_d
 	return repo, tx.Commit()
 }
 
-// DeleteMetadataRepo deletes a metadata repository and cascades deletion to its sources
-// and any library_metadata_sources references inside a single transaction.
+const DefaultGalleryDictionarySourceKey = "tag-dict-zh-cn"
+
+// OwnsGalleryDictionary reports whether the dictionary belongs to this gallery's
+// repository or is the automatic local default. References are checked separately.
+func (src MetadataSource) OwnsGalleryDictionary(dict MetadataSource) bool {
+	return src.SchemaType == "gallery_v1" && src.TagDictSourceID == dict.ID && dict.Kind == "tag_dictionary" &&
+		(src.RepoID != "" && dict.RepoID == src.RepoID ||
+			dict.RepoID == "" && dict.SourceKey == DefaultGalleryDictionarySourceKey && dict.LocalPath == "")
+}
+
+const repoDefaultGalleryDictionaryFilter = `
+WHERE d.repo_id='' AND d.source_key=?2 AND d.local_path='' AND d.kind='tag_dictionary'
+  AND EXISTS (
+    SELECT 1 FROM metadata_sources g WHERE g.repo_id=?1 AND g.schema_type='gallery_v1' AND g.tag_dict_source_id=d.id
+  )
+  AND NOT EXISTS (SELECT 1 FROM metadata_sources g WHERE g.tag_dict_source_id=d.id AND g.repo_id<>?1)`
+
+// ListRepoDefaultGalleryDictionaryIDs returns automatic dictionaries that would
+// be removed along with a repository.
+func (s *Store) ListRepoDefaultGalleryDictionaryIDs(ctx context.Context, repoID string) ([]string, error) {
+	return queryMetadataSourceIDs(ctx, s.db,
+		"SELECT d.id FROM metadata_sources d "+repoDefaultGalleryDictionaryFilter, repoID, DefaultGalleryDictionarySourceKey)
+}
+
+// DeleteMetadataRepo deletes a repository and its unshared sources.
 func (s *Store) DeleteMetadataRepo(ctx context.Context, id string) error {
+	_, err := s.DeleteMetadataRepoSources(ctx, id)
+	return err
+}
+
+// DeleteMetadataRepoSources returns the IDs whose local source files can be removed.
+func (s *Store) DeleteMetadataRepoSources(ctx context.Context, id string) ([]string, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return sql.ErrNoRows
+		return nil, sql.ErrNoRows
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
+
+	// Detach dictionaries used by sources that will survive this deletion.
+	if _, err := tx.ExecContext(ctx, `
+UPDATE metadata_sources AS d SET repo_id='',source_key='',updated_at=?
+WHERE d.repo_id=? AND d.kind='tag_dictionary' AND EXISTS (
+  SELECT 1 FROM metadata_sources g WHERE g.tag_dict_source_id=d.id AND g.repo_id<>?
+)`, nowText(), id, id); err != nil {
+		return nil, err
+	}
+
+	// Read the automatic dictionary references before deleting the repository's galleries.
+	orphans, err := queryMetadataSourceIDs(ctx, tx, "DELETE FROM metadata_sources AS d "+
+		repoDefaultGalleryDictionaryFilter+" RETURNING id", id, DefaultGalleryDictionarySourceKey)
+	if err != nil {
+		return nil, err
+	}
 
 	const repoSources = "IN (SELECT id FROM metadata_sources WHERE repo_id=?)"
 	var hasSources bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM metadata_sources WHERE repo_id=?)", id).Scan(&hasSources); err != nil {
-		return err
+		return nil, err
 	}
 	if hasSources {
 		if err := markLibrariesUsingSourceChainChanged(ctx, tx, repoSources, id, "delete"); err != nil {
-			return err
+			return nil, err
 		}
 		if err := clearMetadataSourceBindings(ctx, tx, repoSources, id); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 DELETE FROM library_metadata_sources
 WHERE source_id IN (SELECT id FROM metadata_sources WHERE repo_id=?)`, id); err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM metadata_sources WHERE repo_id=?`, id); err != nil {
-		return err
+	removed, err := queryMetadataSourceIDs(ctx, tx, `DELETE FROM metadata_sources WHERE repo_id=? RETURNING id`, id)
+	if err != nil {
+		return nil, err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM metadata_repos WHERE id=?`, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if affected, _ := res.RowsAffected(); affected == 0 {
-		return sql.ErrNoRows
+		return nil, sql.ErrNoRows
 	}
-	return tx.Commit()
+	return append(removed, orphans...), tx.Commit()
+}
+
+func queryMetadataSourceIDs(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, query string, args ...any) ([]string, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // ListMetadataSources lists metadata sources, optionally filtered by kind.
@@ -451,6 +543,15 @@ func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (
 	if err != nil {
 		return MetadataSource{}, err
 	}
+	titleMode := strings.ToLower(strings.TrimSpace(src.TitleMode))
+	if titleMode == "" {
+		titleMode = "zh_clean"
+	}
+	switch titleMode {
+	case "zh_clean", "jpn_raw", "en_raw":
+	default:
+		return MetadataSource{}, errors.New("titleMode must be 'zh_clean', 'jpn_raw', or 'en_raw'")
+	}
 	nsfwRule := strings.TrimSpace(src.NSFWRule)
 	if nsfwRule == "" {
 		nsfwRule = defaultNSFWRule
@@ -493,6 +594,12 @@ func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (
 		return MetadataSource{}, err
 	}
 	missing := errors.Is(err, sql.ErrNoRows)
+	var oldTitleMode string
+	if !missing && src.SchemaType == "gallery_v1" {
+		if err := tx.QueryRowContext(ctx, "SELECT title_mode FROM metadata_sources WHERE id=?", id).Scan(&oldTitleMode); err != nil {
+			return MetadataSource{}, err
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO metadata_sources(
@@ -503,7 +610,7 @@ INSERT INTO metadata_sources(
  ?,?,?,?,?,?,
  ?,?,?,?,?,?,
  ?,?,?,?,
- ?,?,?,?,?,?,?
+ ?,?,?,?,?,?,?,?
 )
 ON CONFLICT(id) DO UPDATE SET
  repo_id=excluded.repo_id,
@@ -521,6 +628,7 @@ ON CONFLICT(id) DO UPDATE SET
  sidecar_path=excluded.sidecar_path,
  tag_dict_source_id=excluded.tag_dict_source_id,
  tag_display_mode=excluded.tag_display_mode,
+ title_mode=excluded.title_mode,
  nsfw_rule=excluded.nsfw_rule,
  auto_update=excluded.auto_update,
  online_api_url=excluded.online_api_url,
@@ -549,11 +657,16 @@ ON CONFLICT(id) DO UPDATE SET
 		strings.TrimSpace(src.RemoteETag), strings.TrimSpace(src.RemoteLastMod),
 		strings.TrimSpace(src.RemoteUpdatedAt), strings.TrimSpace(src.LocalSHA256),
 		strings.TrimSpace(src.LastCheckedAt), strings.TrimSpace(src.LastUpdatedAt),
-		strings.TrimSpace(src.LastError), createdAt, now, src.ImportCovers, src.ImportCoversAuto,
+		strings.TrimSpace(src.LastError), createdAt, now, src.ImportCovers, src.ImportCoversAuto, titleMode,
 	); err != nil {
 		return MetadataSource{}, err
 	}
 
+	if oldTitleMode != "" && oldTitleMode != titleMode {
+		if err := upsertSetting(ctx, tx, galleryTitlePolicyPrefix+id, now, now); err != nil {
+			return MetadataSource{}, err
+		}
+	}
 	if err := markMetadataSourceVersionChange(ctx, tx, id, previous, missing); err != nil {
 		return MetadataSource{}, err
 	}
@@ -728,34 +841,56 @@ func (s *Store) UpdateMetadataSourceSyncState(
 
 // DeleteMetadataSource removes a metadata source and cleans up library_metadata_sources references atomically.
 func (s *Store) DeleteMetadataSource(ctx context.Context, id string) error {
+	_, err := s.DeleteMetadataSourceWithDictionary(ctx, id, "")
+	return err
+}
+
+// DeleteMetadataSourceWithDictionary removes an owned dictionary with no other references.
+func (s *Store) DeleteMetadataSourceWithDictionary(ctx context.Context, id, dictionaryID string) (bool, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return sql.ErrNoRows
+		return false, sql.ErrNoRows
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 
 	if err := markLibrariesUsingSourceChainChanged(ctx, tx, "= ?", id, "delete"); err != nil {
-		return err
+		return false, err
 	}
 	if err := clearMetadataSourceBindings(ctx, tx, "= ?", id); err != nil {
-		return err
+		return false, err
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM library_metadata_sources WHERE source_id=?`, id); err != nil {
-		return err
+		return false, err
+	}
+	var removedDictionary bool
+	if dictionaryID != "" {
+		res, err := tx.ExecContext(ctx, `
+DELETE FROM metadata_sources AS d WHERE d.id=?1 AND d.kind='tag_dictionary' AND d.id<>?2
+  AND EXISTS (
+    SELECT 1 FROM metadata_sources g WHERE g.id=?2 AND g.schema_type='gallery_v1' AND g.tag_dict_source_id=d.id
+      AND (g.repo_id<>'' AND d.repo_id=g.repo_id OR d.repo_id='' AND d.source_key=?3 AND d.local_path='')
+  )
+  AND NOT EXISTS (SELECT 1 FROM metadata_sources g WHERE g.tag_dict_source_id=d.id AND g.id<>?2)`,
+			dictionaryID, id, DefaultGalleryDictionarySourceKey)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		removedDictionary = n > 0
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM metadata_sources WHERE id=?`, id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if affected, _ := res.RowsAffected(); affected == 0 {
-		return sql.ErrNoRows
+		return false, sql.ErrNoRows
 	}
-	return tx.Commit()
+	return removedDictionary, tx.Commit()
 }
 
 // ListLibraryMetadataSources returns the ordered metadata fallback chain configured for a library.

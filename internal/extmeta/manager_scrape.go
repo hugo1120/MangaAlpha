@@ -68,6 +68,7 @@ type scrapePlan struct {
 	chains          map[string][]database.LibraryMetadataSource
 	mappings        *MappingIndex
 	readySidecars   map[string]string
+	dictionaries    map[string]*TagDictionary
 	bySchema        map[string][]string
 	online          []database.MetadataSource
 }
@@ -540,7 +541,7 @@ func (m *Manager) scrapePlan(ctx context.Context) (scrapePlan, error) {
 	plan := scrapePlan{
 		sources: make(map[string]database.MetadataSource, len(sources)),
 		chains:  chains, mappings: m.mappingIndex, readySidecars: make(map[string]string),
-		bySchema: make(map[string][]string),
+		bySchema: make(map[string][]string), dictionaries: make(map[string]*TagDictionary),
 	}
 	for _, src := range sources {
 		if !src.Enabled {
@@ -550,6 +551,9 @@ func (m *Manager) scrapePlan(ctx context.Context) (scrapePlan, error) {
 			continue
 		}
 		plan.sources[src.ID] = src
+		if dict := m.dictionaries[src.ID]; src.Kind == KindTagDictionary && src.Ready && dict != nil {
+			plan.dictionaries[src.ID] = dict
+		}
 		if sidecar := m.sidecars[src.ID]; src.Kind == KindOfflineSQLite && src.Ready && sidecar != nil {
 			schema := sidecar.Schema()
 			plan.readySidecars[src.ID] = schema
@@ -980,6 +984,9 @@ func (m *Manager) SearchCandidates(ctx context.Context, seriesID, sourceID, quer
 	for i, hit := range hits {
 		entry := *hit
 		entry.SourceID = sourceID
+		if sidecar.Schema() == SchemaGalleryV1 {
+			entry.DisplayTitle, _ = galleryDisplayTitles(src.TitleMode, "", hit.Title, hit.TitleAlt, galleryHasChineseTag(hit.Tags))
+		}
 		entry.Tags = slices.Clone(hit.Tags)
 		if dict != nil {
 			entry.Tags = dict.TranslateList(entry.Tags, TagDisplayMode(src.TagDisplayMode))
@@ -1024,7 +1031,7 @@ func (m *Manager) BindSeriesExternal(ctx context.Context, seriesID, sourceID, en
 	if err != nil {
 		return database.SeriesMetadata{}, err
 	}
-	hit := offlineHit{source: src, sourceID: src.ID, entry: entry, meta: m.externalMetadata(ctx, src, entry, origin, 1)}
+	hit := offlineHit{source: src, sourceID: src.ID, entry: entry, meta: externalMetadata(src, entry, origin, 1, series.Name, m.sourceTagDictionary(ctx, src.TagDictSourceID))}
 	chain, err := m.store.ListLibraryMetadataSources(ctx, series.LibraryID)
 	if err != nil {
 		return database.SeriesMetadata{}, err
@@ -1052,9 +1059,9 @@ func (m *Manager) sourceTagDictionary(ctx context.Context, sourceID string) *Tag
 	return m.dictionaries[sourceID]
 }
 
-func (m *Manager) externalMetadata(ctx context.Context, src database.MetadataSource, entry *Entry, origin string, confidence float64) database.ScrapedMetadata {
+func externalMetadata(src database.MetadataSource, entry *Entry, origin string, confidence float64, localName string, dict *TagDictionary) database.ScrapedMetadata {
 	tags := append([]string{}, entry.Tags...)
-	if dict := m.sourceTagDictionary(ctx, src.TagDictSourceID); dict != nil {
+	if dict != nil {
 		tags = dict.TranslateList(tags, TagDisplayMode(src.TagDisplayMode))
 	}
 
@@ -1105,6 +1112,13 @@ func (m *Manager) externalMetadata(ctx context.Context, src database.MetadataSou
 		addAlt("", entry.TitleAlt)
 	}
 
+	title, titleSort := entry.Title, entry.TitleSort
+	isGallery := src.SchemaType == SchemaGalleryV1 || entry.gallery
+	if isGallery {
+		title, altTitles = galleryDisplayTitles(src.TitleMode, localName, entry.Title, entry.TitleAlt, galleryHasChineseTag(entry.Tags))
+		titleSort = title
+	}
+
 	var genres []string
 	if rawGenres, ok := entry.RawFields["genres"].([]string); ok && len(rawGenres) > 0 {
 		genres = slices.Clone(rawGenres)
@@ -1140,8 +1154,10 @@ func (m *Manager) externalMetadata(ctx context.Context, src database.MetadataSou
 		MatchOrigin:      origin,
 		Confidence:       confidence,
 		Status:           entry.Status,
-		Title:            entry.Title,
-		TitleSort:        entry.TitleSort,
+		Title:            title,
+		TitleSort:        titleSort,
+		TitleSourceID:    src.ID,
+		TitleFromGallery: isGallery,
 		Summary:          entry.Summary,
 		Publisher:        entry.Publisher,
 		Language:         entry.Language,

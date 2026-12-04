@@ -4204,6 +4204,8 @@
           box.innerHTML = cands.map((c) => {
             const cSrcID = c.sourceId || sourceId;
             const cEntryID = String(c.entryId || '');
+            const mainTitle = c.displayTitle || c.title || c.titleAlt || cEntryID;
+            const originalTitles = Array.from(new Set([c.title, c.titleAlt])).filter((value) => value && value !== mainTitle);
             const imgURL = `/admin/api/metadata/sources/${encodeURIComponent(cSrcID)}/entries/${encodeURIComponent(cEntryID)}/cover`;
             const authorsList = Array.isArray(c.authors)
               ? c.authors.map((a) => (typeof a === 'string' ? a : (a && a.name) || '')).filter(Boolean)
@@ -4218,7 +4220,7 @@
                 <img loading="lazy" src="${esc(imgURL)}" alt="" onerror="this.style.visibility='hidden'">
                 <div style="flex:1;min-width:0">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <strong style="font-size:15px;overflow-wrap:anywhere">${esc(c.title || c.titleAlt || cEntryID)}</strong>
+                    <strong style="font-size:15px;overflow-wrap:anywhere">${esc(mainTitle)}</strong>
                     <span class="badge badge-accent">#${esc(cEntryID)}</span>
                     ${c.category ? `<span class="badge">${esc(c.category)}</span>` : ''}
                     ${c.isNsfw ? `<span class="badge badge-danger">NSFW</span>` : ''}
@@ -4226,7 +4228,7 @@
                     ${scoreBadge ? `<span class="badge badge-success">${esc(scoreBadge)}</span>` : ''}
                     ${c.matchReason ? `<span class="badge">${esc(c.matchReason)}</span>` : ''}
                   </div>
-                  ${c.titleAlt && c.title && c.titleAlt !== c.title ? `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;overflow-wrap:anywhere">原名：${esc(c.titleAlt)}</div>` : ''}
+                  ${originalTitles.map((value) => `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;overflow-wrap:anywhere">原文：${esc(value)}</div>`).join('')}
                   ${authorsList.length > 0 ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:3px">作者：${esc(authorsList.join(' / '))}</div>` : ''}
                   ${tagsList.length > 0 ? `
                     <div class="extmeta-cand-tags">
@@ -7530,6 +7532,30 @@
     }
   }
 
+  const EXT_GALLERY_TITLE_MODES = {
+    zh_clean: ['中文精简优先', '中文精简优先（保护本地中文）'],
+    jpn_raw: ['优先日文/副标题原文', '优先日文/副标题原文 (title_jpn)'],
+    en_raw: ['优先英文/主标题原文', '优先英文/主标题原文 (title)'],
+  };
+
+  function extGalleryTitleField(prefix, value) {
+    return `<div class="field" id="${prefix}-title-mode-field">
+      <label for="${prefix}-title-mode">标题展示策略</label>
+      <select id="${prefix}-title-mode">
+        ${Object.entries(EXT_GALLERY_TITLE_MODES).map(([mode, [, label]]) =>
+          `<option value="${mode}" ${(value || 'zh_clean') === mode ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+      </select>
+    </div>`;
+  }
+
+  function extGalleryDictionaryStatus(dict, syncing) {
+    if (syncing) return '词典更新中';
+    if (dict?.ready) {
+      return `${dict.enabled ? '词典已就绪' : '词典已停用'} · 上次更新 ${fmtTime(dict.lastUpdatedAt)}`;
+    }
+    return dict?.lastError ? '词典未就绪（可重试下载或本地上传）' : '词典待下载（也可本地上传）';
+  }
+
   function extAutoUpdateLabel(mode) {
     switch ((mode || 'manual').toLowerCase()) {
       case 'weekly': return '每周自动';
@@ -7603,6 +7629,8 @@
     const kindInfo = extSourceKindMeta(src.kind);
     const schemaInfo = extSchemaFormatMeta(src);
     const isOfflineSQLite = src.kind === 'offline_sqlite';
+    const isGallery = schemaInfo.raw === 'gallery_v1' && Boolean(src.titleMode);
+    const dict = dicts.find((item) => item.id === src.tagDictSourceId);
     const isRepoSource = Boolean(src.repoId);
     const hasOnlineConfig = Boolean((src.onlineApiUrl && String(src.onlineApiUrl).trim()) || src.onlineEnabled);
     openModal({
@@ -7639,26 +7667,39 @@
         </div>
         ${isOfflineSQLite ? `
         <div id="ems-pane-upload" style="display:none;margin-bottom:14px">
-          ${isRepoSource ? '<p class="field-hint">此源由仓库订阅管理。覆盖上传保留名称、说明、下载地址、启用状态、关联标签词典、标签展示模式及自动更新频率。可在「本机路径 / 远程 URL」标签保存启用状态、词典、展示模式和更新频率的更改。</p>' : ''}
+          ${isRepoSource ? '<p class="field-hint">此源由仓库订阅管理。覆盖上传保留名称、说明、下载地址、启用状态、关联标签词典、标签展示模式及自动更新频率。可在「本机路径 / 远程 URL」标签保存可编辑的设置。</p>' : ''}
           ${extUploadPaneHTML('ems')}
         </div>` : ''}
         <div class="grid-2">
-          <div class="field">
+          ${isGallery ? extGalleryTitleField('ems', src.titleMode) : `<div class="field">
             <label for="ems-tag-dict">关联标签词典</label>
             <select id="ems-tag-dict">
               <option value="">不使用翻译词典</option>
               ${dicts.map((d) => `<option value="${esc(d.id)}" ${src.tagDictSourceId === d.id ? 'selected' : ''}>${esc(d.name)}${d.ready === false ? ' (未就绪)' : ''}</option>`).join('')}
             </select>
-          </div>
+          </div>`}
           <div class="field">
-            <label for="ems-tag-mode">标签展示语言模式</label>
+            <label for="ems-tag-mode">标签翻译模式</label>
             <select id="ems-tag-mode">
-              <option value="zh" ${(src.tagDisplayMode || 'zh') === 'zh' ? 'selected' : ''}>仅中文 (zh)</option>
-              <option value="bilingual" ${src.tagDisplayMode === 'bilingual' ? 'selected' : ''}>中英双语 (bilingual)</option>
-              <option value="raw" ${src.tagDisplayMode === 'raw' ? 'selected' : ''}>原始标签 (raw)</option>
+              <option value="zh" ${(src.tagDisplayMode || 'zh') === 'zh' ? 'selected' : ''}>中文标签（默认）</option>
+              <option value="bilingual" ${src.tagDisplayMode === 'bilingual' ? 'selected' : ''}>中英双语标签</option>
+              <option value="raw" ${src.tagDisplayMode === 'raw' ? 'selected' : ''}>英文原始标签（不翻译）</option>
             </select>
           </div>
         </div>
+        ${isGallery ? `
+        <div class="field">
+          <label for="ems-dict-file">附属中文标签词典</label>
+          <div class="field-hint" id="ems-dict-status" data-gallery-source="${esc(src.id)}" aria-live="polite">${esc(extGalleryDictionaryStatus(dict))}</div>
+          <input id="ems-dict-file" type="file" accept=".json,.json.gz">
+          <div class="inline-action-bar">
+            <button type="button" class="btn btn-sm" id="ems-dict-sync">单独更新词典（1.3 MB）</button>
+            <button type="button" class="btn btn-sm" id="ems-dict-upload">上传本地词典文件</button>
+          </div>
+        </div>
+        <div class="field">
+          <button type="button" class="btn btn-sm" id="ems-refresh-titles" ${src.ready ? '' : 'disabled'}>按当前策略刷新已匹配标题</button>
+        </div>` : ''}
         <div class="field">
           <label for="ems-auto-update">自动检查更新频率</label>
           <select id="ems-auto-update">
@@ -7698,6 +7739,48 @@
           importCovers.indeterminate = importCoversAuto;
           importCovers.onchange = () => { importCoversAuto = false; };
         }
+        if (isGallery) {
+          const base = `/admin/api/metadata/sources/${encodeURIComponent(src.id)}`;
+          const dictStatus = document.getElementById('ems-dict-status');
+          const run = (id, action) => {
+            const btn = document.getElementById(id);
+            btn.onclick = async () => {
+              btn.disabled = true;
+              try {
+                await action();
+              } catch (err) {
+                toast(err.message, 'error');
+              } finally {
+                if (btn.isConnected) btn.disabled = false;
+              }
+            };
+          };
+          run('ems-dict-sync', async () => {
+            if (await startOfflineDownload(`${base}/tag-dict/sync`, { force: false })) {
+              dictStatus.textContent = '词典更新中';
+              toast('已开始更新标签词典');
+              if (onSaved) onSaved();
+            }
+          });
+          run('ems-dict-upload', async () => {
+            const file = document.getElementById('ems-dict-file').files[0];
+            if (!file) {
+              toast('请选择 .json 或 .json.gz 词典文件', 'error');
+              return;
+            }
+            const form = new FormData();
+            form.append('file', file);
+            const upload = await api(`${base}/tag-dict/upload`, { method: 'POST', body: form });
+            dictStatus.textContent = extGalleryDictionaryStatus(upload);
+            toast('词典已上传并生效');
+            if (onSaved) onSaved();
+          });
+          run('ems-refresh-titles', async () => {
+            const result = await api(`${base}/refresh-titles`, { method: 'POST' });
+            toast(`已更新 ${Number(result.updated || 0).toLocaleString()} 个系列的标题字段`);
+            if (onSaved) onSaved();
+          });
+        }
         if (isOfflineSQLite) {
           const panePath = document.getElementById('ems-pane-path');
           const paneUpload = document.getElementById('ems-pane-upload');
@@ -7717,7 +7800,7 @@
               if (paneUpload) paneUpload.style.display = isUpload ? '' : 'none';
               if (saveBtn) saveBtn.style.display = isUpload ? 'none' : '';
               if (uploadBtn) uploadBtn.style.display = isUpload ? '' : 'none';
-              if (isRepoSource) configInputs.forEach((input) => { input.disabled = isUpload; });
+              if (isRepoSource) configInputs.forEach((input) => { if (input) input.disabled = isUpload; });
             };
           });
           bindExtUploadPane({
@@ -7727,7 +7810,8 @@
               ['sourceId', src.id],
               ['kind', 'offline_sqlite'],
               ['enabled', document.getElementById('ems-enabled')?.checked ? 'true' : 'false'],
-              ['tagDictSourceId', document.getElementById('ems-tag-dict')?.value || ''],
+              ['tagDictSourceId', document.getElementById('ems-tag-dict')?.value],
+              ['titleMode', document.getElementById('ems-title-mode')?.value],
               ['tagDisplayMode', document.getElementById('ems-tag-mode')?.value || 'zh'],
               ['autoUpdate', document.getElementById('ems-auto-update')?.value || 'manual'],
               ['importCovers', importCoversAuto ? null : String(importCovers.checked)],
@@ -7743,7 +7827,8 @@
               method: 'PUT',
               body: {
                 enabled: Boolean(document.getElementById('ems-enabled').checked),
-                tagDictSourceId: document.getElementById('ems-tag-dict').value,
+                tagDictSourceId: document.getElementById('ems-tag-dict')?.value,
+                titleMode: document.getElementById('ems-title-mode')?.value,
                 tagDisplayMode: document.getElementById('ems-tag-mode').value,
                 autoUpdate: document.getElementById('ems-auto-update').value,
                 localPath: document.getElementById('ems-local-path').value.trim(),
@@ -7832,7 +7917,8 @@
           ${extUploadPaneHTML('emas')}
         </div>
         <div class="grid-2">
-          <div class="field">
+          ${extGalleryTitleField('emas')}
+          <div class="field" id="emas-tag-dict-field">
             <label for="emas-tag-dict">关联标签词典</label>
             <select id="emas-tag-dict">
               <option value="">不使用翻译词典</option>
@@ -7840,14 +7926,15 @@
             </select>
           </div>
           <div class="field">
-            <label for="emas-tag-mode">标签展示模式</label>
+            <label for="emas-tag-mode">标签翻译模式</label>
             <select id="emas-tag-mode">
-              <option value="zh" selected>仅中文 (zh)</option>
-              <option value="bilingual">中英双语 (bilingual)</option>
-              <option value="raw">原始标签 (raw)</option>
+              <option value="zh" selected>中文标签（默认）</option>
+              <option value="bilingual">中英双语标签</option>
+              <option value="raw">英文原始标签（不翻译）</option>
             </select>
           </div>
         </div>
+        <div class="field-hint" id="emas-gallery-dict-hint">图库自动关联中文标签词典。导入后可在源配置中更新或上传词典。</div>
         <div class="field" id="emas-import-covers-wrap">
           <label class="check-row">
             <input type="checkbox" id="emas-import-covers">
@@ -7882,6 +7969,10 @@
         let coversManuallySet = false;
         const syncImportCovers = () => {
           const isOfflineSQLite = kindSel.value === 'offline_sqlite';
+          const maybeGallery = isOfflineSQLite && (activeTab === 'upload' || !schemaSel.value || schemaSel.value === 'gallery_v1');
+          document.getElementById('emas-title-mode-field').hidden = !maybeGallery;
+          document.getElementById('emas-tag-dict-field').hidden = maybeGallery;
+          document.getElementById('emas-gallery-dict-hint').hidden = !maybeGallery;
           importCoversWrap.style.display = isOfflineSQLite ? '' : 'none';
           if (!coversManuallySet) {
             importCovers.indeterminate = isOfflineSQLite && (schemaSel.value === '' || schemaSel.value === 'auto');
@@ -7935,7 +8026,7 @@
             ['name', (document.getElementById('emas-name')?.value || '').trim()],
             ['kind', 'offline_sqlite'],
             ['enabled', document.getElementById('emas-enabled')?.checked ? 'true' : 'false'],
-            ['tagDictSourceId', document.getElementById('emas-tag-dict')?.value || ''],
+            ['titleMode', document.getElementById('emas-title-mode').value],
             ['tagDisplayMode', document.getElementById('emas-tag-mode')?.value || 'zh'],
             ['autoUpdate', document.getElementById('emas-auto-update')?.value || 'manual'],
             ['importCovers', coversManuallySet ? String(importCovers.checked) : null],
@@ -7962,7 +8053,8 @@
                 downloadUrl: document.getElementById('emas-download-url').value.trim(),
                 localPath: document.getElementById('emas-local-path').value.trim(),
                 onlineApiUrl: document.getElementById('emas-online-url').value.trim(),
-                tagDictSourceId: document.getElementById('emas-tag-dict').value,
+                tagDictSourceId: document.getElementById('emas-tag-dict-field').hidden ? undefined : document.getElementById('emas-tag-dict').value,
+                titleMode: document.getElementById('emas-title-mode-field').hidden ? undefined : document.getElementById('emas-title-mode').value,
                 tagDisplayMode: document.getElementById('emas-tag-mode').value,
                 autoUpdate: document.getElementById('emas-auto-update').value,
                 enabled: Boolean(document.getElementById('emas-enabled').checked),
@@ -8225,8 +8317,27 @@
         activeSyncBySource.set(job.sourceId, job);
       }
     });
-    const visibleMarketSources = extSources.filter((s) => s.kind !== 'bangumi_archive');
+    const attachedDictionaries = new Set(extSources
+      .filter((s) => s.titleMode && extSchemaFormatMeta(s).raw === 'gallery_v1')
+      .map((s) => s.tagDictSourceId).filter(Boolean));
+    const bundledRepoKeys = new Map();
+    repos.forEach((repo) => {
+      try {
+        const items = JSON.parse(repo.rawJson || '{}').sources || [];
+        const keys = items.filter((s) => s.kind === 'offline_sqlite' && s.schema === 'gallery_v1').map((s) => s.defaultTagDictId);
+        items.filter((s) => s.kind === 'tag_dictionary' && s.hiddenInBundle).forEach((s) => keys.push(s.id));
+        bundledRepoKeys.set(repo.id, new Set(keys.filter(Boolean)));
+      } catch (_) {}
+    });
+    const visibleMarketSources = extSources.filter((s) => s.kind !== 'bangumi_archive' &&
+      !(s.kind === 'tag_dictionary' && (attachedDictionaries.has(s.id) || bundledRepoKeys.get(s.repoId)?.has(s.sourceKey))));
     const sourceByID = new Map(extSources.map((s) => [s.id, s]));
+    const openDictStatus = document.getElementById('ems-dict-status');
+    const openGallery = openDictStatus && sourceByID.get(openDictStatus.getAttribute('data-gallery-source'));
+    if (openGallery) {
+      const dictID = openGallery.tagDictSourceId;
+      openDictStatus.textContent = extGalleryDictionaryStatus(sourceByID.get(dictID), activeSyncBySource.has(dictID));
+    }
     const tagDictSources = extSources.filter((s) => s.kind === 'tag_dictionary');
     const chainCandidates = [
       { id: 'bangumi', name: '内置 Bangumi 源', kind: 'bangumi_archive', ready: archReady, enabled: true },
@@ -8631,9 +8742,9 @@
                     syncing: '同步中',
                     running: '同步中',
                   }[rawPhase] || rawPhase || '同步中');
-                  const tagDictName = s.tagDictSourceId
-                    ? ((sourceByID.get(s.tagDictSourceId) && sourceByID.get(s.tagDictSourceId).name) || s.tagDictSourceId)
-                    : '';
+                  const dict = sourceByID.get(s.tagDictSourceId);
+                  const isGallery = sf.raw === 'gallery_v1';
+                  const dictStatus = extGalleryDictionaryStatus(dict, activeSyncBySource.has(s.tagDictSourceId));
                   return `
                     <div class="extmeta-source-card">
                       <div class="extmeta-source-head">
@@ -8654,7 +8765,9 @@
                             ${Number(s.fileSize || 0) > 0 ? `<span>体积：${fmtBytes(s.fileSize)}</span>` : ''}
                             <span>更新频率：${esc(extAutoUpdateLabel(s.autoUpdate))}</span>
                             <span>上次更新：${fmtTime(s.lastUpdatedAt)}</span>
-                            ${tagDictName ? `<span>词典：${esc(tagDictName)}（${esc(extTagDisplayModeLabel(s.tagDisplayMode))}）</span>` : ''}
+                            ${isGallery ? `<span>标题策略：${esc((EXT_GALLERY_TITLE_MODES[s.titleMode] || EXT_GALLERY_TITLE_MODES.zh_clean)[0])}</span>
+                              <span>标签翻译：${esc(extTagDisplayModeLabel(s.tagDisplayMode))}${s.tagDisplayMode === 'raw' ? '' : `（${esc(dictStatus)}）`}</span>`
+                              : dict ? `<span>词典：${esc(dict.name)}（${esc(extTagDisplayModeLabel(s.tagDisplayMode))}）</span>` : ''}
                           </div>
                           ${(s.localPath || s.downloadUrl || s.onlineApiUrl) ? `
                             <div class="extmeta-source-meta">
@@ -8941,13 +9054,6 @@
             method: 'PUT',
             body: {
               enabled: nextEnabled,
-              tagDictSourceId: src.tagDictSourceId || '',
-              tagDisplayMode: src.tagDisplayMode || 'zh',
-              autoUpdate: src.autoUpdate || 'manual',
-              localPath: src.localPath || '',
-              downloadUrl: src.downloadUrl || '',
-              onlineApiUrl: src.onlineApiUrl || '',
-              onlineEnabled: Boolean(src.onlineEnabled),
               ...(!src.importCoversAuto && { importCovers: src.kind === 'offline_sqlite' ? Boolean(src.importCovers) : false }),
             },
           });

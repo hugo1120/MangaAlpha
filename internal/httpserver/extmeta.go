@@ -70,11 +70,15 @@ func (s *Server) metadataRoutes(r chi.Router) {
 		r.Post("/metadata/repos/{repoID}/refresh", s.refreshMetadataRepo)
 		r.Delete("/metadata/repos/{repoID}", s.deleteMetadataRepo)
 		r.Get("/metadata/sources", s.listMetadataSources)
+		r.Get("/metadata/sources/{sourceID}", s.getMetadataSource)
 		r.Post("/metadata/sources/upload", s.uploadMetadataSource)
 		r.Post("/metadata/sources", s.addMetadataSource)
 		r.Put("/metadata/sources/{sourceID}", s.updateMetadataSource)
 		r.Delete("/metadata/sources/{sourceID}", s.deleteMetadataSource)
 		r.Post("/metadata/sources/{sourceID}/sync", s.startMetadataSync)
+		r.Post("/metadata/sources/{sourceID}/refresh-titles", s.refreshMetadataTitles)
+		r.Post("/metadata/sources/{sourceID}/tag-dict/upload", s.uploadMetadataTagDictionary)
+		r.Post("/metadata/sources/{sourceID}/tag-dict/sync", s.startMetadataTagDictionarySync)
 		r.Get("/metadata/syncs", s.listMetadataSyncs)
 		r.Put("/libraries/{libraryID}/metadata-sources", s.setLibraryMetadataSources)
 		r.Post("/metadata/scrape", s.startMetadataScrape)
@@ -200,6 +204,74 @@ func (s *Server) listMetadataSources(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) getMetadataSource(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	src, err := s.store.GetMetadataSource(ctx, chi.URLParam(r, "sourceID"))
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.metadata.SourceView(ctx, src))
+}
+
+func (s *Server) refreshMetadataTitles(w http.ResponseWriter, r *http.Request) {
+	count, err := s.metadata.RefreshGalleryTitles(r.Context(), extmeta.GalleryTitleRefreshOptions{SourceID: chi.URLParam(r, "sourceID")})
+	s.metadataResult(w, http.StatusOK, map[string]int{"updated": count}, err)
+}
+
+func (s *Server) startMetadataTagDictionarySync(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Force         bool `json:"force"`
+		AllowCellular bool `json:"allowCellular"`
+	}
+	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
+		return
+	}
+	run, err := s.metadata.StartGalleryDictionarySync(offlineDownloadContext(r, req.AllowCellular), chi.URLParam(r, "sourceID"), req.Force)
+	s.metadataResult(w, http.StatusAccepted, run, err)
+}
+
+func (s *Server) uploadMetadataTagDictionary(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, extmeta.MaxTagDictionaryUploadBytes+(64<<10))
+	if err := r.ParseMultipartForm(2 << 20); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			s.metadataError(w, err)
+		} else {
+			s.metadataError(w, extmeta.ErrInvalidConfig)
+		}
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+	uploads := r.MultipartForm.File["file"]
+	if len(uploads) != 1 || len(r.MultipartForm.File) != 1 {
+		s.metadataError(w, extmeta.ErrInvalidConfig)
+		return
+	}
+	upload := uploads[0]
+	if upload.Size > extmeta.MaxTagDictionaryUploadBytes {
+		s.metadataError(w, &http.MaxBytesError{Limit: extmeta.MaxTagDictionaryUploadBytes})
+		return
+	}
+	name := strings.ToLower(upload.Filename)
+	if !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".json.gz") {
+		s.metadataError(w, extmeta.ErrInvalidConfig)
+		return
+	}
+	file, err := upload.Open()
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	defer file.Close()
+	src, err := s.metadata.UploadGalleryDictionary(r.Context(), chi.URLParam(r, "sourceID"), file)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.metadata.SourceView(r.Context(), src))
+}
+
 func (s *Server) subscribeMetadataRepo(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		URL string `json:"url"`
@@ -317,7 +389,7 @@ func (s *Server) uploadMetadataSource(w http.ResponseWriter, r *http.Request) {
 				s.metadataError(w, &http.MaxBytesError{Limit: maxMetadataUploadFileBytes})
 				return
 			}
-		case "importCovers", "sourceId", "name", "description", "kind", "enabled", "tagDictSourceId", "tagDisplayMode", "autoUpdate":
+		case "importCovers", "sourceId", "name", "description", "kind", "enabled", "tagDictSourceId", "tagDisplayMode", "titleMode", "autoUpdate":
 			if _, duplicate := fields[name]; duplicate || part.FileName() != "" {
 				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid or repeated multipart field.")
 				return
@@ -389,6 +461,9 @@ func (s *Server) uploadMetadataSource(w http.ResponseWriter, r *http.Request) {
 	tagDictSourceID, hasTagDictField := fields["tagDictSourceId"]
 	if hasTagDictField {
 		cfg.TagDictSourceID = &tagDictSourceID
+	}
+	if v, ok := fields["titleMode"]; ok {
+		cfg.TitleMode = &v
 	}
 	if v, ok := fields["tagDisplayMode"]; ok {
 		cfg.TagDisplayMode = &v

@@ -1539,7 +1539,12 @@ func TestManagerCandidateSourceAndTagDisplay(t *testing.T) {
 	src := addManagerSource(t, m, database.MetadataSource{Name: "Catalog", Kind: KindOfflineSQLite, LocalPath: upstream, TagDictSourceID: dict.ID})
 	syncManagerFixture(t, m, dict, false, "success")
 	syncManagerFixture(t, m, src, false, "success")
-	if run := m.Syncs()[0]; run.Phase != "syncing" || run.Indexed != 2 || run.IndexedEntries != run.Indexed {
+	syncs := m.Syncs()
+	index := slices.IndexFunc(syncs, func(run SyncRun) bool { return run.SourceID == src.ID })
+	if index < 0 {
+		t.Fatalf("missing gallery sync in %+v", syncs)
+	}
+	if run := syncs[index]; run.Phase != "syncing" || run.Indexed != 2 || run.IndexedEntries != run.Indexed {
 		t.Fatalf("sync progress = %+v", run)
 	}
 	for _, tc := range []struct{ query, mode, tag string }{

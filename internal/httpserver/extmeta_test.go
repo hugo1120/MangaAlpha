@@ -918,3 +918,200 @@ INSERT INTO entries VALUES ('oe1','Open Entry','','[]','','[]','Manga','',9,0,1,
 		t.Fatalf("mounted source missing from overview: %+v", overviewData.Sources)
 	}
 }
+
+func TestGalleryTitleAndDictionaryAdminEndpointsAvoidArchiveIO(t *testing.T) {
+	ctx := t.Context()
+	srv, store, bgm := newV27TestServer(t, "")
+	if _, err := store.ClaimAdmin(ctx, "gallery-owner", "FixturePassword123!"); err != nil {
+		t.Fatal(err)
+	}
+	adminKey, _, err := store.CreateAPIKey(ctx, "gallery admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username: "gallery-reader", Password: "FixturePassword123!", AllLibraries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerKey, _, err := store.CreateAPIKeyForUser(ctx, reader.ID, "gallery reader")
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := new(perfArchiveCounters)
+	perfCountArchiveIO(t, srv.archive, counts)
+	dav := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			counts.ranges.Add(1)
+		} else {
+			counts.wholeGET.Add(1)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(dav.Close)
+	account, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "Fixture WebDAV", BaseURL: dav.URL, RatePerSecond: 100},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "fixture-lib", Name: "Fixture library", RootCID: "fixture-root", RootPath: "/test",
+		ProviderType: database.ProviderWebDAV, WebDAVAccountID: account.ID, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const raw = "(C104) [Fixture Writer] Long English Title | 中文短标题 [Chinese]"
+	fixture := filepath.Join(t.TempDir(), "gallery.sqlite")
+	db, err := sql.Open("sqlite", fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE gallery (gid INTEGER PRIMARY KEY, token TEXT, title TEXT, title_jpn TEXT, category TEXT, thumb TEXT,
+ uploader TEXT, posted INTEGER, filecount INTEGER, filesize INTEGER, expunged INTEGER, removed INTEGER, replaced INTEGER,
+ rating REAL, root_gid INTEGER);
+CREATE TABLE tag (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE gid_tid (gid INTEGER, tid INTEGER);
+INSERT INTO gallery(gid,title,title_jpn,category) VALUES(101,?,'中文短标题','Non-H');
+INSERT INTO tag VALUES(1,'topic:glasses');
+INSERT INTO gid_tid VALUES(101,1);`, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offline := &http.Client{Transport: bangumiTestTransport(func(r *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("fixture metadata network offline")
+	})}
+	manager, err := extmeta.NewManager(store, bgm, nil, srv.runtime.DataDir, nil, extmeta.ManagerOptions{HTTPClient: offline})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	handler := srv.WithMetadata(manager).Handler()
+	request := func(key, method, path, contentType string, body io.Reader, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, body)
+		r.Header.Set("X-API-Key", key)
+		r.Header.Set("Content-Type", contentType)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, path, w.Code, want, w.Body)
+		}
+		return w
+	}
+	upload := func(key, path, filename string, data []byte, fields map[string]string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		for field, value := range fields {
+			if err := form.WriteField(field, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		part, err := form.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := form.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return request(key, http.MethodPost, path, form.FormDataContentType(), &body, want)
+	}
+	src := decodeMetadataFixture[extmeta.SourceView](t, upload(adminKey, "/admin/api/metadata/sources/upload", "gallery.sqlite", blob,
+		map[string]string{"titleMode": "zh_clean"}, http.StatusCreated))
+	if !src.Ready || src.SchemaType != extmeta.SchemaGalleryV1 || src.TitleMode != "zh_clean" || src.TagDictSourceID == "" {
+		t.Fatalf("uploaded gallery: %+v", src)
+	}
+	base := "/admin/api/metadata/sources/" + src.ID
+	if _, err := store.DB().Exec(`
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('gallery-series','fixture-lib','fixture-series','Fixture series','Fixture series','now','now','fixture');
+INSERT INTO books(id,library_id,series_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('fixture-book','fixture-lib','gallery-series','Fixture series/book.cbz','fixture-series','book.cbz',1024,'',1,'now','now','fixture');
+INSERT INTO series_metadata(series_id,title,ext_source_id,ext_entry_id,updated_at)
+VALUES('gallery-series',?,?,'101','now');`, raw, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/refresh-titles", "/tag-dict/sync", "/tag-dict/upload"} {
+		request(readerKey, http.MethodPost, base+path, "", nil, http.StatusForbidden)
+	}
+	updated := decodeMetadataFixture[map[string]int](t, request(adminKey, http.MethodPost, base+"/refresh-titles", "", nil, http.StatusOK))
+	if updated["updated"] != 1 {
+		t.Fatalf("updated title count = %+v", updated)
+	}
+
+	var gzipData bytes.Buffer
+	gz := gzip.NewWriter(&gzipData)
+	if _, err := io.WriteString(gz, `{"data":[{"namespace":"topic","data":{"glasses":{"name":"眼镜"}}}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dict := decodeMetadataFixture[extmeta.SourceView](t, upload(adminKey, base+"/tag-dict/upload", "db.text.json.gz", gzipData.Bytes(),
+		nil, http.StatusOK))
+	if dict.ID != src.TagDictSourceID || !dict.Ready {
+		t.Fatalf("uploaded dictionary = %+v", dict)
+	}
+	upload(adminKey, base+"/tag-dict/upload", "db.text.json", []byte(`{"data":[]}`), nil, http.StatusBadRequest)
+	candidates := decodeMetadataFixture[struct{ Candidates []extmeta.Entry }](t,
+		request(adminKey, http.MethodGet, "/admin/api/series/gallery-series/metadata/candidates?sourceId="+src.ID+"&q=101",
+			"", nil, http.StatusOK))
+	if len(candidates.Candidates) != 1 || candidates.Candidates[0].DisplayTitle != "中文短标题" ||
+		candidates.Candidates[0].Title != raw || fmt.Sprint(candidates.Candidates[0].Tags) != "[眼镜]" {
+		t.Fatalf("candidate title or translated tags missing: %+v", candidates.Candidates)
+	}
+	request(adminKey, http.MethodPost, "/admin/api/series/gallery-series/metadata/bind", "application/json",
+		strings.NewReader(fmt.Sprintf(`{"sourceId":%q,"entryId":"101"}`, src.ID)), http.StatusOK)
+	const libraryURL = "/admin/api/libraries/fixture-lib"
+	request(adminKey, http.MethodPut, libraryURL, "application/json", strings.NewReader(`{"enabled":false}`), http.StatusOK)
+	view := decodeMetadataFixture[extmeta.SourceView](t, request(adminKey, http.MethodPut, base,
+		"application/json", strings.NewReader(`{"titleMode":"en_raw"}`), http.StatusOK))
+	if view.TitleMode != "en_raw" {
+		t.Fatalf("saved title mode = %q", view.TitleMode)
+	}
+	agentSources := decodeMetadataFixture[struct{ Sources []agentMetadataSourceDTO }](t,
+		request(adminKey, http.MethodGet, "/api/agent/v1/metadata/sources?kind=offline_sqlite", "", nil, http.StatusOK))
+	if len(agentSources.Sources) != 1 || agentSources.Sources[0].TitleMode != "en_raw" {
+		t.Fatalf("agent title mode missing: %+v", agentSources.Sources)
+	}
+	waitForRefresh := func(wantTitle string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			pending, err := store.GalleryTitlePolicies(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var title string
+			if err := store.DB().QueryRowContext(ctx, "SELECT title FROM series_metadata WHERE series_id='gallery-series'").Scan(&title); err != nil {
+				t.Fatal(err)
+			}
+			if len(pending) == 0 && title == wantTitle {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("series title = %q, want %q, pending policies = %d", title, wantTitle, len(pending))
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitForRefresh("中文短标题")
+	request(adminKey, http.MethodPut, libraryURL, "application/json", strings.NewReader(`{"enabled":true}`), http.StatusOK)
+	waitForRefresh(raw)
+	if got := counts.snapshot(); got != (perfArchiveIO{}) {
+		t.Fatalf("title/dictionary APIs opened an archive: %+v", got)
+	}
+	t.Log("Gallery refresh, search and binding: Open=0 ReadAt=0 Range=0")
+}

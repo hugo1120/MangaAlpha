@@ -983,6 +983,7 @@ type galleryMatch struct {
 	cores, authors []string
 	active         bool
 	authorMatched  bool
+	chinese        bool
 	authorConflict bool
 	rating         float64
 	hasCover       bool
@@ -1064,6 +1065,7 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 		g.active = expunged == 0 && removed == 0 && replaced == 0
 		core, authors := parseGalleryTitle(title)
 		altCore, altAuthors := parseGalleryTitle(titleJPN)
+		g.chinese = galleryHasChineseMarker(title, titleJPN) || galleryCoreHasHan(core) || galleryCoreHasHan(altCore)
 		g.cores = titleKeys([]string{core, altCore})
 		g.authors = append(authors, altAuthors...)
 		g.authorMatched = sharesKey(authorKeys, g.authors)
@@ -1112,6 +1114,13 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 	return rows.Err()
 }
 
+func galleryCoreHasHan(core string) bool {
+	if strings.ContainsAny(core, "|｜") {
+		return slices.ContainsFunc(strings.FieldsFunc(core, func(r rune) bool { return r == '|' || r == '｜' }), hanWithoutKana)
+	}
+	return hanWithoutKana(core)
+}
+
 func compareGalleryVersions(a, b *galleryMatch) int {
 	switch {
 	case a.active != b.active:
@@ -1121,6 +1130,11 @@ func compareGalleryVersions(a, b *galleryMatch) int {
 		return 1
 	case a.authorMatched != b.authorMatched:
 		if a.authorMatched {
+			return -1
+		}
+		return 1
+	case a.chinese != b.chinese:
+		if a.chinese {
 			return -1
 		}
 		return 1

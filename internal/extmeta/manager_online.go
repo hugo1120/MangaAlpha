@@ -168,10 +168,11 @@ func (m *Manager) onlineMatch(ctx context.Context, client *http.Client, sourceID
 			isGallery := source.SchemaType == SchemaGalleryV1 || sidecar != nil && sidecar.Schema() == SchemaGalleryV1
 			m.mu.RUnlock()
 			if isGallery {
+				source.SchemaType = SchemaGalleryV1
 				entry.IsNSFW = IsGalleryCategoryNSFW(entry.Category)
 			}
 		}
-		meta := m.externalMetadata(ctx, source, entry, "auto", 1)
+		meta := externalMetadata(source, entry, "auto", 1, series.Name, m.sourceTagDictionary(ctx, source.TagDictSourceID))
 		_, meta.ExtCoverURL = offlineCoverRef("", entry.CoverURL)
 		return meta, true, nil
 	}

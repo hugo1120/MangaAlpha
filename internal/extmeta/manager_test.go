@@ -628,6 +628,9 @@ func TestManagerRemoteSyncValidatorsAndFailurePreservesIndex(t *testing.T) {
 	var bad atomic.Bool
 	var blob []byte
 	client := &http.Client{Transport: managerTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/source.sqlite" {
+			return nil, errors.New("fixture dictionary unavailable")
+		}
 		body := string(blob)
 		if bad.Load() {
 			body = "invalid sqlite"

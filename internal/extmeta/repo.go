@@ -95,12 +95,30 @@ type RepoSource struct {
 	AssetName         string               `json:"assetName,omitempty"`
 	Compression       string               `json:"compression,omitempty"`
 	SizeHintBytes     int64                `json:"sizeHintBytes,omitempty"`
+	HiddenInBundle    bool                 `json:"hiddenInBundle,omitempty"`
 	DefaultTagDictID  string               `json:"defaultTagDictId,omitempty"`
 	NSFWRule          string               `json:"nsfwRule,omitempty"`
 	AutoUpdateDefault AutoUpdatePreference `json:"autoUpdateDefault,omitempty"`
 	Homepage          string               `json:"homepage,omitempty"`
 	ContributeURL     string               `json:"contributeUrl,omitempty"`
 	Default           bool                 `json:"default,omitempty"`
+}
+
+// bundledTagDictionaries also recognizes manifests published before hiddenInBundle.
+func (m *RepoManifest) bundledTagDictionaries() map[string]bool {
+	referenced := make(map[string]bool)
+	for _, src := range m.Sources {
+		if src.Kind == KindOfflineSQLite && src.Schema == SchemaGalleryV1 && src.DefaultTagDictID != "" {
+			referenced[src.DefaultTagDictID] = true
+		}
+	}
+	bundled := make(map[string]bool)
+	for _, src := range m.Sources {
+		if src.Kind == KindTagDictionary && (src.HiddenInBundle || referenced[src.ID]) {
+			bundled[src.ID] = true
+		}
+	}
+	return bundled
 }
 
 // ParseRepoManifest parses and validates a mangaalpha-repo-v1 JSON payload.

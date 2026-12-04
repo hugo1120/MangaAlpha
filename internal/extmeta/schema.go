@@ -92,6 +92,7 @@ type Entry struct {
 	Token            string         `json:"token,omitempty"`
 	Title            string         `json:"title"`
 	TitleAlt         string         `json:"titleAlt,omitempty"`
+	DisplayTitle     string         `json:"displayTitle,omitempty"`
 	Authors          []string       `json:"authors,omitempty"`
 	Category         string         `json:"category,omitempty"`
 	Tags             []string       `json:"tags,omitempty"`
@@ -113,6 +114,7 @@ type Entry struct {
 	SharingLabels    []string       `json:"sharingLabels,omitempty"`
 	HasCoverBlob     bool           `json:"hasCoverBlob,omitempty"`
 	RawFields        map[string]any `json:"rawFields,omitempty"`
+	gallery          bool
 }
 
 func openReadOnlySQLite(path string) (*sql.DB, error) {
@@ -869,6 +871,7 @@ ORDER BY gt.tid ASC`, gid)
 		PostedAt:  posted.Int64,
 		IsNSFW:    IsGalleryCategoryNSFW(catStr),
 		RawFields: rawFields,
+		gallery:   true,
 	}, nil
 }
 

@@ -24,6 +24,8 @@ type ScrapedMetadata struct {
 	Status            string
 	Title             string
 	TitleSort         string
+	TitleSourceID     string
+	TitleFromGallery  bool
 	Summary           string
 	Publisher         string
 	Language          string
@@ -117,7 +119,7 @@ language,language_lock,total_book_count,total_book_count_lock,total_episode_coun
 release_date,release_date_lock,
 genres_json,genres_lock,tags_json,tags_lock,
 authors_json,authors_lock,alternate_titles_json,alternate_titles_lock,
-links_json,links_lock,sharing_labels_json,sharing_labels_lock,is_nsfw,nsfw_lock,updated_at,reading_direction_inferred`
+links_json,links_lock,sharing_labels_json,sharing_labels_lock,is_nsfw,nsfw_lock,updated_at,reading_direction_inferred,title_source_projection`
 
 func scanSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMetadata, error) {
 	m, err := scanRawSeriesMetadataRow(scanner)
@@ -174,7 +176,7 @@ func scanRawSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMe
 		&m.ReleaseDate, &releaseDateLock,
 		&genresJSON, &genresLock, &tagsJSON, &tagsLock,
 		&authorsJSON, &authorsLock, &altTitlesJSON, &altTitlesLock,
-		&linksJSON, &linksLock, &sharingJSON, &sharingLock, &isNSFW, &nsfwLock, &updatedAt, &m.readingDirectionInferred,
+		&linksJSON, &linksLock, &sharingJSON, &sharingLock, &isNSFW, &nsfwLock, &updatedAt, &m.readingDirectionInferred, &m.titleSourceProjection,
 	)
 	if err != nil {
 		return SeriesMetadata{}, err
@@ -468,10 +470,29 @@ func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series S
 	}
 	if replace && !legacy {
 		resetSeriesMatchFields(&current)
+		if !current.TitleLock {
+			current.titleSourceProjection = ""
+		}
 	} else if rebindSubject {
 		resetSeriesReadingDirection(&current)
 	}
+	titleApplied := strings.TrimSpace(incoming.Title) != "" && !current.TitleLock &&
+		(!legacy || strings.TrimSpace(current.Title) == "")
+	if incoming.TitleFromGallery && !titleApplied && current.Title != "" {
+		if incoming.Title != "" && incoming.Title != current.Title {
+			incoming.AlternateTitles = append(incoming.AlternateTitles, AlternateTitle{Title: incoming.Title})
+		}
+		incoming.TitleSort = current.Title
+	}
 	applySeriesFields(&current, incoming, legacy)
+	if titleApplied {
+		current.titleSourceProjection = ""
+		if owner := incoming.TitleSourceID; owner != "" {
+			current.titleSourceProjection = owner + "\n" + current.Title
+		} else if incoming.SubjectID > 0 {
+			current.titleSourceProjection = "bangumi\n" + current.Title
+		}
+	}
 
 	if !current.NSFWLock {
 		current.IsNSFW = incoming.IsNSFW || ((legacy || externalOnly && prevSubjectID > 0) && current.IsNSFW)
@@ -543,7 +564,11 @@ func (s *Store) BackfillSeriesMetadataFromComicInfo(ctx context.Context, seriesI
 		Genres: patch.Genres, Tags: patch.Tags, Authors: patch.Authors, Links: patch.Links,
 		SharingLabels: patch.SharingLabels, AlternateTitles: patch.AlternateTitles,
 	}
+	previousTitle := current.Title
 	changed := applySeriesFields(&current, fields, true)
+	if current.Title != previousTitle {
+		current.titleSourceProjection = ""
+	}
 	if patch.IsNSFW && !current.IsNSFW && !current.NSFWLock && current.BgmSubjectID == nil && current.ExtEntryID == "" {
 		current.IsNSFW, changed = true, true
 	}
@@ -689,6 +714,7 @@ func (s *Store) ClearSeriesBangumiBinding(ctx context.Context, series Series) (S
 	}
 	if !current.TitleLock {
 		current.Title = series.Name
+		current.titleSourceProjection = ""
 	}
 	if !current.TitleSortLock {
 		current.TitleSort = series.Name
@@ -782,6 +808,7 @@ func (s *Store) patchSeriesMetadata(
 			title = series.Name
 		}
 		current.Title = title
+		current.titleSourceProjection = ""
 	}
 	if patch.TitleLock != nil {
 		current.TitleLock = *patch.TitleLock
@@ -977,6 +1004,7 @@ func (s *Store) SetSeriesExtCoverPath(ctx context.Context, seriesID, filePath st
 }
 
 func (s *Store) SaveSeriesMetadata(ctx context.Context, m SeriesMetadata) error {
+	m.titleSourceProjection = ""
 	if m.CoverSource == "" {
 		m.CoverSource = CoverSourceAuto
 	}
@@ -1016,6 +1044,7 @@ func (s *Store) ClearSeriesExternalBindingWithCoverRefs(ctx context.Context, ser
 	}
 	if strings.TrimSpace(current.Title) == "" {
 		current.Title = series.Name
+		current.titleSourceProjection = ""
 	}
 	if strings.TrimSpace(current.TitleSort) == "" {
 		current.TitleSort = current.Title
@@ -1038,6 +1067,7 @@ func (s *Store) ClearSeriesExternalBindingWithCoverRefs(ctx context.Context, ser
 		}
 		if !current.TitleLock {
 			current.Title = series.Name
+			current.titleSourceProjection = ""
 		}
 		if !current.TitleSortLock {
 			current.TitleSort = series.Name
@@ -1192,7 +1222,7 @@ INSERT INTO series_metadata(
  ?,?,
  ?,?,?,?,
  ?,?,?,?,
- ?,?,?,?,?,?,?,?
+ ?,?,?,?,?,?,?,?,?
 )
 ON CONFLICT(series_id) DO UPDATE SET
  bgm_subject_id=excluded.bgm_subject_id,
@@ -1227,7 +1257,8 @@ ON CONFLICT(series_id) DO UPDATE SET
  links_json=excluded.links_json,links_lock=excluded.links_lock,
  sharing_labels_json=excluded.sharing_labels_json,sharing_labels_lock=excluded.sharing_labels_lock,
  is_nsfw=excluded.is_nsfw,nsfw_lock=excluded.nsfw_lock,
- updated_at=excluded.updated_at,reading_direction_inferred=excluded.reading_direction_inferred
+ updated_at=excluded.updated_at,reading_direction_inferred=excluded.reading_direction_inferred,
+ title_source_projection=excluded.title_source_projection
 WHERE `+seriesMetadataChangedSQL,
 		m.SeriesID, nullableInt64Ptr(m.BgmSubjectID),
 		strings.TrimSpace(m.ExtSourceID), strings.TrimSpace(m.ExtEntryID),
@@ -1242,7 +1273,7 @@ WHERE `+seriesMetadataChangedSQL,
 		string(genresJSON), boolInt(m.GenresLock), string(tagsJSON), boolInt(m.TagsLock),
 		string(authorsJSON), boolInt(m.AuthorsLock), string(altTitlesJSON), boolInt(m.AlternateTitlesLock),
 		string(linksJSON), boolInt(m.LinksLock), string(sharingJSON), boolInt(m.SharingLabelsLock),
-		boolInt(m.IsNSFW), boolInt(m.NSFWLock), now, boolInt(m.readingDirectionInferred),
+		boolInt(m.IsNSFW), boolInt(m.NSFWLock), now, boolInt(m.readingDirectionInferred), m.titleSourceProjection,
 	)
 	if err != nil {
 		return err

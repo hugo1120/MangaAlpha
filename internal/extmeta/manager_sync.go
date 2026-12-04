@@ -40,6 +40,12 @@ type SyncRun struct {
 
 const runHistoryLimit = 100
 
+type sourceSyncWork struct {
+	run    SyncRun
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 func (m *Manager) StartSourceSync(ctx context.Context, id string, force bool) (SyncRun, error) {
 	return m.startSourceSync(ctx, id, force, false)
 }
@@ -54,7 +60,12 @@ func (m *Manager) startSourceSync(ctx context.Context, id string, force, schedul
 	if err != nil {
 		return SyncRun{}, err
 	}
-	if !isValidSourceID(src.ID) {
+	return m.startSourceSyncLocked(ctx, src, force, scheduled)
+}
+
+func (m *Manager) startSourceSyncLocked(ctx context.Context, src database.MetadataSource, force, scheduled bool) (SyncRun, error) {
+	id := src.ID
+	if !isValidSourceID(id) {
 		return SyncRun{}, ErrInvalidConfig
 	}
 	if scheduled && !sourceDue(src, time.Now()) {
@@ -81,9 +92,16 @@ func (m *Manager) startSourceSync(ctx context.Context, id string, force, schedul
 	run := SyncRun{ID: newRunID(), SourceID: id, Status: "running", Phase: phase, StartedAt: timestamp()}
 	m.activeSync[id] = true
 	m.syncs = append(m.syncs, run)
+	timeout := 3 * time.Hour
+	if src.Kind == KindTagDictionary {
+		timeout = 45 * time.Second
+	}
+	workCtx, cancel := context.WithTimeout(m.ctx, timeout)
+	work := sourceSyncWork{run: run, cancel: cancel, done: make(chan struct{})}
+	m.sourceSyncWork[id] = work
 	m.wg.Go(func() {
-		ctx, cancel := context.WithTimeout(m.ctx, 3*time.Hour)
 		defer cancel()
+		ctx := workCtx
 		if allowCellular {
 			ctx = netguard.WithCellularPermission(ctx)
 		}
@@ -92,6 +110,27 @@ func (m *Manager) startSourceSync(ctx context.Context, id string, force, schedul
 			return
 		}
 		skipped, err := m.syncSource(ctx, src, force, scheduled, run.ID)
+		if err == nil && src.Kind == KindOfflineSQLite {
+			if saved, getErr := m.store.GetMetadataSource(ctx, src.ID); getErr == nil && saved.SchemaType == SchemaGalleryV1 {
+				if scheduled {
+					m.mu.Lock()
+					m.configureGalleryDictionaryLocked(ctx, saved, true)
+					m.mu.Unlock()
+				} else {
+					_, done, dictErr := m.startGalleryDictionarySync(ctx, src.ID, force, true)
+					if dictErr != nil && m.logger != nil {
+						m.logger.Warn("gallery tag dictionary synchronization skipped", "sourceId", src.ID, "error", DescribeError(dictErr))
+					}
+					// The community bundle's main catalog has already been published.
+					if done != nil && saved.RepoID != "" {
+						select {
+						case <-done:
+						case <-ctx.Done():
+						}
+					}
+				}
+			}
+		}
 		m.finishSync(src, run.ID, skipped, err)
 	})
 	return run, nil
@@ -164,6 +203,7 @@ func (m *Manager) ImportConfiguredSQLite(ctx context.Context, sourceID, filename
 	setOption(&configured.ImportCovers, cfg.ImportCovers)
 	setOption(&configured.TagDictSourceID, cfg.TagDictSourceID)
 	setOption(&configured.TagDisplayMode, cfg.TagDisplayMode)
+	setOption(&configured.TitleMode, cfg.TitleMode)
 	setOption(&configured.AutoUpdate, cfg.AutoUpdate)
 	if err := validateSource(configured, false); err != nil {
 		return database.MetadataSource{}, err
@@ -172,6 +212,7 @@ func (m *Manager) ImportConfiguredSQLite(ctx context.Context, sourceID, filename
 		src = configured
 	}
 	setOption(&src.ImportCovers, cfg.ImportCovers)
+	setOption(&src.TitleMode, cfg.TitleMode)
 	if cfg.Enabled == nil && !src.Ready && src.LastUpdatedAt == "" {
 		src.Enabled = true
 	}
@@ -223,6 +264,11 @@ func (m *Manager) ImportConfiguredSQLite(ctx context.Context, sourceID, filename
 		saved, err = m.store.UpsertMetadataSource(ctx, src)
 		return err
 	})
+	if err == nil {
+		m.mu.Lock()
+		saved = m.configureGalleryDictionaryLocked(ctx, saved, true)
+		m.mu.Unlock()
+	}
 	return saved, err
 }
 
@@ -293,6 +339,10 @@ func (m *Manager) finishSync(src database.MetadataSource, runID string, skipped 
 
 	m.mu.Lock()
 	delete(m.activeSync, src.ID)
+	if work, ok := m.sourceSyncWork[src.ID]; ok {
+		delete(m.sourceSyncWork, src.ID)
+		close(work.done)
+	}
 	m.updateSync(runID, func(run *SyncRun) {
 		run.Status, run.Error, run.CompletedAt = status, message, checked
 	})
@@ -624,7 +674,20 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 		state.SidecarPath, state.EntryCount = &sidecarPath, &indexed
 	case KindTagDictionary:
 		path := filepath.Join(staging, "dictionary.json")
-		out, err := downloadAndDecompressToFileWithLimit(ctx, client, src.DownloadURL, src.Compression, path, maxTagDictBytes, nil)
+		downloadURL := src.DownloadURL
+		var info RemoteUpdateInfo
+		if src.ReleaseAPIURL != "" {
+			info, err = CheckRemoteUpdate(ctx, client, src.DownloadURL, src.ReleaseAPIURL, src.AssetName,
+				src.RemoteETag, src.RemoteLastMod, src.FileSize, src.RemoteUpdatedAt)
+			if err != nil {
+				return false, err
+			}
+			if src.Ready && !force && !info.HasUpdate {
+				return true, nil
+			}
+			downloadURL = info.DownloadURL
+		}
+		out, err := downloadAndDecompressToFileWithLimit(ctx, client, downloadURL, src.Compression, path, maxTagDictBytes, nil)
 		if err != nil {
 			return false, err
 		}
@@ -633,8 +696,15 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 		if err != nil {
 			return false, err
 		}
-		count := int64(dict.Len())
-		state.EntryCount, state.FileSize, state.LocalSHA256 = &count, &out.DecompressedBytes, &out.SHA256
+		if dict.Len() == 0 {
+			return false, ErrInvalidConfig
+		}
+		count, size := int64(dict.Len()), out.DownloadedBytes
+		if digest := strings.TrimPrefix(strings.ToLower(info.Digest), "sha256:"); len(digest) == 64 && digest != out.DownloadSHA256 {
+			return false, errors.New("metadata download checksum mismatch")
+		}
+		state.EntryCount, state.FileSize, state.LocalSHA256 = &count, &size, &out.SHA256
+		state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &out.ETag, &out.LastModified, &info.UpdatedAt
 		files[m.dictionaryPath(src.ID)] = path
 	case KindMappingPack:
 		mappings, err = m.downloadMappings(ctx, client, src, staging)
@@ -795,6 +865,12 @@ func (m *Manager) publishSource(ctx context.Context, src, previous database.Meta
 		}
 	}
 	m.invalidateFallbackCoverCacheLocked()
+	if src.Kind == KindOfflineSQLite && m.sidecars[src.ID].Schema() == SchemaGalleryV1 {
+		if previous.ID != "" && previous.TitleMode != src.TitleMode {
+			m.queueGalleryTitleRefreshLocked()
+		}
+		m.wakeGalleryWorker()
+	}
 	return nil
 }
 

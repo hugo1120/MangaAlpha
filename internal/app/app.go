@@ -510,6 +510,9 @@ func (a *App) Start() (<-chan error, error) {
 		errCh <- err
 		close(errCh)
 	}()
+	if a.metadata != nil {
+		a.metadata.StartGalleryMaintenance()
+	}
 	return errCh, nil
 }
 

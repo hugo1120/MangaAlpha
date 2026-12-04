@@ -52,23 +52,28 @@ type Manager struct {
 	wg     sync.WaitGroup
 	stop   sync.Once
 
-	mu             sync.RWMutex
-	closed         bool
-	scheduler      bool
-	activeSync     map[string]bool
-	syncs          []SyncRun
-	scrapes        []ScrapeRun
-	scrapeCancel   context.CancelFunc
-	scrapeFlush    chan struct{}
-	online         OnlineStatus
-	nextOnline     time.Time
-	sidecars       map[string]*SidecarStore
-	dictionaries   map[string]*TagDictionary
-	mappings       map[string][]MappingRecord
-	mappingIndex   *MappingIndex
-	fallbackCovers map[string]fallbackCoverLookup
-	fallbackEpoch  uint64
-	fallbackFlight singleflight.Group
+	mu                      sync.RWMutex
+	closed                  bool
+	scheduler               bool
+	galleryWorker           bool
+	galleryWake             chan struct{}
+	galleryRefreshRequested bool
+	activeTitleRefresh      map[string]bool
+	activeSync              map[string]bool
+	sourceSyncWork          map[string]sourceSyncWork
+	syncs                   []SyncRun
+	scrapes                 []ScrapeRun
+	scrapeCancel            context.CancelFunc
+	scrapeFlush             chan struct{}
+	online                  OnlineStatus
+	nextOnline              time.Time
+	sidecars                map[string]*SidecarStore
+	dictionaries            map[string]*TagDictionary
+	mappings                map[string][]MappingRecord
+	mappingIndex            *MappingIndex
+	fallbackCovers          map[string]fallbackCoverLookup
+	fallbackEpoch           uint64
+	fallbackFlight          singleflight.Group
 }
 
 func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverService, dataDir string, logger *slog.Logger, opts ManagerOptions) (*Manager, error) {
@@ -82,9 +87,11 @@ func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverServic
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		store: store, bangumi: bgm, covers: covers, root: root, importedCovers: opts.ImportedCoversDir, logger: logger, opts: opts,
-		ctx: ctx, cancel: cancel, activeSync: make(map[string]bool),
+		ctx: ctx, cancel: cancel, activeSync: make(map[string]bool), sourceSyncWork: make(map[string]sourceSyncWork),
 		sidecars: make(map[string]*SidecarStore), dictionaries: make(map[string]*TagDictionary),
-		mappings: make(map[string][]MappingRecord),
+		mappings:           make(map[string][]MappingRecord),
+		galleryWake:        make(chan struct{}, 1),
+		activeTitleRefresh: make(map[string]bool),
 	}
 	if err := m.recoverSourcePublications(ctx); err != nil {
 		cancel()
@@ -257,6 +264,7 @@ func (m *Manager) fetchRepo(ctx context.Context, repo database.MetadataRepo) (re
 		}
 		return 0
 	})
+	bundled := manifest.bundledTagDictionaries()
 	updates := make([]database.MetadataRepoSourceUpdate, 0, len(ordered))
 	for _, item := range ordered {
 		src, found := existing[item.ID]
@@ -264,7 +272,12 @@ func (m *Manager) fetchRepo(ctx context.Context, repo database.MetadataRepo) (re
 		if !found {
 			src = database.MetadataSource{RepoID: repo.ID, SourceKey: item.ID, Enabled: item.Default}
 			src.AutoUpdate = firstNonEmpty(string(item.AutoUpdateDefault), "manual")
+		}
+		if src.TagDictSourceID == "" && (src.TagDisplayMode != string(ModeRaw) || item.Schema == SchemaGalleryV1) {
 			dictionaryKey = item.DefaultTagDictID
+		}
+		if !found && bundled[item.ID] && item.AutoUpdateDefault == "" {
+			src.AutoUpdate = "weekly"
 		}
 		// A changed kind would give the same ID incompatible on-disk artifacts and bindings.
 		if found && src.Kind != item.Kind {
@@ -299,6 +312,11 @@ func validateSource(src database.MetadataSource, local bool) error {
 	}
 	switch strings.ToLower(strings.TrimSpace(src.TagDisplayMode)) {
 	case "", "zh", "bilingual", "raw":
+	default:
+		return ErrInvalidConfig
+	}
+	switch strings.ToLower(strings.TrimSpace(src.TitleMode)) {
+	case "", "zh_clean", "jpn_raw", "en_raw":
 	default:
 		return ErrInvalidConfig
 	}
@@ -437,7 +455,7 @@ func (m *Manager) AddConfiguredSource(ctx context.Context, src database.Metadata
 		Kind: strings.TrimSpace(src.Kind), SchemaType: strings.TrimSpace(src.SchemaType), Name: src.Name, Description: src.Description,
 		DownloadURL: src.DownloadURL, ManifestURL: src.ManifestURL, ReleaseAPIURL: src.ReleaseAPIURL,
 		AssetName: src.AssetName, Compression: src.Compression, LocalPath: strings.TrimSpace(src.LocalPath),
-		TagDictSourceID: src.TagDictSourceID, TagDisplayMode: src.TagDisplayMode, NSFWRule: src.NSFWRule,
+		TagDictSourceID: src.TagDictSourceID, TagDisplayMode: src.TagDisplayMode, TitleMode: src.TitleMode, NSFWRule: src.NSFWRule,
 		AutoUpdate: src.AutoUpdate, OnlineAPIURL: src.OnlineAPIURL, OnlineEnabled: src.OnlineEnabled, Enabled: src.Enabled,
 	}
 	if err := validateSource(src, true); err != nil {
@@ -466,7 +484,11 @@ func (m *Manager) AddConfiguredSource(ctx context.Context, src database.Metadata
 	if m.closed {
 		return database.MetadataSource{}, ErrUnavailable
 	}
-	return m.store.UpsertMetadataSource(ctx, src)
+	saved, err := m.store.UpsertMetadataSource(ctx, src)
+	if err != nil {
+		return saved, err
+	}
+	return m.configureGalleryDictionaryLocked(ctx, saved, true), nil
 }
 
 type SourceConfig struct {
@@ -481,6 +503,7 @@ type SourceConfig struct {
 	Enabled         *bool   `json:"enabled"`
 	TagDictSourceID *string `json:"tagDictSourceId"`
 	TagDisplayMode  *string `json:"tagDisplayMode"`
+	TitleMode       *string `json:"titleMode"`
 	AutoUpdate      *string `json:"autoUpdate"`
 	LocalPath       *string `json:"localPath"`
 	DownloadURL     *string `json:"downloadUrl"`
@@ -524,6 +547,7 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 	setOption(&src.Enabled, cfg.Enabled)
 	setOption(&src.TagDictSourceID, cfg.TagDictSourceID)
 	setOption(&src.TagDisplayMode, cfg.TagDisplayMode)
+	setOption(&src.TitleMode, cfg.TitleMode)
 	setOption(&src.AutoUpdate, cfg.AutoUpdate)
 	setOption(&src.LocalPath, cfg.LocalPath)
 	setOption(&src.DownloadURL, cfg.DownloadURL)
@@ -562,6 +586,20 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 			src.LastUpdatedAt = ""
 		}
 	}
+	var dictionaryToDisable database.MetadataSource
+	if cfg.Enabled != nil && !src.Enabled && before.Enabled {
+		dictionaryToDisable, err = m.exclusiveGalleryDictionary(ctx, before)
+		if err != nil {
+			return src, err
+		}
+		if m.activeSync[dictionaryToDisable.ID] {
+			if work, ok := m.sourceSyncWork[dictionaryToDisable.ID]; ok {
+				work.cancel()
+			} else {
+				return src, ErrBusy
+			}
+		}
+	}
 	src, err = m.store.UpsertMetadataSource(ctx, src)
 	if err != nil {
 		return src, err
@@ -569,6 +607,16 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 	m.invalidateFallbackCoverCacheLocked()
 	if !src.Ready {
 		m.unloadSource(id)
+	}
+	if dictionaryToDisable.ID != "" {
+		disabled := false
+		if _, err := m.store.UpdateMetadataSourceSyncState(ctx, dictionaryToDisable.ID, database.MetadataSourceSyncState{Enabled: &disabled}); err != nil {
+			return src, err
+		}
+	}
+	src = m.configureGalleryDictionaryLocked(ctx, src, true)
+	if src.SchemaType == SchemaGalleryV1 && src.TitleMode != before.TitleMode {
+		m.queueGalleryTitleRefreshLocked()
 	}
 	if src.Kind == KindMappingPack {
 		err = m.reloadMappingIndex(ctx)
@@ -579,6 +627,7 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 func (m *Manager) DeleteRepo(ctx context.Context, repoID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	repoID = strings.TrimSpace(repoID)
 	sources, err := m.store.ListMetadataSources(ctx, "")
 	if err != nil {
 		return err
@@ -588,14 +637,22 @@ func (m *Manager) DeleteRepo(ctx context.Context, repoID string) error {
 			return ErrBusy
 		}
 	}
-	if err := m.store.DeleteMetadataRepo(ctx, repoID); err != nil {
+	dictionaries, err := m.store.ListRepoDefaultGalleryDictionaryIDs(ctx, repoID)
+	if err != nil {
+		return err
+	}
+	for _, id := range dictionaries {
+		if m.activeSync[id] {
+			return ErrBusy
+		}
+	}
+	removed, err := m.store.DeleteMetadataRepoSources(ctx, repoID)
+	if err != nil {
 		return err
 	}
 	m.invalidateFallbackCoverCacheLocked()
-	for _, src := range sources {
-		if src.RepoID == repoID {
-			err = errors.Join(err, m.removeArtifacts(src.ID))
-		}
+	for _, id := range removed {
+		err = errors.Join(err, m.removeArtifacts(id))
 	}
 	return errors.Join(err, m.reloadMappingIndex(ctx))
 }
@@ -606,11 +663,30 @@ func (m *Manager) DeleteSource(ctx context.Context, id string) error {
 	if m.activeSync[id] {
 		return ErrBusy
 	}
-	if err := m.store.DeleteMetadataSource(ctx, id); err != nil {
+	src, err := m.store.GetMetadataSource(ctx, id)
+	if err != nil {
+		return err
+	}
+	dict, err := m.exclusiveGalleryDictionary(ctx, src)
+	if err != nil {
+		return err
+	}
+	if m.activeSync[dict.ID] {
+		if work, ok := m.sourceSyncWork[dict.ID]; ok {
+			work.cancel()
+		} else {
+			return ErrBusy
+		}
+	}
+	removedDictionary, err := m.store.DeleteMetadataSourceWithDictionary(ctx, id, dict.ID)
+	if err != nil {
 		return err
 	}
 	m.invalidateFallbackCoverCacheLocked()
-	return errors.Join(m.removeArtifacts(id), m.reloadMappingIndex(ctx))
+	if removedDictionary {
+		err = m.removeArtifacts(dict.ID)
+	}
+	return errors.Join(err, m.removeArtifacts(id), m.reloadMappingIndex(ctx))
 }
 
 func (m *Manager) unloadSource(id string) {

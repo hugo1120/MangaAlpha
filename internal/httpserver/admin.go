@@ -809,6 +809,8 @@ func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item 
 	default:
 		if item.Enabled && !updated.Enabled {
 			s.cancelLibraryJobs(ctx, updated.ID)
+		} else if !item.Enabled && updated.Enabled && s.metadata != nil {
+			s.metadata.RefreshGalleryTitlesAsync()
 		}
 		writeJSON(w, 200, libraryUpdateResponse{
 			Library: updated, Regrouped: regroup.Regrouped, RegroupMovedBooks: regroup.MovedBooks, RegroupNeedsRescan: regroup.NeedsRescan,

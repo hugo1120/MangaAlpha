@@ -22,8 +22,8 @@ MangaAlpha 内置了管理员强鉴权、登录限流、Argon2id 防 OOM 并发�
      ```
    - 该环境变量**仅在数据库尚未初始化时生效一次**，初始化完成后自动锁定 `/setup` 与 `/api/v1/claim`，之后重启会被忽略（初始化完成后可从配置中移除密码环境变量）。
 3. **正确配置可信代理（`FK115_TRUSTED_PROXIES`）**
-   - MangaAlpha 默认信任本机回环（`127.0.0.0/8`、`::1/128`）与常见 Docker/局域网私网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`），并仅对可信代理采信 `X-Forwarded-Proto` 与 `X-Forwarded-For`（用于自动给登录 Cookie 加上 `Secure` 标记、生成 HTTPS 油猴脚本地址、以及按真实访客 IP 执行登录防爆破限流）。
-   - 若反代就在同一台宿主机，可进一步收紧为 `FK115_TRUSTED_PROXIES=127.0.0.1/32,::1/128`；若反代位于特定公网节点，可逗号分隔填入对应 IP/CIDR。
+   - MangaAlpha 默认信任本机回环（`127.0.0.0/8`、`::1/128`）与常见 Docker/局域网私网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`），并仅对可信代理采信 `X-Forwarded-Proto` 与 `X-Forwarded-For`（用于自动给登录 Cookie 加上 `Secure` 标记、生成 HTTPS 油猴脚本与 Kobo 同步地址、以及按真实访客 IP 执行登录防爆破限流）。
+   - 支持预设关键字 `default`（等价于上述回环与私网段）、`cloudflare`（内置 Cloudflare 官方 IPv4/IPv6 回源网段，启用后额外兼容 `CF-Connecting-IP` 与 `CF-Visitor`）及 `none`（完全禁用代理头采信）。例如「Cloudflare CDN 橙云 → 本机 Nginx/Caddy → MangaAlpha」双跳部署可配置 `FK115_TRUSTED_PROXIES=default,cloudflare`；纯本机反代可收紧为 `FK115_TRUSTED_PROXIES=127.0.0.1/32,::1/128`。
 4. **反代转发、缓存隔离与 Kobo 必配项**
    - 透传 `Host`、`X-Real-IP`、`X-Forwarded-For`、`X-Forwarded-Proto`。Nginx 使用 `$http_host` 保留客户端请求中的公网端口，供同源写请求校验。
    - 对实时同步事件流 **`/api/v1/sse/`** 关闭代理缓冲并调大读超时（例如 `3600s`），避免 Mihon / Koharia 或多标签页实时推送频繁断连（MangaAlpha 已自带 `X-Accel-Buffering: no`，但 Nginx / NPM 仍建议显式放宽超时）。
@@ -32,7 +32,7 @@ MangaAlpha 内置了管理员强鉴权、登录限流、Argon2id 防 OOM 并发�
      - 反代必须正确透传 `Host` 与 `X-Forwarded-Proto`（或在「管理后台 → 系统设置」显式填写外部 HTTPS 地址 `kobo_base_url`），确保生成 `https://...` 的 Kobo 下载与封面链接；
      - `/kobo/{token}/...` 首次下载漫画会按需触发 KePub 转换，大卷耗时较长，建议将反代读/写超时设至 `300s`（或先在网页收藏夹/阅读列表点击「预先转换」预热缓存）；
      - 路径 `/kobo/<token>/...` 含设备同步密钥，建议在反代访问日志中脱敏或关闭 `/kobo/` 访问日志；
-     - `/admin/api/kobo-send/upload` 默认单本上限 `200 MiB`（含 `1 MiB` multipart 开销），勿用过小的全局 `client_max_body_size`（如 `20m`）误拦截。
+     - 网页端离线元数据上传与 `/kobo-send` 上传对超过 `20 MiB` 的文件会自动按 `20 MiB` 分片流式传输（兼容 Cloudflare `100 MB` 单次请求上限），常规路径保持 `client_max_body_size 25m;` 即可；若使用外部脚本调用单次 `multipart` 接口上传大体积文件，仍需为对应路径单独放宽 `client_max_body_size`（如 `210m`）。
 5. **更轻量的免公网暴露方案**
    - 如果只需自己和家人在外网手机看漫画，不想把域名暴露给公网扫描器，推荐优先使用 **Tailscale**、**ZeroTier** 或 **WireGuard** 组网直连，无需开放公网端口。
 

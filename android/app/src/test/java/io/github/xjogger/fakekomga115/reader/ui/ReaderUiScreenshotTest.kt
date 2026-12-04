@@ -48,6 +48,7 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onAllNodesWithText
@@ -71,6 +72,7 @@ import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
 import io.github.xjogger.fakekomga115.reader.model.ReaderOrientation
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.SeriesReadingDirection
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
 import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
@@ -79,6 +81,7 @@ import io.github.xjogger.fakekomga115.reader.viewer.ViewerEvents
 import java.io.File
 import kotlin.math.ceil
 import kotlin.math.floor
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -218,7 +221,7 @@ class ReaderUiScreenshotTest {
         val tab = mutableIntStateOf(0)
         var change: Pair<String, Any>? = null
         var edited by mutableStateOf(config.copy(flashOnPageChange = true, flashEveryPages = 1))
-        var perSeries by mutableStateOf(false)
+        var perSeries by mutableStateOf(true)
         var open by mutableStateOf(true)
         var pageTaps = 0
         lateinit var view: View
@@ -254,8 +257,13 @@ class ReaderUiScreenshotTest {
                     .build(),
             )
         }
-        compose.onNodeWithText("全局默认设置").performClick()
-        compose.onNodeWithText("当前系列专属设置").assertFullyDisplayed()
+        val seriesScope = compose.onNodeWithText("当前系列")
+        val globalScope = compose.onNodeWithText("全局默认")
+        seriesScope.assertFullyDisplayed().assertIsSelected()
+        globalScope.assertFullyDisplayed().assertIsNotSelected()
+        assertEquals(seriesScope.getBoundsInRoot().top, globalScope.getBoundsInRoot().top)
+        globalScope.performClick().assertIsSelected()
+        seriesScope.assertIsNotSelected().performClick().assertIsSelected()
         turnTo("双向翻转")
         compose.onNodeWithText("下一页").assertIsNotEnabled()
 
@@ -461,6 +469,64 @@ class ReaderUiScreenshotTest {
         confirm.assertDoesNotExist()
     }
 
+    @Test
+    fun seriesModeSelectionImmediatelyReversesProgressLabelsAndTrack() {
+        val direction = SeriesReadingDirection.fromMetadata(JSONObject().put("readingDirection", "RIGHT_TO_LEFT"), true)
+        var perSeries by mutableStateOf(true)
+        var seriesMode by mutableStateOf<ReadingMode?>(null)
+        var globalMode by mutableStateOf(ReadingMode.DEFAULT)
+        var settingsOpen by mutableStateOf(false)
+        var seekPage = 0
+        setThemedContent(light) {
+            val snapshot = config.copy(seriesMode = seriesMode, globalMode = globalMode)
+            val effectiveMode = direction.resolve(snapshot, inferredWebtoon = false)
+            Column(Modifier.align(Alignment.BottomCenter), horizontalAlignment = Alignment.CenterHorizontally) {
+                ChapterNavigator(2, 180, effectiveMode == ReadingMode.RIGHT_TO_LEFT, true, true, { seekPage = it }, {})
+                ReaderBottomBar(false, { settingsOpen = true }, {}, {}, {})
+            }
+            if (settingsOpen) {
+                ReaderQuickSettingsSheet(
+                    ReaderQuickSetting.MODE, snapshot.copy(mode = if (perSeries) seriesMode ?: ReadingMode.DEFAULT else globalMode),
+                    effectiveMode, ReaderOrientation.DEFAULT, direction.resolve(snapshot, false, includeSeries = false),
+                    ReaderSettingControls(
+                        perSeries, { perSeries = it }, { seriesMode != null }, seriesMode != null,
+                        { seriesMode = null }, { seriesMode = null }, { field, value, useSeries ->
+                            assertEquals("mode", field)
+                            if (useSeries) seriesMode = ReadingMode.fromStored(value as String)
+                            else globalMode = ReadingMode.fromStored(value as String)
+                        }, { _, _ -> },
+                    ),
+                    { settingsOpen = false },
+                )
+            }
+        }
+
+        val currentPage = compose.onNodeWithText("2")
+        val totalPages = compose.onNodeWithText("180")
+        val slider = compose.onNodeWithContentDescription("跳转页码")
+        assertTrue(totalPages.getBoundsInRoot().right < currentPage.getBoundsInRoot().left)
+        compose.onRoot().captureRoboImage(screenshot("series-progress-rtl"))
+        slider.performTouchInput { click(Offset(width * .2f, center.y)) }
+        compose.runOnIdle { assertTrue("RTL left seek: $seekPage", seekPage in 130..180) }
+        slider.performTouchInput { click(Offset(width * .8f, center.y)) }
+        compose.runOnIdle { assertTrue("RTL right seek: $seekPage", seekPage in 1..50) }
+
+        compose.onNodeWithContentDescription("阅读模式").performClick()
+        compose.onNodeWithText("当前：从右向左").assertIsDisplayed()
+        compose.onNodeWithText("当前系列").assertIsSelected()
+        compose.onNodeWithText("全局默认").assertIsNotSelected()
+        compose.onNodeWithText("从左向右").performClick()
+        assertEquals(ReadingMode.LEFT_TO_RIGHT, seriesMode)
+        assertEquals(ReadingMode.DEFAULT, globalMode)
+        assertTrue(currentPage.getBoundsInRoot().right < totalPages.getBoundsInRoot().left)
+        compose.runOnIdle { seekPage = 0 }
+        slider.performTouchInput { click(Offset(width * .2f, center.y)) }
+        compose.runOnIdle { assertTrue("LTR left seek: $seekPage", seekPage in 1..50) }
+        slider.performTouchInput { click(Offset(width * .8f, center.y)) }
+        compose.runOnIdle { assertTrue("LTR right seek: $seekPage", seekPage in 130..180) }
+        compose.onRoot().captureRoboImage(screenshot("series-progress-ltr"))
+    }
+
     private fun turnTo(label: String): SemanticsNodeInteraction {
         repeat(60) {
             assertVisibleSettings()
@@ -552,7 +618,7 @@ class ReaderUiScreenshotTest {
                 showLowBandwidth = true, lowBandwidthState = LowBandwidthState(policy = "force_on", effective = true),
             )
         }
-        val tabs = listOf("阅读模式", "常规", "色彩滤镜")
+        val tabs = listOf("阅读模式", "常规", "色彩滤镜", "当前系列", "全局默认")
         captureSheet(theme, "settings-reading-mode", tabs + "缩放类型")
 
         compose.onNodeWithText("常规").performClick()
@@ -581,7 +647,7 @@ class ReaderUiScreenshotTest {
         }
         captureSheet(
             theme, "quick-settings",
-            listOf("阅读模式", "当前：从右向左", "全局默认设置") + ReadingMode.entries.drop(1).map { it.label },
+            listOf("阅读模式", "当前：从右向左", "当前系列", "全局默认") + ReadingMode.entries.drop(1).map { it.label },
             selectedChip = "默认（当前：从右向左）",
         )
     }
@@ -797,7 +863,7 @@ class ReaderUiScreenshotTest {
         val dark = Theme("dark", ReaderMihonDarkColors, isDark = true)
         val light = Theme("light", ReaderMihonLightColors, isDark = false)
         val config = ReaderConfigSnapshot()
-        val controls = ReaderSettingControls(false, {}, { false }, false, {}, {}, { _, _, _ -> }, { _, _ -> })
+        val controls = ReaderSettingControls(true, {}, { false }, false, {}, {}, { _, _, _ -> }, { _, _ -> })
         val screenshotDirectory = File(
             System.getProperty("mangaalpha.roborazzi.outputDir") ?: "build/outputs/roborazzi",
         ).apply { mkdirs() }

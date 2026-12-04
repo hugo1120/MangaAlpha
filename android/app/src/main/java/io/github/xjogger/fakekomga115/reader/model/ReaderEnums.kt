@@ -82,6 +82,9 @@ internal enum class TapInvert(val label: String) {
     NONE("无"), HORIZONTAL("水平翻转"), VERTICAL("垂直翻转"), BOTH("双向翻转"),
 }
 
+private const val EDGE_RIGHT = .67f
+private const val EDGE_LEFT = 1f - EDGE_RIGHT
+
 internal enum class TapLayout(val label: String, private val regions: List<Pair<RectF, TapAction>>) {
     DEFAULT("默认左右", listOf(
         RectF(0f, 0f, .33f, 1f) to TapAction.LEFT,
@@ -98,19 +101,19 @@ internal enum class TapLayout(val label: String, private val regions: List<Pair<
         RectF(0f, .66f, 1f, 1f) to TapAction.NEXT,
     )),
     EDGE("边缘", listOf(
-        RectF(0f, 0f, .33f, 1f) to TapAction.NEXT,
-        RectF(.33f, .66f, .66f, 1f) to TapAction.PREVIOUS,
-        RectF(.66f, 0f, 1f, 1f) to TapAction.NEXT,
+        RectF(0f, 0f, EDGE_LEFT, 1f) to TapAction.NEXT,
+        RectF(EDGE_LEFT, .66f, EDGE_RIGHT, 1f) to TapAction.PREVIOUS,
+        RectF(EDGE_RIGHT, 0f, 1f, 1f) to TapAction.NEXT,
     )),
     DISABLED("关闭点击翻页", emptyList());
 
-    fun action(x: Float, y: Float, invert: TapInvert): TapAction =
-        normalizedRegions(invert).firstOrNull { (rect, _) ->
+    fun action(x: Float, y: Float, invert: TapInvert, rtl: Boolean = false): TapAction =
+        normalizedRegions(invert, rtl).firstOrNull { (rect, _) ->
             rect.contains(x.coerceIn(0f, .99999994f), y.coerceIn(0f, .99999994f))
         }?.second ?: TapAction.MENU
 
-    fun normalizedRegions(invert: TapInvert): List<Pair<RectF, TapAction>> {
-        val horizontal = invert == TapInvert.HORIZONTAL || invert == TapInvert.BOTH
+    fun normalizedRegions(invert: TapInvert, rtl: Boolean = false): List<Pair<RectF, TapAction>> {
+        val horizontal = (invert == TapInvert.HORIZONTAL || invert == TapInvert.BOTH) xor (this != DEFAULT && rtl)
         val vertical = invert == TapInvert.VERTICAL || invert == TapInvert.BOTH
         return regions.map { (rect, action) ->
             RectF(

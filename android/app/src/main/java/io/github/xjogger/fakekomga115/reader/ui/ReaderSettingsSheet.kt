@@ -266,8 +266,13 @@ internal fun ReaderModalSheet(
 
 private fun einkScopeBlocks(controls: ReaderSettingControls): List<@Composable () -> Unit> = buildList {
     add {
-        EinkButton(if (controls.perSeries) "当前系列专属设置" else "全局默认设置") {
-            controls.onScope(!controls.perSeries)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            EinkButton("当前系列", selected = controls.perSeries) {
+                if (!controls.perSeries) controls.onScope(true)
+            }
+            EinkButton("全局默认", selected = !controls.perSeries) {
+                if (controls.perSeries) controls.onScope(false)
+            }
         }
     }
     if (controls.hasAnyOverride) add { EinkButton("重置本系列覆盖", onClick = controls.onReset) }
@@ -283,8 +288,13 @@ private fun ScopeControls(controls: ReaderSettingControls) {
     ) {
         ReaderFilterChip(
             selected = controls.perSeries,
-            onClick = { controls.onScope(!controls.perSeries) },
-            label = { Text(if (controls.perSeries) "当前系列专属设置" else "全局默认设置") },
+            onClick = { if (!controls.perSeries) controls.onScope(true) },
+            label = { Text("当前系列") },
+        )
+        ReaderFilterChip(
+            selected = !controls.perSeries,
+            onClick = { if (controls.perSeries) controls.onScope(false) },
+            label = { Text("全局默认") },
         )
         if (controls.hasAnyOverride) {
             ReaderTextButton(onClick = controls.onReset) { Text("重置本系列覆盖") }

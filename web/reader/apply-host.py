@@ -37,6 +37,7 @@ def main() -> None:
     target_host_dir = root / "src" / "host"
     target_host_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(host_dir / "host" / "KomgaHostBridge.ts", target_host_dir / "KomgaHostBridge.ts")
+    shutil.copy2(host_dir / "host" / "ReaderSwipeGesture.ts", target_host_dir / "ReaderSwipeGesture.ts")
     shutil.copy2(host_dir / "host" / "StreamingLoadStatus.tsx", target_host_dir / "StreamingLoadStatus.tsx")
     shutil.copy2(host_dir / "host" / "LowBandwidthSetting.tsx", target_host_dir / "LowBandwidthSetting.tsx")
     shutil.copy2(host_dir / "host" / "KomgaReaderApp.tsx", root / "src" / "App.tsx")
@@ -456,6 +457,11 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
 
     # 8. Manga-friendly reader defaults (RTL, Double-page on wide screens, Single-page on mobile, Black canvas)
     reader_consts = root / "src" / "features" / "reader" / "settings" / "ReaderSettings.constants.tsx"
+    replace_exact(
+        reader_consts,
+        "    progressBarPosition: ProgressBarPosition.AUTO,",
+        "    progressBarPosition: ProgressBarPosition.BOTTOM,",
+    )
     replace_exact(
         reader_consts,
         """    pageScaleMode: ReaderPageScaleMode.ORIGINAL,
@@ -1211,7 +1217,36 @@ export const ReaderGeneralSettings = (""",
         reader_viewer,
         "import { useLocation } from 'react-router-dom';",
         """import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
+import { attachReaderTouchSwipe, isSwipePagedReadingMode } from '@/host/ReaderSwipeGesture.ts';""",
+    )
+    replace_exact(
+        reader_viewer,
+        """    getReaderAutoScrollStore,
+    getReaderStore,""",
+        """    getReaderAutoScrollStore,
+    getReaderSettingsStore,
+    getReaderStore,""",
+    )
+    replace_exact(
+        reader_viewer,
+        "    useEffect(() => getReaderAutoScrollStore().setScrollRef(scrollElementRef.current), []);",
+        """    useEffect(() => getReaderAutoScrollStore().setScrollRef(scrollElementRef.current), []);
+
+    useEffect(() => {
+        const scrollElement = scrollElementRef.current;
+        if (!scrollElement || !isSwipePagedReadingMode(readingMode)) {
+            return () => {};
+        }
+
+        return attachReaderTouchSwipe(scrollElement, {
+            getReadingMode: () => getReaderSettingsStore().readingMode.value,
+            getReadingDirection: () => getReaderSettingsStore().readingDirection.value,
+            onSwipe: (logicalDirection) => {
+                ReaderControls.openPage(logicalDirection, 'ltr');
+            },
+        });
+    }, [readingMode]);""",
     )
     replace_exact(
         reader_viewer,

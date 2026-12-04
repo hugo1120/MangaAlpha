@@ -3,7 +3,9 @@ package io.github.xjogger.fakekomga115.reader.viewer
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.PointF
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
@@ -16,6 +18,8 @@ import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import com.davemorrissey.labs.subscaleview.ImageSource
+import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
@@ -119,6 +123,104 @@ class ReaderViewerTest {
         assertEquals(true, direction(KeyEvent.KEYCODE_VOLUME_UP, rtl, invert = true))
         assertEquals(true, direction(KeyEvent.KEYCODE_PAGE_DOWN, rtl, eink = false))
         assertEquals(false, direction(KeyEvent.KEYCODE_PAGE_UP, rtl, eink = false))
+    }
+
+    @Test
+    fun horizontalSwipesAndDefaultTapsFollowReadingDirection() {
+        val pages = (1..2).map { ReaderPage(it, null) }
+        for (rtl in listOf(false, true)) {
+            val mode = if (rtl) ReadingMode.RIGHT_TO_LEFT else ReadingMode.LEFT_TO_RIGHT
+            for (eink in listOf(false, true)) {
+                withViewer(mode, einkMode = eink, pages = pages) { viewer, events, _ ->
+                    val pager = (viewer.view as ViewGroup).getChildAt(0) as ViewPager2
+                    assertEquals(View.LAYOUT_DIRECTION_LTR, viewer.view.layoutDirection)
+                    assertEquals(if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR, pager.layoutDirection)
+                    swipe(viewer.view, right = rtl, settle = !eink)
+                    assertEquals(2, events.selectedPage)
+                    assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager.scrollState)
+                    swipe(viewer.view, right = !rtl, settle = !eink)
+                    assertEquals(1, events.selectedPage)
+                    assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager.scrollState)
+
+                    tap(viewer.view, if (rtl) .1f else .9f, .15f)
+                    assertEquals(2, events.selectedPage)
+                    tap(viewer.view, if (rtl) .9f else .1f, .15f)
+                    assertEquals(1, events.selectedPage)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun zoomedWidePagePansAndHandsOffTheSameSwipeAtEitherPhysicalEdge() {
+        for (rtl in listOf(false, true)) {
+            val mode = if (rtl) ReadingMode.RIGHT_TO_LEFT else ReadingMode.LEFT_TO_RIGHT
+            withViewer(mode, pages = (1..3).map { ReaderPage(it, PageSize(1600, 600)) }) { viewer, events, _ ->
+                for (forward in listOf(true, false)) {
+                    viewer.seek(2)
+                    layout(viewer.view)
+                    val holder = checkNotNull(row(viewer, 2)) as ViewGroup
+                    val spread = holder.getChildAt(0) as ViewGroup
+                    val tile = spread.getChildAt(0) as ViewGroup
+                    val image = tile.getChildAt(0) as SubsamplingScaleImageView
+                    val bitmap = Bitmap.createBitmap(1600, 600, Bitmap.Config.ARGB_8888)
+                    val frame = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(frame)
+                    val right = forward == rtl
+                    try {
+                        image.setImage(ImageSource.cachedBitmap(bitmap))
+                        image.setScaleAndCenter(1f, PointF(800f, 300f))
+                        image.draw(canvas)
+                        assertTrue(image.isReady)
+                        assertTrue(image.scale > image.minScale)
+                        val centerBefore = checkNotNull(image.center).x
+                        swipe(viewer.view, right, distance = .35f)
+                        val centerAfter = checkNotNull(image.center).x
+                        assertTrue(if (right) centerAfter < centerBefore else centerAfter > centerBefore)
+                        assertEquals(2, events.selectedPage)
+
+                        val nearLeft = image.width / 2f + 48f
+                        image.setScaleAndCenter(1f, PointF(if (right) nearLeft else bitmap.width - nearLeft, 300f))
+                        image.draw(canvas)
+                        swipe(viewer.view, right)
+                        assertEquals(if (forward) 3 else 1, events.selectedPage)
+                    } finally {
+                        image.recycle()
+                        frame.recycle()
+                        bitmap.recycle()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun horizontalSwipesEnterBothChapterTransitionsBeforeChangingChapter() {
+        for (rtl in listOf(false, true)) {
+            val mode = if (rtl) ReadingMode.RIGHT_TO_LEFT else ReadingMode.LEFT_TO_RIGHT
+            for (eink in listOf(false, true)) {
+                withViewer(mode, einkMode = eink) { viewer, events, _ ->
+                    val pager = (viewer.view as ViewGroup).getChildAt(0) as ViewPager2
+                    for (forward in listOf(true, false)) {
+                        val right = forward == rtl
+                        val position = if (forward) 2 else 0
+                        swipe(viewer.view, right, settle = !eink)
+                        assertEquals(position, pager.currentItem)
+                        assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager.scrollState)
+                        assertTrue(row(viewer, position) is ReaderTransitionView)
+                        assertTrue(events.advances.isEmpty())
+
+                        swipe(viewer.view, right, settle = !eink)
+                        assertEquals(listOf(forward), events.advances)
+                        events.advances.clear()
+                        swipe(viewer.view, !right, settle = !eink)
+                        assertEquals(1, events.selectedPage)
+                        assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager.scrollState)
+                    }
+                    if (eink) assertEquals(4, events.turns)
+                }
+            }
+        }
     }
 
     @Test
@@ -325,6 +427,7 @@ class ReaderViewerTest {
         page: ReaderPage = ReaderPage(1, null),
         fetch: suspend () -> Unit = { awaitCancellation() },
         einkMode: Boolean = false,
+        pages: List<ReaderPage> = listOf(page),
         exercise: (ReaderViewer, TestEvents, Context) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
@@ -333,12 +436,12 @@ class ReaderViewerTest {
         val store = ReaderPageStore(temporary.newFolder(), { true }) { _, _, _ -> fetch() }
         val spec = ViewerSpec(
             mode, scale, ZoomStart.AUTOMATIC, false, false, false,
-            false, false, false, false, false, false, 0, false, false, false, true, false,
+            false, false, false, false, false, false, 0, false, false, einkMode, true, false,
             einkMode = einkMode,
         )
         val events = TestEvents()
-        val viewer = createReaderViewer(activity, scope, store, ReaderBook("book", "series", "Volume", "1", 1),
-            listOf(page), spec, events, 1)
+        val viewer = createReaderViewer(activity, scope, store, ReaderBook("book", "series", "Volume", "1", pages.size),
+            pages, spec, events, 1)
         events.viewer = viewer
         try {
             activity.setContentView(viewer.view)
@@ -383,6 +486,30 @@ class ReaderViewerTest {
             }
         }
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        layout(view)
+    }
+
+    private fun swipe(view: View, right: Boolean, distance: Float = .8f, settle: Boolean = true) {
+        val looper = shadowOf(Looper.getMainLooper())
+        val start = SystemClock.uptimeMillis()
+        val span = view.width * distance * if (right) 1 else -1
+        val steps = 12
+        for (step in 0..steps) {
+            if (step > 0) looper.idleFor(Duration.ofMillis(30))
+            val action = when (step) {
+                0 -> MotionEvent.ACTION_DOWN
+                steps -> MotionEvent.ACTION_UP
+                else -> MotionEvent.ACTION_MOVE
+            }
+            val x = view.width / 2f + span * (step.toFloat() / steps - .5f)
+            val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, view.height * .15f, 0)
+            try {
+                view.dispatchTouchEvent(event)
+            } finally {
+                event.recycle()
+            }
+        }
+        if (settle) looper.idleFor(Duration.ofSeconds(1))
         layout(view)
     }
 

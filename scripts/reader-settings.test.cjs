@@ -105,7 +105,7 @@ test('global reader settings use themed surfaces and return to the originating p
   assert.match(page, /\{fromAccount \? '返回账号设置' : '返回书架'\}/);
 });
 
-const builtReaderOnly = fs.existsSync(path.join(readerDist, 'index.html'))
+const builtReaderOnly = fs.existsSync(path.join(readerDist, 'index.html')) && fs.existsSync(readerBuild)
   ? false
   : 'requires bash scripts/build-reader.sh';
 
@@ -140,6 +140,23 @@ test('built settings share the reader theme and reserve fullscreen for the readi
   assert.doesNotMatch(general, /updateSetting\('shouldEnterFullscreen'/);
   assert.doesNotMatch(read('reader/services/ReaderService.ts'), /shouldEnterFullscreen/);
   assert.match(read('reader/screens/Reader.tsx'), /useEffect\(\(\) => \(\) => ReaderService\.exitFullscreen\(\), \[\]\)/);
+
+  const constants = settings('ReaderSettings.constants.tsx');
+  assert.match(constants, /\bprogressBarPosition:\s*ProgressBarPosition\.BOTTOM,/);
+  assert.match(constants, /\breadingDirection:\s*ReadingDirection\.RTL,/);
+  const progressPosSetting = read('reader/overlay/progress-bar/settings/components/ReaderSettingProgressBarPosition.tsx');
+  assert.match(progressPosSetting, /ProgressBarPosition\.AUTO/);
+  assert.match(progressPosSetting, /ProgressBarPosition\.BOTTOM/);
+  assert.match(progressPosSetting, /ProgressBarPosition\.LEFT/);
+  assert.match(progressPosSetting, /ProgressBarPosition\.RIGHT/);
+
+  const readerTypes = read('reader/Reader.types.ts');
+  assert.match(readerTypes, /enum ReadingDirection \{\s*LTR,\s*RTL,\s*\}/);
+  assert.match(readerTypes, /enum ReadingMode \{\s*SINGLE_PAGE,\s*DOUBLE_PAGE,\s*CONTINUOUS_VERTICAL,\s*CONTINUOUS_HORIZONTAL,\s*WEBTOON,\s*\}/);
+  const viewer = read('reader/viewer/ReaderViewer.tsx');
+  assert.match(viewer, /attachReaderTouchSwipe\(scrollElement,/);
+  assert.match(viewer, /isSwipePagedReadingMode\(readingMode\)/);
+  assert.match(viewer, /ReaderControls\.openPage\(logicalDirection,\s*'ltr'\)/);
 });
 
 test('built reader toolbars retain one share action and the works-page link on each layout', { skip: builtReaderOnly }, () => {
@@ -886,4 +903,12 @@ test('returning manually from #hash to an untagged React Router entry resets has
   await harness.bridge.exitToPrevious('S1');
   assert.deepEqual(harness.historyCalls, [-1]);
   assert.deepEqual(harness.replaced, []);
+});
+
+test('reader patch defaults progressBarPosition to BOTTOM and integrates touch swipe handler', () => {
+  const applyHost = fs.readFileSync(path.join(repo, 'web/reader/apply-host.py'), 'utf8');
+  assert.match(applyHost, /"    progressBarPosition: ProgressBarPosition\.AUTO,"/);
+  assert.match(applyHost, /"    progressBarPosition: ProgressBarPosition\.BOTTOM,"/);
+  assert.match(applyHost, /ReaderSwipeGesture\.ts/);
+  assert.match(applyHost, /ReaderControls\.openPage\(logicalDirection,\s*'ltr'\)/);
 });

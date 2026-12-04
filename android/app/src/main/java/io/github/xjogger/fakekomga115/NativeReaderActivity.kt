@@ -205,7 +205,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var pageTurns = 0
     private var sheet by mutableStateOf<Sheet?>(null)
     private var selectedTab by mutableIntStateOf(0)
-    private var perSeries by mutableStateOf(false)
+    private var perSeries by mutableStateOf(true)
     private var settingsRevision by mutableIntStateOf(0)
     private var pageJumpOpen by mutableStateOf(false)
     private var pageActionsTarget by mutableStateOf<LongPressPageTarget?>(null)
@@ -413,6 +413,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     if (webtoon) snapshot.webtoonTapInvert else snapshot.pagerTapInvert,
                     { showGuide = false },
                     Modifier.windowInsetsPadding(pageInsets),
+                    rtl = effectiveMode == ReadingMode.RIGHT_TO_LEFT,
                 )
             }
             status?.takeIf { !it.loading || it.progress != null }?.let {
@@ -870,7 +871,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val webtoon = effectiveMode.isWebtoonType
         val layout = if (webtoon) snapshot.webtoonTapLayout else snapshot.pagerTapLayout
         val invert = if (webtoon) snapshot.webtoonTapInvert else snapshot.pagerTapInvert
-        when (layout.action(x, y, invert)) {
+        when (layout.action(x, y, invert, rtl = effectiveMode == ReadingMode.RIGHT_TO_LEFT)) {
             TapAction.MENU -> toggleControls()
             TapAction.PREVIOUS -> current.move(false)
             TapAction.NEXT -> current.move(true)
@@ -1075,7 +1076,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun changeSettingsScope(useSeries: Boolean) {
         perSeries = useSeries
         colorPreview = null
-        settingsConfig = settings?.snapshot(perSeriesView = useSeries)
+        settingsConfig = settings?.snapshot(perSeriesView = perSeries)
         applyAppearance()
     }
 

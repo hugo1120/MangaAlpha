@@ -157,10 +157,11 @@ internal fun ReaderTapZonesOverlay(
     invert: TapInvert,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    rtl: Boolean = false,
 ) {
     val einkMode = LocalReaderEinkMode.current
     ReaderChromeVisibility(visible, modifier, enter = fadeIn(), exit = fadeOut()) {
-        val regions = remember(layout, invert) { layout.normalizedRegions(invert) }
+        val regions = remember(layout, invert, rtl) { layout.normalizedRegions(invert, rtl) }
         val measurer = rememberTextMeasurer()
         Box(
             Modifier.fillMaxSize().clickable(
@@ -170,12 +171,15 @@ internal fun ReaderTapZonesOverlay(
         ) {
             Canvas(Modifier.fillMaxSize()) {
                 regions.forEach { (rect, action) ->
-                    val (label, color) = when (action) {
+                    val pageAction = when (action) {
+                        TapAction.LEFT -> if (rtl) TapAction.NEXT else TapAction.PREVIOUS
+                        TapAction.RIGHT -> if (rtl) TapAction.PREVIOUS else TapAction.NEXT
+                        else -> action
+                    }
+                    val (label, color) = when (pageAction) {
                         TapAction.NEXT -> "下一页" to Color(0xFF167A5C)
                         TapAction.PREVIOUS -> "上一页" to Color(0xFFB45038)
-                        TapAction.MENU -> "菜单" to Color(0xFF292B32)
-                        TapAction.LEFT -> "向左" to Color(0xFF197099)
-                        TapAction.RIGHT -> "向右" to Color(0xFF49469E)
+                        else -> "菜单" to Color(0xFF292B32)
                     }
                     val left = rect.left * size.width
                     val top = rect.top * size.height

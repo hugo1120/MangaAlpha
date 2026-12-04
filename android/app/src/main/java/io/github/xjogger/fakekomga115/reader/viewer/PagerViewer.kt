@@ -573,7 +573,8 @@ internal class PagerViewer(
 
         fun panSide(right: Boolean): Boolean = images.any { it.panSide(right) }
 
-        fun canPan(vertical: Boolean, forward: Boolean): Boolean = images.any { it.canPan(vertical, forward) }
+        fun canPan(vertical: Boolean, towardRightOrBottom: Boolean): Boolean =
+            images.any { it.canPan(vertical, towardRightOrBottom) }
     }
 
     private data class BaseRequest(val width: Int, val height: Int, val filter: DownsampleFilter)
@@ -818,6 +819,7 @@ internal class PagerViewer(
                 val delta = if (vertical) event.y - downY else event.x - downX
                 val other = if (vertical) event.x - downX else event.y - downY
                 if (abs(delta) > touchSlop && abs(delta) > abs(other)) {
+                    // A left/up drag exposes the physical right/bottom edge in either reading direction.
                     parent?.requestDisallowInterceptTouchEvent(canPan(vertical, delta < 0))
                 }
             }
@@ -832,12 +834,12 @@ internal class PagerViewer(
             return true
         }
 
-        fun canPan(vertical: Boolean, forward: Boolean): Boolean {
+        fun canPan(vertical: Boolean, towardRightOrBottom: Boolean): Boolean {
             if (!image.isReady) return false
             image.getPanRemaining(remaining)
             return (if (vertical) {
-                if (forward) remaining.bottom else remaining.top
-            } else if (forward) remaining.right else remaining.left) > 2f
+                if (towardRightOrBottom) remaining.bottom else remaining.top
+            } else if (towardRightOrBottom) remaining.right else remaining.left) > 2f
         }
 
         fun release() {

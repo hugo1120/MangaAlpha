@@ -106,6 +106,52 @@ class NativeReaderSettingsTest {
         assertTrue(load(false).snapshot().cropBordersPager)
     }
 
+    @Test
+    fun seriesDirectionOverrideTakesEffectImmediatelyOverServerMetadata() {
+        val preferences = load(false)
+        val direction = SeriesReadingDirection.fromMetadata(JSONObject().put("readingDirection", "RIGHT_TO_LEFT"), true)
+        assertEquals(ReadingMode.DEFAULT, preferences.snapshot(perSeriesView = true).mode)
+        assertEquals(ReadingMode.RIGHT_TO_LEFT, direction.resolve(preferences.snapshot(), inferredWebtoon = false))
+
+        preferences.update("mode", ReadingMode.LEFT_TO_RIGHT.name, perSeries = true)
+        assertEquals(ReadingMode.LEFT_TO_RIGHT, direction.resolve(preferences.snapshot(), inferredWebtoon = false))
+        assertEquals(ReadingMode.RIGHT_TO_LEFT, direction.resolve(preferences.snapshot(), false, includeSeries = false))
+        awaitPatches(1)
+        assertEquals(setOf("android.reader.series.series"), patchKeys())
+        assertEquals(ReadingMode.LEFT_TO_RIGHT, load(false).snapshot().seriesMode)
+    }
+
+    @Test
+    fun tapLayoutsCombineHorizontalInversionWithRtlOnlyForNonDefaultPresets() {
+        val menu = TapAction.MENU
+        val next = TapAction.NEXT
+        val previous = TapAction.PREVIOUS
+        val sideLeft = TapAction.LEFT
+        val sideRight = TapAction.RIGHT
+        val layouts = mapOf(
+            TapLayout.KINDLISH to listOf(listOf(menu, menu, menu), listOf(previous, next, next), listOf(previous, next, next)),
+            TapLayout.L_SHAPED to listOf(listOf(previous, previous, previous), listOf(previous, menu, next), listOf(next, next, next)),
+            TapLayout.DEFAULT to List(3) { listOf(sideLeft, menu, sideRight) },
+            TapLayout.EDGE to listOf(listOf(next, menu, next), listOf(next, menu, next), listOf(next, previous, next)),
+        )
+        val coordinates = listOf(.16f, .5f, .84f)
+        for ((layout, rows) in layouts) {
+            for (rtl in listOf(false, true)) {
+                for (invert in listOf(TapInvert.NONE, TapInvert.HORIZONTAL)) {
+                    val mirrored = (invert == TapInvert.HORIZONTAL) xor (rtl && layout != TapLayout.DEFAULT)
+                    val expected = rows.flatMap { if (mirrored) it.asReversed() else it }
+                    val actual = coordinates.flatMap { y -> coordinates.map { x -> layout.action(x, y, invert, rtl) } }
+                    assertEquals("$layout, rtl=$rtl, invert=$invert", expected, actual)
+                }
+            }
+        }
+        for (rtl in listOf(false, true)) {
+            assertEquals(TapAction.MENU, TapLayout.EDGE.action(.665f, .2f, TapInvert.NONE, rtl))
+            assertEquals(TapAction.PREVIOUS, TapLayout.EDGE.action(.665f, .8f, TapInvert.NONE, rtl))
+        }
+        assertEquals(TapAction.PREVIOUS, TapLayout.KINDLISH.action(.2f, .15f, TapInvert.BOTH, rtl = true))
+    }
+
     private fun load(einkMode: Boolean) =
         NativeReaderSettings(api, "series", einkMode).also { runBlocking { it.load() } }
 

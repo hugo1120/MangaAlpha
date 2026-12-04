@@ -980,6 +980,11 @@ img.cover-warming {
   align-items: center;
 }
 
+.poster-card[hidden],
+.continue-card[hidden] {
+  display: none !important;
+}
+
 .continue-card img {
   width: 62px;
   height: 90px;

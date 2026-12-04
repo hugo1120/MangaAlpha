@@ -123,16 +123,16 @@ chmod +x mangaalpha
 
 ```bash
 docker run -d \
-  --name fake-komga-115 \
+  --name mangaalpha \
   --restart unless-stopped \
   -p 25600:25600 \
-  -v fake-komga-115-data:/data \
+  -v mangaalpha-data:/data \
   -v /share/manga:/manga:ro \
   -e TZ=Asia/Shanghai \
-  blacktal/fake-komga-115:v3.7.0
+  xjogger/mangaalpha:v3.7.0
 ```
 
-> 从 `v2.3.0` 起，GitHub Release 桌面/服务端压缩包与本地构建产物名统一为 `mangaalpha`；Docker 镜像名 `blacktal/fake-komga-115`、容器入口、`FK115_*` 环境变量与既有默认数据路径保持不变。已有容器升级时请保留 `/data` 数据卷，建议固定版本标签升级。
+> 镜像说明：主镜像仓库为 `xjogger/mangaalpha`（已提供 `v3.7.0` 与 `latest`，自 `v3.8.0` 起由发版流水线双仓自动构建同步）；旧镜像地址 `blacktal/fake-komga-115` 继续同步更新，已有部署无需迁移。
 
 ### 方式四：从源码构建
 

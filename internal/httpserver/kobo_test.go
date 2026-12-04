@@ -55,6 +55,7 @@ func (f koboHTTPFixture) request(method, path, username string, body io.Reader, 
 	f.t.Helper()
 	r := httptest.NewRequest(method, path, body)
 	r.Host = "kobo.example.test"
+	r.RemoteAddr = "127.0.0.1:1234"
 	for k, v := range headers {
 		r.Header.Set(k, v)
 	}

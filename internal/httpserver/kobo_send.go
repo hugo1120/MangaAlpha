@@ -33,10 +33,13 @@ type koboUploadAccount struct {
 	reconciled bool
 }
 
-func (s *Server) koboUploadAccount(ctx context.Context) *koboUploadAccount {
-	id := database.UserIDFromContext(ctx)
-	value, _ := s.koboUploadAccounts.LoadOrStore(id, &koboUploadAccount{})
+func (s *Server) koboUploadAccountLock(userID string) *koboUploadAccount {
+	value, _ := s.koboUploadAccounts.LoadOrStore(userID, &koboUploadAccount{})
 	return value.(*koboUploadAccount)
+}
+
+func (s *Server) koboUploadAccount(ctx context.Context) *koboUploadAccount {
+	return s.koboUploadAccountLock(database.UserIDFromContext(ctx))
 }
 
 // Older uploads recorded only the original EPUB size. Reconcile each
@@ -105,8 +108,28 @@ func koboUploadDTO(u database.KoboUpload) map[string]any {
 func (s *Server) koboSendRoutes(r chi.Router) {
 	r.Get("/", s.koboSendList)
 	r.Post("/upload", s.koboSendUpload)
+	r.Post("/upload/init", s.koboSendUploadInit)
+	r.Put("/upload/{uploadID}/parts/{partIndex}", s.koboSendUploadPart)
+	r.Post("/upload/{uploadID}/complete", s.koboSendUploadComplete)
+	r.Delete("/upload/{uploadID}", s.koboSendUploadAbort)
 	r.Get("/{id}/cover", s.koboSendCover)
 	r.Delete("/{id}", s.koboSendDelete)
+}
+
+func (s *Server) koboUploadTempDir() string {
+	if s.kobo == nil || s.kobo.UploadsDir == "" {
+		return ""
+	}
+	return filepath.Join(s.kobo.UploadsDir, ".tmp")
+}
+
+func sanitizeKoboUploadFilename(raw string) (string, bool) {
+	name := filepath.Base(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+	if name == "" || name == "." || name == ".." || name == "/" || len(name) > 255 ||
+		!strings.HasSuffix(strings.ToLower(name), ".epub") || strings.ContainsAny(name, "\x00\r\n") {
+		return "", false
+	}
+	return name, true
 }
 
 func (s *Server) koboSendList(w http.ResponseWriter, r *http.Request) {
@@ -205,8 +228,8 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if part.FormName() == "file" {
-			name := filepath.Base(strings.ReplaceAll(part.FileName(), "\\", "/"))
-			if u.FilePath != "" || len(name) > 255 || !strings.HasSuffix(strings.ToLower(name), ".epub") || strings.ContainsAny(name, "\x00\r\n") {
+			name, ok := sanitizeKoboUploadFilename(part.FileName())
+			if u.FilePath != "" || !ok {
 				writeError(w, 400, "INVALID_EPUB_UPLOAD", "Choose one .epub or .kepub.epub file.")
 				return
 			}
@@ -269,16 +292,21 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "INVALID_EPUB_UPLOAD", "EPUB file is required.")
 		return
 	}
+	published = s.finalizeKoboUpload(w, r, u, dir, relDir, original, used, quota)
+}
+
+func (s *Server) finalizeKoboUpload(w http.ResponseWriter, r *http.Request, u database.KoboUpload, dir, relDir, original string, used, quota int64) bool {
+	ctx := r.Context()
 	if u.TargetDeviceID != "" {
 		if _, err := s.store.KoboDeviceByID(ctx, u.TargetDeviceID); err != nil {
 			s.writeKoboItemError(w, r, err)
-			return
+			return false
 		}
 	}
 	meta, err := kobo.ExtractEPUBMetadata(original)
 	if err != nil {
 		writeError(w, 400, "INVALID_EPUB_UPLOAD", "Cannot read EPUB metadata.")
-		return
+		return false
 	}
 	u.Title, u.Authors, u.Summary, u.Language = meta.Title, strings.Join(meta.Authors, ", "), meta.Summary, meta.Language
 	if strings.TrimSpace(u.Title) == "" {
@@ -290,12 +318,12 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 		coverBytes := int64(len(meta.Cover))
 		if coverBytes > quota-used-u.SizeBytes {
 			writeError(w, 413, "KOBO_QUOTA_EXCEEDED", "Kobo upload quota exceeded.")
-			return
+			return false
 		}
 		u.CoverPath = path.Join(relDir, "cover")
 		if err := os.WriteFile(filepath.Join(dir, "cover"), meta.Cover, 0o600); err != nil {
 			writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot save the EPUB cover.")
-			return
+			return false
 		}
 		u.SizeBytes += coverBytes
 	}
@@ -304,7 +332,7 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 		out, err := os.OpenFile(filepath.Join(dir, "book.kepub.epub"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot write converted EPUB.")
-			return
+			return false
 		}
 		budget := quota - used - u.SizeBytes
 		bounded := &koboQuotaWriter{dst: out, remaining: budget}
@@ -314,13 +342,13 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, errKoboQuota):
 			writeError(w, 413, "KOBO_QUOTA_EXCEEDED", "Kobo upload quota exceeded.")
-			return
+			return false
 		case closeErr != nil || errors.As(err, &pathErr):
 			writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot write converted EPUB.")
-			return
+			return false
 		case err != nil:
 			writeError(w, 422, "KOBO_CONVERSION_FAILED", "Cannot convert the EPUB to KePub.")
-			return
+			return false
 		}
 		u.SizeBytes += budget - bounded.remaining
 	}
@@ -331,10 +359,221 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.writeKoboItemError(w, r, err)
 		}
+		return false
+	}
+	writeJSON(w, 201, koboUploadDTO(u))
+	return true
+}
+
+func (s *Server) koboSendUploadInit(w http.ResponseWriter, r *http.Request) {
+	if s.kobo == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	published = true
-	writeJSON(w, 201, koboUploadDTO(u))
+	tempDir := s.koboUploadTempDir()
+
+	var req struct {
+		Filename       string             `json:"filename"`
+		TotalBytes     int64              `json:"totalBytes"`
+		ChunkBytes     int64              `json:"chunkBytes"`
+		ConvertToKepub flexibleUploadBool `json:"convertToKepub"`
+		TargetDeviceID string             `json:"targetDeviceId"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name, ok := sanitizeKoboUploadFilename(req.Filename)
+	if !ok {
+		writeError(w, 400, "INVALID_EPUB_UPLOAD", "Choose one .epub or .kepub.epub file.")
+		return
+	}
+	if req.TotalBytes <= 0 {
+		writeError(w, 400, "INVALID_EPUB_UPLOAD", "EPUB file size must be positive.")
+		return
+	}
+	targetDeviceID := strings.TrimSpace(req.TargetDeviceID)
+	if len(targetDeviceID) > 256 {
+		writeError(w, 400, "INVALID_EPUB_UPLOAD", "Invalid target device.")
+		return
+	}
+
+	ctx := r.Context()
+	if targetDeviceID != "" {
+		if _, err := s.store.KoboDeviceByID(ctx, targetDeviceID); err != nil {
+			s.writeKoboItemError(w, r, err)
+			return
+		}
+	}
+
+	userID := database.UserIDFromContext(ctx)
+	account := s.koboUploadAccountLock(userID)
+	account.Lock()
+	defer account.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if err := account.reconcile(ctx, s.store, s.kobo); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	maxBook, quota := s.koboUploadLimits(r)
+	used, err := s.store.UserKoboUploadBytes(ctx)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	chunkStore := s.chunkUploadStore()
+	pending := chunkStore.pendingBytesForUser(chunkUploadKindKobo, userID, chunkStore.now())
+	if quota > 0 && (used >= quota || pending >= quota-used || req.TotalBytes > quota-used-pending) {
+		writeError(w, 413, "KOBO_QUOTA_EXCEEDED", "Kobo upload quota exceeded.")
+		return
+	}
+	if req.TotalBytes > maxBook {
+		writeError(w, 413, "KOBO_BOOK_TOO_LARGE", "EPUB exceeds the configured book size limit.")
+		return
+	}
+
+	convertToKepub := true
+	if req.ConvertToKepub.set {
+		convertToKepub = req.ConvertToKepub.value
+	}
+	sess := &chunkUploadSession{
+		kind:           chunkUploadKindKobo,
+		userID:         userID,
+		filename:       name,
+		totalBytes:     req.TotalBytes,
+		chunkBytes:     normalizeChunkUploadBytes(req.ChunkBytes),
+		convertToKepub: convertToKepub,
+		targetDeviceID: targetDeviceID,
+	}
+	if err := chunkStore.create(tempDir, sess); err != nil {
+		if errors.Is(err, errChunkSessionLimit) {
+			writeError(w, http.StatusTooManyRequests, "UPLOAD_TOO_MANY_SESSIONS", "Too many concurrent upload sessions.")
+			return
+		}
+		writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot prepare Kobo upload storage.")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"uploadId":   sess.id,
+		"chunkBytes": sess.chunkBytes,
+	})
+}
+
+func (s *Server) koboSendUploadPart(w http.ResponseWriter, r *http.Request) {
+	if s.kobo == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	s.handleChunkUploadPart(w, r, chunkUploadKindKobo, func(w http.ResponseWriter, _ int64) {
+		writeError(w, http.StatusRequestEntityTooLarge, "KOBO_UPLOAD_TOO_LARGE", "Kobo upload exceeds the allowed request size.")
+	})
+}
+
+func (s *Server) koboSendUploadComplete(w http.ResponseWriter, r *http.Request) {
+	if s.kobo == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		ConvertToKepub flexibleUploadBool `json:"convertToKepub"`
+		TargetDeviceID *string            `json:"targetDeviceId"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeError(w, 400, "INVALID_EPUB_UPLOAD", "Invalid upload completion options.")
+		return
+	}
+	var overrideTargetDeviceID string
+	if req.TargetDeviceID != nil {
+		overrideTargetDeviceID = strings.TrimSpace(*req.TargetDeviceID)
+		if len(overrideTargetDeviceID) > 256 {
+			writeError(w, 400, "INVALID_EPUB_UPLOAD", "Invalid target device.")
+			return
+		}
+	}
+
+	uploadID := chi.URLParam(r, "uploadID")
+	sess, ok := s.chunkUploadStore().consumeForComplete(w, r, chunkUploadKindKobo, uploadID)
+	if !ok {
+		return
+	}
+	defer func() {
+		_ = os.RemoveAll(sess.dir)
+	}()
+
+	convertToKepub := sess.convertToKepub
+	if req.ConvertToKepub.set {
+		convertToKepub = req.ConvertToKepub.value
+	}
+	targetDeviceID := sess.targetDeviceID
+	if req.TargetDeviceID != nil {
+		targetDeviceID = overrideTargetDeviceID
+	}
+
+	ctx := r.Context()
+	account := s.koboUploadAccount(ctx)
+	account.Lock()
+	defer account.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if err := account.reconcile(ctx, s.store, s.kobo); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	maxBook, quota := s.koboUploadLimits(r)
+	used, err := s.store.UserKoboUploadBytes(ctx)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	if used >= quota || sess.totalBytes > quota-used {
+		writeError(w, 413, "KOBO_QUOTA_EXCEEDED", "Kobo upload quota exceeded.")
+		return
+	}
+	if sess.totalBytes > maxBook {
+		writeError(w, 413, "KOBO_BOOK_TOO_LARGE", "EPUB exceeds the configured book size limit.")
+		return
+	}
+
+	userID := database.UserIDFromContext(ctx)
+	u := database.KoboUpload{
+		ID:             "upload_" + rand.Text(),
+		Filename:       sess.filename,
+		TargetDeviceID: targetDeviceID,
+		ConvertToKepub: convertToKepub,
+		SizeBytes:      sess.totalBytes,
+	}
+	dir, err := s.kobo.CreateUploadDir(userID, u.ID)
+	if err != nil {
+		writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot prepare Kobo upload storage.")
+		return
+	}
+	published := false
+	defer func() {
+		if !published {
+			if err := os.RemoveAll(dir); err != nil {
+				s.logger.Warn("Cannot clean up failed Kobo upload")
+			}
+		}
+	}()
+
+	relDir := path.Join(userID, u.ID)
+	original := filepath.Join(dir, "book.epub")
+	u.FilePath = path.Join(relDir, "book.epub")
+	if err := moveStagedFile(sess.partPath, original); err != nil {
+		writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot finalize Kobo upload file.")
+		return
+	}
+	published = s.finalizeKoboUpload(w, r, u, dir, relDir, original, used, quota)
+}
+
+func (s *Server) koboSendUploadAbort(w http.ResponseWriter, r *http.Request) {
+	if s.kobo == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	s.handleChunkUploadAbort(w, r, chunkUploadKindKobo)
 }
 
 func koboUploadReadError(w http.ResponseWriter, err error) {

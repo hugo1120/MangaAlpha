@@ -1074,6 +1074,215 @@
     });
   }
 
+  const CHUNKED_UPLOAD_THRESHOLD = 20 * 1024 * 1024;
+  const DEFAULT_UPLOAD_CHUNK_BYTES = 20 * 1024 * 1024;
+  const CHUNKED_UPLOAD_RETRY_DELAYS = [600, 1500];
+
+  function isRetryableChunkUploadError(err) {
+    if (!err || err.name === 'AbortError' || err.recovered) return false;
+    if (err.isTimeout || err.transient) return true;
+    const status = Number(err.status);
+    if (status === 0 || status === 429) return true;
+    return status >= 500 && status < 600;
+  }
+
+  function makeUploadAbortError() {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    return err;
+  }
+
+  function xhrUploadChunk(url, chunkBlob, { onProgress, isCurrent } = {}) {
+    return new Promise((resolve, reject) => {
+      if (typeof isCurrent === 'function' && !isCurrent()) {
+        reject(makeUploadAbortError());
+        return;
+      }
+      const XHR = typeof XMLHttpRequest === 'function'
+        ? XMLHttpRequest
+        : (typeof window !== 'undefined' && typeof window.XMLHttpRequest === 'function' ? window.XMLHttpRequest : null);
+      if (!XHR) {
+        reject(new Error('当前环境不支持文件上传'));
+        return;
+      }
+      const xhr = new XHR();
+      xhr.open('PUT', url, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('X-FK115-UI', '1');
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      const uid = currentUserId();
+      if (uid) xhr.setRequestHeader('X-FK115-User-Id', uid);
+      if (xhr.upload && typeof onProgress === 'function') {
+        xhr.upload.onprogress = (ev) => {
+          if (typeof isCurrent === 'function' && !isCurrent()) {
+            if (typeof xhr.abort === 'function') xhr.abort();
+            return;
+          }
+          const loaded = Number((ev && ev.loaded) || 0);
+          const total = Number((ev && ev.total) || (chunkBlob && chunkBlob.size) || 0);
+          const computable = Boolean(ev && (ev.lengthComputable || total > 0));
+          onProgress({ loaded, total, computable });
+        };
+      }
+      xhr.onload = () => {
+        const raw = xhr.responseText || '';
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch (_) {}
+        if (xhr.status === 401) {
+          reject(recoverUnauthorized(data));
+          return;
+        }
+        if (currentUserId() !== uid || (xhr.status === 409 && data?.error === 'USER_CONTEXT_MISMATCH')) {
+          reject(recoverUserContext());
+          return;
+        }
+        if (typeof isCurrent === 'function' && !isCurrent()) {
+          reject(makeUploadAbortError());
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+          return;
+        }
+        const msg = (data && typeof data === 'object' && (data.message || data.error)) || `分片上传失败 (${xhr.status})`;
+        const err = new Error(msg);
+        err.status = xhr.status;
+        err.code = data && (data.code || data.error);
+        if (xhr.status === 0) err.transient = true;
+        reject(err);
+      };
+      xhr.onerror = () => {
+        const err = new Error('网络错误，分片上传中断');
+        err.status = 0;
+        err.transient = true;
+        reject(err);
+      };
+      xhr.ontimeout = () => {
+        const err = new Error('分片上传超时');
+        err.status = 0;
+        err.isTimeout = true;
+        err.transient = true;
+        reject(err);
+      };
+      xhr.onabort = () => reject(makeUploadAbortError());
+      xhr.send(chunkBlob);
+    });
+  }
+
+  async function uploadFileInChunks({
+    baseURL,
+    file,
+    initBody = {},
+    completeBody = {},
+    chunkBytes = DEFAULT_UPLOAD_CHUNK_BYTES,
+    retryDelays = CHUNKED_UPLOAD_RETRY_DELAYS,
+    onProgress,
+    onCompleting,
+    isCurrent,
+  }) {
+    const checkCurrent = () => {
+      if (typeof isCurrent === 'function' && !isCurrent()) {
+        throw makeUploadAbortError();
+      }
+    };
+    checkCurrent();
+    const totalBytes = Math.max(0, Number(file && file.size) || 0);
+    const requestedChunkBytes = Math.max(1, Math.floor(Number(chunkBytes) || DEFAULT_UPLOAD_CHUNK_BYTES));
+    const initPayload = Object.assign({
+      filename: (file && file.name) || 'upload.bin',
+      totalBytes,
+      chunkBytes: requestedChunkBytes,
+    }, initBody || {});
+    const initRes = await api(`${baseURL}/init`, {
+      method: 'POST',
+      body: initPayload,
+    });
+    const uploadId = String((initRes && initRes.uploadId) || '').trim();
+    if (!uploadId) {
+      throw new Error('分片上传初始化失败：缺少 uploadId');
+    }
+    const encodedId = encodeURIComponent(uploadId);
+    const cleanup = () => {
+      try {
+        const p = api(`${baseURL}/${encodedId}`, { method: 'DELETE', allow401: true });
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) {}
+    };
+
+    try {
+      checkCurrent();
+      const effectiveChunkBytes = Number(initRes && initRes.chunkBytes) > 0
+        ? Math.floor(Number(initRes.chunkBytes))
+        : requestedChunkBytes;
+      const totalParts = totalBytes > 0 ? Math.ceil(totalBytes / effectiveChunkBytes) : 1;
+      const delays = Array.isArray(retryDelays) ? retryDelays : CHUNKED_UPLOAD_RETRY_DELAYS;
+
+      for (let partIndex = 0; partIndex < totalParts; partIndex += 1) {
+        checkCurrent();
+        const offset = partIndex * effectiveChunkBytes;
+        const end = Math.min(totalBytes, offset + effectiveChunkBytes);
+        const partSize = end - offset;
+        const slice = typeof file.slice === 'function' ? file.slice(offset, end) : file;
+        const partURL = `${baseURL}/${encodedId}/parts/${partIndex}`;
+
+        for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+          checkCurrent();
+          try {
+            await xhrUploadChunk(partURL, slice, {
+              isCurrent,
+              onProgress: ({ loaded: partLoaded }) => {
+                if (typeof onProgress !== 'function') return;
+                const clampedPart = Math.min(partSize, Math.max(0, Number(partLoaded) || 0));
+                const loaded = Math.min(totalBytes, offset + clampedPart);
+                const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : 100;
+                onProgress({
+                  loaded,
+                  total: totalBytes,
+                  computable: true,
+                  pct,
+                  partIndex,
+                  totalParts,
+                });
+              },
+            });
+            break;
+          } catch (err) {
+            if (attempt >= delays.length || !isRetryableChunkUploadError(err)) {
+              throw err;
+            }
+            const waitMs = Math.max(0, Number(delays[attempt]) || 0);
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+          }
+        }
+
+        if (typeof onProgress === 'function') {
+          const pct = totalBytes > 0 ? Math.min(100, Math.round((end / totalBytes) * 100)) : 100;
+          onProgress({
+            loaded: end,
+            total: totalBytes,
+            computable: true,
+            pct,
+            partIndex,
+            totalParts,
+          });
+        }
+      }
+
+      checkCurrent();
+      if (typeof onCompleting === 'function') onCompleting();
+      return await api(`${baseURL}/${encodedId}/complete`, {
+        method: 'POST',
+        body: completeBody || {},
+        isCurrent,
+      });
+    } catch (err) {
+      if (!err || !err.recovered) {
+        cleanup();
+      }
+      throw err;
+    }
+  }
+
   // --- Action Menus ---
 
   let actionMenuId = 0;
@@ -1537,30 +1746,35 @@
   function renderHome() {
     document.title = '书架 · MangaAlpha';
     const seq = routeSeq;
+    teardownHomeGridObserver();
     const continueSize = displayPref('homeContinueSize');
     const updatedSize = displayPref('homeUpdatedSize');
     const addedSize = displayPref('homeAddedSize');
     const allDisabled = continueSize === 0 && updatedSize === 0 && addedSize === 0;
+    const skeletonCount = updatedSize > 0 ? homeSkeletonCount(updatedSize) : 0;
     renderShell('home', `<section id="home-libs"></section>
       <section id="home-continue" aria-live="polite"></section>
       <section id="home-updated" aria-live="polite">${updatedSize > 0 ? `
         <div class="section-block">
           <div class="section-head"><h2>最近更新</h2></div>
-          ${posterSkeletonGridHTML(8)}
+          ${posterSkeletonGridHTML(skeletonCount)}
         </div>` : ''}</section>
       <section id="home-added" aria-live="polite"></section>
       <section id="home-empty" aria-live="polite"></section>`);
-    function load(slot, fetchData, render) {
+    function load(slot, fetchData, render, afterRender) {
       fetchData().then((data) => {
         if (seq !== routeSeq) return;
         const target = document.getElementById(slot);
-        if (target) target.innerHTML = render(data);
+        if (target) {
+          target.innerHTML = render(data);
+          if (typeof afterRender === 'function') afterRender(target, data);
+        }
       }).catch((err) => {
         if (seq !== routeSeq) return;
         const target = document.getElementById(slot);
         if (!target) return;
         target.innerHTML = `<div class="empty-box">${esc(err.message)} <button type="button" class="btn btn-sm">重试</button></div>`;
-        target.querySelector('button').onclick = () => load(slot, fetchData, render);
+        target.querySelector('button').onclick = () => load(slot, fetchData, render, afterRender);
       });
     }
     const seriesURL = mergedWorks() ? '/admin/api/bookshelf/series?merge_bangumi=1&' : '/api/v1/series?';
@@ -1625,10 +1839,17 @@
       return html;
     });
     if (continueSize > 0) {
-      load('home-continue', () => api(`/admin/api/bookshelf/continue-reading?size=${continueSize}&merge_bangumi=${mergedWorks() ? '1' : '0'}`), renderHomeContinueHTML);
+      const continueFetchSize = homeContinueFetchSize(continueSize);
+      load(
+        'home-continue',
+        () => api(`/admin/api/bookshelf/continue-reading?size=${continueFetchSize}&merge_bangumi=${mergedWorks() ? '1' : '0'}`),
+        (res) => renderHomeContinueHTML(res, continueSize),
+        (target) => syncHomeSlotGrid(target, seq),
+      );
     }
     if (updatedSize > 0) {
-      load('home-updated', () => Promise.all([api(seriesURL + 'sort=lastModifiedDate,desc&size=' + updatedSize), libsReady]).then(([data]) => data), (res) => {
+      const updatedFetchSize = homePosterFetchSize(updatedSize);
+      load('home-updated', () => Promise.all([api(seriesURL + 'sort=lastModifiedDate,desc&size=' + updatedFetchSize), libsReady]).then(([data]) => data), (res) => {
         const updatedList = res?.content || [];
         let html = '';
         if (updatedList.length > 0) {
@@ -1638,15 +1859,16 @@
                 <h2>最近更新</h2>
                 <a href="/libraries?sort=lastModifiedDate,desc" data-nav class="more-link">更多 →</a>
               </div>
-              <div class="poster-grid">${updatedList.map((x) => seriesCardHTML(x)).join('')}</div>
+              <div class="poster-grid" data-home-grid="poster" data-home-target="${esc(String(updatedSize))}">${updatedList.map((x) => seriesCardHTML(x)).join('')}</div>
             </section>`;
         }
 
         return html;
-      });
+      }, (target) => syncHomeSlotGrid(target, seq));
     }
     if (addedSize > 0) {
-      load('home-added', () => Promise.all([api(seriesURL + 'sort=createdDate,desc&size=' + addedSize), libsReady]).then(([data]) => data), (res) => {
+      const addedFetchSize = homePosterFetchSize(addedSize);
+      load('home-added', () => Promise.all([api(seriesURL + 'sort=createdDate,desc&size=' + addedFetchSize), libsReady]).then(([data]) => data), (res) => {
         const addedList = res?.content || [];
         let html = '';
         if (addedList.length > 0) {
@@ -1656,27 +1878,33 @@
                 <h2>最新入库</h2>
                 <a href="/libraries?sort=createdDate,desc" data-nav class="more-link">更多 →</a>
               </div>
-              <div class="poster-grid">${addedList.map((x) => seriesCardHTML(x)).join('')}</div>
+              <div class="poster-grid" data-home-grid="poster" data-home-target="${esc(String(addedSize))}">${addedList.map((x) => seriesCardHTML(x)).join('')}</div>
             </section>`;
         }
 
         return html;
-      });
+      }, (target) => syncHomeSlotGrid(target, seq));
     }
   }
 
-  function renderHomeContinueHTML(res) {
-    const contGroups = res?.content || [];
-    if (contGroups.length === 0) return '';
+  function renderHomeContinueHTML(res, targetSize = null) {
+    const validGroups = (res?.content || []).filter((g) => {
+      const rawBook = (g && g.primary) || g;
+      return Boolean(rawBook && rawBook.id);
+    });
+    if (validGroups.length === 0) return '';
+    const resolvedTarget = Number(targetSize) > 0
+      ? Math.floor(Number(targetSize))
+      : (typeof displayPref === 'function' ? Number(displayPref('homeContinueSize')) || validGroups.length : validGroups.length);
+    const totalInProgress = Math.max(validGroups.length, Number(res?.totalElements || 0));
     return `
       <section class="section-block">
         <div class="section-head">
           <h2>继续阅读</h2>
         </div>
-        <div class="continue-grid">
-          ${contGroups.map((g) => {
+        <div class="continue-grid" data-home-grid="continue" data-home-target="${esc(String(resolvedTarget))}" data-home-total="${esc(String(totalInProgress))}">
+          ${validGroups.map((g) => {
             const rawBook = (g && g.primary) || g;
-            if (!rawBook || !rawBook.id) return '';
             const b = typeof mergePendingBookProgress === 'function' ? mergePendingBookProgress(rawBook) : rawBook;
             const rp = b.readProgress;
             const completed = Boolean(rp && rp.completed);
@@ -1711,6 +1939,244 @@
           }).join('')}
         </div>
       </section>`;
+  }
+
+  let homeGridObserver = null;
+  let homeGridObserverSeq = -1;
+  let homeGridResizeHandler = null;
+  const homeGridObservedSlots = new Map();
+
+  function homePosterFetchSize(targetSize) {
+    const n = Math.max(0, Math.floor(Number(targetSize) || 0));
+    if (n <= 0) return 0;
+    return Math.min(48, n + 8);
+  }
+
+  function homeContinueFetchSize(targetSize) {
+    const n = Math.max(0, Math.floor(Number(targetSize) || 0));
+    if (n <= 0) return 0;
+    return Math.min(32, n + 4);
+  }
+
+  function measureGridColumns(gridEl, kind = '') {
+    const isContinue = kind === 'continue' || Boolean(
+      gridEl && (
+        (gridEl.classList && typeof gridEl.classList.contains === 'function' && gridEl.classList.contains('continue-grid')) ||
+        String(gridEl.className || '').split(/\s+/).includes('continue-grid')
+      ),
+    );
+    const getCS = typeof getComputedStyle === 'function'
+      ? getComputedStyle
+      : (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' ? window.getComputedStyle : null);
+    if (gridEl && (gridEl.className || gridEl.nodeType === 1) && getCS) {
+      try {
+        const cs = getCS(gridEl);
+        const gtc = String((cs && cs.gridTemplateColumns) || '').trim();
+        if (gtc && gtc !== 'none' && !/repeat\(|minmax\(/i.test(gtc)) {
+          const tracks = gtc.split(/\s+/).filter(Boolean);
+          if (tracks.length > 0 && tracks.every((t) => /^\d+(?:\.\d+)?px$/i.test(t) && parseFloat(t) > 0)) {
+            return tracks.length;
+          }
+        }
+      } catch (_) {}
+    }
+    const winWidth = typeof window !== 'undefined' ? Number(window.innerWidth || 0) : 0;
+    const elWidth = gridEl ? Number(gridEl.clientWidth || 0) : 0;
+    const width = elWidth > 0 ? elWidth : winWidth;
+    if (!(width > 0)) return 1;
+    const narrow = (winWidth > 0 ? winWidth : width) <= 780;
+    if (isContinue) {
+      if (narrow) return 1;
+      return Math.max(1, Math.floor((width + 14) / (290 + 14)));
+    }
+    const minCol = narrow ? 132 : 164;
+    const gap = narrow ? 12 : 16;
+    return Math.max(1, Math.floor((width + gap) / (minCol + gap)));
+  }
+
+  function calcHomePosterVisibleCount(available, targetSize, cols) {
+    const avail = Math.max(0, Math.floor(Number(available) || 0));
+    const n = Math.max(0, Math.floor(Number(targetSize) || 0));
+    const c = Math.max(1, Math.floor(Number(cols) || 1));
+    if (avail === 0 || n === 0) return 0;
+    if (c <= 1) return Math.min(avail, n);
+    if (avail <= c) return avail;
+    const nearestRows = Math.max(1, Math.round(n / c));
+    const ideal = nearestRows * c;
+    if (avail >= ideal) return ideal;
+    return Math.max(c, Math.floor(avail / c) * c);
+  }
+
+  function calcHomeContinueVisibleCount(available, totalElements, targetSize, cols) {
+    const avail = Math.max(0, Math.floor(Number(available) || 0));
+    const n = Math.max(0, Math.floor(Number(targetSize) || 0));
+    const c = Math.max(1, Math.floor(Number(cols) || 1));
+    if (avail === 0 || n === 0) return 0;
+    const totalInProgress = Math.max(avail, Math.max(0, Math.floor(Number(totalElements) || 0)));
+    if (totalInProgress <= n) return avail;
+    if (c <= 1) return Math.min(avail, n);
+    if (avail < c) return avail;
+    const nearestRows = Math.max(1, Math.round(n / c));
+    const ideal = nearestRows * c;
+    if (avail >= ideal) return ideal;
+    return Math.max(c, Math.floor(avail / c) * c);
+  }
+
+  function homeSkeletonCount(targetSize) {
+    const n = Math.max(0, Math.floor(Number(targetSize) || 0));
+    if (n <= 0) return 0;
+    const host = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+      ? document.getElementById('page-content')
+      : null;
+    const winWidth = typeof window !== 'undefined' ? Number(window.innerWidth || 0) : 0;
+    const hostWidth = host ? Number(host.clientWidth || 0) : 0;
+    const shellWidth = hostWidth > 0 ? Math.min(1440, hostWidth) : Math.min(1440, winWidth);
+    const narrow = (winWidth > 0 ? winWidth : shellWidth) <= 780;
+    const padX = narrow ? 24 : 36;
+    const netWidth = shellWidth > 0 ? Math.max(0, shellWidth - padX) : 0;
+    const cols = measureGridColumns(netWidth > 0 ? { clientWidth: netWidth } : null, 'poster');
+    if (cols <= 1) return Math.min(8, n);
+    if (n < cols) return n;
+    const target = Math.min(n, Math.max(cols, 8));
+    const rows = Math.max(1, Math.round(target / cols));
+    if (rows * cols > n) {
+      return Math.max(cols, Math.floor(n / cols) * cols);
+    }
+    return rows * cols;
+  }
+
+  function alignHomeGridElement(gridEl) {
+    if (!gridEl) return 0;
+    const kind = (typeof gridEl.getAttribute === 'function' && gridEl.getAttribute('data-home-grid')) || '';
+    const targetSize = Number((typeof gridEl.getAttribute === 'function' && gridEl.getAttribute('data-home-target')) || 0);
+    if (!kind || !(targetSize > 0)) return 0;
+    const rawCards = gridEl.children
+      ? Array.from(gridEl.children)
+      : (typeof gridEl.querySelectorAll === 'function'
+        ? Array.from(gridEl.querySelectorAll(kind === 'continue' ? '.continue-card' : '.poster-card'))
+        : []);
+    if (rawCards.length === 0) return 0;
+    const cols = measureGridColumns(gridEl, kind);
+    let visibleCount;
+    if (kind === 'continue') {
+      const totalElements = Number((typeof gridEl.getAttribute === 'function' && gridEl.getAttribute('data-home-total')) || 0);
+      visibleCount = calcHomeContinueVisibleCount(rawCards.length, totalElements, targetSize, cols);
+    } else {
+      visibleCount = calcHomePosterVisibleCount(rawCards.length, targetSize, cols);
+    }
+    for (let i = 0; i < rawCards.length; i += 1) {
+      const shouldHide = i >= visibleCount;
+      if (rawCards[i].hidden !== shouldHide) {
+        rawCards[i].hidden = shouldHide;
+      }
+    }
+    return visibleCount;
+  }
+
+  function isHomeGridRouteActive(expectedSeq) {
+    if (expectedSeq !== routeSeq) return false;
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return false;
+    const anchor = document.getElementById('home-updated');
+    return Boolean(anchor && anchor.isConnected !== false);
+  }
+
+  function teardownHomeGridObserver() {
+    if (homeGridObserver) {
+      try { homeGridObserver.disconnect(); } catch (_) {}
+      homeGridObserver = null;
+    }
+    homeGridObserverSeq = -1;
+    homeGridObservedSlots.clear();
+    if (homeGridResizeHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      try { window.removeEventListener('resize', homeGridResizeHandler); } catch (_) {}
+      homeGridResizeHandler = null;
+    }
+  }
+
+  function observeHomeGrid(gridEl, seq, slotKey = '') {
+    if (!gridEl || !isHomeGridRouteActive(seq)) {
+      if (seq !== routeSeq) teardownHomeGridObserver();
+      return;
+    }
+    const RO = typeof ResizeObserver === 'function'
+      ? ResizeObserver
+      : (typeof window !== 'undefined' && typeof window.ResizeObserver === 'function' ? window.ResizeObserver : null);
+    if (RO) {
+      if (!homeGridObserver || homeGridObserverSeq !== seq) {
+        teardownHomeGridObserver();
+        homeGridObserverSeq = seq;
+        homeGridObserver = new RO((entries) => {
+          if (!isHomeGridRouteActive(seq)) {
+            teardownHomeGridObserver();
+            return;
+          }
+          const list = Array.isArray(entries) ? entries : [];
+          for (let i = 0; i < list.length; i += 1) {
+            const target = list[i] && list[i].target;
+            if (target && target.isConnected !== false) {
+              alignHomeGridElement(target);
+            }
+          }
+        });
+      }
+      if (slotKey) {
+        const prev = homeGridObservedSlots.get(slotKey);
+        if (prev && prev !== gridEl && typeof homeGridObserver.unobserve === 'function') {
+          try { homeGridObserver.unobserve(prev); } catch (_) {}
+        }
+        homeGridObservedSlots.set(slotKey, gridEl);
+      }
+      homeGridObserver.observe(gridEl);
+      return;
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      if (homeGridObserverSeq !== seq) {
+        teardownHomeGridObserver();
+        homeGridObserverSeq = seq;
+        homeGridResizeHandler = () => {
+          if (!isHomeGridRouteActive(seq)) {
+            teardownHomeGridObserver();
+            return;
+          }
+          ['home-continue', 'home-updated', 'home-added'].forEach((id) => {
+            const slot = document.getElementById(id);
+            const g = slot && typeof slot.querySelector === 'function' ? slot.querySelector('[data-home-grid]') : null;
+            if (g) alignHomeGridElement(g);
+          });
+        };
+        window.addEventListener('resize', homeGridResizeHandler);
+      }
+    }
+  }
+
+  function syncHomeSlotGrid(slotEl, seq) {
+    if (!slotEl || typeof slotEl.querySelector !== 'function') return;
+    const slotKey = slotEl.id || '';
+    const unobserveSlot = () => {
+      if (!slotKey || !homeGridObservedSlots.has(slotKey)) return;
+      const prev = homeGridObservedSlots.get(slotKey);
+      if (prev && homeGridObserver && typeof homeGridObserver.unobserve === 'function') {
+        try { homeGridObserver.unobserve(prev); } catch (_) {}
+      }
+      homeGridObservedSlots.delete(slotKey);
+    };
+    const gridEl = slotEl.querySelector('[data-home-grid]');
+    if (!gridEl) {
+      unobserveSlot();
+      return;
+    }
+    const kind = (typeof gridEl.getAttribute === 'function' && gridEl.getAttribute('data-home-grid')) || '';
+    const cards = gridEl.children
+      ? Array.from(gridEl.children)
+      : (typeof gridEl.querySelectorAll === 'function'
+        ? Array.from(gridEl.querySelectorAll(kind === 'continue' ? '.continue-card' : '.poster-card'))
+        : []);
+    if (cards.length === 0) {
+      unobserveSlot();
+      return;
+    }
+    alignHomeGridElement(gridEl);
+    observeHomeGrid(gridEl, seq, slotKey);
   }
 
   // --- Libraries Browse View ---
@@ -7576,7 +8042,7 @@
   function extUploadPaneHTML(prefix) {
     return `
       <div class="extmeta-upload-notice">
-        <strong>反向代理与大文件提示：</strong>经 Nginx 等反向代理上传时，可能受 <code>client_max_body_size</code> 或请求超时限制拦截；若离线数据库达数 GB，推荐切换至「本机路径 / 远程 URL」标签直接使用本机路径挂载 (<code>localPath</code>)。
+        <strong>大文件与反向代理提示：</strong>超过 20 MiB 的文件将自动按 20 MiB 分片流式上传（兼容 Cloudflare 及常见反向代理 <code>client_max_body_size</code> 限制，单分片支持失败自动重试）；若服务端与离线库位于同一主机，也可切换至「本机路径 / 远程 URL」直接挂载 (<code>localPath</code>)。
       </div>
       <div class="field" style="margin-bottom:0">
         <label for="${esc(prefix)}-upload-file">选择离线包或数据库文件（支持 <code>.sqlite</code> / <code>.sqlite3</code> / <code>.db</code> / <code>.zip</code> / <code>.gz</code> / <code>.zst</code>）</label>
@@ -7588,6 +8054,32 @@
         <div class="progress-track"><span id="${esc(prefix)}-upload-bar" style="width:0%"></span></div>
       </div>
     `;
+  }
+
+  function buildExtUploadCompletePayload(orderedFields) {
+    const payload = {};
+    (orderedFields || []).forEach(([k, v]) => {
+      if (v == null) return;
+      if (k === 'enabled' || k === 'importCovers') {
+        if (typeof v === 'boolean') {
+          payload[k] = v;
+        } else {
+          const lower = String(v).trim().toLowerCase();
+          if (lower === 'true') payload[k] = true;
+          else if (lower === 'false') payload[k] = false;
+        }
+        return;
+      }
+      if (typeof v === 'boolean') {
+        payload[k] = v;
+        return;
+      }
+      const str = String(v);
+      if (k === 'tagDictSourceId' || str !== '') {
+        payload[k] = str;
+      }
+    });
+    return payload;
   }
 
   function bindExtUploadPane({ prefix, uploadBtnId, getOrderedFields, onSuccess }) {
@@ -7615,15 +8107,8 @@
           toast('请先选择要上传的 SQLite 或离线压缩包文件', 'error');
           return;
         }
-        const fd = new FormData();
         const orderedFields = typeof getOrderedFields === 'function' ? getOrderedFields(file) : [];
-        orderedFields.forEach(([k, v]) => {
-          if (v != null && (k === 'tagDictSourceId' || String(v) !== '')) {
-            fd.append(k, String(v));
-          }
-        });
-        // Append file part last so the backend can stream directly without temp spill.
-        fd.append('file', file);
+        const useChunked = Number(file.size || 0) > CHUNKED_UPLOAD_THRESHOLD;
 
         uploadBtn.disabled = true;
         if (progWrap) progWrap.style.display = '';
@@ -7631,26 +8116,58 @@
         if (progStatus) progStatus.textContent = `准备上传 ${file.name}…`;
 
         try {
-          const res = await xhrUploadFormData('/admin/api/metadata/sources/upload', fd, {
-            onProgress: ({ loaded, total, computable, pct }) => {
-              if (progBar) progBar.style.width = `${computable ? pct : 35}%`;
-              if (progStatus) {
-                if (computable && loaded >= total) {
-                  progStatus.textContent = `已上传 100%（${fmtBytes(total)}），服务端正在探测格式并建立索引…`;
-                } else if (computable) {
-                  progStatus.textContent = `正在上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）`;
-                } else {
-                  progStatus.textContent = `正在上传：${fmtBytes(loaded)}…`;
+          let res;
+          if (useChunked) {
+            res = await uploadFileInChunks({
+              baseURL: '/admin/api/metadata/sources/upload',
+              file,
+              completeBody: buildExtUploadCompletePayload(orderedFields),
+              isCurrent: () => Boolean(uploadBtn && uploadBtn.isConnected),
+              onProgress: ({ loaded, total, pct, partIndex, totalParts }) => {
+                if (!uploadBtn.isConnected) return;
+                if (progBar) progBar.style.width = `${pct}%`;
+                if (progStatus) {
+                  const partSuffix = totalParts > 1 ? ` · 分片 ${partIndex + 1}/${totalParts}` : '';
+                  progStatus.textContent = `正在分片上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}${partSuffix}）`;
                 }
+              },
+              onCompleting: () => {
+                if (!uploadBtn.isConnected) return;
+                if (progBar) progBar.style.width = '100%';
+                if (progStatus) progStatus.textContent = '已上传 100%，服务端正在合并校验并建立索引…';
+              },
+            });
+          } else {
+            const fd = new FormData();
+            orderedFields.forEach(([k, v]) => {
+              if (v != null && (k === 'tagDictSourceId' || String(v) !== '')) {
+                fd.append(k, String(v));
               }
-            },
-          });
+            });
+            // Append file part last so the backend can stream directly without temp spill.
+            fd.append('file', file);
+            res = await xhrUploadFormData('/admin/api/metadata/sources/upload', fd, {
+              onProgress: ({ loaded, total, computable, pct }) => {
+                if (progBar) progBar.style.width = `${computable ? pct : 35}%`;
+                if (progStatus) {
+                  if (computable && loaded >= total) {
+                    progStatus.textContent = `已上传 100%（${fmtBytes(total)}），服务端正在探测格式并建立索引…`;
+                  } else if (computable) {
+                    progStatus.textContent = `正在上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）`;
+                  } else {
+                    progStatus.textContent = `正在上传：${fmtBytes(loaded)}…`;
+                  }
+                }
+              },
+            });
+          }
           if (!uploadBtn.isConnected) return;
           const sf = extSchemaFormatMeta(res);
           toast(`离线数据源已上传并导入${sf.label ? ` (${sf.label})` : ''}`);
           closeModal();
           if (onSuccess) onSuccess(res);
         } catch (err) {
+          if (err && err.name === 'AbortError') return;
           if (uploadBtn.isConnected) uploadBtn.disabled = false;
           if (progStatus) progStatus.textContent = `上传失败：${err.message}`;
           toast(err.message, 'error');
@@ -12251,20 +12768,59 @@
           toast('文件超过单本上限或剩余配额', 'error');
           return;
         }
-        const body = new FormData(form);
-        body.set('file', file);
-        body.set('convertToKepub', String(form.elements.convertToKepub.checked));
+        const convertToKepub = Boolean(form.elements.convertToKepub.checked);
+        const targetDeviceId = String(form.elements.targetDeviceId.value || '');
         const button = form.querySelector('button');
         const status = form.querySelector('[role="status"]');
         button.disabled = true;
         status.textContent = '正在上传并处理 EPUB…';
         try {
-          await api(`${koboSendAPI}/upload`, { method: 'POST', body, isCurrent });
+          if (Number(file.size || 0) > CHUNKED_UPLOAD_THRESHOLD) {
+            await uploadFileInChunks({
+              baseURL: `${koboSendAPI}/upload`,
+              file,
+              initBody: { convertToKepub, targetDeviceId },
+              completeBody: { convertToKepub, targetDeviceId },
+              isCurrent,
+              onProgress: ({ loaded, total, pct }) => {
+                if (!isCurrent()) return;
+                status.textContent = `正在分片上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）…`;
+              },
+              onCompleting: () => {
+                if (!isCurrent()) return;
+                status.textContent = '已上传 100%，正在解析转换 EPUB…';
+              },
+            });
+          } else {
+            const body = new FormData();
+            body.append('convertToKepub', String(convertToKepub));
+            body.append('targetDeviceId', targetDeviceId);
+            body.append('file', file);
+            const hasXHR = typeof XMLHttpRequest === 'function' ||
+              (typeof window !== 'undefined' && typeof window.XMLHttpRequest === 'function');
+            if (typeof xhrUploadFormData === 'function' && hasXHR) {
+              await xhrUploadFormData(`${koboSendAPI}/upload`, body, {
+                onProgress: ({ loaded, total, computable, pct }) => {
+                  if (!isCurrent()) return;
+                  if (computable && loaded >= total) {
+                    status.textContent = '已上传 100%，正在解析转换 EPUB…';
+                  } else if (computable) {
+                    status.textContent = `正在上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）…`;
+                  } else {
+                    status.textContent = `正在上传：${fmtBytes(loaded)}…`;
+                  }
+                },
+              });
+            } else {
+              await api(`${koboSendAPI}/upload`, { method: 'POST', body, isCurrent });
+            }
+          }
+          if (!isCurrent()) return;
           await load();
           toast('上传成功');
         } catch (err) {
-          if (err.name !== 'AbortError') status.textContent = err.message;
-          button.disabled = false;
+          if (err.name !== 'AbortError' && isCurrent()) status.textContent = err.message;
+          if (isCurrent()) button.disabled = false;
         }
       };
       panel.querySelectorAll('[data-kobo-delete-upload]').forEach(button => {
@@ -14080,12 +14636,16 @@
         const continueSize = displayPref('homeContinueSize');
         const contEl = document.getElementById('home-continue');
         if (continueSize > 0 && contEl) {
+          const fetchSize = typeof homeContinueFetchSize === 'function' ? homeContinueFetchSize(continueSize) : continueSize;
           tasks.push(
-            api(`/admin/api/bookshelf/continue-reading?size=${continueSize}&merge_bangumi=${mergedWorks() ? '1' : '0'}`, opts)
+            api(`/admin/api/bookshelf/continue-reading?size=${fetchSize}&merge_bangumi=${mergedWorks() ? '1' : '0'}`, opts)
               .then((res) => {
                 if (!isStillCurrent()) return;
                 const slot = document.getElementById('home-continue');
-                if (slot) slot.innerHTML = renderHomeContinueHTML(res);
+                if (slot) {
+                  slot.innerHTML = renderHomeContinueHTML(res, continueSize);
+                  if (typeof syncHomeSlotGrid === 'function') syncHomeSlotGrid(slot, seq);
+                }
               })
               .catch((err) => {
                 if (failOnAccessError) throw err;
@@ -14348,6 +14908,9 @@
     }
     if (typeof teardownShelfObserver === 'function') {
       try { teardownShelfObserver(); } catch (_) { /* ignore */ }
+    }
+    if (typeof teardownHomeGridObserver === 'function') {
+      try { teardownHomeGridObserver(); } catch (_) { /* ignore */ }
     }
     state.seriesBooks = null;
     state.libraries = [];
@@ -14775,6 +15338,7 @@
     closeActionMenu();
     if (state.pollFn) stopPolling();
     teardownShelfObserver();
+    if (typeof teardownHomeGridObserver === 'function') teardownHomeGridObserver();
     closeConfirmModal(false);
     const prevUserId = (state.auth && state.auth.userId) || '';
     const prevAuthenticated = Boolean(state.auth && state.auth.authenticated);

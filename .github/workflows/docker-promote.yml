@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Stable GitHub release tag, e.g. v2.0.0
+        description: Stable GitHub release tag, e.g. v3.8.0
         required: true
         type: string
       digest:
@@ -24,9 +24,12 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
-      IMAGE: blacktal/fake-komga-115
+      PRIMARY_IMAGE: xjogger/mangaalpha
+      LEGACY_IMAGE: blacktal/fake-komga-115
       RELEASE_TAG: ${{ inputs.version }}
       IMAGE_DIGEST: ${{ inputs.digest }}
+      PRIMARY_SUMMARY: Komga-compatible manga server for 115, Local/SMB & WebDAV with built-in reader and Bangumi
+      LEGACY_SUMMARY: Legacy mirror of xjogger/mangaalpha - migrate to xjogger/mangaalpha (identical builds & tags)
     steps:
       - name: Verify the stable GitHub release and its assets
         shell: bash
@@ -62,26 +65,110 @@ jobs:
               )
             '
 
+      - uses: actions/checkout@v5
+
+      - name: Validate Docker Hub README files locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/sync-dockerhub-readme.py \
+            --repo "$PRIMARY_IMAGE" \
+            --readme docker/DOCKERHUB_README.md \
+            --summary "$PRIMARY_SUMMARY" \
+            --dry-run
+          python3 scripts/sync-dockerhub-readme.py \
+            --repo "$LEGACY_IMAGE" \
+            --readme docker/DOCKERHUB_LEGACY_README.md \
+            --summary "$LEGACY_SUMMARY" \
+            --dry-run
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Log in to Docker Hub
+      - name: Log in to Docker Hub (xjogger)
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_XJOGGER_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_XJOGGER_TOKEN }}
+
+      - name: Verify both repositories before promoting
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify_repo() {
+            local repo="$1"
+            local out="$2"
+            docker buildx imagetools inspect "${repo}:${RELEASE_TAG}" --raw > "$out"
+            local actual="sha256:$(sha256sum "$out" | cut -d ' ' -f 1)"
+            test "$actual" = "$IMAGE_DIGEST"
+            jq -e '
+              any(.manifests[]?; .platform.os == "linux" and .platform.architecture == "amd64") and
+              any(.manifests[]?; .platform.os == "linux" and .platform.architecture == "arm64")
+            ' "$out"
+          }
+          verify_repo "$PRIMARY_IMAGE" primary-release-index.json
+          verify_repo "$LEGACY_IMAGE" legacy-release-index.json
+          cmp -s primary-release-index.json legacy-release-index.json
+
+      - name: Promote xjogger/mangaalpha:latest
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "${PRIMARY_IMAGE}:latest" "${PRIMARY_IMAGE}@${IMAGE_DIGEST}"
+          docker buildx imagetools inspect "${PRIMARY_IMAGE}:latest" --raw > primary-latest-index.json
+          cmp -s primary-release-index.json primary-latest-index.json
+
+      - name: Log in to Docker Hub (blacktal)
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Verify and promote the published multi-platform image
+      - name: Promote blacktal/fake-komga-115:latest
         shell: bash
         run: |
           set -euo pipefail
-          docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG" --raw > release-index.json
-          actual="sha256:$(sha256sum release-index.json | cut -d ' ' -f 1)"
-          test "$actual" = "$IMAGE_DIGEST"
-          jq -e '
-            any(.manifests[]?; .platform.os == "linux" and .platform.architecture == "amd64") and
-            any(.manifests[]?; .platform.os == "linux" and .platform.architecture == "arm64")
-          ' release-index.json
-          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$IMAGE_DIGEST"
-          docker buildx imagetools inspect "$IMAGE:latest" --raw > latest-index.json
-          cmp -s release-index.json latest-index.json
+          docker buildx imagetools create --tag "${LEGACY_IMAGE}:latest" "${LEGACY_IMAGE}@${IMAGE_DIGEST}"
+          docker buildx imagetools inspect "${LEGACY_IMAGE}:latest" --raw > legacy-latest-index.json
+          cmp -s legacy-release-index.json legacy-latest-index.json
+          cmp -s primary-latest-index.json legacy-latest-index.json
+
+      - name: Sync Docker Hub README (xjogger/mangaalpha)
+        shell: bash
+        env:
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_XJOGGER_USERNAME }}
+          DOCKERHUB_PASS: ${{ secrets.DOCKERHUB_XJOGGER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! python3 scripts/sync-dockerhub-readme.py \
+            --repo "$PRIMARY_IMAGE" \
+            --readme docker/DOCKERHUB_README.md \
+            --summary "$PRIMARY_SUMMARY"; then
+            echo "::warning::Failed to sync primary Docker Hub README for ${PRIMARY_IMAGE}; image tag promotion succeeded."
+          fi
+
+      - name: Sync Docker Hub README (blacktal/fake-komga-115)
+        shell: bash
+        env:
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! python3 scripts/sync-dockerhub-readme.py \
+            --repo "$LEGACY_IMAGE" \
+            --readme docker/DOCKERHUB_LEGACY_README.md \
+            --summary "$LEGACY_SUMMARY"; then
+            echo "::warning::Failed to sync legacy Docker Hub README for ${LEGACY_IMAGE}; image tag promotion succeeded."
+          fi
+
+      - name: Write promotion summary
+        shell: bash
+        run: |
+          {
+            echo "### Docker \`latest\` Promotion Summary"
+            echo ""
+            echo "- **Version**: \`${RELEASE_TAG}\`"
+            echo "- **Verified Digest**: \`${IMAGE_DIGEST}\`"
+            echo "- **Primary**: \`${PRIMARY_IMAGE}:latest\`"
+            echo "- **Legacy Mirror**: \`${LEGACY_IMAGE}:latest\`"
+          } >> "$GITHUB_STEP_SUMMARY"

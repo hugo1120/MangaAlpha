@@ -49,6 +49,7 @@ ARG VERSION=dev
 LABEL org.opencontainers.image.title="MangaAlpha" \
       org.opencontainers.image.description="Komga-compatible manga server for 115 Open API, Local directories, and WebDAV with built-in bookshelf, reader, and Bangumi metadata" \
       org.opencontainers.image.source="https://github.com/xJogger/MangaAlpha" \
+      org.opencontainers.image.url="https://malpha.cc" \
       org.opencontainers.image.licenses="MIT AND MPL-2.0" \
       org.opencontainers.image.version="${VERSION}"
 

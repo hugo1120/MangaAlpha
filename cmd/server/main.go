@@ -41,7 +41,7 @@ func main() {
 		trustedProxies = flag.String(
 			"trusted-proxies",
 			envOr("FK115_TRUSTED_PROXIES", ""),
-			"comma-separated trusted reverse proxy IPs/CIDRs (default: loopback and private networks; use 'none' to disable)",
+			"comma-separated trusted reverse proxy IPs/CIDRs or presets ('default'/'private', 'cloudflare', 'none'; empty defaults to loopback and private networks)",
 		)
 		showVersion = flag.Bool("version", false, "print version and exit")
 		waitPID     = flag.Int("wait-pid", 0, "internal: wait for previous process PID to exit before starting")

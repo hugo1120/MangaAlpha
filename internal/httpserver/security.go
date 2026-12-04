@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -29,8 +30,52 @@ var defaultTrustedProxyCIDRs = []string{
 	"fc00::/7",
 }
 
+var cloudflareTrustedProxyCIDRs = []string{
+	// Official Cloudflare IPv4 ranges
+	"173.245.48.0/20",
+	"103.21.244.0/22",
+	"103.22.200.0/22",
+	"103.31.4.0/22",
+	"141.101.64.0/18",
+	"108.162.192.0/18",
+	"190.93.240.0/20",
+	"188.114.96.0/20",
+	"197.234.240.0/22",
+	"198.41.128.0/17",
+	"162.158.0.0/15",
+	"104.16.0.0/13",
+	"104.24.0.0/14",
+	"172.64.0.0/13",
+	"131.0.72.0/22",
+	// Official Cloudflare IPv6 ranges
+	"2400:cb00::/32",
+	"2606:4700::/32",
+	"2803:f800::/32",
+	"2405:b500::/32",
+	"2405:8100::/32",
+	"2a06:98c0::/29",
+	"2c0f:f248::/32",
+}
+
 type trustedProxyChecker struct {
-	prefixes []netip.Prefix
+	prefixes           []netip.Prefix
+	cloudflarePreset   bool
+	cloudflarePrefixes []netip.Prefix
+}
+
+func parseTrustedProxyPrefixes(items []string) []netip.Prefix {
+	prefixes := make([]netip.Prefix, 0, len(items))
+	for _, item := range items {
+		if pfx, err := netip.ParsePrefix(item); err == nil {
+			prefixes = append(prefixes, pfx.Masked())
+			continue
+		}
+		if addr, err := netip.ParseAddr(item); err == nil {
+			addr = addr.Unmap()
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return prefixes
 }
 
 func newTrustedProxyChecker(raw string) *trustedProxyChecker {
@@ -39,27 +84,31 @@ func newTrustedProxyChecker(raw string) *trustedProxyChecker {
 		return &trustedProxyChecker{}
 	}
 	var items []string
+	var cloudflarePreset bool
 	if raw == "" {
 		items = defaultTrustedProxyCIDRs
 	} else {
 		for _, part := range strings.Split(raw, ",") {
-			if p := strings.TrimSpace(part); p != "" {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			switch strings.ToLower(p) {
+			case "default", "private":
+				items = append(items, defaultTrustedProxyCIDRs...)
+			case "cloudflare":
+				cloudflarePreset = true
+				items = append(items, cloudflareTrustedProxyCIDRs...)
+			default:
 				items = append(items, p)
 			}
 		}
 	}
-	checker := &trustedProxyChecker{prefixes: make([]netip.Prefix, 0, len(items))}
-	for _, item := range items {
-		if pfx, err := netip.ParsePrefix(item); err == nil {
-			checker.prefixes = append(checker.prefixes, pfx.Masked())
-			continue
-		}
-		if addr, err := netip.ParseAddr(item); err == nil {
-			addr = addr.Unmap()
-			checker.prefixes = append(checker.prefixes, netip.PrefixFrom(addr, addr.BitLen()))
-		}
+	return &trustedProxyChecker{
+		prefixes:           parseTrustedProxyPrefixes(items),
+		cloudflarePreset:   cloudflarePreset,
+		cloudflarePrefixes: parseTrustedProxyPrefixes(cloudflareTrustedProxyCIDRs),
 	}
-	return checker
 }
 
 func (c *trustedProxyChecker) isTrustedAddr(addr netip.Addr) bool {
@@ -69,6 +118,22 @@ func (c *trustedProxyChecker) isTrustedAddr(addr netip.Addr) bool {
 	addr = addr.Unmap()
 	for _, pfx := range c.prefixes {
 		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *trustedProxyChecker) isCloudflareTrusted(remoteAddr netip.Addr) bool {
+	if !c.isTrustedAddr(remoteAddr) {
+		return false
+	}
+	if c.cloudflarePreset {
+		return true
+	}
+	remoteAddr = remoteAddr.Unmap()
+	for _, pfx := range c.cloudflarePrefixes {
+		if pfx.Contains(remoteAddr) {
 			return true
 		}
 	}
@@ -103,6 +168,22 @@ func (c *trustedProxyChecker) isTrustedRequest(r *http.Request) bool {
 	return ok && c.isTrustedAddr(addr)
 }
 
+func parseSingleHeaderIP(raw string) (netip.Addr, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, ", \t\r\n") {
+		return netip.Addr{}, false
+	}
+	raw = strings.Trim(raw, "[]")
+	if zone := strings.IndexByte(raw, '%'); zone >= 0 {
+		raw = raw[:zone]
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
 func (c *trustedProxyChecker) clientIP(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -114,6 +195,8 @@ func (c *trustedProxyChecker) clientIP(r *http.Request) string {
 	if !c.isTrustedAddr(peerAddr) {
 		return peerAddr.String()
 	}
+	var firstXFF netip.Addr
+	var hasFirstXFF bool
 	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 		parts := strings.Split(xff, ",")
 		// Walk right-to-left and stop at the rightmost non-trusted proxy IP.
@@ -126,6 +209,15 @@ func (c *trustedProxyChecker) clientIP(r *http.Request) string {
 		}
 		for _, part := range parts {
 			if addr, ok := parseRemoteAddrIP(part); ok {
+				firstXFF = addr
+				hasFirstXFF = true
+				break
+			}
+		}
+	}
+	if c.isCloudflareTrusted(peerAddr) {
+		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+			if addr, ok := parseSingleHeaderIP(cfIP); ok && !c.isTrustedAddr(addr) {
 				return addr.String()
 			}
 		}
@@ -134,6 +226,9 @@ func (c *trustedProxyChecker) clientIP(r *http.Request) string {
 		if addr, ok := parseRemoteAddrIP(xri); ok {
 			return addr.String()
 		}
+	}
+	if hasFirstXFF {
+		return firstXFF.String()
 	}
 	return peerAddr.String()
 }
@@ -145,11 +240,35 @@ func (s *Server) isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if s != nil && s.trustedProxies != nil && !s.trustedProxies.isTrustedRequest(r) {
+	if s == nil || s.trustedProxies == nil {
+		return false
+	}
+	peerAddr, ok := parseRemoteAddrIP(r.RemoteAddr)
+	if !ok || !s.trustedProxies.isTrustedAddr(peerAddr) {
 		return false
 	}
 	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
-	return strings.EqualFold(proto, "https")
+	if strings.EqualFold(proto, "https") {
+		return true
+	}
+	if !s.trustedProxies.isCloudflareTrusted(peerAddr) {
+		return false
+	}
+	return isCFVisitorHTTPS(r.Header.Get("CF-Visitor"))
+}
+
+func isCFVisitorHTTPS(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 256 {
+		return false
+	}
+	var visitor struct {
+		Scheme string `json:"scheme"`
+	}
+	if err := json.Unmarshal([]byte(raw), &visitor); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(visitor.Scheme), "https")
 }
 
 // --- Auth Brute-Force Rate Limiter ---
@@ -330,6 +449,65 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 			h.Set("Referrer-Policy", "same-origin")
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+type defaultCacheControlWriter struct {
+	http.ResponseWriter
+	cacheControl string
+	wroteHeader  bool
+}
+
+func (w *defaultCacheControlWriter) applyDefault() {
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", w.cacheControl)
+	}
+}
+
+func (w *defaultCacheControlWriter) WriteHeader(status int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.applyDefault()
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *defaultCacheControlWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.applyDefault()
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *defaultCacheControlWriter) Flush() {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.applyDefault()
+	}
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *defaultCacheControlWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func defaultAPICacheControlMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAPIRequestPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		cw := &defaultCacheControlWriter{
+			ResponseWriter: w,
+			cacheControl:   "private, no-store",
+		}
+		next.ServeHTTP(cw, r)
+		if !cw.wroteHeader {
+			cw.applyDefault()
+		}
 	})
 }
 

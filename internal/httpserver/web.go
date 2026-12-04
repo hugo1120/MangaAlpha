@@ -15,15 +15,13 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/id"
 )
 
-func (s *Server) webStyles(w http.ResponseWriter, _ *http.Request) {
-	data, err := staticFiles.ReadFile("static/web.css")
-	if err != nil {
+func (s *Server) webStyles(w http.ResponseWriter, r *http.Request) {
+	if len(webCSSAsset.data) == 0 {
 		http.Error(w, "stylesheet unavailable", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
-	_, _ = w.Write(data)
+	serveValidatedAsset(w, r, webCSSAsset, "public, max-age=3600")
 }
 
 func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {

@@ -186,7 +186,7 @@ func writeOPDSFeed(w http.ResponseWriter, feed opdsFeed) {
 		ct = opdsMIMEFeedAcq
 	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.Bytes())

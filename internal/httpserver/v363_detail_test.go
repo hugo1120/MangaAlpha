@@ -31,10 +31,14 @@ func TestV363StaticUIConditionalRequests(t *testing.T) {
 				req.Header.Set("If-None-Match", etag)
 				return f.serve(t, req, status)
 			}
+			wantCache := "no-cache"
+			if path == "/" {
+				wantCache = "private, no-cache"
+			}
 			plain := get("", "", http.StatusOK)
 			sum := sha256.Sum256(plain.Body.Bytes())
 			etag := fmt.Sprintf(`"sha256-%x"`, sum[:8])
-			if plain.Header().Get("ETag") != etag || plain.Header().Get("Cache-Control") != "no-cache" {
+			if plain.Header().Get("ETag") != etag || plain.Header().Get("Cache-Control") != wantCache {
 				t.Fatalf("uncompressed headers = %v", plain.Header())
 			}
 			for _, encoding := range []string{"", "gzip"} {
@@ -47,7 +51,7 @@ func TestV363StaticUIConditionalRequests(t *testing.T) {
 				match := `"unrelated", W/` + strings.TrimSuffix(etag, `"`) + `-gzip"`
 				hit := get(encoding, match, http.StatusNotModified)
 				if hit.Body.Len() != 0 || hit.Header().Get("ETag") != first.Header().Get("ETag") ||
-					hit.Header().Get("Cache-Control") != "no-cache" || hit.Header().Get("Vary") != "Accept-Encoding" {
+					hit.Header().Get("Cache-Control") != wantCache || hit.Header().Get("Vary") != "Accept-Encoding" {
 					t.Fatalf("conditional response has %d bytes and headers %v", hit.Body.Len(), hit.Header())
 				}
 			}
@@ -88,7 +92,7 @@ func TestVersionedShelfAssetsAndReaderEntry(t *testing.T) {
 	for _, path := range []string{"/reader/settings/reader", "/reader/index.html"} {
 		first := get(path, "", http.StatusOK)
 		etag := first.Header().Get("ETag")
-		if etag == "" || first.Header().Get("Cache-Control") != "no-cache" {
+		if etag == "" || first.Header().Get("Cache-Control") != "private, no-cache" {
 			t.Fatalf("reader entry %s headers = %v", path, first.Header())
 		}
 		cached := get(path, etag, http.StatusNotModified)

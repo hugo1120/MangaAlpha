@@ -76,6 +76,8 @@ type Server struct {
 	koboSettingsMu     sync.Mutex
 	koboUploadAccounts sync.Map // user ID -> *koboUploadAccount
 	koboHints          chan struct{}
+	chunkUploads       *chunkUploadStore
+	chunkUploadsOnce   sync.Once
 }
 
 type RuntimeInfo struct {
@@ -114,6 +116,7 @@ func New(
 		agentAuth:      newAgentAuthStore(),
 		placeholder:    makePlaceholder(),
 		koboHints:      make(chan struct{}, 4),
+		chunkUploads:   newChunkUploadStore(),
 		web:            template.Must(template.ParseFS(staticFiles, "static/web_*.html")),
 	}
 	s.router = s.routes()
@@ -242,6 +245,7 @@ func (s *Server) routes() chi.Router {
 	})
 	r.Use(s.requestLogger)
 	r.Use(securityHeadersMiddleware)
+	r.Use(defaultAPICacheControlMiddleware)
 	r.Use(staleServiceWorkerMiddleware)
 	r.Use(gzipMiddleware)
 	r.Use(s.authMiddleware)
@@ -250,6 +254,7 @@ func (s *Server) routes() chi.Router {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "mangaalpha"})
 	})
 	r.Get("/favicon.ico", s.serveFavicon)
+	r.Head("/favicon.ico", s.serveFavicon)
 
 	// Embedded Bookshelf + Auth + Admin SPA routes
 	r.Get("/", s.serveHome)
@@ -285,6 +290,7 @@ func (s *Server) routes() chi.Router {
 	r.Get("/ui/*", s.serveUIAsset)
 	r.Head("/ui/*", s.serveUIAsset)
 	r.Get("/assets/web.css", s.webStyles)
+	r.Head("/assets/web.css", s.webStyles)
 	r.Get("/ui/eink-login.css", s.serveEinkCSS)
 	r.Head("/ui/eink-login.css", s.serveEinkCSS)
 	r.Get("/ui/eink-login.js", s.serveEinkJS)
@@ -326,7 +332,7 @@ func (s *Server) routes() chi.Router {
 func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	serveValidatedAsset(w, r, shelfHTML, "no-cache")
+	serveValidatedAsset(w, r, shelfHTML, "private, no-cache")
 }
 
 func (s *Server) serveLibraryPageOrSPA(w http.ResponseWriter, r *http.Request) {
@@ -338,15 +344,13 @@ func (s *Server) serveLibraryPageOrSPA(w http.ResponseWriter, r *http.Request) {
 	s.serveSPA(w, r)
 }
 
-func (s *Server) serveFavicon(w http.ResponseWriter, _ *http.Request) {
-	data, err := staticFiles.ReadFile("static/ui/mangaalpha-icon.png")
-	if err != nil {
-		http.NotFound(w, nil)
+func (s *Server) serveFavicon(w http.ResponseWriter, r *http.Request) {
+	if len(faviconAsset.data) == 0 {
+		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	_, _ = w.Write(data)
+	serveValidatedAsset(w, r, faviconAsset, "public, max-age=86400")
 }
 
 // AppIconPNG returns the embedded MangaAlpha application icon PNG bytes (used by
@@ -462,7 +466,17 @@ var (
 	shelfAssetHashes     = loadShelfAssetHashes()
 	shelfHTML            = loadShelfHTML()
 	readerHTML           = loadReaderHTML()
+	faviconAsset         = loadStaticAsset("static/ui/mangaalpha-icon.png", "image/png")
+	webCSSAsset          = loadStaticAsset("static/web.css", "text/css; charset=utf-8")
 )
+
+func loadStaticAsset(embedPath, contentType string) uiAsset {
+	data, err := staticFiles.ReadFile(embedPath)
+	if err != nil {
+		return uiAsset{}
+	}
+	return newUIAsset(data, contentType)
+}
 
 func shortAssetHash(data []byte) string {
 	sum := sha256.Sum256(data)
@@ -744,7 +758,7 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	serveValidatedAsset(w, r, readerHTML, "no-cache")
+	serveValidatedAsset(w, r, readerHTML, "private, no-cache")
 }
 
 func staticContentType(rel string) string {

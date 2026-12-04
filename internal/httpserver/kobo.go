@@ -118,12 +118,9 @@ func (s *Server) koboBaseURL(r *http.Request) string {
 	if value, _ := s.store.GetSetting(r.Context(), "kobo_base_url"); value != "" {
 		return strings.TrimRight(value, "/")
 	}
-	proto := strings.TrimSpace(strings.SplitN(r.Header.Get("X-Forwarded-Proto"), ",", 2)[0])
-	if proto != "https" && proto != "http" {
-		proto = "http"
-		if r.TLS != nil {
-			proto = "https"
-		}
+	proto := "http"
+	if s.isHTTPSRequest(r) {
+		proto = "https"
 	}
 	return (&url.URL{Scheme: proto, Host: r.Host}).String()
 }

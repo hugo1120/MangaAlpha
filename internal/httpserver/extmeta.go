@@ -32,10 +32,10 @@ func (s *Server) metadataUploadTempDir() string {
 	return filepath.Join(s.runtime.DataDir, "extmeta", "tmp")
 }
 
-// CleanupMetadataUploads removes upload files left by an interrupted server.
-// Call it during startup, before accepting requests.
-func (s *Server) CleanupMetadataUploads() error {
-	dir := s.metadataUploadTempDir()
+func cleanupMetadataTempDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
 	info, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -52,10 +52,29 @@ func (s *Server) CleanupMetadataUploads() error {
 	}
 	var cleanupErr error
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), metadataUploadTempPrefix) {
-			continue
+		switch {
+		case entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), metadataUploadTempPrefix):
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
+		case entry.Type().IsDir() && strings.HasPrefix(entry.Name(), chunkUploadSessionPrefix):
+			if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
 		}
-		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+	}
+	return cleanupErr
+}
+
+// CleanupMetadataUploads removes upload files left by an interrupted server.
+// Call it during startup, before accepting requests.
+func (s *Server) CleanupMetadataUploads() error {
+	var cleanupErr error
+	if err := cleanupMetadataTempDir(s.metadataUploadTempDir()); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
+	}
+	if s.kobo != nil && s.kobo.UploadsDir != "" {
+		if err := cleanupChunkSessionDirs(s.koboUploadTempDir()); err != nil {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
@@ -72,6 +91,10 @@ func (s *Server) metadataRoutes(r chi.Router) {
 		r.Get("/metadata/sources", s.listMetadataSources)
 		r.Get("/metadata/sources/{sourceID}", s.getMetadataSource)
 		r.Post("/metadata/sources/upload", s.uploadMetadataSource)
+		r.Post("/metadata/sources/upload/init", s.initMetadataSourceChunkUpload)
+		r.Put("/metadata/sources/upload/{uploadID}/parts/{partIndex}", s.putMetadataSourceChunkPart)
+		r.Post("/metadata/sources/upload/{uploadID}/complete", s.completeMetadataSourceChunkUpload)
+		r.Delete("/metadata/sources/upload/{uploadID}", s.abortMetadataSourceChunkUpload)
 		r.Post("/metadata/sources", s.addMetadataSource)
 		r.Put("/metadata/sources/{sourceID}", s.updateMetadataSource)
 		r.Delete("/metadata/sources/{sourceID}", s.deleteMetadataSource)
@@ -419,15 +442,23 @@ func (s *Server) uploadMetadataSource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Missing uploaded metadata file.")
 		return
 	}
-	if kind := fields["kind"]; kind != "" && kind != extmeta.KindOfflineSQLite {
-		s.metadataError(w, extmeta.ErrInvalidConfig)
+	sourceID, cfg, err := buildMetadataUploadConfig(r, uploadFilename, fields)
+	if err != nil {
+		s.metadataError(w, err)
 		return
+	}
+
+	s.importUploadedMetadataFile(w, r, sourceID, uploadFilename, tempFilePath, cfg)
+}
+
+func buildMetadataUploadConfig(r *http.Request, uploadFilename string, fields map[string]string) (string, extmeta.SourceConfig, error) {
+	if kind := fields["kind"]; kind != "" && kind != extmeta.KindOfflineSQLite {
+		return "", extmeta.SourceConfig{}, extmeta.ErrInvalidConfig
 	}
 	sourceID := strings.TrimSpace(r.URL.Query().Get("sourceId"))
 	if id, supplied := fields["sourceId"]; supplied {
 		if sourceID != "" && id != sourceID {
-			s.metadataError(w, extmeta.ErrInvalidConfig)
-			return
+			return "", extmeta.SourceConfig{}, extmeta.ErrInvalidConfig
 		}
 		sourceID = id
 	}
@@ -444,22 +475,19 @@ func (s *Server) uploadMetadataSource(w http.ResponseWriter, r *http.Request) {
 	if v, ok := fields["enabled"]; ok {
 		enabled, valid := parseUploadBool(v)
 		if !valid {
-			s.metadataError(w, extmeta.ErrInvalidConfig)
-			return
+			return "", extmeta.SourceConfig{}, extmeta.ErrInvalidConfig
 		}
 		cfg.Enabled = &enabled
 	}
 	if v, ok := fields["importCovers"]; ok {
 		enabled, valid := parseUploadBool(v)
 		if !valid {
-			s.metadataError(w, extmeta.ErrInvalidConfig)
-			return
+			return "", extmeta.SourceConfig{}, extmeta.ErrInvalidConfig
 		}
 		cfg.ImportCovers = &enabled
 	}
-	// An omitted multipart field preserves the binding. A present empty field clears it.
-	tagDictSourceID, hasTagDictField := fields["tagDictSourceId"]
-	if hasTagDictField {
+	// An omitted field preserves the binding. A present empty field clears it.
+	if tagDictSourceID, hasTagDictField := fields["tagDictSourceId"]; hasTagDictField {
 		cfg.TagDictSourceID = &tagDictSourceID
 	}
 	if v, ok := fields["titleMode"]; ok {
@@ -471,8 +499,11 @@ func (s *Server) uploadMetadataSource(w http.ResponseWriter, r *http.Request) {
 	if v := fields["autoUpdate"]; v != "" {
 		cfg.AutoUpdate = &v
 	}
+	return sourceID, cfg, nil
+}
 
-	f, err := os.Open(tempFilePath)
+func (s *Server) importUploadedMetadataFile(w http.ResponseWriter, r *http.Request, sourceID, uploadFilename, filePath string, cfg extmeta.SourceConfig) {
+	f, err := os.Open(filePath)
 	if err != nil {
 		s.metadataError(w, err)
 		return
@@ -490,9 +521,149 @@ func (s *Server) uploadMetadataSource(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, s.metadata.SourceView(r.Context(), src))
 }
 
+func (s *Server) initMetadataSourceChunkUpload(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Filename   string `json:"filename"`
+		TotalBytes int64  `json:"totalBytes"`
+		ChunkBytes int64  `json:"chunkBytes"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	rawName := strings.TrimSpace(req.Filename)
+	if rawName == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Filename is required.")
+		return
+	}
+	if req.TotalBytes <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "totalBytes must be positive.")
+		return
+	}
+	if req.TotalBytes > maxMetadataUploadFileBytes {
+		s.metadataError(w, &http.MaxBytesError{Limit: maxMetadataUploadFileBytes})
+		return
+	}
+
+	sess := &chunkUploadSession{
+		kind:       chunkUploadKindMetadata,
+		userID:     database.UserIDFromContext(r.Context()),
+		filename:   sanitizeUploadFilename(rawName),
+		totalBytes: req.TotalBytes,
+		chunkBytes: normalizeChunkUploadBytes(req.ChunkBytes),
+	}
+	if err := s.chunkUploadStore().create(s.metadataUploadTempDir(), sess); err != nil {
+		if errors.Is(err, errChunkSessionLimit) {
+			writeError(w, http.StatusTooManyRequests, "UPLOAD_TOO_MANY_SESSIONS", "Too many concurrent upload sessions.")
+			return
+		}
+		s.metadataError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"uploadId":   sess.id,
+		"chunkBytes": sess.chunkBytes,
+	})
+}
+
+func (s *Server) putMetadataSourceChunkPart(w http.ResponseWriter, r *http.Request) {
+	s.handleChunkUploadPart(w, r, chunkUploadKindMetadata, func(w http.ResponseWriter, limit int64) {
+		s.metadataError(w, &http.MaxBytesError{Limit: limit})
+	})
+}
+
+func (s *Server) completeMetadataSourceChunkUpload(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SourceID        *string            `json:"sourceId"`
+		Name            *string            `json:"name"`
+		Description     *string            `json:"description"`
+		Kind            *string            `json:"kind"`
+		Enabled         flexibleUploadBool `json:"enabled"`
+		ImportCovers    flexibleUploadBool `json:"importCovers"`
+		TagDictSourceID *string            `json:"tagDictSourceId"`
+		TagDisplayMode  *string            `json:"tagDisplayMode"`
+		TitleMode       *string            `json:"titleMode"`
+		AutoUpdate      *string            `json:"autoUpdate"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		if errors.Is(err, extmeta.ErrInvalidConfig) {
+			s.metadataError(w, extmeta.ErrInvalidConfig)
+			return
+		}
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			s.metadataError(w, err)
+			return
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+
+	fields := make(map[string]string)
+	if req.SourceID != nil {
+		if id := strings.TrimSpace(*req.SourceID); id != "" {
+			fields["sourceId"] = id
+		}
+	}
+	if req.Name != nil {
+		fields["name"] = strings.TrimSpace(*req.Name)
+	}
+	if req.Description != nil {
+		fields["description"] = strings.TrimSpace(*req.Description)
+	}
+	if req.Kind != nil {
+		fields["kind"] = strings.TrimSpace(*req.Kind)
+	}
+	if req.Enabled.set {
+		fields["enabled"] = strconv.FormatBool(req.Enabled.value)
+	}
+	if req.ImportCovers.set {
+		fields["importCovers"] = strconv.FormatBool(req.ImportCovers.value)
+	}
+	if req.TagDictSourceID != nil {
+		fields["tagDictSourceId"] = strings.TrimSpace(*req.TagDictSourceID)
+	}
+	if req.TagDisplayMode != nil {
+		fields["tagDisplayMode"] = strings.TrimSpace(*req.TagDisplayMode)
+	}
+	if req.TitleMode != nil {
+		fields["titleMode"] = strings.TrimSpace(*req.TitleMode)
+	}
+	if req.AutoUpdate != nil {
+		fields["autoUpdate"] = strings.TrimSpace(*req.AutoUpdate)
+	}
+
+	// Pre-validate completion parameters before consuming the staged session so
+	// 400 errors leave the uploaded parts intact for retry.
+	if _, _, err := buildMetadataUploadConfig(r, "", fields); err != nil {
+		s.metadataError(w, err)
+		return
+	}
+
+	uploadID := chi.URLParam(r, "uploadID")
+	sess, ok := s.chunkUploadStore().consumeForComplete(w, r, chunkUploadKindMetadata, uploadID)
+	if !ok {
+		return
+	}
+	defer func() {
+		_ = os.RemoveAll(sess.dir)
+	}()
+
+	sourceID, cfg, err := buildMetadataUploadConfig(r, sess.filename, fields)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	s.importUploadedMetadataFile(w, r, sourceID, sess.filename, sess.partPath, cfg)
+}
+
+func (s *Server) abortMetadataSourceChunkUpload(w http.ResponseWriter, r *http.Request) {
+	s.handleChunkUploadAbort(w, r, chunkUploadKindMetadata)
+}
+
 func sanitizeUploadFilename(raw string) string {
-	base := path.Base(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
-	if base == "" || base == "." || base == "/" {
+	cleaned := strings.NewReplacer("\x00", "", "\r", "", "\n", "").Replace(strings.TrimSpace(raw))
+	base := path.Base(strings.ReplaceAll(cleaned, "\\", "/"))
+	if base == "" || base == "." || base == ".." || base == "/" {
 		return "upload.sqlite"
 	}
 	return base

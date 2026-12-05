@@ -9,9 +9,11 @@ import (
 	"image/jpeg"
 	"image/png"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -213,5 +215,90 @@ func TestLowBandwidthCacheReuseAndExpiry(t *testing.T) {
 	after, err = os.Stat(path)
 	if err != nil || !after.ModTime().After(first.ModTime()) {
 		t.Fatalf("expired entry wasn't rewritten: %v, %v", after, err)
+	}
+}
+
+func TestKomgaPageUserScopedCache(t *testing.T) {
+	f := newV33HTTPFixture(t, true, false)
+	f.library(t, "lib", "Test library", true)
+	f.book(t, "lib", "series", "volume", false)
+	reader := f.user(t, "reader", false, "lib")
+	other := f.user(t, "other", false, "lib")
+
+	// Use an opaque page that can be reduced to exercise both representations.
+	var contents bytes.Buffer
+	zw := zip.NewWriter(&contents)
+	item, err := zw.Create("001.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := item.Write(bandwidthPNG(t, 640, 20, false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(f.dir, "lib", "series", "volume.cbz")
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, contents.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(t, "UPDATE books SET size=? WHERE id='volume'", contents.Len())
+
+	const base = "/api/v1/books/volume/pages/1"
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"bare", base},
+		{"empty_u", base + "?u="},
+		{"mismatch_u", base + "?u=" + other.ID},
+		{"raw_with_u", base + "/raw?u=" + reader.ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := f.request(t, "reader", http.MethodGet, tc.path, "", http.StatusOK)
+			if cc := rec.Header().Get("Cache-Control"); cc != "private, no-store" {
+				t.Errorf("Cache-Control = %q, want private, no-store", cc)
+			}
+		})
+	}
+
+	const cacheControl = "private, max-age=3600"
+	checkScoped := func(path string) string {
+		t.Helper()
+		hit := f.request(t, "reader", http.MethodGet, path, "", http.StatusOK)
+		vary := make(map[string]bool)
+		for _, name := range strings.Split(strings.Join(hit.Header().Values("Vary"), ","), ",") {
+			vary[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
+		}
+		for _, name := range []string{"Cookie", "Authorization", "X-Auth-Token", "X-Api-Key", "X-Fk115-User-Id"} {
+			if !vary[name] {
+				t.Errorf("Vary = %v, missing %s", hit.Header().Values("Vary"), name)
+			}
+		}
+		if cc := hit.Header().Get("Cache-Control"); cc != cacheControl {
+			t.Errorf("Cache-Control = %q, want %q", cc, cacheControl)
+		}
+		etag := hit.Header().Get("ETag")
+		if etag == "" || hit.Body.Len() == 0 {
+			t.Fatalf("ETag=%q body=%d", etag, hit.Body.Len())
+		}
+		reval := httptest.NewRequest(http.MethodGet, path, nil)
+		reval.SetBasicAuth("reader", v33TestPassword)
+		reval.Header.Set("If-None-Match", etag)
+		notMod := f.serve(t, reval, http.StatusNotModified)
+		if notMod.Body.Len() != 0 || notMod.Header().Get("Cache-Control") != cacheControl || notMod.Header().Get("ETag") != etag {
+			t.Fatalf("304 response body=%d headers=%v", notMod.Body.Len(), notMod.Header())
+		}
+		return etag
+	}
+
+	scoped := base + "?u=" + reader.ID
+	originalTag := checkScoped(scoped)
+	lowTag := checkScoped(scoped + "&low_bw=1")
+	if lowTag == originalTag || !strings.HasSuffix(lowTag, `-lowbw"`) || strings.HasSuffix(originalTag, `-lowbw"`) {
+		t.Fatalf("original ETag=%q, low-bandwidth ETag=%q", originalTag, lowTag)
 	}
 }

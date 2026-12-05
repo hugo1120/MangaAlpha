@@ -772,18 +772,21 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         reader_utils,
         "import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';",
         """import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';
-import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
+import { parseKomgaPageUrl } from '@/host/StreamingLoadStatus.tsx';""",
     )
     replace_exact(
         reader_utils,
         """        img.crossOrigin = 'anonymous';
         img.src = url;""",
         """        img.crossOrigin = 'anonymous';
-        const warmPage = KomgaHostBridge.getWarmedPage(url);
+        const parsedPage = parseKomgaPageUrl(url);
+        const requestUrl = parsedPage ? KomgaHostBridge.readerPageURL(url, parsedPage.bookId) : url;
+        const warmPage = KomgaHostBridge.getWarmedPage(requestUrl);
         if (warmPage) {
             void warmPage.then((blob) => {
                 if (!blob) {
-                    img.src = url;
+                    img.src = requestUrl;
                     return;
                 }
                 const objectUrl = URL.createObjectURL(blob);
@@ -793,7 +796,7 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
                 img.src = objectUrl;
             });
         } else {
-            img.src = url;
+            img.src = requestUrl;
         }""",
     )
 
@@ -1919,6 +1922,146 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
                 backgroundColor: 'background.paper',""",
         """            spinnerStyle={{
                 backgroundColor: 'transparent',""",
+    )
+
+    # 12. Reprioritize queued images when the visible page changes.
+    queue_ts = root / "src" / "lib" / "Queue.ts"
+    replace_exact(
+        queue_ts,
+        """    isProcessing(key: string): boolean {
+        return !this.pendingKeyToFnMap.has(key);
+    }""",
+        """    isProcessing(key: string): boolean {
+        return !this.pendingKeyToFnMap.has(key);
+    }
+
+    updatePriority(key: Key, priority: QueuePriority): void {
+        if (this.pendingKeyToPriorityMap.has(key)) {
+            this.pendingKeyToPriorityMap.set(key, priority);
+        }
+    }""",
+    )
+
+    source_queue_ts = root / "src" / "lib" / "SourceAwareQueue.ts"
+    replace_exact(
+        source_queue_ts,
+        """    isProcessing(sourceId: string | null, key: string): boolean {
+        const queue = this.getQueueFor(sourceId);
+
+        return queue.isProcessing(key);
+    }""",
+        """    isProcessing(sourceId: string | null, key: string): boolean {
+        const queue = this.getQueueFor(sourceId);
+
+        return queue.isProcessing(key);
+    }
+
+    updatePriority(sourceId: string | null, key: string, priority: QueuePriority): void {
+        this.getQueueFor(sourceId).updatePriority(key, priority);
+    }""",
+    )
+
+    replace_exact(
+        request_manager,
+        "export type ImageRequest = { response: Promise<string>; cleanup: () => void; fromCache: boolean } & AbortableRequest;",
+        """export type ImageRequest = {
+    response: Promise<string>;
+    cleanup: () => void;
+    fromCache: boolean;
+    updatePriority?: (priority: QueuePriority) => void;
+} & AbortableRequest;""",
+    )
+    replace_exact(
+        request_manager,
+        """            cleanup: () => {},
+            fromCache: !!fromCache,
+        };""",
+        """            cleanup: () => {},
+            fromCache: !!fromCache,
+            updatePriority: (nextPriority: QueuePriority) =>
+                this.imageQueue.updatePriority(this.getSourceIdFromUrl(url), key, nextPriority),
+        };""",
+    )
+    replace_exact(
+        request_manager,
+        """                URL.revokeObjectURL(objectUrl);
+            },
+            fromCache: !!fromCache,
+        };""",
+        """                URL.revokeObjectURL(objectUrl);
+            },
+            fromCache: !!fromCache,
+            updatePriority: (nextPriority: QueuePriority) =>
+                this.imageQueue.updatePriority(this.getSourceIdFromUrl(url), key, nextPriority),
+        };""",
+    )
+
+    replace_exact(
+        spinner_img,
+        "    const loadingIndicatorRef = useRef<HTMLDivElement | null>(null);",
+        """    const loadingIndicatorRef = useRef<HTMLDivElement | null>(null);
+    const activeImageRequestRef = useRef<ImageRequest | null>(null);
+    const latestPriorityRef = useRef(priority);
+    latestPriorityRef.current = priority;""",
+    )
+    replace_exact(
+        spinner_img,
+        """                imageRequest = await requestManager.requestImage(src, {
+                    priority,""",
+        """                imageRequest = await requestManager.requestImage(src, {
+                    priority: latestPriorityRef.current,""",
+    )
+    replace_exact(
+        spinner_img,
+        """                if (!imageRequest.fromCache) {
+                    updateImageState(true);
+                }
+
+                const image = await imageRequest.response;
+                if (isAborted) return;""",
+        """                activeImageRequestRef.current = imageRequest;
+                if (latestPriorityRef.current !== undefined) {
+                    imageRequest.updatePriority?.(latestPriorityRef.current);
+                }
+                if (!imageRequest.fromCache) {
+                    updateImageState(true);
+                }
+
+                const image = await imageRequest.response;
+                if (activeImageRequestRef.current === imageRequest) {
+                    activeImageRequestRef.current = null;
+                }
+                if (isAborted) return;""",
+    )
+    replace_exact(
+        spinner_img,
+        """            } catch (e) {
+                if (isAborted) return;""",
+        """            } catch (e) {
+                if (activeImageRequestRef.current === imageRequest) {
+                    activeImageRequestRef.current = null;
+                }
+                if (isAborted) return;""",
+    )
+    replace_exact(
+        spinner_img,
+        """        return () => {
+            abortRequest();
+        };
+    }, [src, imgLoadRetryKey, retryKeyPrefix, showMissingImageIcon, shouldLoad]);""",
+        """        return () => {
+            if (activeImageRequestRef.current === imageRequest) {
+                activeImageRequestRef.current = null;
+            }
+            abortRequest();
+        };
+    }, [src, imgLoadRetryKey, retryKeyPrefix, showMissingImageIcon, shouldLoad]);
+
+    useEffect(() => {
+        if (priority !== undefined) {
+            activeImageRequestRef.current?.updatePriority?.(priority);
+        }
+    }, [priority]);""",
     )
 
 

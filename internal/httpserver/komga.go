@@ -802,7 +802,7 @@ func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 			data, mimeType, lowBandwidth = resized, "image/jpeg", true
 		}
 	}
-	if err := writePageImage(w, data, mimeType, lowBandwidth); err != nil {
+	if err := s.writeKomgaPageImage(w, r, raw, data, mimeType, lowBandwidth); err != nil {
 		return
 	}
 	s.thumbs.MaybeGenerate(book, pageNumber, page.Data)
@@ -814,6 +814,31 @@ func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 	}
 	s.archive.Prefetch(book, pageNumber, int(s.store.Int64Setting(r.Context(), "page_prefetch_count", 2)))
 	s.archive.PrefetchNextVolumeIndex(book, pageNumber, page.TotalPages)
+}
+
+func (s *Server) writeKomgaPageImage(w http.ResponseWriter, r *http.Request, raw bool, data []byte, mimeType string, lowBandwidth bool) error {
+	principal, _ := s.currentPrincipal(r)
+	uid := r.URL.Query().Get("u")
+	if raw || uid == "" || uid != principal.UserID {
+		return writePageImage(w, data, mimeType, lowBandwidth)
+	}
+	variant := ""
+	if lowBandwidth {
+		w.Header().Set("X-FK115-Low-Bandwidth", "1")
+		variant = "-lowbw"
+	}
+	etag := `"` + pageDigest(data) + variant + `"`
+	w.Header().Add("Vary", "Cookie, Authorization, X-Auth-Token, X-API-Key, X-FK115-User-Id")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("ETag", etag)
+	if matchesETag(r, etag, false) {
+		w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, err := w.Write(data)
+	return err
 }
 
 func (s *Server) patchKomgaBookMetadata(w http.ResponseWriter, r *http.Request) {

@@ -2347,9 +2347,14 @@ class KomgaBridgeImpl {
                 this.pageSizes.set(chap.bookId, new Map(komgaPages.map((p) => [p.number, p.sizeBytes ?? 0])));
                 const pages = komgaPages.map((p) => {
                     const path = `/api/v1/books/${encodeURIComponent(chap.bookId)}/pages/${p.number}`;
-                    if (!this.incognito) return path;
+                    if (!this.currentUserId && !this.incognito) return path;
                     const url = new URL(path, window.location.origin);
-                    url.searchParams.set('updateProgress', 'false');
+                    if (this.currentUserId) {
+                        url.searchParams.set('u', this.currentUserId);
+                    }
+                    if (this.incognito) {
+                        url.searchParams.set('updateProgress', 'false');
+                    }
                     return url.pathname + url.search;
                 });
                 return {

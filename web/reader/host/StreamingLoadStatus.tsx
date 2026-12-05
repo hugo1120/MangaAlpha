@@ -13,6 +13,7 @@ import CircularProgress from '@mui/material/CircularProgress';
 import LinearProgress from '@mui/material/LinearProgress';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
+import { useTheme } from '@mui/material/styles';
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
 import { ReaderBackgroundColor } from '@/features/reader/Reader.types.ts';
@@ -204,9 +205,13 @@ function computeProgressPercent(status: BookLoadProgress | null): number | null 
 }
 
 function useLoadTextColors(): { primary: string; secondary: string; trackBg: string; chipBg: string; chipColor: string; chipBorder: string } {
+    const theme = useTheme();
     const backgroundColor = useReaderSettingsStore('backgroundColor');
     const isLightCanvas =
-        backgroundColor === ReaderBackgroundColor.WHITE || backgroundColor === ReaderBackgroundColor.GRAY;
+        backgroundColor === ReaderBackgroundColor.WHITE ||
+        backgroundColor === ReaderBackgroundColor.GRAY ||
+        ((backgroundColor === ReaderBackgroundColor.THEME || backgroundColor === ReaderBackgroundColor.AUTO) &&
+            theme.palette.mode === 'light');
     if (isLightCanvas) {
         return {
             primary: '#111827',

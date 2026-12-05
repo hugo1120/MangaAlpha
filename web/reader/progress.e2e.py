@@ -1,6 +1,7 @@
 """Run against a freshly embedded Go server: python progress.e2e.py /path/to/server."""
 
 import argparse
+from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
 import re
@@ -309,10 +310,35 @@ def parallel_startup(fixture):
 
 def paged_switch(fixture):
     book, = fixture.books("Paged")
+    uid = fixture.call("GET", "/api/v2/users/me")["id"]
+    image_path = re.compile(rf"/api/v1/books/{re.escape(book['id'])}/pages/(\d+)")
     with reader_page(fixture) as page:
-        page.goto(fixture.entry("Paged", book))
+        page_reqs, page_resps = [], []
+        user_context_seen = False
+
+        def observe_request(request):
+            url = urlsplit(request.url)
+            match = image_path.fullmatch(url.path)
+            if match:
+                page_reqs.append((int(match[1]), parse_qs(url.query, keep_blank_values=True), user_context_seen,
+                                  request.headers.get("x-fk115-reader-boot")))
+
+        def observe_response(response):
+            nonlocal user_context_seen
+            url = urlsplit(response.url)
+            if url.path == "/api/v2/users/me" and response.ok:
+                user_context_seen = True
+            match = image_path.fullmatch(url.path)
+            if match:
+                page_resps.append((int(match[1]), parse_qs(url.query, keep_blank_values=True),
+                                   response.headers.get("cache-control")))
+
+        page.on("request", observe_request)
+        page.on("response", observe_response)
+        page.goto(fixture.entry("Paged", book) + "?page=1")
         expect_page(page, 1)
         wait_saved(page, fixture, book, 1, 6)
+        expect(page.get_by_role("img", name="Page #6", exact=True)).to_be_visible()
         watch = ViewerWatch(page)
         for _ in range(3):
             visibility(page, True)
@@ -336,7 +362,85 @@ def paged_switch(fixture):
         expect_page(page, 6)
         watch.assert_stable()
         fixture.assert_saved(book, 6)
+        assert user_context_seen
+        # The initial speculative fetch starts before identity arrives and supplies a Blob to the viewer.
+        warm_reqs = [(number, query, has_user, boot) for number, query, has_user, boot in page_reqs if "u" not in query]
+        assert warm_reqs == [(1, {"updateProgress": ["false"]}, False, "1")], warm_reqs
+        warm_resps = [(number, cache) for number, query, cache in page_resps if "u" not in query]
+        assert warm_resps == [(1, "private, no-store")], warm_resps
+        assert all(has_user and query["u"] == [uid] for _, query, has_user, _ in page_reqs if "u" in query), page_reqs
+        scoped_resps = [(number, query["u"], cache) for number, query, cache in page_resps if "u" in query]
+        assert all(user == [uid] and cache == "private, max-age=3600" for _, user, cache in scoped_resps), scoped_resps
+        assert set(range(2, 7)) <= {number for number, _, _ in scoped_resps}, scoped_resps
+
+        # Playwright may report cache hits as requests. Count bytes transferred using Resource Timing
+        # with normal browser caching enabled (Playwright routing would disable it).
+        timing = page.evaluate("""() => performance.getEntriesByType('resource').map(
+            ({ name, transferSize }) => [new URL(name).pathname, transferSize])""")
+        transfers, cache_hits = Counter(), Counter()
+        for path, size in timing:
+            if match := image_path.fullmatch(path):
+                (transfers if size else cache_hits)[int(match[1])] += 1
+        assert all(transfers[number] == 1 for number in range(1, 7)), (transfers, cache_hits, page_reqs, page_resps)
+        assert all(count == 1 for count in transfers.values()), (transfers, cache_hits)
+        cached_status = page.get_by_role("img", name="Page #6", exact=True).evaluate(
+            """async img => (await fetch(img.src, { cache: 'only-if-cached', mode: 'same-origin' })).status"""
+        )
+        assert cached_status == 200, cached_status
     print("PASS paged switch and changed global/series settings (page 6, zero index overlays or page-list reloads)")
+    print(f"PASS page image cache (page 1 speculative no-store, scoped pages {sorted({n for n, _, _ in scoped_resps})}, "
+          f"{dict(sorted(Counter(n for n, _, _, _ in page_reqs).items()))} requests, "
+          f"{dict(sorted(transfers.items()))} transfers, page 6 cache-only fetch returned {cached_status})")
+
+
+def queued_page_priority(fixture):
+    book = fixture.books("Startup")[0]
+    fixture.settings({"webUI_imagePreLoadAmount": "12", "webUI_shouldCropBorders": "false"})
+    path = re.compile(rf"/api/v1/books/{re.escape(book['id'])}/pages/(\d+)(?:\?|$)")
+    with reader_page(fixture) as page:
+        held, started, failed = {}, [], []
+        hold_images = True
+
+        def hold(route):
+            number = int(path.search(route.request.url)[1])
+            if not hold_images or number == 1 or number in held:
+                route.continue_()
+            else:
+                started.append(number)
+                held[number] = route
+
+        page.route(path, hold)
+        page.on("requestfailed", lambda request: failed.append(request.url) if path.search(request.url) else None)
+        page.goto(fixture.entry("Startup", book))
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+        deadline = time.monotonic() + 5
+        while len(started) < 5:
+            assert time.monotonic() < deadline, started
+            page.wait_for_timeout(20)
+        assert set(started) == set(range(2, 7)), started
+
+        # Pages 7 and 8 are already queued behind the five in-flight images.
+        expect(page.locator('img[alt="Page #7"]')).to_have_count(1)
+        expect(page.locator('img[alt="Page #8"]')).to_have_count(1)
+        turn_to(page, 1, 8)
+        assert len(started) == 5 and not failed, (started, failed)
+
+        # Only free one slot. Page 8 should start ahead of page 7, which
+        # originally had higher priority, while the other requests stay in flight.
+        held[6].continue_()
+        deadline = time.monotonic() + 5
+        while len(started) == 5:
+            assert time.monotonic() < deadline, started
+            page.wait_for_timeout(20)
+        assert started[5:] == [8] and not failed, (started, failed)
+        held[8].continue_()
+        expect(page.get_by_role("img", name="Page #8", exact=True)).to_be_visible()
+        hold_images = False
+        for number, route in held.items():
+            if number not in (6, 8):
+                route.continue_()
+    fixture.settings({"webUI_imagePreLoadAmount": None, "webUI_shouldCropBorders": None})
+    print("PASS queued image priority (turn to page 8, then page 8 starts before page 7 as one slot opens)")
 
 
 def next_volume(fixture):
@@ -805,6 +909,7 @@ def main():
             })
             parallel_startup(fixture)
             paged_switch(fixture)
+            queued_page_priority(fixture)
             next_volume(fixture)
             direct_url(fixture)
             rapid_webtoon_scroll(fixture)

@@ -154,14 +154,19 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 	}
 	var pages []PageEntry
 	var comicInfo *zip.File
+	var comicInfoName string
 	for i, file := range directory.reader.File {
-		if file.FileInfo().IsDir() || ignoredEntry(file.Name) {
+		if file.FileInfo().IsDir() {
 			continue
 		}
-		if comicInfo == nil && comicInfoEntry(file.Name) {
-			comicInfo = file
+		entryName := decodeArchiveEntryName(file.Name)
+		if ignoredEntry(entryName) {
+			continue
 		}
-		mimeType := MimeType(file.Name)
+		if comicInfo == nil && comicInfoEntry(entryName) {
+			comicInfoName, comicInfo = entryName, file
+		}
+		mimeType := MimeType(entryName)
 		if mimeType == "" {
 			continue
 		}
@@ -171,7 +176,7 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 		}
 
 		pages = append(pages, PageEntry{
-			Name:             file.Name,
+			Name:             entryName,
 			Format:           formatZIP,
 			CompressedSize:   file.CompressedSize64,
 			UncompressedSize: file.UncompressedSize64,
@@ -191,7 +196,7 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 	if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok {
 		hint.format = formatZIP
 		if comicInfo != nil {
-			hint.name, hint.zipEntry, hint.zipReader = comicInfo.Name, comicInfo, directory.source
+			hint.name, hint.zipEntry, hint.zipReader = comicInfoName, comicInfo, directory.source
 		}
 	}
 	reportLoadPagesFound(ctx, len(pages))
@@ -410,7 +415,9 @@ func (z *ZIPService) readZIPEntry(ctx context.Context, book database.Book, entry
 			return nil, ErrInvalidZIP
 		}
 		file := directory.reader.File[entry.ArchiveIndex-1]
-		if file.Name != entry.Name {
+		if !sameArchiveEntryName(file.Name, entry.Name) ||
+			file.CompressedSize64 != entry.CompressedSize ||
+			file.UncompressedSize64 != entry.UncompressedSize || file.CRC32 != entry.CRC32 {
 			return nil, ErrInvalidZIP
 		}
 		offset, err = directory.source.dataOffset(file, readerAt)

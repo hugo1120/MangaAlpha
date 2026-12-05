@@ -352,7 +352,7 @@ func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint
 		}
 		for _, file := range reader.File {
 			encrypted = encrypted || file.Flags&1 != 0
-			if entry == nil && !file.FileInfo().IsDir() && comicInfoEntry(file.Name) {
+			if entry == nil && !file.FileInfo().IsDir() && comicInfoEntry(decodeArchiveEntryName(file.Name)) {
 				entry = file
 			}
 		}
@@ -412,9 +412,13 @@ func rarComicInfoEntry(files []*rardecode.File, name string) (PageEntry, error) 
 		if err := validateRARFile(file); err != nil {
 			return PageEntry{}, err
 		}
-		if entry.Name == "" && !file.IsDir && comicInfoEntry(file.Name) && (name == "" || file.Name == name) {
+		if entry.Name != "" || file.IsDir {
+			continue
+		}
+		entryName := decodeArchiveEntryName(file.Name)
+		if comicInfoEntry(entryName) && (name == "" || name == entryName || sameArchiveEntryName(file.Name, name)) {
 			entry = PageEntry{
-				Name: file.Name, ArchiveIndex: i, UncompressedSize: uint64(file.UnPackedSize),
+				Name: entryName, ArchiveIndex: i, UncompressedSize: uint64(file.UnPackedSize),
 				CompressedSize: uint64(file.PackedSize), Encrypted: file.Encrypted || file.HeaderEncrypted,
 			}
 		}
@@ -425,7 +429,7 @@ func rarComicInfoEntry(files []*rardecode.File, name string) (PageEntry, error) 
 func (r *RARService) readComicInfo(ctx context.Context, book database.Book, hint comicInfoHint) ([]byte, error) {
 	if file := hint.rarEntry; file != nil {
 		entry := PageEntry{
-			Name: file.Name, UncompressedSize: uint64(file.UnPackedSize),
+			Name: decodeArchiveEntryName(file.Name), UncompressedSize: uint64(file.UnPackedSize),
 			Encrypted: file.Encrypted || file.HeaderEncrypted,
 		}
 		if entry.UncompressedSize > maxComicInfoSize {

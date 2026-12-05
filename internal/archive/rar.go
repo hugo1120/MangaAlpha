@@ -243,18 +243,23 @@ func rarPageEntries(files []*rardecode.File) ([]PageEntry, error) {
 
 func rarPageEntriesWithContext(ctx context.Context, files []*rardecode.File) ([]PageEntry, error) {
 	var comicInfo *rardecode.File
+	var comicInfoName string
 	pages := make([]PageEntry, 0, len(files))
 	for index, file := range files {
 		if err := validateRARFile(file); err != nil {
 			return nil, err
 		}
-		if file.IsDir || ignoredEntry(file.Name) {
+		if file.IsDir {
 			continue
 		}
-		if comicInfo == nil && comicInfoEntry(file.Name) {
-			comicInfo = file
+		entryName := decodeArchiveEntryName(file.Name)
+		if ignoredEntry(entryName) {
+			continue
 		}
-		mimeType := MimeType(file.Name)
+		if comicInfo == nil && comicInfoEntry(entryName) {
+			comicInfoName, comicInfo = entryName, file
+		}
+		mimeType := MimeType(entryName)
 		if mimeType == "" {
 			continue
 		}
@@ -264,7 +269,7 @@ func rarPageEntriesWithContext(ctx context.Context, files []*rardecode.File) ([]
 			scheme = encSchemeRAR
 		}
 		pages = append(pages, PageEntry{
-			Name:             file.Name,
+			Name:             entryName,
 			Format:           formatRAR,
 			ArchiveIndex:     index,
 			CompressedSize:   uint64(file.PackedSize),
@@ -275,10 +280,7 @@ func rarPageEntriesWithContext(ctx context.Context, files []*rardecode.File) ([]
 		})
 	}
 	if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok {
-		hint.format, hint.rarEntry = formatRAR, comicInfo
-		if comicInfo != nil {
-			hint.name = comicInfo.Name
-		}
+		hint.format, hint.name, hint.rarEntry = formatRAR, comicInfoName, comicInfo
 	}
 	slices.SortFunc(pages, func(a, b PageEntry) int {
 		if natsort.Less(a.Name, b.Name) {
@@ -453,7 +455,7 @@ func readRARFile(remoteFS *remoteArchiveFS, file *rardecode.File, entry PageEntr
 	if err := validateRARFile(file); err != nil {
 		return nil, err
 	}
-	if file.Name != entry.Name || uint64(file.UnPackedSize) != entry.UncompressedSize {
+	if !sameArchiveEntryName(file.Name, entry.Name) || uint64(file.UnPackedSize) != entry.UncompressedSize {
 		return nil, fmt.Errorf("%w: page entry changed", ErrInvalidRAR)
 	}
 	isEnc := file.Encrypted || file.HeaderEncrypted || entry.Encrypted

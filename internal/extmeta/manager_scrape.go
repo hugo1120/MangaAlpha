@@ -742,6 +742,10 @@ func (m *Manager) publishScrapeProgress(run *ScrapeRun) {
 }
 
 func (m *Manager) matchSidecar(ctx context.Context, id string, titles, authors []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (*Entry, float64, error) {
+	return m.matchSidecarWithRaw(ctx, id, titles, authors, nil, sha1, embedded, komga)
+}
+
+func (m *Manager) matchSidecarWithRaw(ctx context.Context, id string, titles, authors, rawInputs []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (*Entry, float64, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	sidecar := m.sidecars[id]
@@ -784,10 +788,14 @@ func (m *Manager) matchSidecar(ctx context.Context, id string, titles, authors [
 	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
 		return sidecar.matchKomgaTitle(ctx, titles, authors, komga)
 	}
-	return matchSidecarTitle(ctx, sidecar, titles, authors, false)
+	return matchSidecarTitleWithRaw(ctx, sidecar, titles, authors, rawInputs, false)
 }
 
 func matchSidecarTitle(ctx context.Context, sidecar *SidecarStore, titles, authors []string, requireCover bool) (*Entry, float64, error) {
+	return matchSidecarTitleWithRaw(ctx, sidecar, titles, authors, nil, requireCover)
+}
+
+func matchSidecarTitleWithRaw(ctx context.Context, sidecar *SidecarStore, titles, authors, rawInputs []string, requireCover bool) (*Entry, float64, error) {
 	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
 		entry, score, err := sidecar.matchKomgaTitle(ctx, titles, authors, nil)
 		if requireCover && entry != nil && entry.CoverURL == "" {
@@ -796,7 +804,7 @@ func matchSidecarTitle(ctx context.Context, sidecar *SidecarStore, titles, autho
 		return entry, score, err
 	}
 	if sidecar.Schema() == SchemaGalleryV1 {
-		hits, err := sidecar.searchWithHints(ctx, titles, authors, 10)
+		hits, err := sidecar.searchWithPlan(ctx, titles, authors, rawInputs, 10)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -810,9 +818,30 @@ func matchSidecarTitle(ctx context.Context, sidecar *SidecarStore, titles, autho
 		}
 		return entry, hit.Score, err
 	}
+	if sidecar.Schema() == SchemaMangaAlphaMetaV1 || sidecar.Schema() == SchemaMangaAlphaMetaV2 {
+		hits, err := sidecar.searchWithPlan(ctx, titles, authors, rawInputs, 10)
+		if err != nil {
+			return nil, 0, err
+		}
+		hit, ok := selectOpenMetaMatch(hits, requireCover)
+		if !ok {
+			return nil, 0, nil
+		}
+		entry, err := sidecar.GetEntry(ctx, hit.EntryID)
+		if errors.Is(err, ErrEntryNotFound) {
+			return nil, 0, nil
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if requireCover && entry.CoverURL == "" {
+			return nil, 0, nil
+		}
+		return entry, hit.Score, nil
+	}
 	seen := make(map[string]bool, len(titles))
-	for _, title := range titles {
-		title = strings.TrimSpace(title)
+	for _, raw := range titles {
+		title := firstNonEmpty(StripArchiveExt(raw), strings.TrimSpace(raw))
 		if title == "" || seen[title] {
 			continue
 		}
@@ -821,7 +850,7 @@ func matchSidecarTitle(ctx context.Context, sidecar *SidecarStore, titles, autho
 		if err != nil {
 			return nil, 0, err
 		}
-		if len(hits) > 0 && hits[0].Score >= 0.95 && (len(hits) == 1 || hits[0].Score-hits[1].Score >= 0.05) {
+		if len(hits) > 0 && !hits[0].issueConflict && hits[0].Score >= 0.95 && (len(hits) == 1 || hits[0].Score-hits[1].Score >= 0.05) {
 			entry, err := sidecar.GetEntry(ctx, hits[0].EntryID)
 			if errors.Is(err, ErrEntryNotFound) {
 				continue
@@ -841,12 +870,46 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 	if len(hits) == 0 || hits[0].Score < 0.95 {
 		return best, false
 	}
+	// Tier 1: An active verbatim full-title match strictly takes precedence over
+	// core-only Tier 2 editions regardless of rating.
+	var tier1 []SearchMatch
+	for _, hit := range hits {
+		g := hit.gallery
+		if g == nil || g.issueConflict || !g.exactRaw || !g.active {
+			continue
+		}
+		if requireCover && !g.hasCover {
+			continue
+		}
+		tier1 = append(tier1, hit)
+	}
+	if len(tier1) > 0 {
+		for i, hit := range tier1 {
+			g := hit.gallery
+			for _, prev := range tier1[:i] {
+				other := prev.gallery
+				sameRoot := g.rootGID > 0 && g.rootGID == other.rootGID
+				authorConflict := len(g.authors) > 0 && len(other.authors) > 0 && !sharesKey(g.authors, other.authors)
+				if authorConflict || (!sameRoot && !sharesKey(g.cores, other.cores)) {
+					return SearchMatch{}, false
+				}
+			}
+			if !found || compareGalleryVersions(g, best.gallery) < 0 {
+				best, found = hit, true
+			}
+		}
+		return best, found
+	}
+
+	if hits[0].gallery == nil || hits[0].gallery.issueConflict {
+		return SearchMatch{}, false
+	}
 	for i, hit := range hits {
 		if hits[0].Score-hit.Score >= 0.05 {
 			break
 		}
 		gallery := hit.gallery
-		if gallery == nil {
+		if gallery == nil || gallery.issueConflict {
 			return SearchMatch{}, false
 		}
 		for _, previous := range hits[:i] {
@@ -861,6 +924,66 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 			continue
 		}
 		if !found || compareGalleryVersions(gallery, best.gallery) < 0 {
+			best, found = hit, true
+		}
+	}
+	return best, found
+}
+
+func selectOpenMetaMatch(hits []SearchMatch, requireCover bool) (best SearchMatch, found bool) {
+	if len(hits) == 0 || hits[0].Score < 0.95 || hits[0].issueConflict {
+		return best, false
+	}
+	var tier1 []SearchMatch
+	for _, hit := range hits {
+		om := hit.openMeta
+		if om == nil || om.issueConflict || !om.exactRaw {
+			continue
+		}
+		if requireCover && !om.hasCover {
+			continue
+		}
+		tier1 = append(tier1, hit)
+	}
+	if len(tier1) == 1 {
+		return tier1[0], true
+	}
+	if len(tier1) > 1 {
+		for i, hit := range tier1 {
+			om := hit.openMeta
+			for _, prev := range tier1[:i] {
+				other := prev.openMeta
+				authorConflict := len(om.authors) > 0 && len(other.authors) > 0 && !sharesKey(om.authors, other.authors)
+				if authorConflict || !sharesKey(om.cores, other.cores) {
+					return SearchMatch{}, false
+				}
+			}
+			if !found || compareOpenMetaVersions(om, best.openMeta) < 0 {
+				best, found = hit, true
+			}
+		}
+		return best, found
+	}
+
+	for i, hit := range hits {
+		if hits[0].Score-hit.Score >= 0.05 {
+			break
+		}
+		om := hit.openMeta
+		if om == nil || om.issueConflict {
+			return SearchMatch{}, false
+		}
+		for _, prev := range hits[:i] {
+			other := prev.openMeta
+			authorConflict := len(om.authors) > 0 && len(other.authors) > 0 && !sharesKey(om.authors, other.authors)
+			if authorConflict || !sharesKey(om.cores, other.cores) {
+				return SearchMatch{}, false
+			}
+		}
+		if requireCover && !om.hasCover {
+			continue
+		}
+		if !found || compareOpenMetaVersions(om, best.openMeta) < 0 {
 			best, found = hit, true
 		}
 	}
@@ -940,7 +1063,8 @@ func (m *Manager) SearchCandidates(ctx context.Context, seriesID, sourceID, quer
 	if !src.Enabled || !src.Ready || src.Kind != KindOfflineSQLite {
 		return CandidateResult{}, ErrUnavailable
 	}
-	parsed := bangumi.ParseSeriesWithPath(series.Name, series.RelativePath)
+	cleanSeriesName := firstNonEmpty(StripArchiveExt(series.Name), strings.TrimSpace(series.Name))
+	parsed := bangumi.ParseSeriesWithPath(cleanSeriesName, series.RelativePath)
 	hits := make([]*Entry, 0)
 	dict := m.sourceTagDictionary(ctx, src.TagDictSourceID)
 	m.mu.RLock()
@@ -958,27 +1082,33 @@ func (m *Manager) SearchCandidates(ctx context.Context, seriesID, sourceID, quer
 			return CandidateResult{}, err
 		}
 	} else {
+		cleanQuery := firstNonEmpty(StripArchiveExt(query), query)
+		rawInput := firstNonEmpty(cleanQuery, cleanSeriesName)
 		if query != "" {
-			parsed = bangumi.ParseSeriesName(query)
+			parsed = bangumi.ParseSeriesName(cleanQuery)
 		}
-		names := append(slices.Clone(parsed.Candidates), firstNonEmpty(query, series.Name))
-		seen := make(map[string]bool)
-		for _, name := range names {
-			matches, err := sidecar.SearchByTitle(ctx, name, 20)
+		names := append([]string{rawInput}, parsed.Candidates...)
+		authors := parsed.Authors
+		if sidecar.Schema() == SchemaGalleryV1 && (query != "" || parsed.SubfolderSuffix == "") {
+			_, authors = parseGalleryTitle(rawInput)
+		}
+		matches, err := sidecar.searchWithPlan(ctx, names, authors, []string{rawInput}, 20)
+		if err != nil {
+			return CandidateResult{}, err
+		}
+		const maxManualCandidates = 20
+		for _, match := range matches {
+			if len(hits) >= maxManualCandidates {
+				break
+			}
+			entry, err := sidecar.GetEntry(ctx, match.EntryID)
+			if errors.Is(err, ErrEntryNotFound) {
+				continue
+			}
 			if err != nil {
 				return CandidateResult{}, err
 			}
-			for _, hit := range matches {
-				if seen[hit.EntryID] || len(hits) >= 20 {
-					continue
-				}
-				entry, err := sidecar.GetEntry(ctx, hit.EntryID)
-				if err != nil {
-					return CandidateResult{}, err
-				}
-				hits = append(hits, entry)
-				seen[hit.EntryID] = true
-			}
+			hits = append(hits, entry)
 		}
 	}
 	for i, hit := range hits {
@@ -1264,7 +1394,6 @@ var (
 	reBookExplicitVol   = regexp.MustCompile(`(?i)(?:第\s*0*(\d+(?:\.\d+)?)\s*[卷冊册巻]|\bvol(?:ume)?\.?\s*0*(\d+(?:\.\d+)?)|(?:^|[\s._(\[-])v0*(\d+(?:\.\d+)?)\b)`)
 	reBookExplicitCh    = regexp.MustCompile(`(?i)(?:第\s*0*(\d+(?:\.\d+)?)\s*[話话回章]|\b(?:ch(?:apter)?|ep(?:isode)?)\.?\s*0*(\d+(?:\.\d+)?))`)
 	reBookTrailingNum   = regexp.MustCompile(`(?:^|[\s._#-])0*(\d{1,4}(?:\.\d+)?)\s*$`)
-	bookArchiveExts     = map[string]struct{}{".cbz": {}, ".cbr": {}, ".cb7": {}, ".cbt": {}, ".zip": {}, ".rar": {}, ".7z": {}, ".tar": {}, ".pdf": {}, ".epub": {}, ".mobi": {}, ".azw3": {}}
 	bookSeparatorsClean = strings.NewReplacer("_", " ", "　", " ")
 )
 
@@ -1414,15 +1543,7 @@ func alignSeriesBooks(locals []localBookCandidate, remotes []remoteBookEntry) []
 }
 
 func stripBookArchiveExt(raw string) string {
-	base := strings.TrimSpace(raw)
-	if base == "" {
-		return ""
-	}
-	ext := strings.ToLower(path.Ext(base))
-	if _, ok := bookArchiveExts[ext]; ok {
-		base = strings.TrimSuffix(base, base[len(base)-len(ext):])
-	}
-	return strings.TrimSpace(base)
+	return StripArchiveExt(raw)
 }
 
 func bookFilenameKeys(stripBrackets bool, inputs ...string) []string {

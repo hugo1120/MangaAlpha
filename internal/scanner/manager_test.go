@@ -31,11 +31,54 @@ func TestIsComicArchive(t *testing.T) {
 		"book.pdf":        true,
 		"book.PDF":        true,
 		"book.pdf.tmp":    false,
+		"book.epub":       true,
+		"book.EPUB":       true,
+		"book.kepub.epub": true,
+		"book.KEPUB.EPUB": true,
+		"book.epub.tmp":   false,
 	}
 	for name, want := range tests {
 		if got := isComic(name); got != want {
 			t.Fatalf("isComic(%q)=%v want %v", name, got, want)
 		}
+	}
+}
+
+func TestSaveOneShotStripsKEPUBDoubleExtension(t *testing.T) {
+	store, library, item := scannerTestStore(t, true)
+	manager := &Manager{store: store}
+	now := time.Now().UTC()
+	files := []oneonefive.File{
+		{
+			ID: "file-kepub", Name: "Light Novel Vol.1.kepub.epub", Size: 100, PickCode: "p1", SHA1: "s1",
+			CreatedAt: now, ModifiedAt: now,
+		},
+		{
+			ID: "file-epub", Name: "Manga Vol.2.EPUB", Size: 200, PickCode: "p2", SHA1: "s2",
+			CreatedAt: now, ModifiedAt: now,
+		},
+	}
+	if err := manager.saveOneShots(context.Background(), item, queueDir{
+		CID: "parent", Name: "Folder", RelativePath: "Root/Folder", ModifiedAt: now,
+	}, files); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitLibraryScan(context.Background(), library.ID, item.runID); err != nil {
+		t.Fatal(err)
+	}
+	s1, err := store.SeriesByID(context.Background(), id.OneShotSeries(library.ID, "file-kepub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.Name != "Light Novel Vol.1" {
+		t.Fatalf("kepub series name=%q want %q", s1.Name, "Light Novel Vol.1")
+	}
+	s2, err := store.SeriesByID(context.Background(), id.OneShotSeries(library.ID, "file-epub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.Name != "Manga Vol.2" {
+		t.Fatalf("epub series name=%q want %q", s2.Name, "Manga Vol.2")
 	}
 }
 

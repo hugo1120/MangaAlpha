@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from contextlib import closing, contextmanager
+import json
 from pathlib import Path
 import re
 import secrets
@@ -14,7 +15,7 @@ import tempfile
 import time
 from urllib.parse import parse_qs, urlsplit
 import zlib
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 
@@ -37,6 +38,69 @@ def png_page(number, width=320, height=600, compression=-1):
     return (b"\x89PNG\r\n\x1a\n"
             + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(pixels, compression)) + chunk(b"IEND", b""))
+
+
+def write_comic_epub(path, pages, direction="rtl", title="Comic EPUB"):
+    container = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+        '</container>'
+    )
+    manifest = []
+    spine = []
+    for idx in range(1, len(pages) + 1):
+        manifest.append(f'<item id="p{idx}" href="text/p{idx:03}.xhtml" media-type="application/xhtml+xml"/>')
+        manifest.append(f'<item id="img{idx}" href="images/{idx:03}.png" media-type="image/png"/>')
+        spine.append(f'<itemref idref="p{idx}"/>')
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+        f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title>'
+        '<meta property="rendition:layout">pre-paginated</meta></metadata>'
+        f'<manifest>{"".join(manifest)}</manifest>'
+        f'<spine page-progression-direction="{direction}">{"".join(spine)}</spine>'
+        '</package>'
+    )
+    with ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container, compress_type=ZIP_DEFLATED)
+        zf.writestr("OEBPS/content.opf", opf, compress_type=ZIP_DEFLATED)
+        for idx, png in enumerate(pages, 1):
+            xhtml = f'<html><body><img src="../images/{idx:03}.png"/></body></html>'
+            zf.writestr(f"OEBPS/text/p{idx:03}.xhtml", xhtml, compress_type=ZIP_DEFLATED)
+            zf.writestr(f"OEBPS/images/{idx:03}.png", png, compress_type=ZIP_STORED)
+
+
+def write_reflow_epub(path, title="特典小说"):
+    container = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+        '</container>'
+    )
+    manifest = []
+    spine = []
+    body_text = "这是一段用于测试文字重排型轻小说电子书的正文内容，验证阅读器中文提示与跳过下一卷功能。" * 40
+    for idx in range(1, 9):
+        manifest.append(f'<item id="c{idx}" href="text/ch{idx}.xhtml" media-type="application/xhtml+xml"/>')
+        spine.append(f'<itemref idref="c{idx}"/>')
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+        f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title>'
+        '<dc:language>zh</dc:language></metadata>'
+        f'<manifest>{"".join(manifest)}</manifest>'
+        f'<spine page-progression-direction="ltr">{"".join(spine)}</spine>'
+        '</package>'
+    )
+    with ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container, compress_type=ZIP_DEFLATED)
+        zf.writestr("OEBPS/content.opf", opf, compress_type=ZIP_DEFLATED)
+        for idx in range(1, 9):
+            xhtml = f'<html><body><h1>第{idx}章</h1><p>{body_text}</p></body></html>'
+            zf.writestr(f"OEBPS/text/ch{idx}.xhtml", xhtml, compress_type=ZIP_DEFLATED)
 
 
 @contextmanager
@@ -97,6 +161,17 @@ class ReaderFixture:
                 if number <= 2:
                     png = png_page(number, width=1600, height=400, compression=0)
                 archive.writestr(f"{number:03}.png", png)
+        epub_comic = comic_dir / "EpubComic"
+        epub_comic.mkdir()
+        write_comic_epub(epub_comic / "Volume 01.epub", pages[:5], direction="rtl", title="RTL Comic EPUB")
+        write_comic_epub(epub_comic / "Volume 02.epub", pages[:5], direction="ltr", title="LTR Comic EPUB")
+        epub_mixed = comic_dir / "EpubMixed"
+        epub_mixed.mkdir()
+        for volume_name in ("Volume 01.cbz", "Volume 03.cbz"):
+            with ZipFile(epub_mixed / volume_name, "w") as archive:
+                for number, png in enumerate(pages[:4], 1):
+                    archive.writestr(f"{number:03}.png", png)
+        write_reflow_epub(epub_mixed / "Volume 02 特典小説.epub", title="特典小説")
         library = self.call("POST", "/api/agent/v1/libraries", {
             "name": "Reader regression fixtures", "providerType": "local", "rootPath": str(comic_dir),
         })
@@ -104,7 +179,7 @@ class ReaderFixture:
         deadline = time.monotonic() + 10
         while True:
             series = self.call("GET", "/api/agent/v1/series")["items"]
-            if len(series) == 6:
+            if len(series) == 8:
                 break
             assert time.monotonic() < deadline, "scan did not index fixture series"
             time.sleep(0.05)
@@ -893,6 +968,88 @@ def low_bandwidth_reader_settings(fixture):
     print("PASS reader settings save a personal override and refresh the forced policy on visibility")
 
 
+def epub_rtl_comic_direction(fixture):
+    vol1, vol2 = fixture.books("EpubComic")
+    # Global default is LTR ("0") so the cold RTL EPUB must prove it overrides via X-FK115-Reading-Direction.
+    fixture.settings({
+        "webUI_readingMode": "0",
+        "webUI_readingDirection": "0",
+        "webUI_progressBarPosition": "1",
+    })
+    series_key = f"webui.reader.series.{fixture.series['EpubComic']}"
+    with reader_page(fixture) as page:
+        page.goto(fixture.entry("EpubComic", vol1))
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+        # RTL displays total/current (5/1) and advances forward on ArrowLeft.
+        expect(page.get_by_text("5/1", exact=True).last).to_be_visible()
+        page.keyboard.press("ArrowLeft")
+        expect(page.get_by_text("5/2", exact=True).last).to_be_visible()
+        expect(page.get_by_role("img", name="Page #2", exact=True)).to_be_visible()
+
+        # In RTL mode, ',' advances to the next chapter; Vol 2 (LTR EPUB) flips back to LTR (1/5).
+        page.keyboard.press(",")
+        expect(page).to_have_url(re.compile(r"/chapter/2$"))
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+        expect(page.get_by_text("1/5", exact=True).last).to_be_visible()
+        page.keyboard.press("ArrowRight")
+        expect(page.get_by_text("2/5", exact=True).last).to_be_visible()
+
+    saved_settings = fixture.call("GET", "/api/v1/client-settings/user/list")
+    series_meta = json.loads(saved_settings.get(series_key, {}).get("value", "{}"))
+    assert "webUI_readingDirection" not in series_meta, (
+        f"EPUB hint must not persist per-series manual override: {series_meta}"
+    )
+    print("PASS cold RTL comic EPUB applies RTL direction immediately, switches to LTR on Vol 2, and leaves series override unset")
+
+
+def epub_reflow_card_and_skip_next(fixture):
+    vol1, vol2, vol3 = fixture.books("EpubMixed")
+    series_id = fixture.series["EpubMixed"]
+    fixture.settings({
+        "webUI_readingMode": "0",
+        "webUI_readingDirection": "0",
+        "webUI_progressBarPosition": "1",
+    })
+    with reader_page(fixture) as page:
+        # 1. Start on comic Vol 1, advance into interleaved reflow light novel Vol 2, then skip to Vol 3.
+        page.goto(fixture.entry("EpubMixed", vol1))
+        expect(page.get_by_text("1/4", exact=True).last).to_be_visible()
+        page.keyboard.press(".")
+        expect(page).to_have_url(re.compile(r"/chapter/2$"))
+
+        card = page.locator('[data-epub-error-card="EPUB_REFLOW_UNSUPPORTED"]')
+        expect(card).to_be_visible(timeout=10000)
+        expect(card.get_by_text("该文件为文字排版型 EPUB，不支持漫画按页阅读")).to_be_visible()
+        dl_link = card.get_by_role("link", name="下载原 EPUB")
+        expect(dl_link).to_be_visible()
+        assert dl_link.get_attribute("href") == f"/api/v1/books/{vol2['id']}/file"
+        assert dl_link.get_attribute("download") is not None
+        skip_btn = card.get_by_role("button", name="跳过此卷，阅读下一卷")
+        expect(skip_btn).to_be_visible()
+        expect(card.get_by_role("button", name="返回详情页")).to_be_visible()
+
+        skip_btn.click()
+        expect(page).to_have_url(re.compile(r"/chapter/3$"))
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+        expect(page.get_by_text("1/4", exact=True).last).to_be_visible()
+
+    with reader_page(fixture) as page:
+        # 2. Direct open of reflow Vol 2 from series detail page -> click "返回详情页" -> detail shows EPUB · 文本 + 下载 EPUB.
+        page.goto(f"/series/{series_id}")
+        vol2_row = page.locator(f'[data-book-row="{vol2["id"]}"]')
+        expect(vol2_row).to_be_visible(timeout=10000)
+        expect(vol2_row.get_by_text("EPUB · 文本")).to_be_visible()
+        expect(vol2_row.get_by_role("link", name="下载 EPUB")).to_be_visible()
+
+        page.goto(fixture.entry("EpubMixed", vol2))
+        card = page.locator('[data-epub-error-card="EPUB_REFLOW_UNSUPPORTED"]')
+        expect(card).to_be_visible(timeout=10000)
+        card.get_by_role("button", name="返回详情页").click()
+        expect(page).to_have_url(re.compile(rf"/series/{re.escape(series_id)}$"))
+        expect(page.locator(f'[data-book-row="{vol2["id"]}"]').get_by_text("EPUB · 文本")).to_be_visible()
+    print("PASS reflow EPUB shows Chinese friendly card with download/skip/exit, skips cleanly to Vol 3, and returns to refreshed detail")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path, help="Go server binary embedding the freshly built reader")
@@ -919,6 +1076,8 @@ def main():
             metadata_reading_modes(fixture)
             temporary_low_bandwidth(fixture)
             low_bandwidth_reader_settings(fixture)
+            epub_rtl_comic_direction(fixture)
+            epub_reflow_card_and_skip_next(fixture)
             context.close()
             browser.close()
 

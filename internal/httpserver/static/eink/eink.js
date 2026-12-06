@@ -409,16 +409,30 @@
     var fullNote = '';
     var date = '';
     var completed = false;
+    var isNonComicEPUB = false;
     var itemID = encodeURIComponent(item.id);
     if (kind === 'book') {
+      var epubLayout = item.epubLayout || '';
+      var isReflow = epubLayout === 'reflow';
+      var isDRM = epubLayout === 'drm';
+      isNonComicEPUB = isReflow || isDRM;
       var progress = item.readProgress;
       var resume = (progress && progress.page) || 1;
       var pages = item.media && item.media.pagesCount;
-      link.href = '/reader/book/' + itemID + '?page=' + resume;
-      link.onclick = openBook;
-      completed = !!(progress && progress.completed);
-      note = completed ? '已读' : (progress ? resume + (pages ? '/' + pages : '页') : '未读');
-      fullNote = progress && !completed ? '阅读中 · 第 ' + resume + (pages ? ' / ' + pages : '') + ' 页' : note;
+      if (isNonComicEPUB) {
+        var epubBadge = isReflow ? 'EPUB · 文本' : 'EPUB · DRM';
+        link.href = item.fileDownloadUrl || ('/api/v1/books/' + itemID + '/file');
+        link.setAttribute('download', '');
+        link.setAttribute('data-epub-layout', epubLayout);
+        note = epubBadge;
+        fullNote = epubBadge + ' · 下载 EPUB';
+      } else {
+        link.href = '/reader/book/' + itemID + '?page=' + resume;
+        link.onclick = openBook;
+        completed = !!(progress && progress.completed);
+        note = completed ? '已读' : (progress ? resume + (pages ? '/' + pages : '页') : '未读');
+        fullNote = progress && !completed ? '阅读中 · 第 ' + resume + (pages ? ' / ' + pages : '') + ' 页' : note;
+      }
       if (section !== 'series' && item.seriesTitle) {
         if (item.seriesTitle !== name) name = item.seriesTitle + ' · ' + name;
       }
@@ -447,7 +461,7 @@
     var status;
     if (note) {
       status = document.createElement('span');
-      status.className = 'tile-status';
+      status.className = isNonComicEPUB ? 'tile-status tile-status-epub' : 'tile-status';
       meta.appendChild(status);
     }
     link.appendChild(meta);

@@ -238,17 +238,28 @@ func (m *Manager) batchPageOne(ctx context.Context, book database.Book, force bo
 			return false, err
 		}
 	}
+	var coverData []byte
 	page, err := m.archive.ReadPage(archive.WithoutComicInfoCaching(ctx), book, 1)
 	switch {
+	case errors.Is(err, archive.ErrEPUBReflowUnsupported):
+		coverData, err = m.archive.ReadEPUBCover(ctx, book)
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, archive.ErrEPUBDRMUnsupported) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
 	case errors.Is(err, archive.ErrSolidRAR), errors.Is(err, archive.ErrArchivePasswordRequired),
 		errors.Is(err, archive.ErrArchivePasswordInvalid), errors.Is(err, archive.ErrUnsupportedArchive),
-		errors.Is(err, archive.ErrEncryptedPDF),
+		errors.Is(err, archive.ErrEncryptedPDF), errors.Is(err, archive.ErrEPUBDRMUnsupported),
 		errors.Is(err, sql.ErrNoRows):
 		return false, nil
 	case err != nil:
 		return false, err
+	default:
+		coverData = page.Data
 	}
-	if err := m.thumbs.GenerateBookThumbnailWithOptions(ctx, book, page.Data, force); err != nil {
+	if err := m.thumbs.GenerateBookThumbnailWithOptions(ctx, book, coverData, force); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -302,7 +313,7 @@ func (m *Manager) eachBookPage(ctx context.Context, series database.Series, visi
 	var lastRow int64
 	for {
 		query := `
-SELECT b.id,b.file_id,b.name,b.size,b.sha1,b.file_modified_at,b.parent_cid,b.pick_code,b.number_sort,b.rowid
+SELECT b.id,b.file_id,b.name,b.size,b.sha1,b.file_modified_at,b.parent_cid,b.pick_code,b.epub_mode_override,b.number_sort,b.rowid
 FROM books b JOIN libraries l ON l.id=b.library_id AND l.enabled=1 WHERE b.series_id=?`
 		args := []any{series.ID}
 		if lastRow != 0 {
@@ -320,7 +331,7 @@ FROM books b JOIN libraries l ON l.id=b.library_id AND l.enabled=1 WHERE b.serie
 			book := database.Book{SeriesID: series.ID, LibraryID: series.LibraryID}
 			var modified sql.NullString
 			if err := rows.Scan(&book.ID, &book.FileID, &book.Name, &book.Size, &book.SHA1,
-				&modified, &book.ParentCID, &book.PickCode, &lastNumber, &lastRow); err != nil {
+				&modified, &book.ParentCID, &book.PickCode, &book.EPUBModeOverride, &lastNumber, &lastRow); err != nil {
 				rows.Close()
 				return err
 			}

@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
@@ -91,6 +92,7 @@ func (s *Server) koboRoutes(r chi.Router) {
 	r.Get("/v1/library/{itemID}/metadata", s.koboMetadata)
 	r.Get("/v1/library/{itemID}/state", s.koboGetState)
 	r.Put("/v1/library/{itemID}/state", s.koboPutState)
+	r.Patch("/v1/library/{itemID}/state", s.koboPutState)
 	r.Get("/v1/books/{itemID}/download", s.koboDownload)
 	r.Head("/v1/books/{itemID}/download", s.koboDownload)
 	r.Get("/v1/books/{itemID}/thumbnail", s.koboThumbnail)
@@ -172,7 +174,7 @@ func (i koboItem) modified() time.Time {
 }
 
 func (i koboItem) metadata(base string) map[string]any {
-	title := strings.TrimSuffix(i.book.Name, filepath.Ext(i.book.Name))
+	title := database.StripArchiveExt(i.book.Name)
 	var authors []string
 	var description, language string
 	size, format := i.book.Size, "KEPUB"
@@ -182,6 +184,12 @@ func (i koboItem) metadata(base string) map[string]any {
 			authors = strings.Split(u.Authors, ", ")
 		}
 		if !u.IsKepub && u.KepubPath == "" {
+			format = "EPUB3"
+		}
+	} else if archive.IsEPUB(i.book.Name) {
+		if archive.IsKEPUBFileName(i.book.Name) {
+			format = "KEPUB"
+		} else {
 			format = "EPUB3"
 		}
 	}
@@ -250,6 +258,23 @@ func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	book := i.book
+	if archive.IsEPUB(book.Name) {
+		reader, _, modTime, closer, err := s.archive.OpenBookStream(r.Context(), book)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
+				http.NotFound(w, r)
+			} else {
+				writeError(w, http.StatusServiceUnavailable, "KOBO_DOWNLOAD_FAILED", "EPUB file stream is unavailable.")
+			}
+			return
+		}
+		defer closer.Close()
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Content-Type", "application/epub+zip")
+		w.Header().Set("Content-Disposition", formatAttachmentDisposition(book.Name))
+		http.ServeContent(w, r, book.Name, modTime, reader)
+		return
+	}
 	file, err := s.kobo.EnsureComic(r.Context(), koboDevice(r).ID, book.ID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -259,7 +284,7 @@ func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	serveKoboFile(w, r, file, strings.TrimSuffix(book.Name, filepath.Ext(book.Name))+".kepub.epub", "application/epub+zip")
+	serveKoboFile(w, r, file, database.StripArchiveExt(book.Name)+".kepub.epub", "application/epub+zip")
 }
 
 func serveKoboFile(w http.ResponseWriter, r *http.Request, path, name, mediaType string) {

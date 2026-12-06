@@ -665,6 +665,33 @@ func (s *Service) GenerateBookThumbnail(ctx context.Context, book database.Book,
 	return s.GenerateBookThumbnailWithOptions(ctx, book, page, false)
 }
 
+// NeedsEPUBCover reports whether book should cache an out-of-spine or reflow EPUB OPF cover-image.
+// It avoids extra reads when a thumbnail is already cached or a higher-priority custom/offline cover exists.
+func (s *Service) NeedsEPUBCover(ctx context.Context, book database.Book) bool {
+	if ok, err := s.HasBookThumbnail(ctx, book); err == nil && ok {
+		return false
+	}
+	meta, ok, err := s.store.BookMetadataByID(ctx, book.ID)
+	if err == nil && ok && meta.CoverSource != database.CoverSourceBook {
+		if meta.CustomCoverPath != "" || meta.CustomCoverURL != "" ||
+			meta.ExtCoverPath != "" || meta.ExtCoverURL != "" ||
+			meta.BgmCoverPath != "" || meta.BgmCoverURL != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// SaveEPUBCover caches an OPF cover-image extracted during an authorized EPUB open without duplicating comic pages.
+func (s *Service) SaveEPUBCover(ctx context.Context, book database.Book, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	err := s.GenerateBookThumbnail(ctx, book, data)
+	_ = s.Generate(ctx, book, data)
+	return err
+}
+
 func (s *Service) GenerateBookThumbnailWithOptions(ctx context.Context, book database.Book, page []byte, force bool) error {
 	started := time.Now()
 	s.bookThumbnailMu.Lock()

@@ -3,6 +3,7 @@ package bangumi
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -246,6 +247,81 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 
 func round3(value float64) float64 {
 	return math.Round(value*1000) / 1000
+}
+
+func isExactPrimaryTitle(cand SubjectCandidate, exactKey string) bool {
+	if exactKey == "" {
+		return false
+	}
+	for _, raw := range [...]string{cand.NameCN, cand.Name} {
+		if k := exactTitleKey(raw); k != "" && k == exactKey {
+			return true
+		}
+		if k := NormalizeMatchKey(raw); k != "" && k == exactKey {
+			return true
+		}
+	}
+	return false
+}
+
+func sortSubjectCandidates(candidates []SubjectCandidate, exactQuery string, oneShot bool) {
+	exactKey := exactTitleKey(StripArchiveExt(exactQuery))
+	effectiveConf := func(c SubjectCandidate) (conf, eff float64, exact bool) {
+		conf = c.Confidence
+		if math.IsNaN(conf) {
+			conf = 0
+		}
+		exact = c.Breakdown != nil && c.Breakdown.ExactTitle
+		eff = conf
+		if exact && c.Breakdown.PlatformDelta >= 0 {
+			eff = conf + 0.05
+		}
+		return conf, eff, exact
+	}
+	slices.SortFunc(candidates, func(a, b SubjectCandidate) int {
+		aConf, aEff, aExact := effectiveConf(a)
+		bConf, bEff, bExact := effectiveConf(b)
+
+		if aEff > bEff {
+			return -1
+		}
+		if aEff < bEff {
+			return 1
+		}
+		if aExact != bExact {
+			if aExact {
+				return -1
+			}
+			return 1
+		}
+		aPrimary := isExactPrimaryTitle(a, exactKey)
+		bPrimary := isExactPrimaryTitle(b, exactKey)
+		if aPrimary != bPrimary {
+			if aPrimary {
+				return -1
+			}
+			return 1
+		}
+		if aConf > bConf {
+			return -1
+		}
+		if aConf < bConf {
+			return 1
+		}
+		if !oneShot && a.IsSeries != b.IsSeries {
+			if a.IsSeries {
+				return -1
+			}
+			return 1
+		}
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
 }
 
 func compoundTitleScore(groups []compoundTitle, cand SubjectCandidate) (best float64, whole string, matchedExact bool) {

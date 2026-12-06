@@ -1,0 +1,274 @@
+name: Extended Verification
+
+on:
+  push:
+    tags:
+      - "v*.*.0"
+  workflow_dispatch:
+    inputs:
+      run_reader_e2e:
+        description: 'Run built-in web reader Playwright Chromium E2E suite'
+        type: boolean
+        default: true
+      run_android_unit:
+        description: 'Run Android JVM, Robolectric, and Roborazzi unit tests'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  reader-e2e:
+    name: Reader Playwright E2E (G1)
+    if: github.event_name == 'push' || inputs.run_reader_e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check trigger ref
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" && ! "${REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0$ ]]; then
+            echo "Skipping Extended Verification (reader-e2e) for non-minor/major stable tag: ${REF_NAME}"
+            echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "should_run=true" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@v5
+        if: steps.gate.outputs.should_run == 'true'
+
+      - uses: actions/setup-node@v6
+        if: steps.gate.outputs.should_run == 'true'
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-go@v6
+        if: steps.gate.outputs.should_run == 'true'
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.should_run == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Build built-in reader and pure-Go server
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          bash scripts/build-reader.sh
+          CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
+
+      - name: Install Playwright Chromium
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run built-in reader Playwright E2E
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 python3 web/reader/progress.e2e.py /tmp/mangaalpha 2>&1 | tee /tmp/reader-e2e.log
+
+      - name: Write job summary
+        if: always() && steps.gate.outputs.should_run == 'true'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          {
+            echo "## Built-in Reader Playwright E2E (G1)"
+            echo ""
+            echo "- **Trigger**: \`${EVENT_NAME}\` (\`${REF_NAME}\`)"
+            if [[ -f /tmp/reader-e2e.log ]]; then
+              pass_count="$(grep -c '^PASS ' /tmp/reader-e2e.log || true)"
+              echo "- **Passed assertions**: \`${pass_count}\`"
+              echo ""
+              echo '```text'
+              tail -n 120 /tmp/reader-e2e.log
+              echo '```'
+            else
+              echo "- **Status**: E2E log was not produced (failed during earlier setup/build step)."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload reader E2E log
+        if: always() && steps.gate.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: reader-e2e-log
+          path: /tmp/reader-e2e.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  android-unit:
+    name: Android Unit & Roborazzi Tests (G2)
+    if: github.event_name == 'push' || inputs.run_android_unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      NDK_VERSION: 28.2.13676358
+      GOMOBILE_VERSION: v0.0.0-20261117202452-47699113848a
+    steps:
+      - name: Check trigger ref
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" && ! "${REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0$ ]]; then
+            echo "Skipping Extended Verification (android-unit) for non-minor/major stable tag: ${REF_NAME}"
+            echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "should_run=true" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@v5
+        if: steps.gate.outputs.should_run == 'true'
+
+      - uses: actions/setup-node@v6
+        if: steps.gate.outputs.should_run == 'true'
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-go@v6
+        if: steps.gate.outputs.should_run == 'true'
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-java@v5
+        if: steps.gate.outputs.should_run == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.gate.outputs.should_run == 'true'
+        with:
+          gradle-version: "8.9"
+
+      - name: Set up Android SDK command-line tools
+        if: steps.gate.outputs.should_run == 'true'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: ""
+          log-accepted-android-sdk-licenses: "false"
+
+      - name: Prepare SDK and NDK
+        if: steps.gate.outputs.should_run == 'true'
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
+
+      - name: Build bundled reader
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          bash scripts/build-reader.sh
+
+      - name: Bind Go runtime
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          go install "golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}"
+          go install "golang.org/x/mobile/cmd/gobind@${GOMOBILE_VERSION}"
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          # The binding imports x/mobile/bind. Keep this dependency in the CI
+          # checkout only: server builds do not need gomobile or its module.
+          go get "golang.org/x/mobile/bind@${GOMOBILE_VERSION}"
+          mkdir -p android/app/libs
+          ver_tag="${REF_NAME}"
+          if [[ ! "${ver_tag}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            ver_tag="v0.0.0-dev"
+          fi
+          gomobile bind -target=android/arm64 -androidapi 26 \
+            -ldflags "-X github.com/xJogger/fake-komga-115/internal/buildinfo.Version=${ver_tag}" \
+            -o android/app/libs/fk115.aar ./mobile
+
+      - name: Run Android unit tests
+        if: steps.gate.outputs.should_run == 'true'
+        run: gradle -p android --no-daemon --stacktrace :app:testDebugUnitTest
+
+      - name: Write job summary
+        if: always() && steps.gate.outputs.should_run == 'true'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY' >> "${GITHUB_STEP_SUMMARY}"
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          results_dir = Path("android/app/build/test-results/testDebugUnitTest")
+          roborazzi_dir = Path("android/app/build/outputs/roborazzi")
+          xml_files = sorted(results_dir.glob("TEST-*.xml")) if results_dir.is_dir() else []
+          png_count = len(list(roborazzi_dir.rglob("*.png"))) if roborazzi_dir.is_dir() else 0
+
+          total = failures = errors = skipped = 0
+          rows = []
+          for xml_file in xml_files:
+              root = ET.parse(xml_file).getroot()
+              suite_name = root.attrib.get("name", xml_file.stem)
+              s_tests = int(root.attrib.get("tests", 0))
+              s_fail = int(root.attrib.get("failures", 0))
+              s_err = int(root.attrib.get("errors", 0))
+              s_skip = int(root.attrib.get("skipped", 0))
+              s_pass = s_tests - s_fail - s_err - s_skip
+              total += s_tests
+              failures += s_fail
+              errors += s_err
+              skipped += s_skip
+              rows.append((suite_name, s_pass, s_tests, s_fail + s_err, s_skip))
+
+          passed = total - failures - errors - skipped
+          print("## Android Unit & Roborazzi Tests (G2)")
+          print("")
+          print(f"- **Trigger**: `{event_name}` (`{ref_name}`)")
+          print(f"- **Passed / Total**: `{passed} / {total}` (failures: `{failures}`, errors: `{errors}`, skipped: `{skipped}`)")
+          print(f"- **Roborazzi screenshots**: `{png_count}` PNG(s)")
+          if rows:
+              print("")
+              print("| Test Suite | Passed | Total | Failed | Skipped |")
+              print("| --- | ---: | ---: | ---: | ---: |")
+              for suite_name, s_pass, s_tests, s_bad, s_skip in rows:
+                  print(f"| `{suite_name}` | {s_pass} | {s_tests} | {s_bad} | {s_skip} |")
+          else:
+              print("")
+              print("> No JUnit XML results found under `android/app/build/test-results/testDebugUnitTest/`.")
+          PY
+
+      - name: Upload Android unit test reports and Roborazzi screenshots
+        if: always() && steps.gate.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-unit-reports
+          path: |
+            android/app/build/outputs/roborazzi/
+            android/app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+          retention-days: 14

@@ -2,6 +2,7 @@ package io.github.xjogger.fakekomga115.reader.data
 
 import android.graphics.Rect
 import android.net.Uri
+import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
@@ -24,15 +25,55 @@ import org.json.JSONObject
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.URI
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal class ReaderHttpError(val status: Int, val code: String) : IOException() {
+internal enum class EpubUnsupportedCode(val wireCode: String) {
+    REFLOW("EPUB_REFLOW_UNSUPPORTED"),
+    DRM("EPUB_DRM_UNSUPPORTED"),
+    INVALID("INVALID_EPUB");
+
+    companion object {
+        fun fromCode(raw: String?): EpubUnsupportedCode? {
+            val normalized = raw?.trim()?.uppercase(Locale.ROOT) ?: return null
+            return entries.find { it.wireCode == normalized }
+        }
+    }
+}
+
+internal data class EpubUnsupportedInfo(
+    val code: EpubUnsupportedCode,
+    val serverMessage: String = "",
+    val fileDownloadPath: String? = null,
+    val fileDownloadUrl: String? = null,
+)
+
+internal class ReaderHttpError(
+    val status: Int,
+    val code: String,
+    val serverMessage: String = "",
+    val fileDownloadPath: String? = null,
+    val fileDownloadUrl: String? = null,
+) : IOException(serverMessage.ifBlank { code.ifBlank { "HTTP $status" } }) {
     val archiveLocked: Boolean
         get() = status == 423 || code in setOf(
             "ARCHIVE_LOCKED", "ARCHIVE_PASSWORD_REQUIRED", "ARCHIVE_PASSWORD_INVALID",
         )
+
+    val epubUnsupported: EpubUnsupportedInfo?
+        get() {
+            if (status != 422) return null
+            val epubCode = EpubUnsupportedCode.fromCode(code) ?: return null
+            return EpubUnsupportedInfo(
+                code = epubCode,
+                serverMessage = serverMessage,
+                fileDownloadPath = fileDownloadPath,
+                fileDownloadUrl = fileDownloadUrl,
+            )
+        }
 }
 
 internal data class ReaderBook(
@@ -42,8 +83,16 @@ internal data class ReaderBook(
     val numberLabel: String,
     val resumePage: Int,
     val sizeBytes: Long = 0,
+    val fileName: String = "",
+    val epubLayout: String = "",
+    val readingDirectionHint: ReadingMode? = null,
+    val fileDownloadPath: String? = null,
 ) {
-    constructor(value: JSONObject) : this(
+    constructor(
+        value: JSONObject,
+        origin: ServerOrigin? = null,
+        headerDirectionHint: ReadingMode? = null,
+    ) : this(
         value.getString("id"),
         value.getString("seriesId"),
         value.optJSONObject("metadata")?.opt("title")?.let { it as? String }.orEmpty()
@@ -54,15 +103,28 @@ internal data class ReaderBook(
             if (it.optBoolean("completed")) 1 else it.optInt("page", 1)
         } ?: 1,
         value.optLong("sizeBytes"),
+        value.optString("name").trim(),
+        value.optString("epubLayout").trim().lowercase(Locale.ROOT),
+        parseReadingDirectionHint(value.optString("readingDirectionHint")) ?: headerDirectionHint,
+        resolveBookDownloadPath(origin, value.optString("fileDownloadUrl")),
     )
 }
+
+internal data class ReaderPagesResponse(
+    val pages: List<ReaderPage>,
+    val readingDirectionHint: ReadingMode? = null,
+)
 
 internal data class PageSize(val width: Int, val height: Int) {
     val wide: Boolean get() = width > height
     val ratio: Float get() = height.toFloat() / width
 }
 
-internal data class ReaderSeries(val data: JSONObject, val explicitDirectionSupported: Boolean)
+internal data class ReaderSeries(
+    val data: JSONObject,
+    val explicitDirectionSupported: Boolean,
+    val readingDirectionLock: Boolean = data.optJSONObject("metadata")?.optBoolean("readingDirectionLock") == true,
+)
 
 internal data class LowBandwidthState(
     val policy: String = "off",
@@ -86,6 +148,12 @@ internal class ReaderApi(
     private val foregroundClient: OkHttpClient = client,
 ) {
     val origin: ServerOrigin = requireNotNull(session.origin)
+    private val downloadClient: OkHttpClient by lazy {
+        foregroundClient.newBuilder()
+            .callTimeout(10, TimeUnit.MINUTES)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .build()
+    }
     var userId: String? = null
         private set
     var isAdmin: Boolean = false
@@ -103,31 +171,44 @@ internal class ReaderApi(
         userId = id
     }
 
-    suspend fun book(id: String) = ReaderBook(getObject(bookPath(id)))
+    suspend fun book(id: String): ReaderBook = request(bookPath(id)) { response ->
+        val body = JSONObject(readText(response, MAX_JSON_BYTES))
+        val headerHint = parseReadingDirectionHint(response.header(READING_DIRECTION_HEADER))
+        ReaderBook(body, origin = origin, headerDirectionHint = headerHint)
+    }
 
     suspend fun series(id: String): ReaderSeries = request("/api/v1/series/${Uri.encode(id)}") { response ->
+        val body = JSONObject(readText(response, MAX_JSON_BYTES))
+        val locked = body.optJSONObject("metadata")?.optBoolean("readingDirectionLock") == true
         ReaderSeries(
-            JSONObject(readText(response, MAX_JSON_BYTES)),
+            data = body,
             explicitDirectionSupported = response.header("X-FK115-Reading-Direction-Explicit") == "1",
+            readingDirectionLock = locked,
         )
     }
 
-    suspend fun pages(id: String): List<ReaderPage> {
-        val response = JSONArray(json(bookPath(id) + "/pages"))
-        return List(response.length()) { index ->
-            val row = response.getJSONObject(index)
+    suspend fun pages(id: String): ReaderPagesResponse = request(bookPath(id) + "/pages") { response ->
+        val directionHint = parseReadingDirectionHint(response.header(READING_DIRECTION_HEADER))
+        val payload = JSONArray(readText(response, MAX_JSON_BYTES))
+        val items = List(payload.length()) { index ->
+            val row = payload.getJSONObject(index)
             val number = row.getInt("number")
             if (number != index + 1) throw IOException("Invalid page order")
             val width = row.optInt("width")
             val height = row.optInt("height")
             ReaderPage(number, if (width > 0 && height > 0) PageSize(width, height) else null, row.optLong("sizeBytes"))
         }
+        ReaderPagesResponse(items, directionHint)
     }
 
     suspend fun sibling(book: ReaderBook, next: Boolean): ReaderBook? {
         val path = bookPath(book.id) + if (next) "/next" else "/previous"
         return try {
-            ReaderBook(getObject(path)).takeIf { it.seriesId == book.seriesId && it.id != book.id }
+            request(path) { response ->
+                val body = JSONObject(readText(response, MAX_JSON_BYTES))
+                val headerHint = parseReadingDirectionHint(response.header(READING_DIRECTION_HEADER))
+                ReaderBook(body, origin = origin, headerDirectionHint = headerHint)
+            }.takeIf { it.seriesId == book.seriesId && it.id != book.id }
         } catch (error: ReaderHttpError) {
             if (error.status == 404) null else throw error
         }
@@ -203,6 +284,19 @@ internal class ReaderApi(
         requestImage(path, background = false, allowResampling = false, transfer)
     }
 
+    suspend fun <T> downloadFile(
+        rawPathOrUrl: String,
+        accept: String = EPUB_ACCEPT,
+        transfer: (InputStream, Long, String?) -> T,
+    ): T {
+        val path = resolveSameOriginPath(origin, rawPathOrUrl)
+            ?: throw ReaderHttpError(400, "INVALID_DOWNLOAD_URL")
+        return request(path, accept = accept, fileDownload = true) { response ->
+            val body = response.body ?: throw IOException("Missing file body")
+            transfer(body.byteStream(), body.contentLength(), response.header("Content-Disposition"))
+        }
+    }
+
     private suspend fun <T> requestImage(
         path: String, background: Boolean, allowResampling: Boolean, transfer: (InputStream, Long) -> T,
     ): T = request(path, accept = PAGE_ACCEPT, background = background) { response ->
@@ -227,6 +321,7 @@ internal class ReaderApi(
         accept: String = "application/json",
         background: Boolean = false,
         loadStatus: Boolean = false,
+        fileDownload: Boolean = false,
         consume: (Response) -> T,
     ): T {
         val address = origin.url + path
@@ -246,6 +341,7 @@ internal class ReaderApi(
         }
         val transport = when {
             loadStatus -> loadStatusClient
+            fileDownload -> downloadClient
             background -> backgroundClient
             else -> foregroundClient
         }
@@ -262,11 +358,23 @@ internal class ReaderApi(
                     val result = runCatching {
                         response.use {
                             if (!it.isSuccessful) {
-                                val code = runCatching {
-                                    val error = JSONObject(readText(it, 16 * 1024))
-                                    error.optString("error").ifEmpty { error.optString("code") }
-                                }.getOrDefault("")
-                                throw ReaderHttpError(it.code, code)
+                                val parsed = runCatching {
+                                    JSONObject(readText(it, 16 * 1024))
+                                }.getOrNull()
+                                val code = parsed?.let { payload ->
+                                    payload.optString("code").trim().ifEmpty { payload.optString("error").trim() }
+                                }.orEmpty()
+                                val serverMessage = parsed?.optString("message").orEmpty().trim()
+                                val rawDownload = parsed?.optString("fileDownloadUrl").orEmpty().trim()
+                                val downloadPath = resolveSameOriginPath(origin, rawDownload)
+                                val downloadUrl = downloadPath?.let { safePath -> origin.url + safePath }
+                                throw ReaderHttpError(
+                                    status = it.code,
+                                    code = code,
+                                    serverMessage = serverMessage,
+                                    fileDownloadPath = downloadPath,
+                                    fileDownloadUrl = downloadUrl,
+                                )
                             }
                             if (!session.current()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
                             val value = consume(it)
@@ -290,7 +398,9 @@ internal class ReaderApi(
         fun globalKey(einkMode: Boolean) = if (einkMode) "android.reader.eink.global" else GLOBAL
         fun seriesKey(id: String, einkMode: Boolean) =
             if (einkMode) "android.reader.eink.series.$id" else "android.reader.series.$id"
+        const val READING_DIRECTION_HEADER = "X-FK115-Reading-Direction"
         private const val PAGE_ACCEPT = "image/*, application/octet-stream"
+        private const val EPUB_ACCEPT = "application/epub+zip, application/octet-stream"
         private const val ACCOUNT = "/admin/api/me"
         private const val SETTINGS = "/api/v1/client-settings/user"
         private const val MAX_JSON_BYTES = 8 * 1024 * 1024
@@ -319,6 +429,34 @@ internal class ReaderApi(
 }
 
 private fun bookPath(id: String) = "/api/v1/books/${Uri.encode(id)}"
+
+internal fun parseReadingDirectionHint(raw: String?): ReadingMode? =
+    when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        "rtl", "right_to_left" -> ReadingMode.RIGHT_TO_LEFT
+        "ltr", "left_to_right" -> ReadingMode.LEFT_TO_RIGHT
+        else -> null
+    }
+
+internal fun resolveSameOriginPath(origin: ServerOrigin, raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val resolved = try {
+        URI(origin.url + "/").resolve(trimmed)
+    } catch (_: IllegalArgumentException) {
+        return null
+    }
+    if (!origin.contains(resolved.toString())) return null
+    val rawPath = resolved.rawPath?.takeIf { it.startsWith("/") } ?: return null
+    val rawQuery = resolved.rawQuery
+    return if (rawQuery.isNullOrEmpty()) rawPath else "$rawPath?$rawQuery"
+}
+
+private fun resolveBookDownloadPath(origin: ServerOrigin?, raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    if (origin != null) return resolveSameOriginPath(origin, trimmed)
+    return trimmed.takeIf { it.startsWith("/") && !it.startsWith("//") }
+}
 
 // Visible pages report progress separately. This flag also protects prefetch and incognito reads.
 internal fun pageImagePath(id: String, page: Int, lowBw: Boolean): String =

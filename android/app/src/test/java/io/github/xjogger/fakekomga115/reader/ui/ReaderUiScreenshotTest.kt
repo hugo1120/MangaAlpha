@@ -64,6 +64,7 @@ import androidx.core.graphics.ColorUtils
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
+import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
 import io.github.xjogger.fakekomga115.readerHidesSystemBars
@@ -731,6 +732,113 @@ class ReaderUiScreenshotTest {
 
     @Test
     fun lightBookLoadingProgressIsReadableAcrossReaderBackgrounds() = checkStatusAcrossBackgrounds(light, loading = true)
+
+    @Test
+    fun epubUnsupportedCardRendersChineseCopyActionsAndReadableContrastAcrossThemes() {
+        var code by mutableStateOf(EpubUnsupportedCode.REFLOW)
+        var hasNext by mutableStateOf(true)
+        var canDownload by mutableStateOf(true)
+        var downloading by mutableStateOf(false)
+        var downloadProgress by mutableStateOf<String?>(null)
+        var activeTheme by mutableStateOf<Theme?>(dark)
+        var skipped = 0
+        var downloaded = 0
+        var returned = 0
+
+        compose.setContent {
+            val theme = activeTheme
+            val content: @Composable () -> Unit = {
+                Box(Modifier.fillMaxSize().background(if (theme == null) Color.White else Color.Black)) {
+                    ReaderStatusOverlay(
+                        status = ReaderStatus(
+                            message = code.wireCode,
+                            loading = false,
+                            epubUnsupported = EpubUnsupportedUiState(
+                                code = code,
+                                bookTitle = "特典小説.epub",
+                                canDownload = canDownload,
+                                nextBookTitle = if (hasNext) "第 4 卷" else null,
+                                downloading = downloading,
+                                downloadProgress = downloadProgress,
+                            ),
+                        ),
+                        onBack = { returned++ },
+                        modifier = Modifier.align(Alignment.Center),
+                        onSkipNextVolume = if (hasNext) ({ skipped++ }) else null,
+                        onDownloadOrOpenEpub = if (canDownload) ({ downloaded++ }) else null,
+                    )
+                }
+            }
+            if (theme == null) {
+                ReaderTheme(einkMode = true, content = content)
+            } else {
+                ReaderTheme(theme.colors, theme.isDark, content = content)
+            }
+        }
+
+        val reflowBody = "该文件为重排文字版电子书，不支持按漫画页面阅读。可下载原 EPUB 文件使用电子书阅读器打开，或通过 Kobo 无线同步阅读。"
+        for ((name, theme, minimumContrast) in listOf(
+            Triple("dark", dark, 4.5),
+            Triple("light", light, 4.5),
+            Triple("eink", null, 7.0),
+        )) {
+            compose.runOnIdle { activeTheme = theme }
+            compose.onNodeWithText("文字排版型 EPUB").assertIsDisplayed()
+            compose.onNodeWithText("特典小説.epub").assertIsDisplayed()
+            compose.onNodeWithText(reflowBody).assertIsDisplayed()
+            compose.onNodeWithText("跳过此卷，阅读下一卷").assertIsDisplayed()
+            compose.onNodeWithText("下载 / 外部打开 EPUB").assertIsDisplayed()
+            compose.onNodeWithText("返回详情页").assertIsDisplayed()
+
+            val file = screenshot("$name-epub-reflow")
+            compose.onRoot().captureRoboImage(file)
+            val bitmap = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
+            val scheme = theme?.colors ?: ReaderEinkColors
+            assertReadable(bitmap, compose.onNodeWithText("文字排版型 EPUB"), scheme.surfaceContainerHigh.toArgb(), "$name epub title", minimumContrast)
+            assertReadable(bitmap, compose.onNodeWithText(reflowBody), scheme.surfaceContainerHigh.toArgb(), "$name epub body", minimumContrast)
+            assertReadable(bitmap, compose.onNodeWithText("跳过此卷，阅读下一卷"), scheme.primary.toArgb(), "$name epub skip", minimumContrast)
+            val downloadFill = if (theme == null) AndroidColor.WHITE else scheme.secondaryContainer.toArgb()
+            assertReadable(bitmap, compose.onNodeWithText("下载 / 外部打开 EPUB"), downloadFill, "$name epub download", minimumContrast)
+            assertReadable(bitmap, compose.onNodeWithText("返回详情页"), scheme.surfaceContainerHigh.toArgb(), "$name epub back", minimumContrast)
+            bitmap.recycle()
+        }
+
+        // Verify button callbacks & downloading state.
+        compose.onNodeWithText("跳过此卷，阅读下一卷").performClick()
+        compose.onNodeWithText("下载 / 外部打开 EPUB").performClick()
+        compose.onNodeWithText("返回详情页").performClick()
+        assertEquals(1, skipped)
+        assertEquals(1, downloaded)
+        assertEquals(1, returned)
+
+        compose.runOnIdle {
+            downloading = true
+            downloadProgress = "正在下载 EPUB… 65%"
+        }
+        compose.onNodeWithText("正在下载 EPUB… 65%").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("跳过此卷，阅读下一卷").assertIsNotEnabled()
+
+        // Verify DRM & INVALID states and hiding skip button when there is no next volume.
+        compose.runOnIdle {
+            downloading = false
+            downloadProgress = null
+            hasNext = false
+            code = EpubUnsupportedCode.DRM
+        }
+        compose.onNodeWithText("受 DRM 保护的 EPUB").assertIsDisplayed()
+        compose.onNodeWithText("该 EPUB 文件包含 DRM 加密保护，暂不支持解析阅读。").assertIsDisplayed()
+        compose.onNodeWithText("跳过此卷，阅读下一卷").assertDoesNotExist()
+        compose.onNodeWithText("下载 / 外部打开 EPUB").assertIsDisplayed()
+        compose.onNodeWithText("返回详情页").assertIsDisplayed()
+
+        compose.runOnIdle {
+            canDownload = false
+            code = EpubUnsupportedCode.INVALID
+        }
+        compose.onNodeWithText("无法解析该 EPUB 文件").assertIsDisplayed()
+        compose.onNodeWithText("下载 / 外部打开 EPUB").assertDoesNotExist()
+        compose.onNodeWithText("返回详情页").assertIsDisplayed()
+    }
 
     private fun checkStatusAcrossBackgrounds(theme: Theme, loading: Boolean) {
         val background = mutableStateOf(Color.Black)

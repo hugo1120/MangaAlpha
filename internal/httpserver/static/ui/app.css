@@ -1581,6 +1581,29 @@ img.cover-warming {
   overflow-wrap: anywhere;
 }
 
+.epub-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin: 0 0 14px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.epub-notice.is-drm {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+  color: var(--warn-text);
+}
+
 .oneshot-meta-group {
   margin-top: 14px;
   padding-top: 14px;
@@ -4179,6 +4202,14 @@ table.data-table .btn {
   background: var(--overlay-strong);
   border: 1px solid var(--border-strong);
   cursor: pointer;
+}
+
+.book-poster-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+  max-width: 100%;
 }
 
 .book-poster-actions {

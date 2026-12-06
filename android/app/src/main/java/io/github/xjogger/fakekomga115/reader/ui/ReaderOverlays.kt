@@ -9,6 +9,7 @@ import android.os.Build
 import android.view.View
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,14 +25,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -39,6 +44,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -67,11 +73,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import io.github.xjogger.fakekomga115.R
+import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.LoadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
@@ -215,12 +223,40 @@ internal fun ReaderTapZonesOverlay(
     }
 }
 
+internal data class EpubUnsupportedUiState(
+    val code: EpubUnsupportedCode,
+    val bookTitle: String = "",
+    val canDownload: Boolean = false,
+    val nextBookTitle: String? = null,
+    val downloading: Boolean = false,
+    val downloadProgress: String? = null,
+) {
+    val title: String
+        get() = when (code) {
+            EpubUnsupportedCode.REFLOW -> "文字排版型 EPUB"
+            EpubUnsupportedCode.DRM -> "受 DRM 保护的 EPUB"
+            EpubUnsupportedCode.INVALID -> "无法解析该 EPUB 文件"
+        }
+
+    val body: String
+        get() = when (code) {
+            EpubUnsupportedCode.REFLOW ->
+                "该文件为重排文字版电子书，不支持按漫画页面阅读。可下载原 EPUB 文件使用电子书阅读器打开，或通过 Kobo 无线同步阅读。"
+            EpubUnsupportedCode.DRM ->
+                "该 EPUB 文件包含 DRM 加密保护，暂不支持解析阅读。"
+            EpubUnsupportedCode.INVALID ->
+                if (canDownload) "该 EPUB 文件结构损坏或不完整，无法按漫画页面解析阅读。可尝试下载原文件检查。"
+                else "该 EPUB 文件结构损坏或不完整，无法按漫画页面解析阅读。"
+        }
+}
+
 internal data class ReaderStatus(
     val message: String,
     val loading: Boolean = false,
     val retry: (() -> Unit)? = null,
     val progress: LoadProgressDisplay? = null,
     val offerLowBandwidth: Boolean = false,
+    val epubUnsupported: EpubUnsupportedUiState? = null,
 )
 
 @Composable
@@ -230,7 +266,19 @@ internal fun ReaderStatusOverlay(
     modifier: Modifier = Modifier,
     onEnableLowBandwidth: (() -> Unit)? = null,
     onIgnoreLowBandwidth: (() -> Unit)? = null,
+    onSkipNextVolume: (() -> Unit)? = null,
+    onDownloadOrOpenEpub: (() -> Unit)? = null,
 ) {
+    status.epubUnsupported?.let { notice ->
+        ReaderEpubUnsupportedCard(
+            notice = notice,
+            onBack = onBack,
+            onSkipNextVolume = onSkipNextVolume,
+            onDownloadOrOpenEpub = onDownloadOrOpenEpub,
+            modifier = modifier,
+        )
+        return
+    }
     val colors = MaterialTheme.colorScheme
     Card(
         modifier.padding(horizontal = 20.dp).widthIn(max = 360.dp).semantics {
@@ -275,6 +323,160 @@ internal fun ReaderStatusOverlay(
                 }
                 TextButton(onClick = onBack) { Text("返回书架") }
                 if (status.retry != null) Button(onClick = status.retry) { Text("重试") }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ReaderEpubUnsupportedCard(
+    notice: EpubUnsupportedUiState,
+    onBack: () -> Unit,
+    onSkipNextVolume: (() -> Unit)? = null,
+    onDownloadOrOpenEpub: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val einkMode = LocalReaderEinkMode.current
+    val hasSkip = onSkipNextVolume != null
+    val hasDownload = notice.canDownload && onDownloadOrOpenEpub != null
+    val cardModifier = modifier
+        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
+        .padding(horizontal = 20.dp, vertical = 16.dp)
+        .widthIn(max = 380.dp)
+        .semantics { liveRegion = LiveRegionMode.Polite }
+    Card(
+        modifier = cardModifier,
+        border = if (einkMode) BorderStroke(1.5.dp, Color.Black) else null,
+        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerHigh, contentColor = colors.onSurface),
+    ) {
+        val contentModifier = Modifier
+            .then(if (einkMode) Modifier else Modifier.verticalScroll(rememberScrollState()))
+            .padding(20.dp)
+        Column(
+            modifier = contentModifier,
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                imageVector = if (notice.code == EpubUnsupportedCode.DRM) ReaderIcons.Lock else ReaderIcons.BookOpen,
+                contentDescription = null,
+                tint = if (einkMode) Color.Black else colors.primary,
+            )
+            Text(
+                text = notice.title,
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (notice.bookTitle.isNotBlank()) {
+                Text(
+                    text = notice.bookTitle,
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = notice.body,
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.onSurface,
+            )
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (hasSkip) {
+                    Button(
+                        onClick = onSkipNextVolume,
+                        enabled = !notice.downloading,
+                        colors = if (einkMode) {
+                            ButtonDefaults.buttonColors(
+                                containerColor = Color.Black,
+                                contentColor = Color.White,
+                                disabledContainerColor = Color.White,
+                                disabledContentColor = Color.Black,
+                            )
+                        } else {
+                            ButtonDefaults.buttonColors()
+                        },
+                        border = if (einkMode && notice.downloading) BorderStroke(1.dp, Color.Black) else null,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("跳过此卷，阅读下一卷", textAlign = TextAlign.Center)
+                    }
+                }
+                if (hasDownload) {
+                    val downloadLabel = if (notice.downloading) {
+                        notice.downloadProgress ?: "正在下载 EPUB…"
+                    } else {
+                        "下载 / 外部打开 EPUB"
+                    }
+                    when {
+                        !hasSkip -> Button(
+                            onClick = onDownloadOrOpenEpub,
+                            enabled = !notice.downloading,
+                            colors = if (einkMode) {
+                                ButtonDefaults.buttonColors(
+                                    containerColor = Color.Black,
+                                    contentColor = Color.White,
+                                    disabledContainerColor = Color.White,
+                                    disabledContentColor = Color.Black,
+                                )
+                            } else {
+                                ButtonDefaults.buttonColors()
+                            },
+                            border = if (einkMode && notice.downloading) BorderStroke(1.dp, Color.Black) else null,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(downloadLabel, textAlign = TextAlign.Center)
+                        }
+                        einkMode -> OutlinedButton(
+                            onClick = onDownloadOrOpenEpub,
+                            enabled = !notice.downloading,
+                            border = BorderStroke(1.dp, Color.Black),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = Color.White,
+                                contentColor = Color.Black,
+                                disabledContainerColor = Color.White,
+                                disabledContentColor = Color.Black,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(downloadLabel, textAlign = TextAlign.Center)
+                        }
+                        else -> FilledTonalButton(
+                            onClick = onDownloadOrOpenEpub,
+                            enabled = !notice.downloading,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(downloadLabel, textAlign = TextAlign.Center)
+                        }
+                    }
+                }
+                if (einkMode) {
+                    OutlinedButton(
+                        onClick = onBack,
+                        border = BorderStroke(1.dp, Color.Black),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color.White,
+                            contentColor = Color.Black,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("返回详情页", textAlign = TextAlign.Center)
+                    }
+                } else {
+                    TextButton(
+                        onClick = onBack,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("返回详情页", textAlign = TextAlign.Center)
+                    }
+                }
             }
         }
     }

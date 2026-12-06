@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
@@ -69,7 +70,8 @@ func (s *Server) koboReadingState(i koboItem, progress database.BookReadProgress
 			status = "Reading"
 		}
 		total := i.book.PageCount
-		if len(pages) > 0 {
+		isEPUB := archive.IsEPUB(i.book.Name)
+		if !isEPUB && len(pages) > 0 {
 			total = len(pages)
 			// A source page with two halves resumes at the first half.
 			index, _ := slices.BinarySearch(pages, page)
@@ -77,12 +79,14 @@ func (s *Server) koboReadingState(i koboItem, progress database.BookReadProgress
 		}
 		if total > 0 {
 			percent = min(100, 100*float64(page)/float64(total))
+		} else if isEPUB && !progress.Completed && page > 0 && page <= 100 {
+			percent = float64(page)
 		}
 		if progress.Completed {
 			status, percent = "Finished", 100
 			page = max(page, total)
 		}
-		if page > 0 {
+		if !isEPUB && page > 0 {
 			location, _ = json.Marshal(map[string]string{
 				"Type": "KoboSpan", "Value": "kobo.1.1", "Source": fmt.Sprintf("OEBPS/page-%d.xhtml", page),
 			})
@@ -223,32 +227,48 @@ func (s *Server) updateKoboComicState(ctx context.Context, book database.Book, d
 	completed := status == "Finished" || percent >= 100
 	total := book.PageCount
 	if status != "ReadyToRead" {
-		pages := s.kobo.CachedComicPageMap(ctx, book, device)
-		switch {
-		case len(pages) > 0:
-			total = pages[len(pages)-1]
-			if page >= 1 && page <= len(pages) {
-				completed = completed || page == len(pages)
-				page = pages[page-1]
-			} else if state.CurrentBookmark.ProgressPercent != nil {
-				generated := int(math.Round(percent * float64(len(pages)) / 100))
-				page = pages[max(1, generated)-1]
-			} else {
+		if archive.IsEPUB(book.Name) {
+			if total > 0 {
+				if page >= 1 && page <= total {
+					completed = completed || page == total
+				} else if state.CurrentBookmark.ProgressPercent != nil {
+					page = int(math.Round(percent * float64(total) / 100))
+				}
+				page = min(max(1, page), total)
+			} else if !completed && state.CurrentBookmark.ProgressPercent != nil && percent > 0 {
+				// Cold or reflow EPUB with unknown page count: safely persist rounded percentage (1..99).
+				page = min(99, max(1, int(math.Round(percent))))
+			} else if !completed {
 				page = 0
 			}
-		case kobo.ComicSplitsSpreads(device):
-			// Without a generated map, the reported percentage is the safer estimate.
-			if state.CurrentBookmark.ProgressPercent != nil && total > 0 {
-				page = int(math.Round(percent * float64(total) / 100))
+		} else {
+			pages := s.kobo.CachedComicPageMap(ctx, book, device)
+			switch {
+			case len(pages) > 0:
+				total = pages[len(pages)-1]
+				if page >= 1 && page <= len(pages) {
+					completed = completed || page == len(pages)
+					page = pages[page-1]
+				} else if state.CurrentBookmark.ProgressPercent != nil {
+					generated := int(math.Round(percent * float64(len(pages)) / 100))
+					page = pages[max(1, generated)-1]
+				} else {
+					page = 0
+				}
+			case kobo.ComicSplitsSpreads(device):
+				// Without a generated map, the reported percentage is the safer estimate.
+				if state.CurrentBookmark.ProgressPercent != nil && total > 0 {
+					page = int(math.Round(percent * float64(total) / 100))
+				}
+			default:
+				completed = completed || total > 0 && page == total
+				if state.CurrentBookmark.ProgressPercent != nil && (page <= 0 || page > total) && total > 0 {
+					page = int(math.Round(percent * float64(total) / 100))
+				}
 			}
-		default:
-			completed = completed || total > 0 && page == total
-			if state.CurrentBookmark.ProgressPercent != nil && (page <= 0 || page > total) && total > 0 {
-				page = int(math.Round(percent * float64(total) / 100))
+			if total > 0 {
+				page = min(max(1, page), total)
 			}
-		}
-		if total > 0 {
-			page = min(max(1, page), total)
 		}
 	}
 	var pageValue, completedAt any

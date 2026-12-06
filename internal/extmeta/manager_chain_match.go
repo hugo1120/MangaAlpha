@@ -25,8 +25,9 @@ type offlineHit struct {
 func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan scrapePlan, force bool) ([]offlineHit, error) {
 	series := target.series
 	chain := plan.chain(series.LibraryID)
-	parsed := bangumi.ParseSeriesWithPath(series.Name, series.RelativePath)
-	titles := append(slices.Clone(parsed.Candidates), series.Name)
+	cleanSeriesName := firstNonEmpty(StripArchiveExt(series.Name), strings.TrimSpace(series.Name))
+	parsed := bangumi.ParseSeriesWithPath(cleanSeriesName, series.RelativePath)
+	titles := append([]string{cleanSeriesName}, parsed.Candidates...)
 	var hits []offlineHit
 	var embedded *EmbeddedMeta
 	readCached := false
@@ -59,10 +60,16 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 			readCached = true
 		}
 		matchTitles, authors := titles, parsed.Authors
+		var rawInputs []string
+		if cleanSeriesName != "" {
+			rawInputs = []string{cleanSeriesName}
+		}
 		var komga *komgaMatchHints
-		if schema == SchemaKomgaSQLiteV1 {
+		if schema == SchemaGalleryV1 && parsed.SubfolderSuffix == "" {
+			_, authors = parseGalleryTitle(cleanSeriesName)
+		} else if schema == SchemaKomgaSQLiteV1 {
 			komga = &komgaMatchHints{
-				fileNames:    []string{series.Name},
+				fileNames:    []string{cleanSeriesName},
 				singleVolume: series.OneShot || target.singleBookName != "",
 			}
 			authors = komgaParsedAuthors(parsed)
@@ -73,7 +80,7 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 				authors = append(slices.Clone(authors), komgaParsedAuthors(bookParsed)...)
 			}
 		}
-		entry, confidence, err := m.matchSidecar(ctx, src.ID, matchTitles, authors, target.coverSHA1, embedded, komga)
+		entry, confidence, err := m.matchSidecarWithRaw(ctx, src.ID, matchTitles, authors, rawInputs, target.coverSHA1, embedded, komga)
 		if err != nil {
 			return nil, err
 		}
@@ -118,8 +125,12 @@ func (m *Manager) matchOfflineBangumi(ctx context.Context, target scrapeSeries, 
 		meta.MatchOrigin = "auto"
 		return meta, err
 	}
+	cleanRaw := firstNonEmpty(StripArchiveExt(target.series.Name), strings.TrimSpace(target.series.Name))
 	for _, author := range mappingAuthors(parsed) {
-		rec, ok := plan.mappings.Lookup(mappingTitle(target.series, parsed), target.series.Name, author, TargetSourceBangumi)
+		rec, ok := plan.mappings.Lookup(mappingTitle(target.series, parsed), cleanRaw, author, TargetSourceBangumi)
+		if !ok && cleanRaw != target.series.Name {
+			rec, ok = plan.mappings.Lookup(mappingTitle(target.series, parsed), target.series.Name, author, TargetSourceBangumi)
+		}
 		if !ok {
 			continue
 		}
@@ -137,7 +148,8 @@ func (m *Manager) matchOfflineBangumi(ctx context.Context, target scrapeSeries, 
 }
 
 func mappingTitle(series database.Series, parsed bangumi.ParsedQuery) string {
-	return firstNonEmpty(append(slices.Clone(parsed.Candidates), series.Name)...)
+	clean := firstNonEmpty(StripArchiveExt(series.Name), strings.TrimSpace(series.Name))
+	return firstNonEmpty(append(slices.Clone(parsed.Candidates), clean)...)
 }
 
 func mappingAuthors(parsed bangumi.ParsedQuery) []string {
@@ -162,9 +174,13 @@ func (m *Manager) mappedOfflineEntry(ctx context.Context, series database.Series
 	case SchemaMangaAlphaMetaV2:
 		schemas = append(schemas, SchemaMangaAlphaMetaV1)
 	}
+	cleanRaw := firstNonEmpty(StripArchiveExt(series.Name), strings.TrimSpace(series.Name))
 	for _, author := range mappingAuthors(parsed) {
 		for _, target := range schemas {
-			rec, ok := plan.mappings.Lookup(mappingTitle(series, parsed), series.Name, author, target)
+			rec, ok := plan.mappings.Lookup(mappingTitle(series, parsed), cleanRaw, author, target)
+			if !ok && cleanRaw != series.Name {
+				rec, ok = plan.mappings.Lookup(mappingTitle(series, parsed), series.Name, author, target)
+			}
 			if !ok {
 				continue
 			}

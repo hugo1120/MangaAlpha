@@ -878,9 +878,10 @@ selected AS (
  ORDER BY day_key DESC,latest DESC,group_key LIMIT ? OFFSET ?
 )
 SELECT totals.group_count,totals.book_count,g.day_key,g.group_key,b.id,
- coalesce(b.series_id,''),coalesce(b.library_id,''),coalesce(b.name,''),coalesce(b.size,0),coalesce(b.sha1,''),
+ coalesce(b.series_id,''),coalesce(b.library_id,''),coalesce(b.file_id,''),coalesce(b.name,''),coalesce(b.size,0),coalesce(b.sha1,''),
  b.file_created_at,b.file_modified_at,coalesce(b.effective_number_sort,0),coalesce(b.created_at,''),coalesce(b.updated_at,''),
- coalesce(z.page_count,0),coalesce(s.name,''),coalesce(s.one_shot,0),coalesce(s.one_shot_override,0),coalesce(s.books_count,0),coalesce(sm.title,''),sm.authors_json,sm.bgm_subject_id,
+ coalesce(z.page_count,0),coalesce(b.epub_mode_override,''),coalesce(b.epub_layout,''),coalesce(b.epub_layout_version,''),coalesce(b.reading_dir_hint,''),
+ coalesce(s.name,''),coalesce(s.one_shot,0),coalesce(s.one_shot_override,0),coalesce(s.books_count,0),coalesce(sm.title,''),sm.authors_json,sm.bgm_subject_id,
  coalesce(bm.title,''),coalesce(bm.title_lock,0),coalesce(bm.explicit_empty,0),
  coalesce(p.completed,0),p.page,p.read_date,p.completed_at,coalesce(p.updated_at,'')
 FROM (SELECT count(*) AS group_count,coalesce(sum(book_count),0) AS book_count FROM groups) totals
@@ -907,9 +908,10 @@ ORDER BY g.day_key DESC,g.latest DESC,g.group_key,a.sort_at DESC,a.book_id ASC`
 		var created, updated, progressUpdated string
 		var bookOverrides int
 		if err := rows.Scan(&out.TotalElements, &out.TotalBooks, &day, &key, &id,
-			&b.SeriesID, &b.LibraryID, &b.Name, &b.Size, &b.SHA1,
+			&b.SeriesID, &b.LibraryID, &b.FileID, &b.Name, &b.Size, &b.SHA1,
 			&fileCreated, &fileModified, &b.NumberSort, &created, &updated,
-			&b.PageCount, &sr.Name, &sr.OneShot, &sr.OneShotOverride, &sr.BooksCount, &meta.Title, &authors, &subject,
+			&b.PageCount, &b.EPUBModeOverride, &b.EPUBLayout, &b.EPUBLayoutVersion, &b.ReadingDirHint,
+			&sr.Name, &sr.OneShot, &sr.OneShotOverride, &sr.BooksCount, &meta.Title, &authors, &subject,
 			&item.BookMetadata.Title, &item.BookMetadata.TitleLock, &bookOverrides,
 			&progress.Completed, &page, &readDate, &completedAt, &progressUpdated); err != nil {
 			return out, err

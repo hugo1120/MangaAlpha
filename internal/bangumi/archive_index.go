@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1332,21 +1331,11 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 	if err := sRows.Err(); err != nil {
 		return nil, err
 	}
-	slices.SortFunc(candidates, func(a, b SubjectCandidate) int {
-		if a.Confidence > b.Confidence {
-			return -1
-		}
-		if a.Confidence < b.Confidence {
-			return 1
-		}
-		if a.IsSeries != b.IsSeries {
-			if a.IsSeries {
-				return -1
-			}
-			return 1
-		}
-		return int(a.ID - b.ID)
-	})
+	exactQuery := parsed.Raw
+	if len(parsed.Candidates) > 0 {
+		exactQuery = parsed.Candidates[0]
+	}
+	sortSubjectCandidates(candidates, exactQuery, targetIsOneShot)
 	if len(candidates) > limit {
 		candidates = candidates[:limit]
 	}

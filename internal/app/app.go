@@ -152,6 +152,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return nil, err
 	}
 	thumbnailService.SetBangumiCoverFetcher(bangumiService.FetchCoverBytes)
+	archiveService.SetEPUBCoverSink(thumbnailService)
 	thumbnailService.SetTankobonMatcher(func(ctx context.Context, series database.Series, meta database.SeriesMetadata, books []thumbnail.VolumeMatchBook, allowLive bool) ([]thumbnail.VolumeMatchResult, error) {
 		subjectID := *meta.BgmSubjectID
 		relations, err := bangumiService.OfflineBookRelations(ctx, subjectID)

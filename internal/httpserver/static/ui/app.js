@@ -118,7 +118,7 @@
   };
 
   function isAdminUser() {
-    return Boolean(state.auth && state.auth.isAdmin);
+    return Boolean(state.auth && (state.auth.isAdmin === true || (state.auth.isAdmin === undefined && state.auth.role === 'admin')));
   }
 
   function resetDisplayPrefs() {
@@ -3434,11 +3434,34 @@
       const m = String(name || '').match(/\.([A-Za-z0-9]+)$/);
       return m ? m[1].toUpperCase() : '';
     };
+    const resolveBookEPUBLayout = (bookObj, detailObj) => String((detailObj && detailObj.epubLayout) || (bookObj && bookObj.epubLayout) || '').trim();
+    const resolveBookEPUBModeOverride = (bookObj, detailObj) => String((detailObj && detailObj.epubModeOverride) || (bookObj && bookObj.epubModeOverride) || '').trim();
+    const resolveBookDownloadURL = (bookObj, detailObj) => String((detailObj && detailObj.fileDownloadUrl) || (bookObj && bookObj.fileDownloadUrl) || '').trim();
+    const epubLayoutBadgeHTML = (layout) => {
+      if (layout === 'reflow') return '<span class="badge badge-warn" data-epub-badge="reflow">EPUB · 文本</span>';
+      if (layout === 'drm') return '<span class="badge badge-danger" data-epub-badge="drm">EPUB · DRM</span>';
+      return '';
+    };
+    const epubNoticeHTML = (layout, idAttr = '') => {
+      if (layout === 'reflow') {
+        return `<div class="epub-notice"${idAttr ? ` id="${idAttr}"` : ''} role="status"><span>该文件为文字排版型 EPUB，不支持在线按页看图，可下载原文件或通过 Kobo 无线同步阅读。</span></div>`;
+      }
+      if (layout === 'drm') {
+        return `<div class="epub-notice is-drm"${idAttr ? ` id="${idAttr}"` : ''} role="status"><span>该 EPUB 受 DRM 保护，暂不支持在线解析阅读，可下载原文件。</span></div>`;
+      }
+      return '';
+    };
+
     const oneShotArchiveType = isOneShotView
       ? ((oneShotBookDetail && oneShotBookDetail.archiveType) || inferArchiveType(oneShotBookObj?.name))
       : '';
     const oneShotMediaType = isOneShotView ? (oneShotBookObj?.media?.mediaType || '') : '';
     const oneShotPagesCount = isOneShotView ? Number(oneShotBookObj?.media?.pagesCount || 0) : 0;
+    const oneShotEpubLayout = isOneShotView ? resolveBookEPUBLayout(oneShotBookObj, oneShotBookDetail) : '';
+    const oneShotEpubModeOverride = isOneShotView ? resolveBookEPUBModeOverride(oneShotBookObj, oneShotBookDetail) : '';
+    const oneShotFileDownloadUrl = isOneShotView ? resolveBookDownloadURL(oneShotBookObj, oneShotBookDetail) : '';
+    const oneShotIsNonComicEPUB = oneShotEpubLayout === 'reflow' || oneShotEpubLayout === 'drm';
+    const oneShotCanToggleEPUBMode = Boolean(oneShotFileDownloadUrl && oneShotEpubLayout !== 'drm');
     const oneShotSize = isOneShotView
       ? (oneShotBookObj?.size || (oneShotBookObj?.sizeBytes ? fmtBytes(oneShotBookObj.sizeBytes) : detail.totalSize) || '')
       : '';
@@ -3537,7 +3560,7 @@
 
     const content = document.getElementById('page-content');
     if (!content) return;
-    const admin = isAdminUser();
+    const admin = Boolean(isAdminUser() || (state.auth && state.auth.isAdmin === undefined && state.auth.role === 'admin'));
     const initialViewMode = resolveSeriesBooksViewMode(seriesID);
     const userId = currentUserId();
     if (state.seriesBooks?.seriesId !== seriesID || state.seriesBooks.userId !== userId) {
@@ -3578,8 +3601,13 @@
           : (osCompleted ? '重新阅读' : '开始阅读');
         const seriesBoundForBook = Boolean(oneShotBookDetail?.seriesBangumiBound || bgmID > 0);
         const showBookBgmItem = seriesBoundForBook || oneShotBookBgmID > 0;
+        const osPrimaryActionHTML = oneShotIsNonComicEPUB
+          ? (oneShotFileDownloadUrl
+            ? `<a href="${esc(oneShotFileDownloadUrl)}" download class="btn btn-primary" id="btn-oneshot-download-epub">下载 EPUB</a>`
+            : '')
+          : `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(oneShotBookObj.id)}?page=${osStartPg}" class="btn btn-primary btn-cta-read" data-oneshot-read-link title="${esc(osReadLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(osReadLabel)}</span></a>${oneShotFileDownloadUrl ? `<a href="${esc(oneShotFileDownloadUrl)}" download class="btn" id="btn-oneshot-download-epub">下载 EPUB</a>` : ''}`;
         return `
-          <a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(oneShotBookObj.id)}?page=${osStartPg}" class="btn btn-primary btn-cta-read" data-oneshot-read-link title="${esc(osReadLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(osReadLabel)}</span></a>
+          ${osPrimaryActionHTML}
           <button type="button" class="btn" id="btn-series-collections">+ 收藏夹</button>
           <button type="button" class="btn" id="btn-oneshot-readlist">+ 阅读列表</button>
           ${oneShotEncrypted ? `<button type="button" class="btn" id="btn-oneshot-unlock-archive">${oneShotUnlocked ? '重新解锁归档' : '解锁加密归档'}</button>` : ''}
@@ -3599,11 +3627,24 @@
             ${actionMenuItem('提取归档封面', 'id="btn-series-batch-covers"')}
             ${actionMenuItem('读取 ComicInfo.xml', 'id="btn-oneshot-refresh-comicinfo"')}
             ${actionMenuItem('重建归档页索引', 'id="btn-oneshot-rebuild-index"')}
+            ${oneShotCanToggleEPUBMode ? actionMenuItem(
+              oneShotEpubModeOverride === 'force_images' ? '恢复自动判定' : '按图片页提取',
+              `id="btn-oneshot-epub-mode-toggle" data-epub-next-mode="${oneShotEpubModeOverride === 'force_images' ? 'auto' : 'force_images'}"`,
+            ) : ''}
             ${resetAction ? `<div class="action-menu-divider"></div>${resetAction}` : ''}
           `, '管理', '') : resetAction || retryTrackerAction ? renderActionMenu('⋯', resetAction + retryTrackerAction, '作品操作', '') : ''}`;
       }
+      const actionTargetBook = actionTarget ? (books.find((book) => book.id === actionTarget.book.id) || actionTarget.book) : null;
+      const actionTargetLayout = actionTargetBook ? resolveBookEPUBLayout(actionTargetBook) : '';
+      const actionTargetDownloadUrl = actionTargetBook ? resolveBookDownloadURL(actionTargetBook) : '';
+      const actionTargetNonComicEPUB = actionTargetLayout === 'reflow' || actionTargetLayout === 'drm';
+      const seriesPrimaryActionHTML = actionTarget
+        ? (actionTargetNonComicEPUB && actionTargetDownloadUrl
+          ? `<a href="${esc(actionTargetDownloadUrl)}" download class="btn btn-primary" id="btn-series-download-epub">下载 EPUB</a>`
+          : `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(actionTarget.book.id)}?page=${actionTarget.page}" class="btn btn-primary btn-cta-read" title="${esc(actionTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(actionTarget.prefix)}</span>${actionTarget.middle ? `<span class="btn-part-ellipsis">${esc(actionTarget.middle)}</span>` : ''}${actionTarget.suffix ? `<span class="btn-part-fixed">${esc(actionTarget.suffix)}</span>` : ''}</a>`)
+        : '';
       return `
-        ${actionTarget ? `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(actionTarget.book.id)}?page=${actionTarget.page}" class="btn btn-primary btn-cta-read" title="${esc(actionTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(actionTarget.prefix)}</span>${actionTarget.middle ? `<span class="btn-part-ellipsis">${esc(actionTarget.middle)}</span>` : ''}${actionTarget.suffix ? `<span class="btn-part-fixed">${esc(actionTarget.suffix)}</span>` : ''}</a>` : ''}
+        ${seriesPrimaryActionHTML}
         <button type="button" class="btn" id="btn-series-collections">+ 收藏夹</button>
         ${allRead
           ? '<button type="button" class="btn" id="btn-reset-series-read">标为未读</button>'
@@ -3635,9 +3676,14 @@
 
     const oneShotFactsHTML = (() => {
       if (!isOneShotView || !oneShotBookObj) return '';
+      const oneShotPagesFactVal = oneShotEpubLayout === 'reflow'
+        ? '文本排版'
+        : oneShotEpubLayout === 'drm'
+          ? 'DRM 受保护'
+          : (oneShotPagesCount > 0 ? `${oneShotPagesCount} 页` : '未建页数索引');
       const facts = [
         { label: '文件格式', val: `${esc(oneShotArchiveType || '—')}${oneShotMediaType ? ` <span style="color:var(--text-muted);font-weight:400">(${esc(oneShotMediaType)})</span>` : ''}` },
-        { label: '总页数', val: esc(oneShotPagesCount > 0 ? `${oneShotPagesCount} 页` : '未建页数索引') },
+        { label: oneShotIsNonComicEPUB ? '排版类型' : '总页数', val: esc(oneShotPagesFactVal) },
         { label: '文件大小', val: esc(oneShotSize || '—') },
       ];
       if (oneShotBookMeta.number) facts.push({ label: '单卷编号', val: esc(oneShotBookMeta.number) });
@@ -3702,7 +3748,9 @@
             <span class="badge">${esc(lib.name || '书库')}</span>
             <span class="badge">${esc(providerLabel(lib.providerType, lib.webdavAccountName))}</span>
             ${isOneShotView && oneShotArchiveType ? `<span class="badge badge-accent">${esc(oneShotArchiveType)}</span>` : ''}
-            <span class="badge">${effectiveOneShot ? `单篇 One-Shot · ${isOneShotView && oneShotPagesCount > 0 ? `${oneShotPagesCount} 页 · ` : ''}${esc(isOneShotView ? oneShotSize : detail.totalSize)}` : `共 ${books.length} 册 · ${esc(detail.totalSize)}`}</span>
+            ${isOneShotView ? epubLayoutBadgeHTML(oneShotEpubLayout) : ''}
+            ${isOneShotView && oneShotEpubModeOverride === 'force_images' ? '<span class="badge badge-accent" data-epub-mode-badge="force_images">强制按图片页提取</span>' : ''}
+            <span class="badge">${effectiveOneShot ? `单篇 One-Shot · ${oneShotEpubLayout === 'reflow' ? '文本排版 · ' : oneShotEpubLayout === 'drm' ? 'DRM 受保护 · ' : (isOneShotView && oneShotPagesCount > 0 ? `${oneShotPagesCount} 页 · ` : '')}${esc(isOneShotView ? oneShotSize : detail.totalSize)}` : `共 ${books.length} 册 · ${esc(detail.totalSize)}`}</span>
             ${oneShotReadBadgeHTML}
             ${isOneShotView && oneShotEncrypted
               ? `<span class="badge ${oneShotUnlocked ? 'badge-success' : 'badge-warn'}" id="oneshot-encrypt-badge">${oneShotUnlocked ? '加密归档 · 已解锁' : '加密归档 · 未解锁'}</span>`
@@ -3755,6 +3803,7 @@
             <div class="oneshot-encrypt-notice" id="oneshot-encrypt-notice" role="status">
               <span>该单篇归档已加密且尚未解锁，点击下方「解锁加密归档」输入解压密码后即可流式阅读并建立页索引。</span>
             </div>` : ''}
+          ${isOneShotView ? epubNoticeHTML(oneShotEpubLayout, 'oneshot-epub-notice') : ''}
 
           <div id="series-versions"></div>
           <div class="detail-cta" id="series-actions">${renderSeriesActions()}</div>
@@ -3841,8 +3890,16 @@
       const progress = book.readProgress;
       const resume = progress && !progress.completed && progress.page > 0;
       const id = esc(book.id);
+      const epubLayout = resolveBookEPUBLayout(book);
+      const fileDownloadUrl = resolveBookDownloadURL(book);
+      const isNonComicEPUB = epubLayout === 'reflow' || epubLayout === 'drm';
+      const primaryAction = isNonComicEPUB
+        ? (fileDownloadUrl
+          ? `<a href="${esc(fileDownloadUrl)}" download class="btn btn-primary btn-sm" data-book-download-epub="${id}">下载 EPUB</a>`
+          : '')
+        : `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(book.id)}?page=${resume ? progress.page : 1}" class="btn btn-primary btn-sm">${resume ? '继续读' : '阅读'}</a>${fileDownloadUrl ? `<a href="${esc(fileDownloadUrl)}" download class="btn btn-sm" data-book-download-epub="${id}">下载 EPUB</a>` : ''}`;
       return `
-        <a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(book.id)}?page=${resume ? progress.page : 1}" class="btn btn-primary btn-sm">${resume ? '继续读' : '阅读'}</a>
+        ${primaryAction}
         ${progress?.completed
           ? `<button type="button" class="btn btn-sm" data-book-unread="${id}">标未读</button>`
           : `<button type="button" class="btn btn-sm" data-book-read="${id}">标已读</button>`}`;
@@ -3902,9 +3959,21 @@
               const ex = extras[b.id] || {};
               const rp = b.readProgress;
               const pgCount = (b.media && b.media.pagesCount) || 0;
+              const epubLayout = resolveBookEPUBLayout(b);
+              const epubModeOverride = resolveBookEPUBModeOverride(b);
               const bookTitle = (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
               const volNum = (b.metadata && b.metadata.number) ? String(b.metadata.number) : (b.number != null ? String(b.number) : '');
               const isSelected = selectedBookIds.has(b.id);
+              const pageSubText = epubLayout === 'reflow'
+                ? ' · 文本排版'
+                : epubLayout === 'drm'
+                  ? ' · DRM 受保护'
+                  : (pgCount > 0 ? ` · ${pgCount} 页` : '');
+              const posterBadges = [
+                epubLayoutBadgeHTML(epubLayout),
+                epubModeOverride === 'force_images' ? '<span class="badge badge-accent" data-epub-mode-badge="force_images">强制按图片页提取</span>' : '',
+                b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">待同步</span>` : '',
+              ].filter(Boolean).join('');
               let pct = 0;
               let statusBadge = '';
               if (rp && rp.completed) {
@@ -3927,8 +3996,8 @@
                   </div>
                   <div class="poster-body">
                     <a href="/book/${encodeURIComponent(b.id)}" data-nav class="poster-title" title="${esc(bookTitle)}">${esc(bookTitle)}</a>
-                    <div class="poster-sub" title="${esc(b.name)}">${esc(b.size)}${pgCount > 0 ? ` · ${pgCount} 页` : ''}${ex.comicInfoStatus === 'parsed' ? ' · ComicInfo' : ''}</div>
-                    ${b._pendingSync ? `<div style="margin-top:4px"><span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">待同步</span></div>` : ''}
+                    <div class="poster-sub" title="${esc(b.name)}">${esc(b.size)}${pageSubText}${ex.comicInfoStatus === 'parsed' ? ' · ComicInfo' : ''}</div>
+                    ${posterBadges ? `<div class="book-poster-badges">${posterBadges}</div>` : ''}
                     <div class="book-poster-actions">${volumeActions(b)}</div>
                   </div>
                 </div>`;
@@ -3942,8 +4011,15 @@
               const backupSrcs = unionSrcs.slice(1);
               const rp = b.readProgress;
               const pgCount = (b.media && b.media.pagesCount) || 0;
+              const epubLayout = resolveBookEPUBLayout(b);
+              const epubModeOverride = resolveBookEPUBModeOverride(b);
               const bookTitle = (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
               const isSelected = selectedBookIds.has(b.id);
+              const pageMetaText = epubLayout === 'reflow'
+                ? '文本排版'
+                : epubLayout === 'drm'
+                  ? 'DRM 受保护'
+                  : (pgCount > 0 ? `${pgCount} 页` : '未建页数索引');
               let stateBadge = `<span class="badge">未读</span>`;
               if (rp && rp.completed) stateBadge = `<span class="badge badge-success">已读</span>`;
               else if (rp && rp.page > 0) stateBadge = `<span class="badge badge-accent">第 ${rp.page}${pgCount > 0 ? ` / ${pgCount}` : ''} 页</span>`;
@@ -3956,6 +4032,8 @@
                     </div>
                     <div class="volume-meta">
                       ${stateBadge}
+                      ${epubLayoutBadgeHTML(epubLayout)}
+                      ${epubModeOverride === 'force_images' ? '<span class="badge badge-accent" data-epub-mode-badge="force_images">强制按图片页提取</span>' : ''}
                       ${b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">待同步</span>` : ''}
                       ${bookTitle !== b.name ? `<span title="原始文件名">${esc(b.name)}</span>` : ''}
                       ${ex.comicInfoStatus === 'parsed' ? `<span class="badge badge-success">ComicInfo</span>` : ''}
@@ -3965,7 +4043,7 @@
                       ${activeSrc ? `<span class="badge" title="当前生效读取层">${esc(activeSrc.sourceLibraryName)} · ${esc(providerLabel(activeSrc.providerType, activeSrc.webdavAccountName))}</span>` : ''}
                       ${backupSrcs.length > 0 ? `<span class="badge" title="备用回退副本：${esc(backupSrcs.map((x) => `${x.sourceLibraryName} (${providerLabel(x.providerType, x.webdavAccountName)}, ${fmtBytes(x.sourceSize)})`).join(' / '))}">+${backupSrcs.length} 备用副本</span>` : ''}
                       <span>${esc(b.size)}</span>
-                      <span>${pgCount > 0 ? `${pgCount} 页` : '未建页数索引'}</span>
+                      <span>${pageMetaText}</span>
                       ${ex.indexStatus ? `<span>${esc(ex.indexStatus)}</span>` : ''}
                       ${ex.downloadStat ? `<span>${esc(ex.downloadStat)}</span>` : ''}
                       ${ex.inferredProgress ? `<span>${esc(ex.inferredProgress)}</span>` : ''}
@@ -4419,6 +4497,35 @@
             }
           };
         }
+        const epubModeBtn = document.getElementById('btn-oneshot-epub-mode-toggle');
+        if (epubModeBtn) {
+          epubModeBtn.onclick = async () => {
+            const nextMode = epubModeBtn.getAttribute('data-epub-next-mode') === 'auto' ? 'auto' : 'force_images';
+            const prevLabel = epubModeBtn.textContent;
+            epubModeBtn.disabled = true;
+            epubModeBtn.textContent = '处理中…';
+            try {
+              const res = await api(`/admin/api/books/${encodeURIComponent(oneShotBook.id)}/epub-mode`, {
+                method: 'POST',
+                headers: { 'X-FK115-User-Id': currentUserId() },
+                body: { mode: nextMode },
+              });
+              if (!onCurrentSeries()) return;
+              if (typeof bumpCoverVersion === 'function') bumpCoverVersion();
+              toast(nextMode === 'force_images'
+                ? (res && Number(res.pageCount || 0) > 0 ? `已切换为按图片页提取（共 ${res.pageCount} 页）` : '已切换为按图片页提取')
+                : '已恢复自动判定');
+              renderSeriesDetail(seriesID);
+            } catch (err) {
+              if (!onCurrentSeries()) return;
+              if (epubModeBtn.isConnected) {
+                epubModeBtn.disabled = false;
+                epubModeBtn.textContent = prevLabel;
+              }
+              toast(err.message, 'error');
+            }
+          };
+        }
       }
 
       const retryTrackerBtn = document.getElementById('btn-retry-bgm-tracker');
@@ -4722,9 +4829,25 @@
     return `<details style="margin-top:5px;font-size:12px;color:var(--text-muted)"><summary style="cursor:pointer">评分明细</summary><div style="margin-top:3px">${esc(parts.join(' · '))}</div></details>`;
   }
 
+  function stripArchiveExt(raw) {
+    const text = String(raw == null ? '' : raw).trim();
+    if (!text) return '';
+    if (/\.kepub\.epub$/i.test(text)) {
+      const stem = text.slice(0, -11);
+      return stem.trim() ? stem : text;
+    }
+    const m = text.match(/\.(cbz|cbr|cb7|cbt|zip|rar|7z|tar|pdf|epub|kepub|mobi|azw3)$/i);
+    if (m) {
+      const stem = text.slice(0, -m[0].length);
+      return stem.trim() ? stem : text;
+    }
+    return text;
+  }
+
   function openBangumiMatchModal(seriesID, detail) {
     const rawMeta = detail.rawMeta || {};
     const hasExtBind = Boolean(rawMeta.extSourceId && rawMeta.extEntryId);
+    const initialSearchQuery = stripArchiveExt(detail.originalName);
     const defaultHint = '支持直接粘贴 Subject ID（如 24596）或 https://bgm.tv/subject/... 链接（部分受限条目需登录 bgm.tv 才能在网页端打开）。';
     const extDefaultHint = '支持输入作品关键词、外部条目 ID 或规范链接（将查询本地离线索引并自动应用关联标签词典）。';
     openModal({
@@ -4737,7 +4860,7 @@
           </select>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
-          <input type="text" id="bgm-search-q" value="${esc(detail.originalName)}" placeholder="输入漫画标题关键词、Bangumi 条目 ID 或 bgm.tv 链接" style="flex:1 1 200px;min-width:0;height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+          <input type="text" id="bgm-search-q" value="${esc(initialSearchQuery)}" placeholder="输入漫画标题关键词、Bangumi 条目 ID 或 bgm.tv 链接" style="flex:1 1 200px;min-width:0;height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
           <button type="button" class="btn btn-primary" id="bgm-search-btn">搜索候选</button>
           <button type="button" class="btn" id="bgm-auto-btn">自动清洗匹配</button>
           ${rawMeta.bgmSubjectId ? `<button type="button" class="btn" id="bgm-clear-btn">解除绑定 (#${rawMeta.bgmSubjectId})</button>` : ''}
@@ -6119,11 +6242,32 @@
     const rawBookMeta = detail.rawBookMeta ||= {};
     const rp = b.readProgress;
     const pgCount = (b.media && b.media.pagesCount) || 0;
+    const epubLayout = String(detail.epubLayout || b.epubLayout || '').trim();
+    const epubModeOverride = String(detail.epubModeOverride || b.epubModeOverride || '').trim();
+    const fileDownloadUrl = String(detail.fileDownloadUrl || b.fileDownloadUrl || '').trim();
+    const isNonComicEPUB = epubLayout === 'reflow' || epubLayout === 'drm';
+    const canToggleEPUBMode = Boolean(fileDownloadUrl && epubLayout !== 'drm');
     const inProgress = rp && !rp.completed && rp.page > 0;
     const startPg = inProgress ? rp.page : 1;
     const resetAction = inProgress ? actionMenuItem('重置未读', 'id="bk-mark-unread"') : '';
-    const admin = isAdminUser();
+    const admin = Boolean(isAdminUser() || (state.auth && state.auth.isAdmin === undefined && state.auth.role === 'admin'));
     const bookTitle = (meta.title || '').trim() || b.name || '单册详情';
+    const epubBadgeHTML = epubLayout === 'reflow'
+      ? '<span class="badge badge-warn" data-epub-badge="reflow">EPUB · 文本</span>'
+      : epubLayout === 'drm'
+        ? '<span class="badge badge-danger" data-epub-badge="drm">EPUB · DRM</span>'
+        : '';
+    const epubNoticeHTML = epubLayout === 'reflow'
+      ? '<div class="epub-notice" id="book-epub-notice" role="status"><span>该文件为文字排版型 EPUB，不支持在线按页看图，可下载原文件或通过 Kobo 无线同步阅读。</span></div>'
+      : epubLayout === 'drm'
+        ? '<div class="epub-notice is-drm" id="book-epub-notice" role="status"><span>该 EPUB 受 DRM 保护，暂不支持在线解析阅读，可下载原文件。</span></div>'
+        : '';
+    const bookPrimaryActionHTML = isNonComicEPUB
+      ? (fileDownloadUrl ? `<a href="${esc(fileDownloadUrl)}" download class="btn btn-primary" id="bk-download-epub">下载 EPUB</a>` : '')
+      : `<a href="/reader/series/${encodeURIComponent(detail.seriesId)}/book/${encodeURIComponent(bookID)}?page=${startPg}" class="btn btn-primary">
+              ▶ ${inProgress ? `继续阅读（第 ${rp.page} 页）` : '立即在线阅读'}
+            </a>${fileDownloadUrl ? `<a href="${esc(fileDownloadUrl)}" download class="btn" id="bk-download-epub">下载 EPUB</a>` : ''}`;
+    const displayIndexStatus = detail.indexStatus || (epubLayout === 'reflow' ? '文本排版' : epubLayout === 'drm' ? 'DRM 受保护' : '—');
     const ciMeta = comicInfoStatusMeta(rawBookMeta.comicInfoStatus);
     const authors = Array.isArray(meta.authors) ? meta.authors : [];
     const tags = Array.isArray(meta.tags) ? meta.tags : [];
@@ -6153,6 +6297,8 @@
             <span class="badge">${esc(detail.libraryName)}</span>
             <span class="badge">${esc(providerLabel(detail.providerType, detail.webdavAccountName))}</span>
             <span class="badge badge-accent">${esc(detail.archiveType)}</span>
+            ${epubBadgeHTML}
+            ${epubModeOverride === 'force_images' ? '<span class="badge badge-accent" data-epub-mode-badge="force_images">强制按图片页提取</span>' : ''}
             ${rp && rp.completed
               ? `<span class="badge badge-success">已读完</span>`
               : rp && rp.page > 0
@@ -6210,10 +6356,9 @@
               }).join('')}
             </div>` : ''}
 
+          ${epubNoticeHTML}
           <div class="detail-cta" style="margin-top:16px">
-            <a href="/reader/series/${encodeURIComponent(detail.seriesId)}/book/${encodeURIComponent(bookID)}?page=${startPg}" class="btn btn-primary">
-              ▶ ${inProgress ? `继续阅读（第 ${rp.page} 页）` : '立即在线阅读'}
-            </a>
+            ${bookPrimaryActionHTML}
             ${detail.previousBookId ? `<a href="/book/${encodeURIComponent(detail.previousBookId)}" data-nav class="btn">← 上一卷</a>` : ''}
             ${detail.nextBookId ? `<a href="/book/${encodeURIComponent(detail.nextBookId)}" data-nav class="btn">下一卷 →</a>` : ''}
             <button type="button" class="btn" id="bk-add-readlist">+ 阅读列表</button>
@@ -6232,6 +6377,10 @@
               <div class="action-menu-group-label">归档索引</div>
               ${actionMenuItem('生成归档索引', 'id="bk-idx-build"')}
               ${actionMenuItem('强制重建归档索引', 'id="bk-idx-force"')}
+              ${canToggleEPUBMode ? actionMenuItem(
+                epubModeOverride === 'force_images' ? '恢复自动判定' : '按图片页提取',
+                `id="bk-epub-mode-toggle" data-epub-next-mode="${epubModeOverride === 'force_images' ? 'auto' : 'force_images'}"`,
+              ) : ''}
               ${resetAction ? `<div class="action-menu-divider"></div>${resetAction}` : ''}
             `, '管理', '') : resetAction ? renderActionMenu('⋯', resetAction, '阅读状态操作', '') : ''}
           </div>
@@ -6259,7 +6408,7 @@
 
           <div class="stat-grid" style="margin-top:18px">
             <div class="stat-box"><div class="k">文件大小</div><div class="v" style="font-size:17px">${esc(b.size)}</div></div>
-            <div class="stat-box"><div class="k">页数 / 索引状态</div><div class="v" style="font-size:15px">${esc(detail.indexStatus)}${detail.indexDuration ? ` (${esc(detail.indexDuration)})` : ''}</div></div>
+            <div class="stat-box"><div class="k">${isNonComicEPUB ? '排版 / 索引状态' : '页数 / 索引状态'}</div><div class="v" style="font-size:15px">${esc(displayIndexStatus)}${detail.indexDuration ? ` (${esc(detail.indexDuration)})` : ''}</div></div>
             <div class="stat-box"><div class="k">真实下载速度</div><div class="v" style="font-size:15px">${esc(detail.downloadSpeed)}${detail.downloadBytes ? ` · ${esc(detail.downloadBytes)}` : ''}</div></div>
             ${detail.inferred ? `<div class="stat-box"><div class="k">推断加载进度</div><div class="v" style="font-size:14px">最近 ${esc(detail.inferred.last)}<br>最大 ${esc(detail.inferred.max)}</div></div>` : ''}
           </div>
@@ -6369,6 +6518,36 @@
       const btnForce = document.getElementById('bk-idx-force');
       if (btnBuild) btnBuild.onclick = () => startBookIdx(false);
       if (btnForce) btnForce.onclick = () => startBookIdx(true);
+      const epubModeBtn = document.getElementById('bk-epub-mode-toggle');
+      if (epubModeBtn) {
+        epubModeBtn.onclick = async () => {
+          const seq = routeSeq;
+          const uid = currentUserId();
+          const nextMode = epubModeBtn.getAttribute('data-epub-next-mode') === 'auto' ? 'auto' : 'force_images';
+          const prevLabel = epubModeBtn.textContent;
+          epubModeBtn.disabled = true;
+          epubModeBtn.textContent = '处理中…';
+          try {
+            const res = await api(`/admin/api/books/${encodeURIComponent(bookID)}/epub-mode`, {
+              method: 'POST',
+              headers: { 'X-FK115-User-Id': uid },
+              body: { mode: nextMode },
+            });
+            if (seq !== routeSeq || uid !== currentUserId()) return;
+            if (typeof bumpCoverVersion === 'function') bumpCoverVersion();
+            toast(nextMode === 'force_images'
+              ? (res && Number(res.pageCount || 0) > 0 ? `已切换为按图片页提取（共 ${res.pageCount} 页）` : '已切换为按图片页提取')
+              : '已恢复自动判定');
+            renderBookDetail(bookID);
+          } catch (err) {
+            if (epubModeBtn.isConnected) {
+              epubModeBtn.disabled = false;
+              epubModeBtn.textContent = prevLabel;
+            }
+            toast(err.message, 'error');
+          }
+        };
+      }
       bindMaintCancelButtons(content, () => pollBookMaint(bookID));
       if (jobs.some((j) => j.status === 'queued' || j.status === 'running')) {
         schedulePoll(() => pollBookMaint(bookID), 1800);
@@ -7052,7 +7231,7 @@
               ${editButton}
               <button type="button" class="btn btn-sm" disabled title="请先从所属联合库中移出后再删除">删除</button>
             ` : l.enabled ? `
-              <button type="button" class="btn btn-sm" data-lib-scan="${id}">${isUnion ? '合并刷新' : '扫描'}</button>
+              ${!isUnion ? `<button type="button" class="btn btn-sm" data-lib-scan="${id}">扫描</button>` : ''}
               ${scheduleButton}
               ${renderActionMenu('更多 ▾', `
                 <div class="action-menu-group-label">批处理</div>
@@ -7647,20 +7826,19 @@
       };
     });
 
-    const refreshUnion = (id, headers) => api(`/admin/api/libraries/${encodeURIComponent(id)}/union-refresh`, { method: 'POST', headers });
+    const scannable = (lib) => lib.providerType !== 'union';
     body.querySelectorAll('button[data-lib-scan]').forEach((btn) => {
       btn.onclick = async () => {
         const lib = libByID.get(btn.getAttribute('data-lib-scan'));
         const userId = state.auth?.userId;
-        if (!lib?.enabled || btn.disabled || !userId) return;
+        if (!lib?.enabled || !scannable(lib) || btn.disabled || !userId) return;
         const headers = { 'X-FK115-User-Id': userId };
         const active = () => btn.isConnected && state.auth?.userId === userId;
         btn.disabled = true;
         try {
-          if (lib.providerType === 'union') await refreshUnion(lib.id, headers);
-          else await api('/admin/api/scans', { method: 'POST', headers, body: { libraryId: lib.id } });
+          await api('/admin/api/scans', { method: 'POST', headers, body: { libraryId: lib.id } });
           if (!active()) return;
-          toast(lib.providerType === 'union' ? '联合库已完成合并刷新' : '扫描任务已启动');
+          toast('扫描任务已启动');
           navigate('/admin?tab=jobs&section=scans');
         } catch (err) {
           if (active()) toast(err.message, 'error');
@@ -7669,6 +7847,7 @@
         }
       };
     });
+    const refreshUnion = (id, headers) => api(`/admin/api/libraries/${encodeURIComponent(id)}/union-refresh`, { method: 'POST', headers });
     const batchScan = document.getElementById('lib-batch-scan');
     const batchScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-batch-scrape]'));
     const libraryScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-scrape]'));
@@ -7681,7 +7860,6 @@
     const memberBadges = Array.from(body.querySelectorAll('[data-union-selected]'));
     let scanning = false;
     const selectedLibraries = () => Array.from(selectedLibIds, (id) => libByID.get(id)).filter((lib) => lib.enabled);
-    const scannable = (lib) => lib.providerType !== 'union';
     const selectedTopLevelIDs = () => selectedLibraries().filter((lib) => !lib.unionParentId).map((lib) => lib.id);
     const syncLibBatch = () => {
       if (!batchScan) return;

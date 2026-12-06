@@ -77,7 +77,7 @@ func (m *Manager) enrichOnline(ctx context.Context, run *ScrapeRun, sources []da
 	for _, target := range pending {
 		run.CurrentSeries = target.series.Name
 		m.publishScrapeProgress(run)
-		parsed := bangumi.ParseSeriesName(target.series.Name)
+		parsed := bangumi.ParseSeriesName(firstNonEmpty(StripArchiveExt(target.series.Name), target.series.Name))
 		query := firstNonEmpty(parsed.Candidates...)
 		var (
 			meta   database.ScrapedMetadata

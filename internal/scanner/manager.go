@@ -991,7 +991,7 @@ func oneShotSeries(item job, dir queueDir, file oneonefive.File) scannedSeries {
 	return scannedSeries{
 		ID:           id.OneShotSeries(item.library.ID, file.ID),
 		CID:          id.OneShotCID(file.ID),
-		Name:         strings.TrimSuffix(file.Name, path.Ext(file.Name)),
+		Name:         database.StripArchiveExt(file.Name),
 		RelativePath: path.Join(dir.RelativePath, file.Name),
 		ModifiedAt:   file.ModifiedAt,
 		OneShot:      true,
@@ -1129,7 +1129,7 @@ UPDATE libraries SET last_scan_status=?,last_scan_completed_at=?,last_scan_error
 
 func isComic(name string) bool {
 	name = strings.ToLower(name)
-	if strings.HasSuffix(name, ".cbz") || strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".pdf") {
+	if strings.HasSuffix(name, ".cbz") || strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".pdf") || strings.HasSuffix(name, ".epub") {
 		return true
 	}
 	if !strings.HasSuffix(name, ".cbr") && !strings.HasSuffix(name, ".rar") {

@@ -38,7 +38,7 @@ var (
 	numericPunctuationRe   = regexp.MustCompile(`(?:^\d+[/／]\d+$|[:：]\d+$)`)
 	editionRe              = regexp.MustCompile(`(?i)(数码全彩版?|全彩汉化版|全彩版?|彩色版|彩版|复刻爱藏版|复刻版|完全版|爱藏版|爱蔵版|新装再编版|新装版|盒装版|文库版|豪华版|珍藏版|典藏版|特装版|限定版|纪念版|大全集|杰作集|总集篇|画业\d+周年|单行本|合集|短篇集|外传|漫画版|コミカライズ|[@＠]\s*comic)`)
 	novelHintRe            = regexp.MustCompile(`(?:\[\s*轻?小说\s*\]|【\s*轻?小说\s*】)`)
-	noiseWordRe            = regexp.MustCompile(`(?i)^(?:一般コミック|成年コミック|少年コミック|青年コミック|少女コミック|女性コミック|ボーイズラブ|漫画|コミック|comic|comics|manga|汉化|中文|繁体|繁中|简体|简中|港版|台版|日版|韩版|美版|英文版|境外版|电子版|数码版|高清|扫图|自扫|自购|无水印|有水印|双页|单页|digital|dl版|epub|mobi|pdf|zip|cbz|cbr|rar|raw|raws|scan|scans|chn|jpn|eng|enu|esp|kor|cht|chs|cs|连载中?|未完|完结?|已完结|全\d+[卷册话巻]?|\d+[-~～]\d+.*|\d+卷?(?:完|未|全)?|(?:vol|chap|ch)\.?\s*\d+.*|v\d+.*|\d{4}(?:[.\-/年]\d{1,2})?年?|\d{3,4}[px]|\d+x\d+)$`)
+	noiseWordRe            = regexp.MustCompile(`(?i)^(?:一般コミック|成年コミック|少年コミック|青年コミック|少女コミック|女性コミック|ボーイズラブ|漫画|コミック|comic|comics|manga|汉化|中文|中译|中国翻译|中国翻訳|中国语|繁体|繁中|简体|简中|港版|台版|日版|韩版|美版|英文版|境外版|电子版|数码版|高清|扫图|自扫|自购|无水印|有水印|双页|单页|无修正|修正版|去码|去马|步兵|骑兵|digital|dl\s*版|chinese|english|japanese|korean|translated|decensored|uncensored|censored|epub|kepub|mobi|azw3|pdf|zip|cbz|cbr|cb7|cbt|rar|7z|tar|raw|raws|scan|scans|chn|jpn|eng|enu|esp|kor|cht|chs|cs|连载中?|未完|完结?|已完结|全\d+[卷册话巻]?|\d+[-~～]\d+.*|\d+卷?(?:完|未|全)?|(?:vol|chap|ch)\.?\s*\d+.*|v\d+.*|\d{4}(?:[.\-/年]\d{1,2})?年?|\d{3,4}[px]|\d+x\d+)$`)
 	scanlatorSuffixRe      = regexp.MustCompile(`(?i)(?:汉化组|汉化社|翻译组|制作组|扫图组|数码组|个人汉化|联合汉化|自扫|自购|手打|出品|压制|收集|整理|补档)$`)
 	releaseTagRe           = regexp.MustCompile(`(?i)(?:^(?:jpe?g|png|webp|avif|\d{3,5}\s*px)$|(?:汉化|翻译|扫图|压制|上传|发布)(?:组|版)?$|^(?:扫图|压制|上传|发布)[:：])`)
 	coAuthorSplitRe        = regexp.MustCompile(`\s*[×✕xX]\s*`)
@@ -145,7 +145,11 @@ func hasNovelHint(rawName, relativePath string) bool {
 }
 
 func parseCoreName(rawName string) ParsedQuery {
-	simp := preprocessSurface(ToSimplified(rawName))
+	stripped := StripArchiveExt(rawName)
+	if stripped == "" {
+		stripped = rawName
+	}
+	simp := preprocessSurface(ToSimplified(stripped))
 	simp = stripUnclosedTail(simp)
 	simp = revisionAfterBracketRe.ReplaceAllString(simp, "$1")
 
@@ -329,8 +333,12 @@ func parseCoreName(rawName string) ParsedQuery {
 				if numericPunctuationRe.MatchString(base) {
 					continue
 				}
+				_, issueStart, issueEnd, hasIssue := extractMagazineIssueSpan(base)
 				for _, sep := range []string{"_", "／", "/", " - ", " — ", " ─ ", "※", "：", ":", "～", "~", "-"} {
 					if strings.Contains(base, sep) {
+						if hasIssue && (sep == "-" || (sep == "/" && !strings.Contains(base[:issueStart], "/") && !strings.Contains(base[issueEnd:], "/"))) {
+							continue
+						}
 						parts := strings.Split(base, sep)
 						for _, sub := range parts {
 							sub = cleanTitleSurface(sub)
@@ -470,7 +478,14 @@ func cleanTitleSurface(s string) string {
 	s = leadingZeroNumRe.ReplaceAllString(s, "")
 	s = leadingSpacedNumRe.ReplaceAllString(s, "")
 	for {
-		next := strings.TrimSpace(trailingVolRe.ReplaceAllString(s, ""))
+		loc := trailingVolRe.FindStringIndex(s)
+		if loc == nil {
+			break
+		}
+		if isTrailingMagazineIssueMatch(s, loc[0], loc[1]) {
+			break
+		}
+		next := strings.TrimSpace(s[:loc[0]])
 		if next == s {
 			break
 		}
@@ -739,13 +754,21 @@ func splitLatinCJKPair(s string) []string {
 	// Case 1: Leading Latin + Trailing CJK (e.g. "ARIA 水星领航员", "BASARA婆娑罗", "Sword Art Online刀剑神域")
 	if isLat(runes[0]) {
 		firstCJK := -1
+		firstCJKByte := -1
+		bytePos := 0
 		for i, r := range runes {
 			if isCJK(r) {
 				firstCJK = i
+				firstCJKByte = bytePos
 				break
 			}
+			bytePos += len(string(r))
 		}
 		if firstCJK >= 3 {
+			trimmed := strings.TrimSpace(s)
+			if _, issueStart, issueEnd, hasIssue := extractMagazineIssueSpan(trimmed); hasIssue && firstCJKByte >= issueStart && firstCJKByte < issueEnd {
+				return nil
+			}
 			left := cleanTitleSurface(string(runes[:firstCJK]))
 			right := cleanTitleSurface(string(runes[firstCJK:]))
 			if countASCIIAlpha(left) >= 3 && countCJKIdeographs(right) >= 2 && !hasParticlePrefix(right) {

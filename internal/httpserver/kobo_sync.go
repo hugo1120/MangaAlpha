@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
@@ -139,7 +140,7 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 			"BookEntitlement": koboEntitlement(id, i.created(), i.modified(), false),
 			"BookMetadata":    i.metadata(base), "ReadingState": s.koboReadingState(i, progress, pageMaps[i.book.ID]),
 		}})
-		if !replay && i.book.ID != "" {
+		if !replay && i.book.ID != "" && !archive.IsEPUB(i.book.Name) {
 			newBooks = append(newBooks, i.book)
 		}
 	}

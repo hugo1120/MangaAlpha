@@ -18,6 +18,9 @@ var (
 	ErrUnsupportedArchive      = errors.New("unsupported comic archive format")
 	ErrInvalidPDF              = archiveDiagnosticError{"cannot parse PDF", "PDF_ERROR"}
 	ErrEncryptedPDF            = archiveDiagnosticError{"此 PDF 已设打开密码，暂不支持读取", "ENCRYPTED_ARCHIVE"}
+	ErrInvalidEPUB             = archiveDiagnosticError{"EPUB 文件结构损坏或缺少必要目录信息", "INVALID_EPUB"}
+	ErrEPUBDRMUnsupported      = archiveDiagnosticError{"此 EPUB 受 DRM 加密保护，暂不支持在线阅读", "EPUB_DRM_UNSUPPORTED"}
+	ErrEPUBReflowUnsupported   = archiveDiagnosticError{"此 EPUB 为文字重排书籍，暂不支持漫画分页阅读，请下载原文件或使用 Kobo/OPDS 阅读", "EPUB_REFLOW_UNSUPPORTED"}
 	ErrInvalidZIP              = errors.New("cannot parse ZIP/CBZ central directory")
 	ErrPageTooLarge            = errors.New("the page exceeds the configured maximum page size")
 	ErrUnsupportedZIP          = errors.New("the ZIP contains an unsupported image entry")

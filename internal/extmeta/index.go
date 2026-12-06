@@ -38,7 +38,13 @@ type SearchMatch struct {
 	Score     float64 `json:"score"`
 	MatchType string  `json:"matchType"`
 
-	gallery *galleryMatch
+	tier          int
+	issueConflict bool
+	exactKey      bool
+	normTitle     string
+	normAlt       string
+	gallery       *galleryMatch
+	openMeta      *openMetaMatch
 }
 
 // ExtractThumbSHA1 extracts a 40-character lowercase SHA-1 hex digest from a cover URL
@@ -786,36 +792,28 @@ func (s *SidecarStore) SearchWithHints(ctx context.Context, titles, authors []st
 }
 
 func (s *SidecarStore) searchWithHints(ctx context.Context, titles, authors []string, limit int) ([]SearchMatch, error) {
+	return s.searchWithPlan(ctx, titles, authors, nil, limit)
+}
+
+func (s *SidecarStore) searchWithPlan(ctx context.Context, titles, authors, explicitRawInputs []string, limit int) ([]SearchMatch, error) {
 	if s == nil || s.sidecarDB == nil {
 		return nil, errors.New("sidecar store is not open")
 	}
 	gallery := s.schema == SchemaGalleryV1 && s.upstreamDB != nil
-	queries := make(map[string]string)
-	addQuery := func(title string) {
-		key := cjk.ExactTitleKey(title)
-		if key != "" {
-			if _, exists := queries[key]; !exists {
-				queries[key] = title
-			}
-		}
-	}
-	authorKeys := titleKeys(authors)
-	for _, title := range titles {
-		addQuery(title)
-		if gallery && strings.ContainsAny(title, "[【(（") {
-			core, hints := parseGalleryTitle(title)
-			addQuery(core)
-			authorKeys = append(authorKeys, hints...)
-		}
-	}
+	openMeta := s.schema == SchemaMangaAlphaMetaV1 || s.schema == SchemaMangaAlphaMetaV2
+	plan := buildSidecarSearchPlan(titles, authors, gallery, explicitRawInputs)
 	candidates := make(map[string]SearchMatch)
-	for _, query := range queries {
-		if err := s.recallTitle(ctx, query, limit, gallery, candidates); err != nil {
+	for _, query := range plan.orderedQueries {
+		if err := s.recallTitle(ctx, query, limit, gallery, plan, candidates); err != nil {
 			return nil, err
 		}
 	}
 	if gallery && len(candidates) > 0 {
-		if err := s.scoreGalleryMatches(ctx, candidates, queries, authorKeys); err != nil {
+		if err := s.scoreGalleryMatches(ctx, candidates, plan); err != nil {
+			return nil, err
+		}
+	} else if openMeta && len(candidates) > 0 {
+		if err := s.scoreOpenMetaMatches(ctx, candidates, plan); err != nil {
 			return nil, err
 		}
 	}
@@ -826,28 +824,17 @@ func (s *SidecarStore) searchWithHints(ctx context.Context, titles, authors []st
 		}
 		hits = append(hits, hit)
 	}
-	slices.SortFunc(hits, func(a, b SearchMatch) int {
-		if a.Score > b.Score {
-			return -1
-		}
-		if a.Score < b.Score {
-			return 1
-		}
-		if a.gallery != nil && b.gallery != nil {
-			return compareGalleryVersions(a.gallery, b.gallery)
-		}
-		return strings.Compare(a.EntryID, b.EntryID)
-	})
+	slices.SortFunc(hits, compareSearchMatches)
 	return hits, nil
 }
 
-func (s *SidecarStore) recallTitle(ctx context.Context, query string, limit int, gallery bool, candidates map[string]SearchMatch) error {
+func (s *SidecarStore) recallTitle(ctx context.Context, query string, limit int, gallery bool, plan sidecarSearchPlan, candidates map[string]SearchMatch) error {
 	normQ := cjk.ExactTitleKey(query)
 	ftsPhrase := cjk.FTSQueryPhrase(query)
 	recallBudget := max(limit*4, 40)
-	exactLimit := limit * 2
+	exactLimit := max(limit*2, 40)
 	if gallery {
-		recallBudget = max(limit*6, 60)
+		recallBudget = max(limit*8, 120)
 		exactLimit = recallBudget
 	}
 
@@ -861,19 +848,47 @@ func (s *SidecarStore) recallTitle(ctx context.Context, query string, limit int,
 		if score <= 0 && matchType == "fts" {
 			score = 0.25
 		}
-		if prev, ok := candidates[entryID]; ok && (score < prev.Score ||
-			(score == prev.Score && matchType >= prev.MatchType)) {
-			return
+		tier := matchTierFuzzy
+		issueConflict := false
+		if plan.hasQueryIssue {
+			_, issueConflict = evaluateIssueRelation(plan.queryIssue, true, collectMagazineIssues(rawTitle))
+		}
+		switch {
+		case issueConflict:
+			tier = matchTierIssueConflict
+			score = min(score, 0.45)
+		case (normTitle != "" && plan.exactRawKeys[normTitle]) || (normAlt != "" && plan.exactRawKeys[normAlt]):
+			tier = matchTierExactRaw
+			score = 1.0
+			matchType = "exact"
+		case matchType == "exact" || exactKey:
+			tier = matchTierCoreExact
+		}
+		if prev, ok := candidates[entryID]; ok {
+			mergedExactKey := prev.exactKey || exactKey
+			if tier < prev.tier || (tier == prev.tier && (score < prev.Score || (score == prev.Score && matchType >= prev.MatchType))) {
+				if mergedExactKey != prev.exactKey {
+					prev.exactKey = mergedExactKey
+					candidates[entryID] = prev
+				}
+				return
+			}
+			exactKey = mergedExactKey
 		}
 		candidates[entryID] = SearchMatch{
-			SourceID:  s.sourceID,
-			EntryID:   entryID,
-			Title:     rawTitle,
-			Category:  category,
-			ThumbSHA1: thumbSHA1,
-			IsNSFW:    isNSFW != 0,
-			Score:     score,
-			MatchType: matchType,
+			SourceID:      s.sourceID,
+			EntryID:       entryID,
+			Title:         rawTitle,
+			Category:      category,
+			ThumbSHA1:     thumbSHA1,
+			IsNSFW:        isNSFW != 0,
+			Score:         score,
+			MatchType:     matchType,
+			tier:          tier,
+			issueConflict: issueConflict,
+			exactKey:      exactKey,
+			normTitle:     normTitle,
+			normAlt:       normAlt,
 		}
 	}
 
@@ -979,22 +994,30 @@ LIMIT ?`, matchExpr, recallBudget)
 }
 
 type galleryMatch struct {
-	gid, rootGID   int64
-	cores, authors []string
-	active         bool
-	authorMatched  bool
-	chinese        bool
-	authorConflict bool
-	rating         float64
-	hasCover       bool
+	gid, rootGID    int64
+	cores, authors  []string
+	issues          []bangumi.MagazineIssue
+	tier            int
+	exactRaw        bool
+	issueMatched    bool
+	issueConflict   bool
+	active          bool
+	modifierMatched int
+	modifierExtra   int
+	authorMatched   bool
+	chinese         bool
+	authorConflict  bool
+	rating          float64
+	hasCover        bool
 }
 
 var (
-	gallerySuffix = regexp.MustCompile(`(?:\s*(?:\[[^\[\]]*\]|【[^【】]*】))+\s*$`)
-	galleryCredit = regexp.MustCompile(`\[[^\[\]]*?[(（]([^()（）]+)[)）][^\[\]]*\]|【[^【】]*?[(（]([^()（）]+)[)）][^【】]*】`)
+	gallerySuffix = regexp.MustCompile(`(?:\s*(?:\[[^\[\]]*\]|【[^【】]*】|［[^［］]*］))+\s*$`)
+	galleryCredit = regexp.MustCompile(`\[[^\[\]]*?[(（]([^()（）]+)[)）][^\[\]]*\]|【[^【】]*?[(（]([^()（）]+)[)）][^【】]*】|［[^［］]*?[(（]([^()（）]+)[)）][^［］]*］`)
 )
 
 func parseGalleryTitle(raw string) (core string, authors []string) {
+	raw = firstNonEmpty(StripArchiveExt(raw), strings.TrimSpace(raw))
 	parsed := bangumi.ParseSeriesName(raw)
 	if len(parsed.Candidates) == 0 {
 		return "", nil
@@ -1008,7 +1031,7 @@ func parseGalleryTitle(raw string) (core string, authors []string) {
 		}
 	}
 	// In a circle (artist) credit, the artist identifies the work across releases.
-	credited := galleryCredit.ReplaceAllString(raw, "[$1$2]")
+	credited := galleryCredit.ReplaceAllString(raw, "[$1$2$3]")
 	if credited != raw {
 		parsed = bangumi.ParseSeriesName(credited)
 	}
@@ -1034,7 +1057,7 @@ func sharesKey(a, b []string) bool {
 	return false
 }
 
-func (s *SidecarStore) scoreGalleryMatches(ctx context.Context, hits map[string]SearchMatch, queries map[string]string, authorKeys []string) error {
+func (s *SidecarStore) scoreGalleryMatches(ctx context.Context, hits map[string]SearchMatch, plan sidecarSearchPlan) error {
 	ids := make([]int64, 0, len(hits))
 	for id := range hits {
 		if gid, err := strconv.ParseInt(id, 10, 64); err == nil {
@@ -1066,48 +1089,68 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 		core, authors := parseGalleryTitle(title)
 		altCore, altAuthors := parseGalleryTitle(titleJPN)
 		g.chinese = galleryHasChineseMarker(title, titleJPN) || galleryCoreHasHan(core) || galleryCoreHasHan(altCore)
-		g.cores = titleKeys([]string{core, altCore})
-		g.authors = append(authors, altAuthors...)
-		g.authorMatched = sharesKey(authorKeys, g.authors)
-		g.authorConflict = len(authorKeys) > 0 && len(g.authors) > 0 && !g.authorMatched
+		g.cores = collectCoreKeys(core, altCore)
+		g.issues = collectMagazineIssues(title, titleJPN)
+		g.issueMatched, g.issueConflict = evaluateIssueRelation(plan.queryIssue, plan.hasQueryIssue, g.issues)
+		g.authors = titleKeys(append(authors, altAuthors...))
+		g.authorMatched = sharesKey(plan.authorKeys, g.authors)
+		g.authorConflict = len(plan.authorKeys) > 0 && len(g.authors) > 0 && !g.authorMatched
+		candMods := extractReleaseModifiers(title, titleJPN)
+		g.modifierMatched, g.modifierExtra = compareModifiers(plan.queryMods, candMods)
 
 		id := strconv.FormatInt(g.gid, 10)
 		hit := hits[id]
-		if g.authorConflict && hit.Score > 0.90 && hit.MatchType != "exact" {
-			hit.Score = 0.90
-		}
-		rawTitle, rawAlt := cjk.ExactTitleKey(title), cjk.ExactTitleKey(titleJPN)
-		for query := range queries {
-			if score := scoreTitleMatch(query, rawTitle, rawAlt); score > hit.Score {
-				if g.authorConflict && query != rawTitle && query != rawAlt && score > 0.90 {
-					score = 0.90
-				}
-				if score > hit.Score {
-					hit.Score, hit.MatchType = score, "fts"
-				}
+		rawTitleKey, rawAltKey := cjk.ExactTitleKey(title), cjk.ExactTitleKey(titleJPN)
+		g.exactRaw = !g.issueConflict && ((rawTitleKey != "" && plan.exactRawKeys[rawTitleKey]) || (rawAltKey != "" && plan.exactRawKeys[rawAltKey]))
+
+		switch {
+		case g.issueConflict:
+			g.tier = matchTierIssueConflict
+			best := bestFuzzyScore(plan, rawTitleKey, rawAltKey, g.cores)
+			if best <= 0 {
+				best = 0.25
 			}
-			for _, key := range g.cores {
-				score := scoreNormalizedPair(query, key)
-				if query == key {
-					switch {
-					case g.authorMatched:
-						score = 0.99
-					case g.authorConflict:
-						score = 0.90
-					default:
-						score = 0.96
-					}
-				} else if g.authorConflict && score > 0.90 {
-					score = 0.90
-				}
-				if score > hit.Score {
-					hit.Score, hit.MatchType = score, "core"
-				}
+			hit.Score = min(best, 0.45)
+			hit.MatchType = "fts"
+		case g.exactRaw:
+			g.tier = matchTierExactRaw
+			hit.Score = 1.0
+			hit.MatchType = "exact"
+		case sharesKey(plan.queryCoreKeys, g.cores):
+			switch {
+			case g.authorMatched:
+				hit.Score = 0.99
+			case g.authorConflict:
+				hit.Score = 0.90
+			default:
+				hit.Score = 0.96
 			}
+			switch {
+			case g.authorConflict:
+				g.tier = matchTierFuzzy
+			case g.issueMatched:
+				g.tier = matchTierCoreIssueExact
+			default:
+				g.tier = matchTierCoreExact
+			}
+			hit.MatchType = "core"
+		default:
+			g.tier = matchTierFuzzy
+			best := bestFuzzyScore(plan, rawTitleKey, rawAltKey, g.cores)
+			if best <= 0 {
+				best = 0.25
+			}
+			if g.authorConflict && best > 0.90 {
+				best = 0.90
+			}
+			hit.Score = best
+			hit.MatchType = "fts"
 		}
 		if !g.active {
 			hit.Score = max(0, hit.Score-0.01)
 		}
+		hit.tier = g.tier
+		hit.issueConflict = g.issueConflict
 		hit.gallery = &g
 		hits[id] = hit
 	}
@@ -1125,6 +1168,16 @@ func compareGalleryVersions(a, b *galleryMatch) int {
 	switch {
 	case a.active != b.active:
 		if a.active {
+			return -1
+		}
+		return 1
+	case a.modifierMatched != b.modifierMatched:
+		if a.modifierMatched > b.modifierMatched {
+			return -1
+		}
+		return 1
+	case a.modifierExtra != b.modifierExtra:
+		if a.modifierExtra < b.modifierExtra {
 			return -1
 		}
 		return 1

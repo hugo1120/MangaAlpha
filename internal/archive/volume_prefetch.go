@@ -132,6 +132,15 @@ func (p *VolumeIndexPrefetcher) process(job volumePrefetchJob) {
 		return
 	}
 
+	// Zero implicit unpacking iron rule: never open a cold EPUB in background volume prefetch.
+	if IsEPUB(next.Name) {
+		indexed, idxErr := p.store.HasArchiveIndexVersion(p.ctx, next.ID, BookVersion(next))
+		if idxErr != nil || !indexed {
+			return
+		}
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(p.ctx, 10*time.Minute)
 	defer cancel()
 	pages, err := p.buildIndex(ctx, next)
@@ -167,13 +176,13 @@ func volumePrefetchErrorReason(err error) string {
 		return "range_not_supported"
 	case errors.Is(err, ErrUnsupportedArchive):
 		return "unsupported_archive"
-	case errors.Is(err, ErrInvalidZIP), errors.Is(err, ErrInvalidRAR), errors.Is(err, ErrInvalidPDF):
+	case errors.Is(err, ErrInvalidZIP), errors.Is(err, ErrInvalidRAR), errors.Is(err, ErrInvalidPDF), errors.Is(err, ErrInvalidEPUB):
 		return "invalid_archive"
-	case errors.Is(err, ErrUnsupportedZIP), errors.Is(err, ErrUnsupportedRAR):
+	case errors.Is(err, ErrUnsupportedZIP), errors.Is(err, ErrUnsupportedRAR), errors.Is(err, ErrEPUBReflowUnsupported):
 		return "unsupported_archive_feature"
 	case errors.Is(err, ErrSolidRAR):
 		return "solid_rar"
-	case errors.Is(err, ErrEncryptedRAR), errors.Is(err, ErrEncryptedPDF),
+	case errors.Is(err, ErrEncryptedRAR), errors.Is(err, ErrEncryptedPDF), errors.Is(err, ErrEPUBDRMUnsupported),
 		errors.Is(err, ErrArchivePasswordRequired), errors.Is(err, ErrArchivePasswordInvalid):
 		return "encrypted_archive"
 	case errors.Is(err, ErrMultiVolumeRAR):

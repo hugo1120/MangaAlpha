@@ -33,7 +33,7 @@ func (s *Server) unlockBookArchiveHandler(w http.ResponseWriter, r *http.Request
 	}
 	pageCount, err := s.archive.VerifyAndBindBookPassword(r.Context(), book, req.Password)
 	if err != nil {
-		s.archiveError(w, err)
+		s.archiveErrorForBook(w, book.ID, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

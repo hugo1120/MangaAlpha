@@ -1140,3 +1140,132 @@ test('non-unloading flush persists newer pending page to localStorage while olde
   assert.equal(patchCount, 2);
   assert.equal(h.localStorageStore.has('fk115_reader_pending_progress_v1:reader'), false);
 });
+
+test('EPUB 422 errors are captured cleanly, warmInitialPage settles on 422, and skip-next jumps past consecutive reflow volumes', async () => {
+  const hHeaders = { 'X-FK115-User-Id': 'reader' };
+  const books = {
+    B1: { id: 'B1', seriesId: 'S1', name: 'Vol 01.cbz', readerSourceOrder: 1, epubLayout: '', media: { pagesCount: 10 }, metadata: { title: 'Vol 01' } },
+    B2: { id: 'B2', seriesId: 'S1', name: 'Vol 02 小说.epub', readerSourceOrder: 2, epubLayout: 'unknown', fileDownloadUrl: '/api/v1/books/B2/file', media: { pagesCount: 0 }, metadata: { title: 'Vol 02 小说' } },
+    B3: { id: 'B3', seriesId: 'S1', name: 'Vol 03 番外.epub', readerSourceOrder: 3, epubLayout: 'reflow', fileDownloadUrl: '/api/v1/books/B3/file', media: { pagesCount: 0 }, metadata: { title: 'Vol 03 番外' } },
+    B4: { id: 'B4', seriesId: 'S1', name: 'Vol 04.cbz', readerSourceOrder: 4, epubLayout: '', media: { pagesCount: 18 }, metadata: { title: 'Vol 04' } },
+  };
+  const nextMap = { B1: books.B2, B2: books.B3, B3: books.B4 };
+  const h = readerNavHarness({
+    referrer: 'https://alpha.test/series/S1',
+    historyLength: 2,
+    fetch: async (url) => {
+      if (url === '/api/v2/users/me') return Response.json({ id: 'reader' }, { headers: hHeaders });
+      if (url === '/api/v1/client-settings/user/list') return Response.json({}, { headers: hHeaders });
+      if (url === '/api/v1/series/S1') return Response.json({ id: 'S1', name: 'Mixed', booksCount: 4, metadata: { title: 'Mixed' } }, { headers: hHeaders });
+      if (url.startsWith('/api/v1/series/S1/books?')) return Response.json({ content: Object.values(books) }, { headers: hHeaders });
+      const bookMatch = url.match(/^\/api\/v1\/books\/([^/?]+)$/);
+      if (bookMatch && books[bookMatch[1]]) return Response.json(books[bookMatch[1]], { headers: hHeaders });
+      const nextMatch = url.match(/^\/api\/v1\/books\/([^/?]+)\/next$/);
+      if (nextMatch) {
+        return nextMap[nextMatch[1]]
+          ? Response.json(nextMap[nextMatch[1]], { headers: hHeaders })
+          : new Response(null, { status: 404, headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B2/pages' || url.startsWith('/api/v1/books/B2/pages/1')) {
+        return Response.json({
+          error: 'EPUB_REFLOW_UNSUPPORTED',
+          code: 'EPUB_REFLOW_UNSUPPORTED',
+          message: 'reflow epub unsupported',
+          fileDownloadUrl: '/api/v1/books/B2/file',
+        }, { status: 422, headers: hHeaders });
+      }
+      return new Response(null, { status: 404, headers: hHeaders });
+    },
+  });
+
+  const { mangaId } = await h.bridge.prepareEntry('S1', 'B2', 1, false);
+  const { chapters } = await h.bridge.executeOperation('GET_CHAPTERS_READER', { mangaId });
+  const b2Chapter = chapters.nodes.find((c) => c.sourceOrder === 2);
+  assert.ok(b2Chapter);
+
+  await assert.rejects(
+    h.bridge.executeOperation('GET_CHAPTER_PAGES_FETCH', { input: { chapterId: b2Chapter.id } }),
+    (err) => err.status === 422 && err.code === 'EPUB_REFLOW_UNSUPPORTED',
+  );
+  const epubErr = h.bridge.getChapterEPUBError(b2Chapter.id);
+  assert.deepEqual({ ...epubErr }, {
+    code: 'EPUB_REFLOW_UNSUPPORTED',
+    bookId: 'B2',
+    seriesId: 'S1',
+    bookName: 'Vol 02 小说',
+    message: 'reflow epub unsupported',
+    fileDownloadUrl: '/api/v1/books/B2/file',
+  });
+  assert.equal(h.bridge.getWarmedPage('/api/v1/books/B2/pages/1'), undefined, 'warmInitialPage cleared after 422');
+
+  const nextTarget = await h.bridge.findNextReadableChapter(b2Chapter.id);
+  assert.ok(nextTarget);
+  assert.equal(nextTarget.bookId, 'B4', 'skips consecutive reflow B3 and lands on comic B4');
+  assert.equal(nextTarget.sourceOrder, 4);
+});
+
+test('EPUB per-volume readingDirectionHint respects series lock priority and updates reactively on cold /pages header without persisting series override', async () => {
+  const hHeaders = { 'X-FK115-User-Id': 'reader' };
+  let seriesMeta = { readingDirection: '', readingDirectionLock: false };
+  const h = readerNavHarness({
+    referrer: 'https://alpha.test/series/S1',
+    historyLength: 2,
+    fetch: async (url, init) => {
+      if (url === '/api/v2/users/me') return Response.json({ id: 'reader' }, { headers: hHeaders });
+      if (url === '/api/v1/client-settings/user/list') return Response.json({}, { headers: hHeaders });
+      if (url === '/api/v1/series/S1') return Response.json({ id: 'S1', name: 'EPUB Series', booksCount: 2, metadata: seriesMeta }, { headers: hHeaders });
+      if (url.startsWith('/api/v1/series/S1/books?')) {
+        return Response.json({
+          content: [
+            { id: 'B1', seriesId: 'S1', name: 'Vol 1.epub', readerSourceOrder: 1, epubLayout: 'unknown', readingDirectionHint: '' },
+            { id: 'B2', seriesId: 'S1', name: 'Vol 2.epub', readerSourceOrder: 2, epubLayout: 'comic', readingDirectionHint: 'ltr' },
+          ],
+        }, { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B1') {
+        return Response.json({ id: 'B1', seriesId: 'S1', name: 'Vol 1.epub', readerSourceOrder: 1, epubLayout: 'unknown', readingDirectionHint: '' }, { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B1/pages') {
+        return Response.json([{ number: 1 }, { number: 2 }], {
+          headers: { ...hHeaders, 'X-FK115-Reading-Direction': 'rtl' },
+        });
+      }
+      if (url === '/api/v1/books/B1/next') {
+        return Response.json({ id: 'B2', seriesId: 'S1', name: 'Vol 2.epub', readerSourceOrder: 2, epubLayout: 'comic', readingDirectionHint: 'ltr' }, { headers: hHeaders });
+      }
+      if (url === '/api/v1/client-settings/user') {
+        assert.fail(`unexpected client-settings write: ${init?.method}`);
+      }
+      return new Response(null, { status: 404, headers: hHeaders });
+    },
+  });
+
+  let notifications = 0;
+  const unsub = h.bridge.subscribeChapterDirection(() => { notifications += 1; });
+  const { mangaId } = await h.bridge.prepareEntry('S1', 'B1', 1, false);
+  await new Promise((r) => setTimeout(r, 30));
+  const { chapters } = await h.bridge.executeOperation('GET_CHAPTERS_READER', { mangaId });
+  const c1 = chapters.nodes.find((c) => c.sourceOrder === 1);
+  const c2 = chapters.nodes.find((c) => c.sourceOrder === 2);
+  await h.bridge.executeOperation('GET_CHAPTER_PAGES_FETCH', { input: { chapterId: c1.id } });
+
+  assert.ok(notifications >= 1, 'cold /pages header notifies direction subscribers');
+  assert.equal(h.bridge.getChapterReadingDirectionHint(c1.id), 'rtl');
+  assert.equal(h.bridge.resolveEffectiveReadingDirection(mangaId, c1.id), 'RIGHT_TO_LEFT');
+  assert.equal(h.bridge.resolveEffectiveReadingDirection(mangaId, c2.id), 'LEFT_TO_RIGHT');
+
+  // Locked series metadata direction beats volume hint
+  seriesMeta = { readingDirection: 'LEFT_TO_RIGHT', readingDirectionLock: true };
+  await h.bridge.prepareEntry('S1', 'B1', 1, false);
+  assert.equal(h.bridge.resolveEffectiveReadingDirection(mangaId, c1.id), 'LEFT_TO_RIGHT');
+  unsub();
+});
+
+test('built reader integrates EPUBUnsupportedCard and reactive per-chapter reading direction', { skip: builtReaderOnly }, () => {
+  const viewer = fs.readFileSync(path.join(readerBuild, 'src/features/reader/viewer/ReaderChapterViewer.tsx'), 'utf8');
+  assert.match(viewer, /EPUBUnsupportedCard/);
+  assert.match(viewer, /KomgaHostBridge\.getChapterEPUBError\(chapterId, pagesResponse\.error\)/);
+  const settingsHook = fs.readFileSync(path.join(readerBuild, 'src/features/reader/hooks/useReaderSetSettingsState.ts'), 'utf8');
+  assert.match(settingsHook, /KomgaHostBridge\.subscribeChapterDirection/);
+  assert.match(settingsHook, /KomgaHostBridge\.resolveEffectiveReadingDirection/);
+});

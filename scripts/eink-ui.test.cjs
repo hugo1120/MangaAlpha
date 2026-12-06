@@ -485,3 +485,36 @@ test('account re-registers the browser without overwriting its saved profile', a
   });
   assert.equal(state.auth.einkDevice, false);
 });
+
+test('e-ink labels reflow and DRM EPUBs for direct download while keeping comic and unknown EPUBs in the reader', () => {
+  const view = shell('/eink/series/s1');
+  view.list.respond({
+    totalElements: 4,
+    content: [
+      { id: 'b-reflow', name: '特典小说.epub', epubLayout: 'reflow', fileDownloadUrl: '/api/v1/books/b-reflow/file', media: { pagesCount: 0 } },
+      { id: 'b-drm', name: '受保护.epub', epubLayout: 'drm', fileDownloadUrl: '/api/v1/books/b-drm/file', media: { pagesCount: 0 } },
+      { id: 'b-comic', name: '漫画.epub', epubLayout: 'comic', fileDownloadUrl: '/api/v1/books/b-comic/file', media: { pagesCount: 24 } },
+      { id: 'b-cold', name: '未探明.epub', epubLayout: 'unknown', fileDownloadUrl: '/api/v1/books/b-cold/file', media: { pagesCount: 0 } },
+    ],
+  });
+  const [reflowCard, drmCard, comicCard, coldCard] = view.elements.grid.childNodes;
+  assert.equal(reflowCard.href, '/api/v1/books/b-reflow/file');
+  assert.equal(reflowCard.getAttribute('download'), '');
+  assert.equal(reflowCard.onclick, undefined);
+  assert.equal(reflowCard.childNodes[1].childNodes[1].textContent, 'EPUB · 文本');
+  assert.equal(reflowCard.childNodes[1].childNodes[1].className, 'tile-status tile-status-epub');
+  assert.match(reflowCard.title, /EPUB · 文本 · 下载 EPUB/);
+
+  assert.equal(drmCard.href, '/api/v1/books/b-drm/file');
+  assert.equal(drmCard.getAttribute('download'), '');
+  assert.equal(drmCard.onclick, undefined);
+  assert.equal(drmCard.childNodes[1].childNodes[1].textContent, 'EPUB · DRM');
+  assert.match(drmCard.title, /EPUB · DRM · 下载 EPUB/);
+
+  assert.equal(comicCard.href, '/reader/book/b-comic?page=1');
+  assert.equal(typeof comicCard.onclick, 'function');
+  assert.equal(comicCard.getAttribute('download'), undefined);
+
+  assert.equal(coldCard.href, '/reader/book/b-cold?page=1');
+  assert.equal(typeof coldCard.onclick, 'function');
+});

@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="shared_pages" path="shared_pages/" />
+    <cache-path name="shared_books" path="shared_books/" />
 </paths>

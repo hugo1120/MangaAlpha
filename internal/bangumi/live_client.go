@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -252,7 +251,7 @@ func (c *LiveClient) Search(
 	targetIsOneShot bool,
 	limit int,
 ) ([]SubjectCandidate, error) {
-	keyword = strings.TrimSpace(keyword)
+	keyword = firstNonEmptyString(StripArchiveExt(keyword), strings.TrimSpace(keyword))
 	if keyword == "" {
 		return nil, nil
 	}
@@ -314,15 +313,7 @@ func (c *LiveClient) Search(
 		}
 		out = append(out, cand)
 	}
-	slices.SortFunc(out, func(a, b SubjectCandidate) int {
-		if a.Confidence > b.Confidence {
-			return -1
-		}
-		if a.Confidence < b.Confidence {
-			return 1
-		}
-		return 0
-	})
+	sortSubjectCandidates(out, keyword, targetIsOneShot)
 	return out, nil
 }
 

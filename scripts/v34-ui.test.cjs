@@ -1364,9 +1364,16 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
     books: [{ id: 'b-file', name: '文件单篇.cbz', size: '12 MB', number: 1, media: { pagesCount: 30 } }],
     bookExtras: {},
   }, []);
+  const fileOneShotPage = h.doc.getElementById('page-content');
   assert.equal(h.doc.getElementById('series-oneshot-toggle'), null);
   assert.equal(h.doc.getElementById('series-books-section'), null);
-  assert.match(h.doc.getElementById('page-content').innerHTML, /文件型单篇/);
+  assert.equal(fileOneShotPage.querySelectorAll('[data-book-row]').length, 0);
+  assert.equal(
+    fileOneShotPage.querySelectorAll('button').some((b) => /设为单篇|取消单篇|单篇模式/.test(b.textContent)),
+    false,
+    'file-backed one-shot must not render any one-shot toggle button regardless of id',
+  );
+  assert.match(fileOneShotPage.innerHTML, /文件型单篇/);
 
   // 3. Batch book covers modal (archive page-1 extraction decoupled from metadata matching) & Batch ComicInfo modal on multi-volume series
   h.ctx.routeSeq += 1;
@@ -1393,6 +1400,11 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
   assert.match(h.modalRoot.innerHTML, /提取归档卷封面 · 多卷连载/);
   assert.match(h.modalRoot.innerHTML, /离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配/);
   assert.equal(h.doc.getElementById('bm-job-extra'), null, 'archive cover extraction modal must not render fallback toggle');
+  assert.deepEqual(
+    h.modalRoot.querySelectorAll('input[type="checkbox"]').map((cb) => cb.id),
+    ['bm-job-force'],
+    'archive cover extraction modal must only render the force checkbox',
+  );
   const forceCb1 = h.doc.getElementById('bm-job-force');
   assert.equal(forceCb1.checked, false);
   forceCb1.checked = true;
@@ -1734,6 +1746,12 @@ test('admin libraries supports oneshotsDirectory quick-fill, create/edit payload
 
   // Open create-library modal, quick-fill _oneshots & create library
   assert.equal(h.doc.getElementById('nl-create-btn'), null, 'create library form should live inside modal');
+  assert.equal(body.querySelectorAll('form').length, 0, 'library list must not render an inline create form');
+  assert.equal(
+    body.querySelectorAll('button').some((b) => b.textContent.trim() === '创建书库'),
+    false,
+    'create submit button must remain inside modal before opening',
+  );
   h.doc.getElementById('lib-create-open-btn').onclick();
   h.doc.getElementById('nl-oneshots-fill').onclick();
   assert.equal(h.doc.getElementById('nl-oneshots-dir').value, '_oneshots');
@@ -2304,8 +2322,11 @@ test('book Bangumi modal lists and filters relations, then refreshes metadata an
     },
   });
   const byID = (id) => h.doc.getElementById(id);
+  const hasBookBindBtn = () => byID('page-content').querySelectorAll('button')
+    .some((b) => /选择 Bangumi 单卷|绑定 Bangumi|单卷 Bangumi/.test(b.textContent));
   h.ctx.paintBookDetail('fixture', detail, []);
   assert.equal(byID('bk-bind-bangumi'), null);
+  assert.equal(hasBookBindBtn(), false);
 
   detail.seriesBangumiBound = true;
   h.ctx.paintBookDetail('fixture', detail, []);
@@ -2370,6 +2391,7 @@ test('book Bangumi modal lists and filters relations, then refreshes metadata an
   h.state.auth.isAdmin = false;
   h.ctx.paintBookDetail('fixture', detail, []);
   assert.equal(byID('bk-bind-bangumi'), null);
+  assert.equal(hasBookBindBtn(), false);
 });
 
 
@@ -2571,6 +2593,16 @@ test('library batch selection separates scan and scrape targets and survives fol
   };
   const getScrape = () => body.querySelector('button[data-lib-batch-scrape="retry_unmatched"]');
   assert.equal(byID('lib-scan-all'), null);
+  const batchBarLabels = body.querySelector('.lib-batch-bar').querySelectorAll('button').map((b) => b.textContent.trim());
+  assert.equal(batchBarLabels.some((label) => /全部扫描|扫描全部/.test(label)), false);
+  assert.equal(body.querySelector('button[data-lib-scan="union"]'), null, 'union library row must not render inline scan/refresh button');
+  assert.equal(
+    body.querySelectorAll('button').some((b) => b.textContent.trim() === '合并刷新'),
+    false,
+    'library list must not render any inline 合并刷新 button',
+  );
+  assert.equal(body.querySelector('button[data-lib-scan="standalone"]').textContent.trim(), '扫描');
+  assert.equal(body.querySelector('button[data-lib-scan="member-a"]').textContent.trim(), '独立扫描');
   assert.equal(byID('lib-batch-select-all').textContent, '全选');
   assert.equal(byID('lib-batch-select-all').disabled, false);
   assert.equal(box('inactive').disabled, true);
@@ -2801,6 +2833,11 @@ test('account links both roles to the global reader settings without issuing cli
     assert.equal(link.textContent, '打开全局阅读器设置');
     assert.match(page.innerHTML, /所有阅读模式、双页错位、翻页方向、滤镜与快捷键默认值均按账号云端同步/);
     assert.equal(h.doc.getElementById('acc-reader-offset'), null);
+    assert.equal(
+      page.querySelectorAll('select, input').some((el) => /offset|错位|偏移/i.test(`${el.id} ${el.name}`)),
+      false,
+      'account page must not render any inline reader offset form control',
+    );
     assert.ok(h.apiCalls.every(({ url }) => !url.startsWith('/api/v1/client-settings/')));
   }
 });
@@ -2846,6 +2883,11 @@ test('series and book actions follow reading state for readers and admins', asyn
   assert.ok(adminActions.querySelector('#btn-retry-bgm-tracker'));
   assert.ok(adminActions.querySelector('#btn-reset-series-read'));
   assert.equal(h.doc.getElementById('series-generate-cover'), null);
+  assert.equal(
+    cta().querySelectorAll('button').some((b) => /生成封面|提取首卷封面/.test(b.textContent)),
+    false,
+    'series CTA must not render removed legacy cover generation button',
+  );
   secondBook.readProgress.completed = true;
   h.ctx.paintSeriesDetail('title', series, []);
   assert.equal(h.doc.getElementById('btn-mark-series-read'), null);

@@ -1,6 +1,9 @@
 name: Performance Benchmark
 
 on:
+  push:
+    tags:
+      - "v*.*.0"
   workflow_dispatch:
     inputs:
       scale:
@@ -41,46 +44,132 @@ permissions:
 jobs:
   perf:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
-      - name: Validate inputs
-        shell: bash
-        env:
-          HTTP_ROUNDS: ${{ inputs.http_rounds }}
-          E2E_ROUNDS: ${{ inputs.e2e_rounds }}
-          BASELINE_REF: ${{ inputs.baseline_ref }}
-        run: |
-          [[ "$HTTP_ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo "http_rounds must be a positive integer"; exit 1; }
-          [[ "$E2E_ROUNDS" =~ ^[1-9][0-9]*$ ]] || { echo "e2e_rounds must be a positive integer"; exit 1; }
-          if [[ -n "$BASELINE_REF" && ! "$BASELINE_REF" =~ ^[A-Za-z0-9._/@^-]+$ ]]; then
-            echo "baseline_ref contains invalid characters"
-            exit 1
-          fi
-
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
+      - name: Resolve benchmark parameters
+        id: params
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_SCALE: ${{ inputs.scale }}
+          INPUT_HTTP_ROUNDS: ${{ inputs.http_rounds }}
+          INPUT_RUN_E2E: ${{ inputs.run_e2e }}
+          INPUT_PROFILES: ${{ inputs.profiles }}
+          INPUT_E2E_ROUNDS: ${{ inputs.e2e_rounds }}
+          INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
+        run: |
+          set -euo pipefail
+
+          resolve_prev_stable_tag() {
+            local target="$1"
+            if [[ ! "${target}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              return 0
+            fi
+            local cur_maj="${BASH_REMATCH[1]}"
+            local cur_min="${BASH_REMATCH[2]}"
+            local cur_pat="${BASH_REMATCH[3]}"
+            local candidate c_maj c_min c_pat
+            while IFS= read -r candidate; do
+              if [[ "${candidate}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+                c_maj="${BASH_REMATCH[1]}"
+                c_min="${BASH_REMATCH[2]}"
+                c_pat="${BASH_REMATCH[3]}"
+                if (( 10#${c_maj} < 10#${cur_maj} )) || \
+                   (( 10#${c_maj} == 10#${cur_maj} && 10#${c_min} < 10#${cur_min} )) || \
+                   (( 10#${c_maj} == 10#${cur_maj} && 10#${c_min} == 10#${cur_min} && 10#${c_pat} < 10#${cur_pat} )); then
+                  printf '%s\n' "${candidate}"
+                  return 0
+                fi
+              fi
+            done < <(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname)
+          }
+
+          git fetch --tags --force origin || true
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ ! "${REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0$ ]]; then
+              echo "Skipping Performance Benchmark for non-minor/major stable tag: ${REF_NAME}"
+              {
+                echo "should_run=false"
+                echo "scale="
+                echo "http_rounds="
+                echo "run_e2e=false"
+                echo "profiles="
+                echo "e2e_rounds="
+                echo "baseline_ref="
+              } >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            scale="c1"
+            http_rounds="3"
+            run_e2e="true"
+            profiles="lan,wan"
+            e2e_rounds="3"
+            baseline_ref="$(resolve_prev_stable_tag "${REF_NAME}")"
+          else
+            scale="${INPUT_SCALE}"
+            http_rounds="${INPUT_HTTP_ROUNDS}"
+            if [[ "${INPUT_RUN_E2E}" == "true" ]]; then
+              run_e2e="true"
+            else
+              run_e2e="false"
+            fi
+            profiles="${INPUT_PROFILES}"
+            e2e_rounds="${INPUT_E2E_ROUNDS}"
+            baseline_ref="${INPUT_BASELINE_REF}"
+
+            [[ "${scale}" =~ ^(smoke|medium|c1)$ ]] || { echo "scale must be one of smoke, medium, c1"; exit 1; }
+            [[ "${http_rounds}" =~ ^[1-9][0-9]*$ ]] || { echo "http_rounds must be a positive integer"; exit 1; }
+            [[ "${profiles}" =~ ^(lan|lan,wan)$ ]] || { echo "profiles must be lan or lan,wan"; exit 1; }
+            [[ "${e2e_rounds}" =~ ^[1-9][0-9]*$ ]] || { echo "e2e_rounds must be a positive integer"; exit 1; }
+            if [[ -n "${baseline_ref}" && ! "${baseline_ref}" =~ ^[A-Za-z0-9._/@^-]+$ ]]; then
+              echo "baseline_ref contains invalid characters"
+              exit 1
+            fi
+          fi
+
+          echo "Resolved benchmark parameters: event=${EVENT_NAME} ref=${REF_NAME} scale=${scale} http_rounds=${http_rounds} run_e2e=${run_e2e} profiles=${profiles} e2e_rounds=${e2e_rounds} baseline_ref=${baseline_ref:-<none>}"
+          {
+            echo "should_run=true"
+            echo "scale=${scale}"
+            echo "http_rounds=${http_rounds}"
+            echo "run_e2e=${run_e2e}"
+            echo "profiles=${profiles}"
+            echo "e2e_rounds=${e2e_rounds}"
+            echo "baseline_ref=${baseline_ref}"
+          } >> "${GITHUB_OUTPUT}"
+
       - uses: actions/setup-go@v6
+        if: steps.params.outputs.should_run == 'true'
         with:
           go-version-file: go.mod
           cache: true
 
       - uses: actions/setup-python@v5
+        if: steps.params.outputs.should_run == 'true'
         with:
           python-version: '3.12'
 
       - name: Layer 1 - Deterministic SQLite query plan & zero-IO gates
+        if: steps.params.outputs.should_run == 'true'
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p /tmp/perf-out
           go test -v ./internal/database -run TestPerf | tee /tmp/perf-out/layer1-db.log
           go test -v ./internal/httpserver -run TestPerf | tee /tmp/perf-out/layer1-http.log
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v
 
       - name: Layer 2 - Generate synthetic fixture & Go loopback HTTP benchmark
+        if: steps.params.outputs.should_run == 'true'
         env:
-          PERF_SCALE: ${{ inputs.scale }}
-          HTTP_ROUNDS: ${{ inputs.http_rounds }}
+          PERF_SCALE: ${{ steps.params.outputs.scale }}
+          HTTP_ROUNDS: ${{ steps.params.outputs.http_rounds }}
         run: |
           CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
           /tmp/perfseed \
@@ -94,21 +183,21 @@ jobs:
             --out-md /tmp/perf-out/http-bench.md
 
       - uses: actions/setup-node@v6
-        if: ${{ inputs.run_e2e }}
+        if: steps.params.outputs.should_run == 'true' && steps.params.outputs.run_e2e == 'true'
         with:
           node-version: '24'
 
       - name: Build candidate binary with built-in reader
-        if: ${{ inputs.run_e2e }}
+        if: steps.params.outputs.should_run == 'true' && steps.params.outputs.run_e2e == 'true'
         run: |
           corepack enable
           bash scripts/build-reader.sh
           CGO_ENABLED=0 go build -o /tmp/mangaalpha-candidate ./cmd/server
 
       - name: Build optional baseline binary
-        if: ${{ inputs.run_e2e && inputs.baseline_ref != '' }}
+        if: steps.params.outputs.should_run == 'true' && steps.params.outputs.run_e2e == 'true' && steps.params.outputs.baseline_ref != ''
         env:
-          BASELINE_REF: ${{ inputs.baseline_ref }}
+          BASELINE_REF: ${{ steps.params.outputs.baseline_ref }}
         run: |
           git fetch --tags origin "$BASELINE_REF" || true
           git worktree add --detach /tmp/perf-baseline-src "$BASELINE_REF"
@@ -120,17 +209,17 @@ jobs:
           git worktree remove --force /tmp/perf-baseline-src
 
       - name: Install Playwright Chromium
-        if: ${{ inputs.run_e2e }}
+        if: steps.params.outputs.should_run == 'true' && steps.params.outputs.run_e2e == 'true'
         run: |
           python3 -m pip install --no-cache-dir playwright
           python3 -m playwright install --with-deps chromium
 
       - name: Layer 3 - Playwright Chromium LAN/WAN benchmark
-        if: ${{ inputs.run_e2e }}
+        if: steps.params.outputs.should_run == 'true' && steps.params.outputs.run_e2e == 'true'
         env:
-          PROFILES: ${{ inputs.profiles }}
-          E2E_ROUNDS: ${{ inputs.e2e_rounds }}
-          BASELINE_REF: ${{ inputs.baseline_ref }}
+          PROFILES: ${{ steps.params.outputs.profiles }}
+          E2E_ROUNDS: ${{ steps.params.outputs.e2e_rounds }}
+          BASELINE_REF: ${{ steps.params.outputs.baseline_ref }}
         run: |
           ARGS=(
             --fixture-dir /tmp/perf-fixture
@@ -146,10 +235,21 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/perf/perf_bench.py "${ARGS[@]}"
 
       - name: Write job summary
-        if: always()
+        if: always() && steps.params.outputs.should_run == 'true'
+        shell: bash
+        env:
+          PERF_SCALE: ${{ steps.params.outputs.scale }}
+          BASELINE_REF: ${{ steps.params.outputs.baseline_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           {
-            echo "## MangaAlpha Performance Benchmark (\`${{ inputs.scale }}\`)"
+            echo "## MangaAlpha Performance Benchmark (\`${PERF_SCALE}\`)"
+            echo ""
+            echo "- **Trigger**: \`${EVENT_NAME}\` (\`${REF_NAME}\`)"
+            if [[ -n "${BASELINE_REF}" ]]; then
+              echo "- **Baseline**: \`${BASELINE_REF}\`"
+            fi
             echo ""
             if [[ -f /tmp/perf-out/http-bench.md ]]; then
               cat /tmp/perf-out/http-bench.md
@@ -160,14 +260,14 @@ jobs:
               echo ""
               head -n 120 /tmp/perf-out/e2e-bench.md
               echo ""
-              echo "> Full E2E Markdown & JSON reports are attached in the \`perf-report-${{ inputs.scale }}\` workflow artifact."
+              echo "> Full E2E Markdown & JSON reports are attached in the \`perf-report-${PERF_SCALE}\` workflow artifact."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload performance reports
-        if: always()
+        if: always() && steps.params.outputs.should_run == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: perf-report-${{ inputs.scale }}
+          name: perf-report-${{ steps.params.outputs.scale }}
           path: /tmp/perf-out/
           retention-days: 14

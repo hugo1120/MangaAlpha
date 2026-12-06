@@ -41,7 +41,10 @@ func shouldSkipGzipPath(p string) bool {
 	if strings.HasPrefix(p, "/api/v1/sse/") || strings.Contains(p, "/thumbnail") {
 		return true
 	}
-	if strings.HasPrefix(p, "/api/v1/books/") && strings.Contains(p, "/pages/") {
+	if strings.HasPrefix(p, "/api/v1/books/") && (strings.Contains(p, "/pages/") || strings.HasSuffix(p, "/file")) {
+		return true
+	}
+	if strings.HasPrefix(p, "/kobo/") && strings.HasSuffix(p, "/download") {
 		return true
 	}
 	if strings.HasPrefix(p, "/api/opds/") && strings.Contains(p, "/page/") {

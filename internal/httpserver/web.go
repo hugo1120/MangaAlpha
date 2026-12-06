@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -75,6 +77,18 @@ func pageProgressInline(progress database.BookPageProgress) string {
 		pageNumberText(progress.LastLoadedPage, progress.PageCount),
 		pageNumberText(progress.MaxLoadedPage, progress.PageCount),
 	)
+}
+
+func indexStatusInlineForBook(book database.Book, stats database.ArchiveIndexStats, currentVersion string) string {
+	if archive.IsEPUB(book.Name) {
+		switch bookEPUBLayout(book) {
+		case database.EPUBLayoutReflow:
+			return "索引：文字重排 EPUB"
+		case database.EPUBLayoutDRM:
+			return "索引：DRM 受保护 EPUB"
+		}
+	}
+	return indexStatusInline(stats, currentVersion)
 }
 
 func indexStatusInline(stats database.ArchiveIndexStats, currentVersion string) string {
@@ -181,9 +195,130 @@ func webArchiveType(name string) string {
 	if archive.IsPDF(name) {
 		return "PDF"
 	}
+	if archive.IsKEPUBFileName(name) {
+		return "KEPUB"
+	}
+	if archive.IsEPUB(name) {
+		return "EPUB"
+	}
 	extension := strings.TrimPrefix(path.Ext(name), ".")
 	if extension == "" {
 		return "漫画归档"
 	}
 	return strings.ToUpper(extension) + " 漫画归档"
+}
+
+// inferBookFormat returns the canonical lowercase format label for a book filename.
+// Both .epub and .kepub.epub return "epub".
+func inferBookFormat(name string) string {
+	if archive.IsEPUB(name) {
+		return "epub"
+	}
+	if archive.IsPDF(name) {
+		return "pdf"
+	}
+	switch strings.ToLower(path.Ext(strings.TrimSpace(name))) {
+	case ".cbz":
+		return "cbz"
+	case ".zip":
+		return "zip"
+	case ".cbr":
+		return "cbr"
+	case ".rar":
+		return "rar"
+	default:
+		return ""
+	}
+}
+
+// IsKEPUBFileName reports whether name has a Kobo KEPUB extension (.kepub.epub or .kepub).
+func IsKEPUBFileName(name string) bool {
+	return archive.IsKEPUBFileName(name)
+}
+
+func bookEPUBLayout(book database.Book) string {
+	if !archive.IsEPUB(book.Name) {
+		return ""
+	}
+	if book.EPUBLayout != "" && book.EPUBLayoutVersion == archive.BookVersion(book) {
+		switch book.EPUBLayout {
+		case database.EPUBLayoutComic, database.EPUBLayoutReflow, database.EPUBLayoutDRM:
+			return book.EPUBLayout
+		}
+	}
+	return database.EPUBLayoutUnknown
+}
+
+func bookEPUBModeOverride(book database.Book) string {
+	if !archive.IsEPUB(book.Name) {
+		return ""
+	}
+	if book.EPUBModeOverride == database.EPUBModeForceImages {
+		return database.EPUBModeForceImages
+	}
+	return database.EPUBModeAuto
+}
+
+func bookReadingDirectionHint(book database.Book) string {
+	if !archive.IsEPUB(book.Name) {
+		return ""
+	}
+	if book.EPUBLayoutVersion == archive.BookVersion(book) &&
+		(book.ReadingDirHint == "rtl" || book.ReadingDirHint == "ltr") {
+		return book.ReadingDirHint
+	}
+	return ""
+}
+
+func bookFileDownloadURL(bookID string) string {
+	return "/api/v1/books/" + url.PathEscape(bookID) + "/file"
+}
+
+func bookEPUBFileDownloadURL(book database.Book) string {
+	if !archive.IsEPUB(book.Name) || book.ID == "" {
+		return ""
+	}
+	return bookFileDownloadURL(book.ID)
+}
+
+func formatAttachmentDisposition(filename string) string {
+	name := filepath.Base(strings.ReplaceAll(strings.TrimSpace(filename), "\\", "/"))
+	if name == "" || name == "." || name == "/" {
+		name = "download"
+	}
+	var ascii strings.Builder
+	for _, r := range name {
+		if r >= 0x20 && r <= 0x7e && r != '"' && r != '\\' && r != ';' {
+			ascii.WriteRune(r)
+		} else {
+			ascii.WriteByte('_')
+		}
+	}
+	fallback := ascii.String()
+	if fallback == "" {
+		fallback = "download"
+	}
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, encodeRFC5987(name))
+}
+
+func encodeRFC5987(value string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(value))
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		isAttrChar := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '!' || c == '#' || c == '$' || c == '&' || c == '+' || c == '-' || c == '.' ||
+			c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+		if isAttrChar {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return b.String()
 }

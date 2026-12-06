@@ -591,17 +591,19 @@ func (s *Service) SearchCandidates(
 	if err != nil {
 		return nil, ParsedQuery{}, err
 	}
-	queryText = strings.TrimSpace(queryText)
-	useSeriesName := queryText == "" || queryText == series.Name
+	rawQuery := strings.TrimSpace(queryText)
+	cleanSeriesName := firstNonEmptyString(StripArchiveExt(series.Name), strings.TrimSpace(series.Name))
+	useSeriesName := rawQuery == "" || rawQuery == strings.TrimSpace(series.Name) || rawQuery == cleanSeriesName
 	var parsed ParsedQuery
 	if useSeriesName {
-		queryText = series.Name
-		parsed = ParseSeriesWithPath(series.Name, series.RelativePath)
+		queryText = cleanSeriesName
+		parsed = ParseSeriesWithPath(cleanSeriesName, series.RelativePath)
 	} else {
+		queryText = firstNonEmptyString(StripArchiveExt(rawQuery), rawQuery)
 		parsed = ParseSeriesName(queryText)
 	}
 
-	if id, ok := ParseSubjectIDInput(queryText); ok {
+	if id, ok := ParseSubjectIDInput(rawQuery); ok {
 		cand, err := s.live.SubjectByID(ctx, id)
 		if err == nil {
 			return []SubjectCandidate{cand}, parsed, nil
@@ -649,6 +651,7 @@ func (s *Service) SearchCandidates(
 			}
 		}
 	}
+	sortSubjectCandidates(merged, firstNonEmptyString(searchKeyword, queryText), oneShot)
 	return merged, parsed, nil
 }
 

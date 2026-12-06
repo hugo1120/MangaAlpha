@@ -653,6 +653,12 @@ test('v3.6.0 create-library modal replaces permanent form, places sole primary C
   // 1. 0-library empty state shows primary "+ 新增书库" button and no permanent inline form
   await ctx.renderAdminLibraries(body);
   assert.equal(doc.getElementById('nl-create-btn'), null);
+  assert.deepEqual(
+    body.querySelectorAll('button').map((b) => b.textContent.trim()),
+    ['+ 新增书库'],
+    '0-library empty state must only render the modal trigger button, no inline create form',
+  );
+  assert.equal(body.querySelectorAll('form, select').length, 0);
   const emptyCreateBtn = doc.getElementById('lib-create-open-btn');
   assert.ok(emptyCreateBtn);
   assert.equal(emptyCreateBtn.textContent, '+ 新增书库');
@@ -902,6 +908,12 @@ test('v3.6.0 renderAdminBangumi skips scrape-runs fetches and renderAdminJobs pl
   await ctx.renderAdminBangumi(body);
   assert.equal(requestedURLs.some((u) => u.includes('/bangumi/runs') || u.includes('/metadata/scrape-runs')), false);
   assert.equal(doc.getElementById('extmeta-runs-card'), null);
+  assert.equal(
+    body.querySelectorAll('h3').some((h) => /刮削(?:任务|记录|历史)/.test(h.textContent)),
+    false,
+    'renderAdminBangumi must not render any scrape runs card under any id',
+  );
+  assert.doesNotMatch(body.innerHTML, /ext-run-1|bgm-run-1/);
   assert.match(body.innerHTML, /class="stat-grid stat-grid-4"/);
 
   // 2. renderAdminJobs fetches scrape runs and places them 3rd of 5 cards
@@ -1359,6 +1371,12 @@ test('v3.6.0 #7B one-shot integrated /series/{id} view hides volume list, honors
 
   // 1. Volume list card MUST be hidden
   assert.equal(doc.getElementById('series-books-section'), null, 'redundant 1-book volume list must be hidden in one-shot view');
+  assert.equal(pageContent.querySelectorAll('[data-book-row]').length, 0);
+  assert.equal(
+    pageContent.querySelectorAll('h2, h3').some((h) => /分卷列表|单册列表/.test(h.textContent)),
+    false,
+    'one-shot view must not render any volume list heading regardless of section id',
+  );
 
   // 2. Book core facts, independent Bgm/Ext badges, encrypted notice & union active layer rendered cleanly
   const facts = doc.getElementById('oneshot-book-facts');

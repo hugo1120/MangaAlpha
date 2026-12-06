@@ -11,6 +11,45 @@ import { ApolloLink } from '@apollo/client';
 import { from } from 'rxjs';
 
 type KomgaReadingDirection = 'LEFT_TO_RIGHT' | 'RIGHT_TO_LEFT' | 'VERTICAL' | 'WEBTOON' | '';
+export type ReadingDirectionHint = 'rtl' | 'ltr' | '';
+export type EPUBLayout = '' | 'unknown' | 'comic' | 'reflow' | 'drm';
+export type EPUBUnsupportedCode = 'EPUB_REFLOW_UNSUPPORTED' | 'EPUB_DRM_UNSUPPORTED' | 'INVALID_EPUB';
+
+export interface ChapterEPUBError {
+    code: EPUBUnsupportedCode;
+    bookId: string;
+    seriesId: string;
+    bookName: string;
+    message: string;
+    fileDownloadUrl: string;
+}
+
+export interface NextReadableChapterTarget {
+    chapterId: number;
+    mangaId: number;
+    sourceOrder: number;
+    bookId: string;
+    name: string;
+}
+
+function normalizeReadingDirectionHint(raw: unknown): ReadingDirectionHint {
+    const value = String(raw ?? '').trim().toLowerCase();
+    if (value === 'rtl' || value === 'right_to_left') return 'rtl';
+    if (value === 'ltr' || value === 'left_to_right') return 'ltr';
+    return '';
+}
+
+function normalizeEPUBLayout(raw: unknown): EPUBLayout {
+    const value = String(raw ?? '').trim().toLowerCase();
+    if (value === 'unknown' || value === 'comic' || value === 'reflow' || value === 'drm') {
+        return value;
+    }
+    return '';
+}
+
+function isEPUBUnsupportedCode(code: unknown): code is EPUBUnsupportedCode {
+    return code === 'EPUB_REFLOW_UNSUPPORTED' || code === 'EPUB_DRM_UNSUPPORTED' || code === 'INVALID_EPUB';
+}
 
 interface KomgaSeriesDTO {
     id: string;
@@ -89,6 +128,10 @@ interface KomgaBookDTO {
         completed?: boolean;
         readDate?: string | null;
     } | null;
+    epubLayout?: string;
+    epubModeOverride?: string;
+    readingDirectionHint?: string;
+    fileDownloadUrl?: string;
 }
 
 interface ChapterRecord {
@@ -105,9 +148,16 @@ interface ChapterRecord {
     isRead: boolean;
     lastPageRead: number;
     isBookmarked: boolean;
+    epubLayout: EPUBLayout;
+    readingDirectionHint: ReadingDirectionHint;
+    fileDownloadUrl: string;
 }
 
 type KomgaPage = { number: number; sizeBytes?: number };
+interface BookPagesResult {
+    pages: KomgaPage[];
+    readingDirectionHint: ReadingDirectionHint;
+}
 type ClientSettings = Record<string, { value?: string }>;
 
 interface SeriesBundle {
@@ -283,6 +333,7 @@ interface LowBandwidthPreferences {
 interface KomgaAPIError extends Error {
     code?: string;
     status?: number;
+    fileDownloadUrl?: string;
 }
 
 async function komgaResponse(path: string, init?: RequestInit, expectedUser?: Promise<string>): Promise<Response> {
@@ -311,17 +362,22 @@ async function komgaResponse(path: string, init?: RequestInit, expectedUser?: Pr
     if (!resp.ok) {
         let msg = `HTTP ${resp.status}`;
         let code: string | undefined;
+        let fileDownloadUrl: string | undefined;
         try {
             const errJson = await resp.json();
             if (errJson?.message) msg = errJson.message;
-            if (typeof errJson?.error === 'string') code = errJson.error;
-            else if (typeof errJson?.code === 'string') code = errJson.code;
+            if (typeof errJson?.code === 'string') code = errJson.code;
+            else if (typeof errJson?.error === 'string') code = errJson.error;
+            if (typeof errJson?.fileDownloadUrl === 'string' && errJson.fileDownloadUrl.trim()) {
+                fileDownloadUrl = errJson.fileDownloadUrl.trim();
+            }
         } catch {
             // ignore
         }
         const err = new Error(msg) as KomgaAPIError;
         err.code = code;
         err.status = resp.status;
+        err.fileDownloadUrl = fileDownloadUrl;
         throw err;
     }
     return resp;
@@ -359,9 +415,19 @@ class KomgaBridgeImpl {
 
     private replayedBooks = new Set<string>();
 
-    private entryPages = new Map<string, Promise<KomgaPage[]>>();
+    private entryPages = new Map<string, Promise<BookPagesResult>>();
 
     private encryptedBooks = new Set<string>();
+
+    private bookReadingDirectionHints = new Map<string, ReadingDirectionHint>();
+
+    private chapterDirectionListeners = new Set<() => void>();
+
+    private chapterEPUBErrors = new Map<number, ChapterEPUBError>();
+
+    private unsupportedEPUBBooks = new Map<string, EPUBUnsupportedCode>();
+
+    private fullListLoads = new Map<number, Promise<SeriesBundle | undefined>>();
 
     private warmPage?: {
         pathname: string;
@@ -1148,6 +1214,160 @@ class KomgaBridgeImpl {
         };
     }
 
+    public subscribeChapterDirection = (listener: () => void): (() => void) => {
+        this.chapterDirectionListeners.add(listener);
+        return () => { this.chapterDirectionListeners.delete(listener); };
+    };
+
+    private notifyChapterDirectionListeners(): void {
+        this.chapterDirectionListeners.forEach((listener) => listener());
+    }
+
+    private recordBookReadingDirectionHint(bookId: string, rawHint: unknown): void {
+        const hint = normalizeReadingDirectionHint(rawHint);
+        if (!bookId || !hint) return;
+        let changed = this.bookReadingDirectionHints.get(bookId) !== hint;
+        this.bookReadingDirectionHints.set(bookId, hint);
+        for (const chap of this.chaptersById.values()) {
+            if (chap.bookId === bookId && chap.readingDirectionHint !== hint) {
+                chap.readingDirectionHint = hint;
+                changed = true;
+            }
+        }
+        if (changed) {
+            this.notifyChapterDirectionListeners();
+        }
+    }
+
+    public getChapterReadingDirectionHint(chapterId?: number): ReadingDirectionHint {
+        const targetId = chapterId ?? this.activeChapterId ?? undefined;
+        if (targetId === undefined) return '';
+        const chap = this.chaptersById.get(targetId);
+        if (!chap) return '';
+        return chap.readingDirectionHint || this.bookReadingDirectionHints.get(chap.bookId) || '';
+    }
+
+    public resolveEffectiveReadingDirection(mangaId: number, chapterId?: number): KomgaReadingDirection {
+        const bundle = this.bundles.get(mangaId);
+        const meta = bundle?.series?.metadata;
+        const rawSeriesDir = String(meta?.readingDirection ?? '').trim().toUpperCase();
+        const seriesDir: KomgaReadingDirection =
+            rawSeriesDir === 'RIGHT_TO_LEFT' || rawSeriesDir === 'LEFT_TO_RIGHT' ||
+            rawSeriesDir === 'VERTICAL' || rawSeriesDir === 'WEBTOON'
+                ? rawSeriesDir
+                : '';
+        if (meta?.readingDirectionLock && (seriesDir === 'LEFT_TO_RIGHT' || seriesDir === 'RIGHT_TO_LEFT')) {
+            return seriesDir;
+        }
+        const hint = this.getChapterReadingDirectionHint(chapterId);
+        if (hint === 'rtl') return 'RIGHT_TO_LEFT';
+        if (hint === 'ltr') return 'LEFT_TO_RIGHT';
+        return seriesDir;
+    }
+
+    public getChapterEPUBError(chapterId: number, rawError?: unknown): ChapterEPUBError | null {
+        const stored = this.chapterEPUBErrors.get(chapterId);
+        if (stored) return stored;
+        const candidates = [
+            rawError,
+            (rawError as { networkError?: unknown } | undefined)?.networkError,
+            (rawError as { cause?: unknown } | undefined)?.cause,
+        ];
+        for (const candidate of candidates) {
+            const apiErr = candidate as KomgaAPIError | undefined;
+            if (apiErr && isEPUBUnsupportedCode(apiErr.code)) {
+                const chap = this.chaptersById.get(chapterId);
+                const bookId = chap?.bookId || this.activeBookId || '';
+                const fileDownloadUrl = apiErr.fileDownloadUrl || chap?.fileDownloadUrl ||
+                    (bookId ? `/api/v1/books/${encodeURIComponent(bookId)}/file` : '');
+                return {
+                    code: apiErr.code,
+                    bookId,
+                    seriesId: chap?.seriesId || this.activeSeriesId || '',
+                    bookName: chap?.name || '',
+                    message: apiErr.message || '',
+                    fileDownloadUrl,
+                };
+            }
+        }
+        return null;
+    }
+
+    private isKnownUnsupportedChapter(chap: ChapterRecord): boolean {
+        return chap.epubLayout === 'reflow' || chap.epubLayout === 'drm' ||
+            this.chapterEPUBErrors.has(chap.chapterId) ||
+            this.unsupportedEPUBBooks.has(chap.bookId);
+    }
+
+    public async findNextReadableChapter(chapterId: number): Promise<NextReadableChapterTarget | null> {
+        const chap = this.chaptersById.get(chapterId);
+        if (!chap) return null;
+        const toTarget = (c: ChapterRecord): NextReadableChapterTarget => ({
+            chapterId: c.chapterId,
+            mangaId: c.mangaId,
+            sourceOrder: c.sourceOrder,
+            bookId: c.bookId,
+            name: c.name,
+        });
+        const pickFromBundle = (bundle: SeriesBundle | undefined): ChapterRecord | undefined => {
+            if (!bundle) return undefined;
+            const after = bundle.chaptersDesc
+                .filter((c) => c.sourceOrder > chap.sourceOrder)
+                .sort((a, b) => a.sourceOrder - b.sourceOrder);
+            return after.find((c) => !this.isKnownUnsupportedChapter(c));
+        };
+
+        let bundle = this.bundles.get(chap.mangaId);
+        const localCandidate = pickFromBundle(bundle);
+        if (localCandidate) {
+            return toTarget(localCandidate);
+        }
+
+        let cursorBookId = chap.bookId;
+        const visited = new Set<string>([cursorBookId]);
+        let nextBook: KomgaBookDTO | undefined;
+        for (let hop = 0; hop < 20; hop += 1) {
+            let candidate: KomgaBookDTO | undefined;
+            try {
+                candidate = await komgaFetch<KomgaBookDTO>(
+                    `/api/v1/books/${encodeURIComponent(cursorBookId)}/next`,
+                    { headers: this.userBoundHeaders() },
+                );
+            } catch {
+                break;
+            }
+            if (!candidate || !candidate.id || visited.has(candidate.id)) break;
+            visited.add(candidate.id);
+            const layout = normalizeEPUBLayout(candidate.epubLayout);
+            if (layout === 'reflow' || layout === 'drm' || this.unsupportedEPUBBooks.has(candidate.id)) {
+                cursorBookId = candidate.id;
+                continue;
+            }
+            nextBook = candidate;
+            break;
+        }
+        if (!nextBook) return null;
+
+        bundle = await this.ensureFullChapterList(chap.mangaId);
+        const matched = bundle?.chaptersDesc.find((c) => c.bookId === nextBook!.id);
+        if (matched) return toTarget(matched);
+        const fallback = pickFromBundle(bundle);
+        if (fallback) return toTarget(fallback);
+
+        if (bundle) {
+            const maxOrder = bundle.chaptersDesc.reduce((max, c) => Math.max(max, c.sourceOrder), chap.sourceOrder);
+            const synthesized = this.buildSeriesBundle(bundle.series, [nextBook], maxOrder + 1, bundle);
+            const mergedDesc = [...synthesized.chaptersDesc, ...bundle.chaptersDesc]
+                .sort((a, b) => b.sourceOrder - a.sourceOrder);
+            const merged: SeriesBundle = { ...bundle, chaptersDesc: mergedDesc };
+            this.bundles.set(bundle.mangaId, merged);
+            this.onChapterListRefreshed?.(merged.mangaId, this.buildChaptersGql(merged));
+            const added = merged.chaptersDesc.find((c) => c.bookId === nextBook!.id);
+            if (added) return toTarget(added);
+        }
+        return null;
+    }
+
     public isAutoWebtoonDetected(mangaId: number): boolean {
         const seriesId = this.mangaIdToSeries.get(mangaId);
         if (!seriesId) return false;
@@ -1350,6 +1570,17 @@ class KomgaBridgeImpl {
         if (Object.keys(this.readPendingMeta()).length > 0) await this.ensureClientSettingsSynced(true);
     }
 
+    private async fetchBookPages(bookId: string, init?: RequestInit, expectedUser?: Promise<string>): Promise<BookPagesResult> {
+        const resp = await komgaResponse(`/api/v1/books/${encodeURIComponent(bookId)}/pages`, init, expectedUser);
+        const readingDirectionHint = normalizeReadingDirectionHint(resp.headers.get('X-FK115-Reading-Direction'));
+        const pages = await resp.json() as KomgaPage[];
+        this.unsupportedEPUBBooks.delete(bookId);
+        if (readingDirectionHint) {
+            this.recordBookReadingDirectionHint(bookId, readingDirectionHint);
+        }
+        return { pages, readingDirectionHint };
+    }
+
     public async prepareEntry(
         seriesId: string,
         bookId: string,
@@ -1365,13 +1596,18 @@ class KomgaBridgeImpl {
         const seriesPath = `/api/v1/series/${encodeURIComponent(seriesId)}`;
         const bookPath = `/api/v1/books/${encodeURIComponent(bookId)}`;
         const seriesRequest = komgaFetch<KomgaSeriesDTO>(seriesPath, undefined, user);
-        const bookRequest = komgaFetch<KomgaBookDTO>(bookPath, undefined, user);
-        const pages = komgaFetch<KomgaPage[]>(`${bookPath}/pages`, undefined, user);
+        const bookRequest = komgaResponse(bookPath, undefined, user).then(async (resp) => {
+            const headerDir = normalizeReadingDirectionHint(resp.headers.get('X-FK115-Reading-Direction'));
+            const dto = await resp.json() as KomgaBookDTO;
+            this.recordBookReadingDirectionHint(dto.id || bookId, dto.readingDirectionHint || headerDir);
+            return dto;
+        });
+        const pages = this.fetchBookPages(bookId, undefined, user);
         this.entryPages.set(bookId, pages);
-        // The viewer handles an encrypted archive once its password dialog is mounted.
+        // The viewer handles an encrypted archive or unsupported EPUB once mounted.
         void pages.catch(() => {});
         if (pageOneBased !== undefined && Number.isSafeInteger(pageOneBased) && pageOneBased >= 1 &&
-            !this.encryptedBooks.has(bookId)) {
+            !this.encryptedBooks.has(bookId) && !this.unsupportedEPUBBooks.has(bookId)) {
             this.warmInitialPage(bookId, bookPath, pageOneBased, user);
         }
 
@@ -1407,7 +1643,7 @@ class KomgaBridgeImpl {
         seededBundle: SeriesBundle,
         initialBook: KomgaBookDTO,
         order: number,
-        pages: Promise<KomgaPage[]>,
+        pages: Promise<BookPagesResult>,
         user: Promise<string>,
     ): Promise<void> {
         // Defer non-first-paint neighbor lookups until /pages settles so opening a
@@ -1466,12 +1702,29 @@ class KomgaBridgeImpl {
         const lowBandwidth = url.searchParams.get('low_bw');
         url.searchParams.set('updateProgress', 'false');
         const controller = new AbortController();
-        const response = komgaResponse(url.pathname + url.search, { signal: controller.signal }, user)
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const warm: {
+            pathname: string;
+            lowBandwidth: string | null;
+            revision: number;
+            response: Promise<Blob | null>;
+        } = {
+            pathname,
+            lowBandwidth,
+            revision: this.lowBandwidthRevision,
+            response: Promise.resolve(null),
+        };
+        warm.response = komgaResponse(url.pathname + url.search, { signal: controller.signal }, user)
             .then((res) => res.blob())
-            .catch(() => null);
-        const warm = { pathname, lowBandwidth, revision: this.lowBandwidthRevision, response };
+            .catch(() => {
+                if (this.warmPage === warm) this.warmPage = undefined;
+                return null;
+            })
+            .finally(() => {
+                if (timer !== undefined) clearTimeout(timer);
+            });
         this.warmPage = warm;
-        setTimeout(() => {
+        timer = setTimeout(() => {
             controller.abort();
             if (this.warmPage === warm) this.warmPage = undefined;
         }, 30_000);
@@ -1488,18 +1741,44 @@ class KomgaBridgeImpl {
         return undefined;
     }
 
-    private async loadFullChapterList(bundle: SeriesBundle): Promise<void> {
-        try {
-            const { content = [] } = await komgaFetch<{ content?: KomgaBookDTO[] }>(
-                `/api/v1/series/${encodeURIComponent(bundle.seriesId)}/books?unpaged=true&sort=metadata.numberSort,asc`,
-                { headers: this.userBoundHeaders() },
-            );
-            if (this.identityMismatch || this.bundles.get(bundle.mangaId) !== bundle || !content.length) return;
-            const full = this.buildSeriesBundle(bundle.series, content, 1, bundle);
-            this.onChapterListRefreshed?.(full.mangaId, this.buildChaptersGql(full));
-        } catch {
-            // The seeded reader and adjacent volumes remain available.
+    private ensureFullChapterList(mangaId: number): Promise<SeriesBundle | undefined> {
+        const existingBundle = this.bundles.get(mangaId);
+        if (!existingBundle) return Promise.resolve(undefined);
+        if (existingBundle.chaptersDesc.length >= (existingBundle.series.booksCount ?? 0) &&
+            existingBundle.chaptersDesc.length > 1) {
+            return Promise.resolve(existingBundle);
         }
+        const inFlight = this.fullListLoads.get(mangaId);
+        if (inFlight) return inFlight;
+        const task = (async (): Promise<SeriesBundle | undefined> => {
+            try {
+                const current = this.bundles.get(mangaId);
+                if (!current) return undefined;
+                const { content = [] } = await komgaFetch<{ content?: KomgaBookDTO[] }>(
+                    `/api/v1/series/${encodeURIComponent(current.seriesId)}/books?unpaged=true&sort=metadata.numberSort,asc`,
+                    { headers: this.userBoundHeaders() },
+                );
+                const latest = this.bundles.get(mangaId);
+                if (this.identityMismatch || !latest || !content.length) return latest;
+                const full = this.buildSeriesBundle(latest.series, content, 1, latest);
+                this.onChapterListRefreshed?.(full.mangaId, this.buildChaptersGql(full));
+                return full;
+            } catch {
+                // The seeded reader and adjacent volumes remain available.
+                return this.bundles.get(mangaId);
+            }
+        })().finally(() => {
+            if (this.fullListLoads.get(mangaId) === task) {
+                this.fullListLoads.delete(mangaId);
+            }
+        });
+        this.fullListLoads.set(mangaId, task);
+        return task;
+    }
+
+    private async loadFullChapterList(bundle: SeriesBundle): Promise<void> {
+        if (this.identityMismatch || this.bundles.get(bundle.mangaId) !== bundle) return;
+        await this.ensureFullChapterList(bundle.mangaId);
     }
 
     private async loadSeriesBundle(seriesId: string): Promise<SeriesBundle> {
@@ -1521,8 +1800,20 @@ class KomgaBridgeImpl {
         const seedChapters = new Map(seed?.chaptersDesc.map((chapter) => [chapter.bookId, chapter]));
         const chaptersAsc: ChapterRecord[] = booksAsc.map((b, idx) => {
             const existing = seedChapters.get(b.id);
+            const resolvedHint = this.bookReadingDirectionHints.get(b.id) || normalizeReadingDirectionHint(b.readingDirectionHint);
+            const resolvedLayout = normalizeEPUBLayout(b.epubLayout);
+            const resolvedDownloadUrl = typeof b.fileDownloadUrl === 'string' ? b.fileDownloadUrl.trim() : '';
             if (existing) {
                 existing.chapterNumber = firstOrder + idx;
+                if (resolvedLayout && (existing.epubLayout === '' || existing.epubLayout === 'unknown')) {
+                    existing.epubLayout = resolvedLayout;
+                }
+                if (resolvedHint && !existing.readingDirectionHint) {
+                    existing.readingDirectionHint = resolvedHint;
+                }
+                if (resolvedDownloadUrl && !existing.fileDownloadUrl) {
+                    existing.fileDownloadUrl = resolvedDownloadUrl;
+                }
                 return existing;
             }
             const sourceOrder = firstOrder + idx;
@@ -1550,8 +1841,12 @@ class KomgaBridgeImpl {
                 isRead,
                 lastPageRead,
                 isBookmarked: false,
+                epubLayout: resolvedLayout,
+                readingDirectionHint: resolvedHint,
+                fileDownloadUrl: resolvedDownloadUrl,
             };
             this.chaptersById.set(chapterId, rec);
+            if (resolvedHint) this.bookReadingDirectionHints.set(b.id, resolvedHint);
             if (rec.pageCount > 0) this.averagePageSizes.set(rec.bookId, rec.sizeBytes / rec.pageCount);
             return rec;
         });
@@ -2300,20 +2595,42 @@ class KomgaBridgeImpl {
                 if (!chap) {
                     throw new Error(`未找到章节缓存 (#${chapterId})`);
                 }
+                this.chapterEPUBErrors.delete(chap.chapterId);
                 const bundle = this.bundles.get(chap.mangaId);
                 let pending = this.entryPages.get(chap.bookId);
                 this.entryPages.delete(chap.bookId);
                 let komgaPages: KomgaPage[] | null = null;
                 while (komgaPages === null) {
                     try {
-                        const request = pending ?? komgaFetch<KomgaPage[]>(
-                            `/api/v1/books/${encodeURIComponent(chap.bookId)}/pages`,
+                        const request = pending ?? this.fetchBookPages(
+                            chap.bookId,
                             { headers: this.userBoundHeaders() },
                         );
                         pending = undefined;
-                        komgaPages = await request;
+                        const result = await request;
+                        komgaPages = result.pages;
+                        if (result.readingDirectionHint) {
+                            this.recordBookReadingDirectionHint(chap.bookId, result.readingDirectionHint);
+                        }
                     } catch (err) {
                         const apiErr = err as KomgaAPIError;
+                        if (apiErr?.status === 422 && isEPUBUnsupportedCode(apiErr.code)) {
+                            const fileDownloadUrl = apiErr.fileDownloadUrl || chap.fileDownloadUrl ||
+                                `/api/v1/books/${encodeURIComponent(chap.bookId)}/file`;
+                            if (apiErr.code === 'EPUB_REFLOW_UNSUPPORTED') chap.epubLayout = 'reflow';
+                            else if (apiErr.code === 'EPUB_DRM_UNSUPPORTED') chap.epubLayout = 'drm';
+                            if (fileDownloadUrl) chap.fileDownloadUrl = fileDownloadUrl;
+                            this.unsupportedEPUBBooks.set(chap.bookId, apiErr.code);
+                            this.chapterEPUBErrors.set(chap.chapterId, {
+                                code: apiErr.code,
+                                bookId: chap.bookId,
+                                seriesId: chap.seriesId,
+                                bookName: chap.name,
+                                message: apiErr.message || '',
+                                fileDownloadUrl,
+                            });
+                            throw err;
+                        }
                         const isPwErr =
                             apiErr?.code === 'ARCHIVE_PASSWORD_REQUIRED' ||
                             apiErr?.code === 'ARCHIVE_PASSWORD_INVALID';

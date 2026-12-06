@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	formatZIP = "zip"
-	formatRAR = "rar"
-	formatPDF = "pdf"
+	formatZIP  = "zip"
+	formatRAR  = "rar"
+	formatPDF  = "pdf"
+	formatEPUB = "epub"
 )
 
 type PageEntry struct {
@@ -59,6 +60,7 @@ type Service struct {
 	zip            *ZIPService
 	rar            *RARService
 	pdf            *pdfService
+	epub           *epubService
 	pagePrefetch   *pagePrefetcher
 	volumePrefetch *VolumeIndexPrefetcher
 	loadTracker    *LoadTracker
@@ -98,6 +100,13 @@ func NewServiceWithWebDAV(
 			return openPDFBook(ctx, book, store, client, webdavManager, cacheManager, logger)
 		},
 	}
+	service.epub = &epubService{
+		store: store, cache: cacheManager, logger: logger,
+		open: func(ctx context.Context, book database.Book) (ReaderAtCloser, int64, error) {
+			blockSize := store.Int64Setting(ctx, "range_block_size", 1<<20)
+			return openBookReaderAtWithSize(ctx, book, store, client, webdavManager, cacheManager, logger, blockSize)
+		},
+	}
 	service.pagePrefetch = newPagePrefetcher(func(ctx context.Context, book database.Book, page int) (PageData, error) {
 		return service.readPage(WithoutComicInfoCaching(ctx), book, page, true)
 	})
@@ -121,11 +130,68 @@ func (s *Service) resolveCandidates(ctx context.Context, book database.Book) ([]
 	return []database.Book{book}, false
 }
 
+func (s *Service) SetEPUBCoverSink(sink EPUBCoverSink) {
+	if s != nil && s.epub != nil {
+		s.epub.setCoverSink(sink)
+	}
+}
+
+// ReadEPUBCover reads the OPF cover-image bytes of an EPUB book (used by explicit maintenance tasks).
+func (s *Service) ReadEPUBCover(ctx context.Context, book database.Book) ([]byte, error) {
+	if !IsEPUB(book.Name) {
+		return nil, ErrUnsupportedArchive
+	}
+	ctx = withLogicalBookContext(ctx, book)
+	candidates, _ := s.resolveCandidates(ctx, book)
+	var lastErr error
+	for idx, cand := range candidates {
+		data, err := s.epub.readCoverImage(ctx, cand)
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if !shouldFallbackReplica(err) || idx+1 >= len(candidates) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+// OpenBookStream opens the underlying archive file as an io.ReadSeeker suitable for
+// http.ServeContent (supporting HEAD and HTTP Range / 206 Partial Content across all providers).
+func (s *Service) OpenBookStream(ctx context.Context, book database.Book) (io.ReadSeeker, int64, time.Time, io.Closer, error) {
+	candidates, _ := s.resolveCandidates(ctx, book)
+	blockSize := int64(1 << 20)
+	if s.store != nil {
+		blockSize = s.store.Int64Setting(ctx, "range_block_size", 1<<20)
+	}
+	var lastErr error
+	for idx, cand := range candidates {
+		readerAt, size, err := openBookReaderAtWithSize(
+			ctx, cand, s.store, s.zip.client, s.zip.webdav, s.zip.cache, s.logger, blockSize,
+		)
+		if err == nil {
+			modTime := cand.UpdatedAt
+			if cand.FileModifiedAt != nil && !cand.FileModifiedAt.IsZero() {
+				modTime = *cand.FileModifiedAt
+			}
+			return io.NewSectionReader(readerAt, 0, size), size, modTime, readerAt, nil
+		}
+		lastErr = err
+		if !shouldFallbackReplica(err) || idx+1 >= len(candidates) {
+			return nil, 0, time.Time{}, nil, err
+		}
+	}
+	return nil, 0, time.Time{}, nil, lastErr
+}
+
 func shouldFallbackReplica(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrEncryptedPDF) || isArchivePasswordError(err) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrNoRows) ||
+		errors.Is(err, ErrEncryptedPDF) || errors.Is(err, ErrEPUBDRMUnsupported) || errors.Is(err, ErrEPUBReflowUnsupported) ||
+		isArchivePasswordError(err) {
 		return false
 	}
 	return true
@@ -184,6 +250,9 @@ func (s *Service) effectiveFormat(ctx context.Context, book database.Book) strin
 	if IsPDF(book.Name) {
 		return formatPDF
 	}
+	if IsEPUB(book.Name) {
+		return formatEPUB
+	}
 	if cached := s.cachedArchiveFormat(ctx, book); cached != "" {
 		return cached
 	}
@@ -211,6 +280,9 @@ func sharedIndexError(ctx context.Context, err error) error {
 func (s *Service) listPagesDirect(ctx context.Context, book database.Book) ([]PageEntry, error) {
 	if IsPDF(book.Name) {
 		return s.pdf.listPages(ctx, book)
+	}
+	if IsEPUB(book.Name) {
+		return s.epub.listPages(ctx, book)
 	}
 	logical, _ := logicalBookFromContext(ctx)
 	// A union binding or explicit unlock can supply a different password for the
@@ -306,6 +378,8 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 					page, err = s.zip.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
 				case formatRAR:
 					page, err = s.rar.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
+				case formatEPUB:
+					page, err = s.epub.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
 				default:
 					err = ErrUnsupportedArchive
 				}
@@ -338,8 +412,12 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 	return page, nil
 }
 
-func (s *Service) syncUnionIndexSummary(ctx context.Context, unionBook database.Book, pageCount int, duration time.Duration) {
+func (s *Service) syncUnionIndexSummary(ctx context.Context, unionBook database.Book, epubMode string, pageCount int, duration time.Duration) {
 	if s.store == nil || pageCount <= 0 {
+		return
+	}
+	if IsEPUB(unionBook.Name) {
+		_, _ = s.store.RecordEPUBArchiveIndexBuild(ctx, unionBook.ID, BookVersion(unionBook), "[]", pageCount, duration, epubMode)
 		return
 	}
 	_ = s.store.RecordArchiveIndexBuild(ctx, unionBook.ID, BookVersion(unionBook), "[]", pageCount, duration)
@@ -366,7 +444,7 @@ func (s *Service) ListPages(ctx context.Context, book database.Book) ([]PageEntr
 		s.queueComicInfo(ctx, cand, book, hint, err)
 		if err == nil {
 			if isUnion {
-				s.syncUnionIndexSummary(ctx, book, len(pages), time.Since(started))
+				s.syncUnionIndexSummary(ctx, book, effectiveEPUBMode(cand, book), len(pages), time.Since(started))
 			}
 			return pages, nil
 		}
@@ -391,6 +469,9 @@ func (s *Service) VerifyAndBindBookPassword(ctx context.Context, book database.B
 	if IsPDF(book.Name) {
 		return 0, ErrEncryptedPDF
 	}
+	if IsEPUB(book.Name) {
+		return 0, ErrEPUBDRMUnsupported
+	}
 	if password == "" {
 		return 0, ErrArchivePasswordRequired
 	}
@@ -414,7 +495,7 @@ func (s *Service) VerifyAndBindBookPassword(ctx context.Context, book database.B
 				}
 			}
 			if isUnion {
-				s.syncUnionIndexSummary(ctx, book, len(pages), time.Since(started))
+				s.syncUnionIndexSummary(ctx, book, "", len(pages), time.Since(started))
 			}
 			return len(pages), nil
 		}
@@ -454,7 +535,7 @@ func (s *Service) readPage(ctx context.Context, book database.Book, pageNumber i
 		if err == nil {
 			if isUnion && page.TotalPages > 0 {
 				if ok, _ := s.store.HasArchiveIndexVersion(ctx, book.ID, BookVersion(book)); !ok {
-					s.syncUnionIndexSummary(ctx, book, page.TotalPages, time.Since(started))
+					s.syncUnionIndexSummary(ctx, book, effectiveEPUBMode(cand, book), page.TotalPages, time.Since(started))
 				}
 			}
 			return page, nil
@@ -506,6 +587,8 @@ func MediaType(name string) string {
 		return "application/x-rar-compressed"
 	case formatPDF:
 		return "application/pdf"
+	case formatEPUB:
+		return "application/epub+zip"
 	default:
 		return "application/octet-stream"
 	}
@@ -516,6 +599,9 @@ func IsPDF(name string) bool {
 }
 
 func archiveFormat(name string) string {
+	if IsEPUB(name) {
+		return formatEPUB
+	}
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".zip", ".cbz":
 		return formatZIP

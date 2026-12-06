@@ -240,9 +240,21 @@ SET custom_cover_path=c.custom_cover_path,custom_cover_url=c.custom_cover_url,
     cover_source=CASE WHEN target.cover_source='auto' THEN c.cover_source ELSE target.cover_source END
 FROM covers c WHERE c.rank=1 AND target.book_id=c.new_id AND target.custom_cover_path='' AND target.custom_cover_url='';
 
-UPDATE books AS new SET number_sort_override=old.number_sort_override
+UPDATE books AS new SET
+ number_sort_override=CASE WHEN new.number_sort_override IS NULL THEN old.number_sort_override ELSE new.number_sort_override END,
+ epub_mode_override=CASE WHEN new.epub_mode_override='' THEN old.epub_mode_override ELSE new.epub_mode_override END,
+ epub_layout=CASE WHEN m.same_archive AND new.epub_layout='' THEN old.epub_layout ELSE new.epub_layout END,
+ reading_dir_hint=CASE WHEN m.same_archive AND new.reading_dir_hint='' THEN old.reading_dir_hint ELSE new.reading_dir_hint END,
+ epub_layout_version=CASE WHEN m.same_archive AND new.epub_layout_version='' THEN
+   CASE WHEN substr(CAST(old.epub_layout_version AS BLOB),1,length(CAST(m.old_file AS BLOB))+1)=CAST(m.old_file||':' AS BLOB)
+     THEN m.new_file||CAST(substr(CAST(old.epub_layout_version AS BLOB),length(CAST(m.old_file AS BLOB))+1) AS TEXT)
+     ELSE old.epub_layout_version END
+   ELSE new.epub_layout_version END
 FROM union_regroup_books m JOIN books old ON old.id=m.old_id
-WHERE new.id=m.new_id AND new.number_sort_override IS NULL AND old.number_sort_override IS NOT NULL;
+WHERE new.id=m.new_id
+  AND ((new.number_sort_override IS NULL AND old.number_sort_override IS NOT NULL)
+       OR (new.epub_mode_override='' AND old.epub_mode_override<>'')
+       OR (m.same_archive AND new.epub_layout='' AND old.epub_layout<>''));
 DROP TABLE temp.union_regroup_books;`); err != nil {
 		return err
 	}

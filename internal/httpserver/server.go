@@ -124,6 +124,9 @@ func New(
 		clientConnSeen: make(map[string]time.Time),
 		web:            template.Must(template.ParseFS(staticFiles, "static/web_*.html")),
 	}
+	if s.archive != nil && s.thumbs != nil {
+		s.archive.SetEPUBCoverSink(s.thumbs)
+	}
 	s.router = s.routes()
 	return s
 }
@@ -904,7 +907,28 @@ func boolQuery(r *http.Request, key string) *bool {
 }
 
 func (s *Server) archiveError(w http.ResponseWriter, err error) {
+	s.archiveErrorForBook(w, "", err)
+}
+
+func (s *Server) archiveErrorForBook(w http.ResponseWriter, bookID string, err error) {
+	writeEPUBError := func(code, message string) {
+		payload := map[string]string{
+			"error":   code,
+			"code":    code,
+			"message": message,
+		}
+		if bookID != "" {
+			payload["fileDownloadUrl"] = bookFileDownloadURL(bookID)
+		}
+		writeJSON(w, http.StatusUnprocessableEntity, payload)
+	}
 	switch {
+	case errors.Is(err, archive.ErrEPUBReflowUnsupported):
+		writeEPUBError("EPUB_REFLOW_UNSUPPORTED", archive.ErrEPUBReflowUnsupported.Error())
+	case errors.Is(err, archive.ErrEPUBDRMUnsupported):
+		writeEPUBError("EPUB_DRM_UNSUPPORTED", archive.ErrEPUBDRMUnsupported.Error())
+	case errors.Is(err, archive.ErrInvalidEPUB):
+		writeEPUBError("INVALID_EPUB", archive.ErrInvalidEPUB.Error())
 	case errors.Is(err, archive.ErrRangeNotSupported):
 		writeError(w, http.StatusNotImplemented, "RANGE_NOT_SUPPORTED", err.Error())
 	case errors.Is(err, archive.ErrPageTooLarge):

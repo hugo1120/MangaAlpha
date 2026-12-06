@@ -387,28 +387,44 @@ internal class NativeReaderSettings(
 internal data class SeriesReadingDirection(
     val serverMode: ReadingMode? = null,
     val webtoonTag: Boolean = false,
+    val serverModeLocked: Boolean = false,
 ) {
     // Explicit directions bypass webtoon inference.
-    fun detectWebtoon(config: ReaderConfigSnapshot?): Boolean =
-        serverMode == null && !webtoonTag &&
+    fun detectWebtoon(config: ReaderConfigSnapshot?, bookHint: ReadingMode? = null): Boolean =
+        serverMode == null && bookHint.manualMode() == null && !webtoonTag &&
             config?.seriesMode.manualMode() == null && config?.globalMode.manualMode() == null
 
-    fun resolve(config: ReaderConfigSnapshot?, inferredWebtoon: Boolean, includeSeries: Boolean = true): ReadingMode =
-        (if (includeSeries) config?.seriesMode.manualMode() else null)
+    fun resolve(
+        config: ReaderConfigSnapshot?,
+        inferredWebtoon: Boolean,
+        includeSeries: Boolean = true,
+        bookHint: ReadingMode? = null,
+    ): ReadingMode {
+        val serverTakesPrecedence = serverMode != null && (
+            serverModeLocked || serverMode == ReadingMode.WEBTOON || serverMode == ReadingMode.VERTICAL
+        )
+        return (if (includeSeries) config?.seriesMode.manualMode() else null)
+            ?: (if (serverTakesPrecedence) serverMode else null)
+            ?: bookHint.manualMode()
             ?: serverMode
             ?: config?.globalMode.manualMode()
             ?: if (webtoonTag || inferredWebtoon) ReadingMode.WEBTOON else ReadingMode.RIGHT_TO_LEFT
+    }
 
     private fun ReadingMode?.manualMode() = takeUnless { it == ReadingMode.DEFAULT }
 
     companion object {
-        fun fromMetadata(metadata: JSONObject, explicitDirectionSupported: Boolean): SeriesReadingDirection {
+        fun fromMetadata(
+            metadata: JSONObject,
+            explicitDirectionSupported: Boolean,
+            readingDirectionLock: Boolean = metadata.optBoolean("readingDirectionLock"),
+        ): SeriesReadingDirection {
             val mode = when (metadata.optString("readingDirection").trim().uppercase(Locale.ROOT)) {
                 "WEBTOON" -> ReadingMode.WEBTOON
                 "VERTICAL" -> ReadingMode.VERTICAL
                 // Legacy MangaAlpha servers sent unlocked LTR for unset series.
                 "LEFT_TO_RIGHT" -> ReadingMode.LEFT_TO_RIGHT.takeIf {
-                    explicitDirectionSupported || metadata.optBoolean("readingDirectionLock")
+                    explicitDirectionSupported || readingDirectionLock
                 }
                 "RIGHT_TO_LEFT" -> ReadingMode.RIGHT_TO_LEFT
                 else -> null
@@ -419,7 +435,11 @@ internal data class SeriesReadingDirection(
                 val lower = tag.lowercase(Locale.ROOT)
                 listOf("webtoon", "条漫", "條漫", "条带", "長條", "长条", "scroll comic", "웹툰").any(lower::contains)
             }
-            return SeriesReadingDirection(mode, hasWebtoonTag)
+            return SeriesReadingDirection(
+                serverMode = mode,
+                webtoonTag = hasWebtoonTag,
+                serverModeLocked = readingDirectionLock && mode != null,
+            )
         }
     }
 }

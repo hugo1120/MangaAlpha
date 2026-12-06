@@ -129,13 +129,14 @@ func (m *Manager) findFallbackCoverLocked(ctx context.Context, series database.S
 	if err != nil {
 		return fallbackCoverHint{}, err
 	}
-	parsed := bangumi.ParseSeriesWithPath(series.Name, series.RelativePath)
+	cleanName := firstNonEmpty(StripArchiveExt(series.Name), strings.TrimSpace(series.Name))
+	parsed := bangumi.ParseSeriesWithPath(cleanName, series.RelativePath)
 	titles := []string{meta.Title}
 	for _, alternate := range meta.AlternateTitles {
 		titles = append(titles, alternate.Title)
 	}
 	titles = append(titles, parsed.Candidates...)
-	titles = append(titles, series.Name)
+	titles = append(titles, cleanName)
 	authors := slices.Clone(parsed.Authors)
 	for _, author := range meta.Authors {
 		authors = append(authors, author.Name)

@@ -44,6 +44,114 @@ function parseStyle(raw) {
   return style;
 }
 
+const VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
+function parseRenderedHTML(html) {
+  const makeNode = (tag, attrs = new Map()) => ({
+    tag,
+    attrs,
+    children: [],
+    text: '',
+    hasClass(cls) {
+      return (this.attrs.get('class') || '').split(/\s+/).filter(Boolean).includes(cls);
+    },
+    get textContent() {
+      if (this.tag === '#text') return this.text;
+      return this.children.map((c) => c.textContent).join('');
+    },
+    findAll(pred) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.tag !== '#text') {
+            if (pred(child)) out.push(child);
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    },
+    find(pred) {
+      return this.findAll(pred)[0] || null;
+    },
+  });
+
+  const root = makeNode('#root');
+  const stack = [root];
+  const src = String(html || '');
+  const tokenRe = /<!--[\s\S]*?-->|<\/?([a-zA-Z0-9-]+)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+  let lastIndex = 0;
+  let m;
+  while ((m = tokenRe.exec(src)) !== null) {
+    if (m.index > lastIndex) {
+      const textNode = makeNode('#text');
+      textNode.text = decodeHTML(src.slice(lastIndex, m.index));
+      stack[stack.length - 1].children.push(textNode);
+    }
+    lastIndex = tokenRe.lastIndex;
+    const full = m[0];
+    if (full.startsWith('<!--')) continue;
+    const tag = m[1].toLowerCase();
+    if (full.startsWith('</')) {
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].tag === tag) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    const rawAttrs = m[2] || '';
+    const selfClosing = /\/\s*$/.test(rawAttrs) || VOID_TAGS.has(tag);
+    const node = makeNode(tag, parseAttrs(rawAttrs));
+    stack[stack.length - 1].children.push(node);
+    if (!selfClosing) stack.push(node);
+  }
+  if (lastIndex < src.length) {
+    const textNode = makeNode('#text');
+    textNode.text = decodeHTML(src.slice(lastIndex));
+    stack[stack.length - 1].children.push(textNode);
+  }
+  return root;
+}
+
+function normText(str) {
+  return String(str || '').replace(/\s+/g, ' ').trim();
+}
+
+function findLibraryCardNode(root, libId) {
+  return root.find((node) => node.hasClass('lib-card') && node.find(
+    (child) => child.tag === 'input' && child.attrs.get('data-lib-select') === libId,
+  ));
+}
+
+function getLibraryCardActions(card) {
+  const row = card.find((node) => node.hasClass('lib-card-row'));
+  assert.ok(row, 'library card must contain .lib-card-row');
+  const actionDiv = row.children.find((child) => child.tag === 'div' && !child.hasClass('lib-card-info'));
+  assert.ok(actionDiv, 'library card row must contain action area');
+  return actionDiv;
+}
+
+function getTopLevelActionLabels(actionsNode) {
+  const labels = [];
+  for (const child of actionsNode.children) {
+    if (child.tag === 'button') {
+      labels.push(normText(child.textContent));
+    } else if (child.tag === 'details') {
+      const summary = child.children.find((c) => c.tag === 'summary');
+      if (summary) labels.push(normText(summary.textContent));
+    } else if (child.tag === 'div' && child.hasClass('action-menu')) {
+      const trigger = child.children.find((c) => c.tag === 'button');
+      if (trigger) labels.push(normText(trigger.textContent));
+    }
+  }
+  return labels;
+}
+
 function createFakeDOM() {
   const containers = new Set();
 
@@ -887,10 +995,43 @@ test('paintAdminBangumi aligns with backend ov.syncs, indexed, ov.onlineEnrich c
   assert.match(h.body.innerHTML, /冷却至：2026-11-25T10:30:00Z/);
   assert.match(h.body.innerHTML, /HTTP 429 Too Many Requests/);
   assert.equal(h.doc.getElementById('extmeta-runs-card'), null, 'scrape runs card moved to background jobs tab');
+  const bangumiDOM = parseRenderedHTML(h.body.innerHTML);
+  assert.equal(
+    bangumiDOM.findAll((el) => (el.tag === 'h3' || el.tag === 'summary') && /刮削(?:任务|记录|历史)/.test(normText(el.textContent))).length,
+    0,
+    'metadata scraper page must not render any scrape runs section regardless of element id',
+  );
+  assert.doesNotMatch(h.body.innerHTML, /run-1/);
 
-  // Scrape run target names now render on paintAdminJobs
-  h.paintAdminJobs(h.body, [], [], [], [], [], runsPayload, sampleLibraries);
+  // Scrape run target names and union_refresh scan badge render on paintAdminJobs
+  h.paintAdminJobs(
+    h.body,
+    [],
+    [{
+      id: 'scan-union-1',
+      libraryId: 'lib-union',
+      libraryName: '联合书库',
+      providerType: 'union',
+      triggerType: 'union_refresh',
+      status: 'completed',
+      seriesSeen: 20,
+      booksSeen: 50,
+    }],
+    [],
+    [],
+    [],
+    runsPayload,
+    sampleLibraries,
+  );
   assert.match(h.body.innerHTML, /<strong>联合书库<\/strong>\s*<span class="badge">联合库<\/span>/);
+  const jobsDOM = parseRenderedHTML(h.body.innerHTML);
+  const scansCard = jobsDOM.find((el) => el.attrs.get('id') === 'job-sec-scans');
+  assert.ok(scansCard, 'background jobs must render #job-sec-scans');
+  const unionRefreshBadges = scansCard.findAll(
+    (el) => el.tag === 'span' && el.hasClass('badge') && normText(el.textContent) === '合并刷新',
+  );
+  assert.equal(unionRefreshBadges.length, 1, 'union_refresh scan job must keep its 合并刷新 badge');
+  assert.match(normText(scansCard.textContent), /合并系列 20 · 单册 50/);
 
   // 2. Pure backend OnlineStatus cooldown (only status === 'cooldown', no circuitOpen/running/matched/failed) + syncing without phase
   const pureBackendCooldown = sampleOverview({
@@ -929,6 +1070,8 @@ test('paintAdminBangumi aligns with backend ov.syncs, indexed, ov.onlineEnrich c
   assert.equal(h.pollCalls.length, 2, 'idle canonical overview must not schedule polling');
   assert.ok(h.getStopPollCalls() > stopBefore, 'idle canonical overview must stop polling');
   assert.doesNotMatch(h.body.innerHTML, /extmeta-enrich-banner/);
+  const idleDOM = parseRenderedHTML(h.body.innerHTML);
+  assert.doesNotMatch(normText(idleDOM.textContent), /在线补全已熔断保护|在线补全进行中|冷却至：/);
 });
 
 test('sanitized mapping export defaults includeNsfw=false and invokes preview:true before download', async () => {
@@ -1117,6 +1260,13 @@ test('series match modal switches to ready external source, queries candidates, 
   paintSeriesDetail('ser-1', detail, []);
   assert.match(pageContent.innerHTML, /扩展源：/);
   assert.doesNotMatch(pageContent.innerHTML, /btn-clear-ext-meta/);
+  const detailDOM = parseRenderedHTML(pageContent.innerHTML);
+  const detailButtonLabels = detailDOM.findAll((el) => el.tag === 'button').map((el) => normText(el.textContent));
+  assert.equal(
+    detailButtonLabels.some((label) => /清除扩展|解除.*绑定|取消扩展/.test(label)),
+    false,
+    `series detail must not render an inline unbind button (found: ${JSON.stringify(detailButtonLabels)})`,
+  );
 
   // 2. Match modal opens on Bangumi default, discovers ready offline source, switches, queries & binds
   openBangumiMatchModal('ser-1', detail);
@@ -1312,8 +1462,34 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
   assert.match(html, /<details class="card" id="extmeta-export-card">\s*<summary>[\s\S]*?社区脱敏映射包导出[\s\S]*?<\/summary>[\s\S]*?前往社区仓库提 PR/);
   assert.equal(h.doc.getElementById('extmeta-export-card').open, false);
   assert.doesNotMatch(html, /启动批量自动刮削|书库多源顺延优先级链|extmeta-batch-card|extmeta-chains-card|extmeta-runs-card/);
+  const scraperDOM = parseRenderedHTML(html);
+  const scraperHeadings = scraperDOM
+    .findAll((el) => el.tag === 'h3')
+    .map((el) => normText(el.textContent));
+  assert.deepEqual(scraperHeadings, [
+    '使用 AI Agent 协助匹配未命中作品',
+    'NSFW 分级识别与按账号隔离',
+    '网络代理设置（Bangumi 与扩展元数据通用）',
+    'Bangumi 离线索引库',
+    '元数据市场与源管理',
+    'Bangumi 进度追踪器（全局 OAuth 应用配置）',
+  ]);
+  assert.equal(
+    scraperDOM
+      .findAll((el) => el.tag === 'button')
+      .some((el) => /启动批量|全量重匹配|按新.*重匹配/.test(normText(el.textContent))),
+    false,
+    'scraper page must not expose moved batch scrape or rematch trigger buttons',
+  );
   assert.ok(html.includes('/admin?tab=users') && html.includes('/account'));
   assert.equal(h.doc.getElementById('bgm-show-nsfw'), null);
+  const nsfwInfoCard = scraperDOM.find((el) => el.attrs.get('id') === 'bgm-nsfw-info-card');
+  assert.ok(nsfwInfoCard);
+  assert.equal(
+    nsfwInfoCard.findAll((el) => el.tag === 'input' && el.attrs.get('type') === 'checkbox').length,
+    0,
+    'NSFW info card must remain read-only without global toggle checkboxes',
+  );
   assert.doesNotMatch(html, /原图不压缩|默认不选/);
 });
 
@@ -1585,6 +1761,69 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   );
   await renderAdminLibraries(body);
 
+  const libsDOM = parseRenderedHTML(body.innerHTML);
+  const normalCard = findLibraryCardNode(libsDOM, 'lib-normal');
+  const unionCard = findLibraryCardNode(libsDOM, 'lib-union');
+  const subTree = libsDOM.find((el) => el.hasClass('lib-sub-tree') && el.attrs.get('data-union-children') === 'lib-union');
+  const subCard = subTree && findLibraryCardNode(subTree, 'lib-sub');
+  const hiddenCard = findLibraryCardNode(libsDOM, 'lib-hidden');
+  assert.ok(normalCard && unionCard && subCard && hiddenCard, 'expected rendered cards for normal, union, sub, and hidden libraries');
+
+  const warnBanner = libsDOM.find((el) => el.hasClass('extmeta-warn-banner'));
+  assert.ok(warnBanner, 'expected chain change warning banner');
+  assert.equal(warnBanner.findAll((el) => el.tag === 'button').length, 0, 'chain change banner must not render a standalone rematch button');
+
+  const normalActions = getLibraryCardActions(normalCard);
+  const unionActions = getLibraryCardActions(unionCard);
+  const subActions = getLibraryCardActions(subCard);
+  const hiddenActions = getLibraryCardActions(hiddenCard);
+
+  assert.deepEqual(getTopLevelActionLabels(normalActions), ['刮削 ▾', '顺延链', '扫描', '定时任务', '更多 ▾']);
+  const normalScanNode = normalActions.find((el) => el.tag === 'button' && el.attrs.get('data-lib-scan') === 'lib-normal');
+  assert.ok(normalScanNode && normText(normalScanNode.textContent) === '扫描');
+  const normalRematchBtns = normalActions
+    .findAll((el) => el.tag === 'button' && /重匹配/.test(normText(el.textContent)));
+  assert.equal(normalRematchBtns.length, 1, 'rematch must only exist inside scrape dropdown');
+  assert.equal(normalRematchBtns[0].attrs.get('data-scrape-mode'), 'force');
+  assert.equal(normText(normalRematchBtns[0].textContent), '全量重匹配');
+
+  // Union library main row must never render an inline 合并刷新 / 扫描 button or data-lib-scan pointing to it
+  assert.deepEqual(getTopLevelActionLabels(unionActions), ['刮削 ▾', '顺延链', '定时任务', '更多 ▾']);
+  const unionActionLabels = unionActions
+    .findAll((el) => el.tag === 'button' || el.tag === 'summary')
+    .map((el) => normText(el.textContent));
+  assert.equal(
+    unionActionLabels.some((label) => label === '合并刷新' || label === '扫描' || label === '独立扫描' || /合并刷新|立即运行|流水线|按新.*重匹配/.test(label)),
+    false,
+    `union library main row must not render inline refresh/scan/pipeline/rematch actions (found: ${JSON.stringify(unionActionLabels)})`,
+  );
+  assert.equal(unionCard.findAll((el) => el.attrs.has('data-lib-scan')).length, 0, 'union main card must not contain any data-lib-scan button');
+  assert.equal(body.querySelector('button[data-lib-scan="lib-union"]'), null);
+  assert.deepEqual(
+    unionActions.findAll((el) => el.tag === 'button' && el.attrs.has('data-lib-scrape')).map((el) => normText(el.textContent)),
+    ['增量匹配', '重试未命中', '全量重匹配'],
+  );
+  assert.deepEqual(
+    unionActions.findAll((el) => el.hasClass('action-menu-item')).map((el) => normText(el.textContent)),
+    ['提取首卷作为系列封面…', '提取归档卷封面', '批量读取 ComicInfo', '编辑层级', '隐藏', '删除'],
+  );
+
+  // Union expanded physical member keeps 独立扫描 and omits top-level scrape/chain/more controls
+  assert.deepEqual(getTopLevelActionLabels(subActions), ['独立扫描', '定时任务', '编辑', '删除']);
+  const subScanNode = subActions.find((el) => el.tag === 'button' && el.attrs.get('data-lib-scan') === 'lib-sub');
+  assert.ok(subScanNode && normText(subScanNode.textContent) === '独立扫描');
+  assert.equal(
+    subActions.findAll((el) => el.tag === 'button' || el.tag === 'summary').some((el) => /刮削|顺延链|更多|合并刷新/.test(normText(el.textContent))),
+    false,
+  );
+
+  // Hidden library exposes only disabled scrape trigger, chain edit, unhide, edit, delete
+  assert.deepEqual(getTopLevelActionLabels(hiddenActions), ['刮削 ▾', '顺延链', '取消隐藏', '编辑', '删除']);
+  assert.equal(
+    hiddenActions.findAll((el) => el.tag === 'button').some((el) => /扫描|合并刷新|定时任务/.test(normText(el.textContent))),
+    false,
+  );
+
   assert.match(body.innerHTML, /data-lib-scrape="lib-normal" data-scrape-mode="retry_unmatched"/);
   assert.match(body.innerHTML, /data-lib-scrape="lib-union" data-scrape-mode="retry_unmatched"/);
   assert.match(body.innerHTML, /顺延链已变更 · 需全量重匹配/);
@@ -1601,6 +1840,21 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   assert.match(body.innerHTML, /data-lib-batch-covers="lib-union"[^>]*>提取归档卷封面<\/button>/);
   assert.match(body.innerHTML, /批量读取 ComicInfo/);
   assert.doesNotMatch(body.innerHTML, /刮削 Bangumi/);
+
+  // Inline scan buttons work for ordinary physical library and union physical member
+  for (const scanLibId of ['lib-normal', 'lib-sub']) {
+    requests.length = 0;
+    toasts.length = 0;
+    navigated.length = 0;
+    const scanBtn = body.querySelector(`button[data-lib-scan="${scanLibId}"]`);
+    assert.ok(scanBtn, `expected inline scan button for ${scanLibId}`);
+    await scanBtn.onclick();
+    assert.deepEqual(requests, [['/admin/api/scans', 'POST', { libraryId: scanLibId }]]);
+    assert.deepEqual(toasts, [{ msg: '扫描任务已启动', kind: 'ok' }]);
+    assert.deepEqual(navigated, ['/admin?tab=jobs&section=scans']);
+  }
+  toasts.length = 0;
+  navigated.length = 0;
 
   requests.length = 0;
   for (const libId of ['lib-normal', 'lib-union']) {
@@ -1676,6 +1930,19 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   assert.match(modalBody.innerHTML, /显式读取系列首卷归档第 1 页生成系列缩略图，默认跳过已有数据库封面或缓存的系列/);
   assert.match(modalBody.innerHTML, /仅提取未匹配元数据且缺有效封面的系列/);
   assert.ok(doc.getElementById('cover-unbound'));
+
+  // Selecting union library checkbox and triggering top batch scan still calls POST /union-refresh
+  requests.length = 0;
+  const unionSelectBox = body.querySelector('input[data-lib-select="lib-union"]');
+  assert.ok(unionSelectBox);
+  unionSelectBox.checked = true;
+  unionSelectBox.onchange();
+  await doc.getElementById('lib-batch-scan').onclick();
+  assert.equal(
+    requests.some(([url, method]) => url === '/admin/api/libraries/lib-union/union-refresh' && method === 'POST'),
+    true,
+    'top batch scan must still trigger POST /admin/api/libraries/{id}/union-refresh for selected union libraries',
+  );
 });
 
 test('source modals wrap online API fields in collapsible details with neutral hint', () => {
@@ -1868,6 +2135,16 @@ test('chain change warning, Bangumi tankobon reimport and importCovers work end-
   assert.match(h.body.innerHTML, /有 1 个书库的顺延链已变更/);
   assert.match(h.body.innerHTML, /顺延链已变更 · 需全量重匹配/);
   assert.doesNotMatch(h.body.innerHTML, /按新顺延链重匹配|按新链重匹配/);
+  const rematchDOM = parseRenderedHTML(h.body.innerHTML);
+  const rematchBanner = rematchDOM.find((el) => el.hasClass('extmeta-warn-banner'));
+  assert.ok(rematchBanner);
+  assert.equal(rematchBanner.findAll((el) => el.tag === 'button').length, 0);
+  const lib1Actions = getLibraryCardActions(findLibraryCardNode(rematchDOM, 'lib-1'));
+  assert.equal(
+    getTopLevelActionLabels(lib1Actions).some((label) => /重匹配/.test(label)),
+    false,
+    'library card row must not expose a top-level rematch button outside the scrape dropdown',
+  );
 
   // Chain modal save checks response.chainState.needsRematch for toast copy
   requests.length = 0;
@@ -2034,6 +2311,16 @@ test('batch scan refreshes union-only selections in place and reports physical s
       },
     });
     await h.renderAdminLibraries(h.body);
+    const batchLibsDOM = parseRenderedHTML(h.body.innerHTML);
+    const unionCardNode = findLibraryCardNode(batchLibsDOM, 'lib-union');
+    assert.ok(unionCardNode, 'expected rendered union library card');
+    assert.equal(unionCardNode.findAll((el) => el.attrs.has('data-lib-scan')).length, 0);
+    assert.equal(
+      getLibraryCardActions(unionCardNode)
+        .findAll((el) => el.tag === 'button' || el.tag === 'summary')
+        .some((el) => /合并刷新|^扫描$/.test(normText(el.textContent))),
+      false,
+    );
     for (const id of includePhysical ? ['lib-1', 'lib-union'] : ['lib-union']) {
       const box = h.body.querySelector(`input[data-lib-select="${id}"]`);
       box.checked = true;

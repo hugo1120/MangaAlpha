@@ -134,11 +134,21 @@ func New(
 				return false, err
 			}
 			started := time.Now()
+			var coverData []byte
 			page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(ctx), book, 1)
 			if err != nil {
-				return false, err
+				if errors.Is(err, archive.ErrEPUBReflowUnsupported) {
+					coverData, err = archiveService.ReadEPUBCover(ctx, book)
+					if err != nil {
+						return false, err
+					}
+				} else {
+					return false, err
+				}
+			} else {
+				coverData = page.Data
 			}
-			if err := thumbnailService.GenerateWithOptions(ctx, book, page.Data, force); err != nil {
+			if err := thumbnailService.GenerateWithOptions(ctx, book, coverData, force); err != nil {
 				return false, err
 			}
 			if err := thumbnailService.SetGenerationDuration(ctx, seriesID, time.Since(started)); err != nil {

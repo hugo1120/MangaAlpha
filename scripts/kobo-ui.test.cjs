@@ -17,6 +17,18 @@ function load(start, end, bindings = {}) {
 test('Kobo send is linked from account settings and uses its navigation highlight', async () => {
   const topnav = app.match(/<nav class="topnav">([\s\S]*?)<\/nav>/)[1];
   assert.doesNotMatch(topnav, /href="\/kobo-send"/);
+  assert.doesNotMatch(topnav, /<button\b|kobo|发送到\s*Kobo/i);
+  const topnavLinks = [...topnav.matchAll(/<a\s+href="([^"]+)"[^>]*>([^<]+)<\/a>/g)]
+    .map(([, href, label]) => [href, label.trim()]);
+  assert.deepEqual(topnavLinks, [
+    ['/', '书架'],
+    ['/libraries', '浏览书库'],
+    ['/collections', '收藏夹'],
+    ['/readlists', '阅读列表'],
+    ['/history', '历史'],
+    ['/admin', '管理后台'],
+    ['/account', '账号设置'],
+  ]);
 
   const account = app.slice(app.indexOf('  async function renderAccountPage()'));
   const devicesCard = account.match(/<section class="card" id="devices">([\s\S]*?)<\/section>/)[1];

@@ -39,6 +39,7 @@ type comicInfoHint struct {
 	rarEntry    *rardecode.File
 	rarFS       *remoteArchiveFS
 	rarPassword bool
+	epubMeta    *epubMetadata
 }
 
 type comicInfoKey struct {
@@ -152,11 +153,14 @@ func (s *Service) queueComicInfo(ctx context.Context, book, logical database.Boo
 	if c == nil || c.ctx.Err() != nil || ctx.Value(suppressComicInfoKey{}) == true || IsPDF(book.Name) {
 		return
 	}
+	isEPUB := IsEPUB(book.Name)
 	switch {
 	case errors.Is(readErr, ErrSolidRAR):
 		hint.status = ComicInfoSkippedSolid
-	case isArchivePasswordError(readErr):
+	case isArchivePasswordError(readErr), errors.Is(readErr, ErrEPUBDRMUnsupported):
 		hint.status = ComicInfoSkippedEncrypted
+	case isEPUB && errors.Is(readErr, ErrEPUBReflowUnsupported):
+		// Still backfill OPF metadata collected during the first open of a reflow EPUB.
 	case readErr != nil:
 		return
 	}
@@ -165,7 +169,7 @@ func (s *Service) queueComicInfo(ctx context.Context, book, logical database.Boo
 	key := comicInfoKey{book.ID, BookVersion(book)}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.pending[key]; exists || c.parser == nil {
+	if _, exists := c.pending[key]; exists || (!isEPUB && c.parser == nil) {
 		return
 	}
 	select {
@@ -265,11 +269,32 @@ func (s *Service) extractPhysicalComicInfo(ctx context.Context, job comicInfoJob
 		return current.ComicInfoStatus, false, nil
 	}
 	var raw []byte
+	var epubMeta *epubMetadata
 	status := job.hint.status
 	if IsPDF(book.Name) {
 		status = ComicInfoSkippedUnsupported
 	}
-	if status == "" {
+	if status == "" && IsEPUB(book.Name) {
+		if job.hint.epubMeta != nil {
+			copied := *job.hint.epubMeta
+			epubMeta = &copied
+		} else {
+			parsed, epErr := s.epub.readMetadata(ctx, book)
+			switch {
+			case errors.Is(epErr, ErrEPUBDRMUnsupported):
+				status = ComicInfoSkippedEncrypted
+			case epErr != nil:
+				return "", false, epErr
+			case !parsed.hasAny():
+				status = ComicInfoAbsent
+			default:
+				epubMeta = &parsed
+			}
+		}
+		if status == "" && (epubMeta == nil || !epubMeta.hasAny()) {
+			status = ComicInfoAbsent
+		}
+	} else if status == "" {
 		if job.hint.format != "" && job.hint.name == "" {
 			status = ComicInfoAbsent
 		} else {
@@ -303,6 +328,13 @@ func (s *Service) extractPhysicalComicInfo(ctx context.Context, job comicInfoJob
 			}
 		}
 		return status, false, nil
+	}
+	if epubMeta != nil {
+		bookMeta, seriesMeta := epubMeta.toScrapedMetadata()
+		if err := s.persistScrapedComicInfo(ctx, job, version, bookMeta, seriesMeta, force); err != nil {
+			return "", false, err
+		}
+		return ComicInfoParsed, true, nil
 	}
 	if err := s.persistComicInfo(ctx, job, version, raw, force); err != nil {
 		return "", false, err
@@ -552,6 +584,17 @@ func (s *Service) persistComicInfo(ctx context.Context, job comicInfoJob, versio
 	if err != nil {
 		return err
 	}
+	return s.persistScrapedComicInfo(ctx, job, version, meta, series, force)
+}
+
+func (s *Service) persistScrapedComicInfo(
+	ctx context.Context,
+	job comicInfoJob,
+	version string,
+	meta database.BookScrapedMetadata,
+	series database.SeriesComicInfoBackfill,
+	force bool,
+) error {
 	if err := s.store.BackfillSeriesMetadataFromComicInfo(ctx, job.book.SeriesID, series); err != nil {
 		return err
 	}

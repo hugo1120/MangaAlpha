@@ -397,7 +397,8 @@ WHERE r.user_id=? AND r.kobo_sync=1`
 	query += `
 )
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
-b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,COALESCE(z.page_count,0)
+b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,COALESCE(z.page_count,0),
+b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM opted_books o JOIN books b ON b.id=o.id
 JOIN libraries l ON l.id=b.library_id AND l.enabled=1
 JOIN users u ON u.id=? AND u.enabled=1

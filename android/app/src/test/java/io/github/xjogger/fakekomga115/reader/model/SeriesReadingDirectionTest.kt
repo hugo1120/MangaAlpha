@@ -74,6 +74,118 @@ class SeriesReadingDirectionTest {
         assertEquals(ReadingMode.RIGHT_TO_LEFT, unknown.resolve(defaults, inferredWebtoon = false))
     }
 
+    @Test
+    fun bookReadingDirectionHintSitsBetweenSeriesDirectionAndGlobalDefault() {
+        val unsetSeries = direction("", tagged = true)
+        val globalLtr = ReaderConfigSnapshot(globalMode = ReadingMode.LEFT_TO_RIGHT)
+        val globalRtl = ReaderConfigSnapshot(globalMode = ReadingMode.RIGHT_TO_LEFT)
+        val manualSeriesVertical = ReaderConfigSnapshot(
+            seriesMode = ReadingMode.VERTICAL,
+            globalMode = ReadingMode.LEFT_TO_RIGHT,
+        )
+
+        // Book hint beats global default and webtoon tags/detection.
+        assertEquals(
+            ReadingMode.RIGHT_TO_LEFT,
+            unsetSeries.resolve(globalLtr, inferredWebtoon = true, bookHint = ReadingMode.RIGHT_TO_LEFT),
+        )
+        assertEquals(
+            ReadingMode.LEFT_TO_RIGHT,
+            unsetSeries.resolve(globalRtl, inferredWebtoon = true, bookHint = ReadingMode.LEFT_TO_RIGHT),
+        )
+        assertFalse(direction("").detectWebtoon(ReaderConfigSnapshot(), bookHint = ReadingMode.LEFT_TO_RIGHT))
+        assertFalse(direction("").detectWebtoon(ReaderConfigSnapshot(), bookHint = ReadingMode.RIGHT_TO_LEFT))
+
+        // Manual per-series override still wins over book hint, while fallbackMode reflects book hint.
+        assertEquals(
+            ReadingMode.VERTICAL,
+            unsetSeries.resolve(manualSeriesVertical, inferredWebtoon = true, bookHint = ReadingMode.RIGHT_TO_LEFT),
+        )
+        assertEquals(
+            ReadingMode.RIGHT_TO_LEFT,
+            unsetSeries.resolve(
+                manualSeriesVertical,
+                inferredWebtoon = true,
+                includeSeries = false,
+                bookHint = ReadingMode.RIGHT_TO_LEFT,
+            ),
+        )
+
+        // Locked series metadata direction wins over book hint.
+        val lockedSeriesRtl = direction("RIGHT_TO_LEFT", locked = true)
+        assertEquals(
+            ReadingMode.RIGHT_TO_LEFT,
+            lockedSeriesRtl.resolve(globalLtr, inferredWebtoon = false, bookHint = ReadingMode.LEFT_TO_RIGHT),
+        )
+        val lockedSeriesLtr = direction("LEFT_TO_RIGHT", locked = true)
+        assertEquals(
+            ReadingMode.LEFT_TO_RIGHT,
+            lockedSeriesLtr.resolve(globalRtl, inferredWebtoon = false, bookHint = ReadingMode.RIGHT_TO_LEFT),
+        )
+
+        // Explicit WEBTOON / VERTICAL series directions still win over book hint even when unlocked.
+        val unlockedWebtoon = direction("WEBTOON", locked = false)
+        assertEquals(
+            ReadingMode.WEBTOON,
+            unlockedWebtoon.resolve(globalLtr, inferredWebtoon = false, bookHint = ReadingMode.LEFT_TO_RIGHT),
+        )
+        val unlockedVertical = direction("VERTICAL", locked = false)
+        assertEquals(
+            ReadingMode.VERTICAL,
+            unlockedVertical.resolve(globalRtl, inferredWebtoon = false, bookHint = ReadingMode.RIGHT_TO_LEFT),
+        )
+
+        // Unlocked LEFT_TO_RIGHT / RIGHT_TO_LEFT series directions yield to per-volume bookHint
+        // (matching Web KomgaHostBridge when Vol.1 OPF backfill sets an unlocked series direction).
+        val unlockedSeriesRtl = direction("RIGHT_TO_LEFT", locked = false, explicitDirectionSupported = true)
+        assertEquals(
+            ReadingMode.LEFT_TO_RIGHT,
+            unlockedSeriesRtl.resolve(globalRtl, inferredWebtoon = false, bookHint = ReadingMode.LEFT_TO_RIGHT),
+        )
+        assertEquals(
+            ReadingMode.RIGHT_TO_LEFT,
+            unlockedSeriesRtl.resolve(globalLtr, inferredWebtoon = false, bookHint = null),
+        )
+        val unlockedSeriesLtr = direction("LEFT_TO_RIGHT", locked = false, explicitDirectionSupported = true)
+        assertEquals(
+            ReadingMode.RIGHT_TO_LEFT,
+            unlockedSeriesLtr.resolve(globalLtr, inferredWebtoon = false, bookHint = ReadingMode.RIGHT_TO_LEFT),
+        )
+        assertEquals(
+            ReadingMode.LEFT_TO_RIGHT,
+            unlockedSeriesLtr.resolve(globalRtl, inferredWebtoon = false, bookHint = null),
+        )
+        // Manual per-series override beats everything, while includeSeries=false falls back to locked > bookHint > unlocked.
+        assertEquals(
+            ReadingMode.VERTICAL,
+            lockedSeriesRtl.resolve(manualSeriesVertical, inferredWebtoon = false, bookHint = ReadingMode.LEFT_TO_RIGHT),
+        )
+        assertEquals(
+            ReadingMode.RIGHT_TO_LEFT,
+            lockedSeriesRtl.resolve(
+                manualSeriesVertical,
+                inferredWebtoon = false,
+                includeSeries = false,
+                bookHint = ReadingMode.LEFT_TO_RIGHT,
+            ),
+        )
+        assertEquals(
+            ReadingMode.LEFT_TO_RIGHT,
+            unlockedSeriesRtl.resolve(
+                manualSeriesVertical,
+                inferredWebtoon = false,
+                includeSeries = false,
+                bookHint = ReadingMode.LEFT_TO_RIGHT,
+            ),
+        )
+
+        // Clearing book hint on next non-EPUB volume cleanly falls back to global default without side effects.
+        assertEquals(
+            ReadingMode.LEFT_TO_RIGHT,
+            unsetSeries.resolve(globalLtr, inferredWebtoon = false, bookHint = null),
+        )
+    }
+
     private fun direction(
         value: String, locked: Boolean = false, tagged: Boolean = false, explicitDirectionSupported: Boolean = true,
     ): SeriesReadingDirection {

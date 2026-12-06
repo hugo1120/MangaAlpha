@@ -1,6 +1,10 @@
 package database
 
-import "time"
+import (
+	"path"
+	"strings"
+	"time"
+)
 
 const (
 	Provider115    = "115"
@@ -16,7 +20,65 @@ const (
 	ScrapeStatusMatched   = "matched"
 	ScrapeStatusUnmatched = "unmatched"
 	ScrapeStatusSkipped   = "skipped"
+
+	EPUBModeAuto        = "auto"
+	EPUBModeForceImages = "force_images"
+
+	EPUBLayoutUnknown = "unknown"
+	EPUBLayoutComic   = "comic"
+	EPUBLayoutReflow  = "reflow"
+	EPUBLayoutDRM     = "drm"
 )
+
+var archiveSuffixes = []string{
+	".kepub.epub",
+	".epub",
+	".cbz",
+	".zip",
+	".cbr",
+	".rar",
+	".pdf",
+}
+
+// IsEPUBFileName reports whether name has an EPUB filename extension (including .kepub.epub).
+func IsEPUBFileName(name string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(name)), ".epub")
+}
+
+// IsKEPUBFileName reports whether name has a Kobo KEPUB filename extension (.kepub.epub or .kepub).
+func IsKEPUBFileName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasSuffix(lower, ".kepub.epub") || strings.HasSuffix(lower, ".kepub")
+}
+
+// StripArchiveExt removes the longest known archive extension (case-insensitive, prioritizing .kepub.epub).
+// For unknown extensions it falls back to trimming path.Ext(name).
+func StripArchiveExt(name string) string {
+	lower := strings.ToLower(name)
+	for _, ext := range archiveSuffixes {
+		if len(name) > len(ext) && strings.HasSuffix(lower, ext) {
+			return name[:len(name)-len(ext)]
+		}
+	}
+	ext := path.Ext(name)
+	if len(name) > len(ext) {
+		return strings.TrimSuffix(name, ext)
+	}
+	return name
+}
+
+// NormalizeEPUBModeOverride validates and normalizes an EPUB mode override for DB storage.
+// "auto" and "" normalize to "" (default automatic mode).
+func NormalizeEPUBModeOverride(mode string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", EPUBModeAuto:
+		return "", true
+	case EPUBModeForceImages:
+		return EPUBModeForceImages, true
+	default:
+		return "", false
+	}
+}
 
 type Account struct {
 	AccessToken  string `json:"accessToken"`
@@ -270,21 +332,25 @@ type BangumiScrapeRun struct {
 }
 
 type Book struct {
-	ID             string
-	SeriesID       string
-	LibraryID      string
-	FileID         string
-	ParentCID      string
-	Name           string
-	Size           int64
-	PickCode       string
-	SHA1           string
-	FileCreatedAt  *time.Time
-	FileModifiedAt *time.Time
-	NumberSort     float64
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-	PageCount      int
+	ID                string
+	SeriesID          string
+	LibraryID         string
+	FileID            string
+	ParentCID         string
+	Name              string
+	Size              int64
+	PickCode          string
+	SHA1              string
+	FileCreatedAt     *time.Time
+	FileModifiedAt    *time.Time
+	NumberSort        float64
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	PageCount         int
+	EPUBModeOverride  string
+	EPUBLayout        string
+	EPUBLayoutVersion string
+	ReadingDirHint    string
 }
 
 type SeriesReadProgress struct {

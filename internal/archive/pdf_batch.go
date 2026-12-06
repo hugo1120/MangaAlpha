@@ -71,6 +71,8 @@ func (s *Service) visitIndexedConversionPages(ctx context.Context, book database
 			page, err = s.zip.readIndexedPage(ctx, book, entry, i+1, len(pages))
 		case formatRAR:
 			page, err = s.rar.readIndexedPage(ctx, book, entry, i+1, len(pages))
+		case formatEPUB:
+			page, err = s.epub.readIndexedPage(ctx, book, entry, i+1, len(pages))
 		default:
 			return ErrUnsupportedArchive
 		}

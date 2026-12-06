@@ -674,10 +674,31 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     set_settings_hook = root / "src" / "features" / "reader" / "hooks" / "useReaderSetSettingsState.ts"
     replace_exact(
         set_settings_hook,
+        "import { useEffect } from 'react';",
+        "import { useEffect, useSyncExternalStore } from 'react';",
+    )
+    replace_exact(
+        set_settings_hook,
         "import { ReadingMode } from '@/features/reader/Reader.types.ts';",
         "import { ReaderPageScaleMode, ReadingDirection, ReadingMode } from '@/features/reader/Reader.types.ts';\n"
         "import { extractOriginalKey } from '@/features/metadata/Metadata.utils.ts';\n"
         "import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';",
+    )
+    replace_exact(
+        set_settings_hook,
+        "import { getReaderSettingsStore } from '@/features/reader/stores/ReaderStore.ts';",
+        "import { getReaderSettingsStore, useReaderChaptersStore } from '@/features/reader/stores/ReaderStore.ts';",
+    )
+    replace_exact(
+        set_settings_hook,
+        "    useEffect(() => {",
+        """    const currentChapterId = useReaderChaptersStore('currentChapter')?.id;
+    const chapterDirectionHint = useSyncExternalStore(
+        KomgaHostBridge.subscribeChapterDirection,
+        () => KomgaHostBridge.getChapterReadingDirectionHint(currentChapterId),
+    );
+
+    useEffect(() => {""",
     )
     replace_exact(
         set_settings_hook,
@@ -712,16 +733,25 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         set_settings_hook,
         "        const finalSettings = getReaderSettingsFor(mangaFromResponse, profileSettings);",
         """        const finalSettings = getReaderSettingsFor(mangaFromResponse, profileSettings);
+        const effectiveReadingDirection = KomgaHostBridge.resolveEffectiveReadingDirection(
+            mangaFromResponse.id,
+            currentChapterId,
+        );
         if (automaticMode !== undefined) {
             finalSettings.readingMode.value = automaticMode;
         }
         if (finalSettings.readingDirection.isDefault) {
-            if (readingDirection === 'LEFT_TO_RIGHT') {
+            if (effectiveReadingDirection === 'LEFT_TO_RIGHT') {
                 finalSettings.readingDirection.value = ReadingDirection.LTR;
-            } else if (readingDirection === 'RIGHT_TO_LEFT') {
+            } else if (effectiveReadingDirection === 'RIGHT_TO_LEFT') {
                 finalSettings.readingDirection.value = ReadingDirection.RTL;
             }
         }""",
+    )
+    replace_exact(
+        set_settings_hook,
+        "    }, [mangaResponse.data?.manga, defaultSettings]);",
+        "    }, [mangaResponse.data?.manga, defaultSettings, currentChapterId, chapterDirectionHint]);",
     )
 
     # 8a0c. Expose naturalWidth/naturalHeight callback on page image load for aspect-ratio webtoon detection
@@ -1618,7 +1648,7 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     replace_exact(
         chapter_viewer,
         "import { LoadingPlaceholder } from '@/base/components/feedback/LoadingPlaceholder.tsx';",
-        "import { MANGA_META_FIELDS } from '@/lib/graphql/manga/MangaFragments.ts';\nimport { KomgaHostBridge, isAutoWebtoonRatioTriggered, shouldRecordAutoWebtoonSample } from '@/host/KomgaHostBridge.ts';\nimport { BookIndexProgress } from '@/host/StreamingLoadStatus.tsx';",
+        "import { MANGA_META_FIELDS } from '@/lib/graphql/manga/MangaFragments.ts';\nimport { KomgaHostBridge, isAutoWebtoonRatioTriggered, shouldRecordAutoWebtoonSample } from '@/host/KomgaHostBridge.ts';\nimport { BookIndexProgress, EPUBUnsupportedCard } from '@/host/StreamingLoadStatus.tsx';",
     )
     replace_exact(
         chapter_viewer,
@@ -1761,6 +1791,79 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
             ),
         [actualPages, readingMode, handlePageImageLoad],
     );""",
+    )
+    replace_exact(
+        chapter_viewer,
+        """    if (pagesResponse.error) {
+        if (shouldHideChapter) {
+            return null;
+        }
+
+        return (
+            <Box
+                sx={{
+                    minHeight: '100%',
+                    minWidth: '100%',
+                    display: 'grid',
+                    placeItems: 'center',
+                    position: 'relative',
+                }}
+            >
+                <EmptyViewAbsoluteCentered
+                    message={t`Unable to load data`}
+                    messageExtra={getErrorMessage(pagesResponse.error)}
+                    retry={() => {
+                        doFetchPages();
+                    }}
+                />
+            </Box>
+        );
+    }""",
+        """    if (pagesResponse.error) {
+        if (shouldHideChapter) {
+            return null;
+        }
+
+        const epubError = KomgaHostBridge.getChapterEPUBError(chapterId, pagesResponse.error);
+        if (epubError) {
+            return (
+                <Box
+                    sx={{
+                        minHeight: '100dvh',
+                        width: '100%',
+                        minWidth: '100%',
+                        display: 'grid',
+                        placeItems: 'center',
+                        position: 'relative',
+                        p: 2,
+                        boxSizing: 'border-box',
+                    }}
+                >
+                    <EPUBUnsupportedCard chapterId={chapterId} error={epubError} />
+                </Box>
+            );
+        }
+
+        return (
+            <Box
+                sx={{
+                    minHeight: '100%',
+                    minWidth: '100%',
+                    display: 'grid',
+                    placeItems: 'center',
+                    position: 'relative',
+                }}
+            >
+                <EmptyViewAbsoluteCentered
+                    message={t`Unable to load data`}
+                    messageExtra={getErrorMessage(pagesResponse.error)}
+                    retry={() => {
+                        doFetchPages();
+                    }}
+                />
+            </Box>
+        );
+    }""",
     )
     replace_exact(
         chapter_viewer,

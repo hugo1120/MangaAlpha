@@ -3,6 +3,8 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -109,11 +111,190 @@ func (s *Store) ArchiveIndexVersions(ctx context.Context, bookIDs []string) (map
 }
 
 func (s *Store) DeleteArchiveIndex(ctx context.Context, bookID string) error {
-	return s.deleteArchiveIndexes(ctx, `DELETE FROM zip_indexes WHERE book_id=?`, bookID)
+	if err := s.deleteArchiveIndexes(ctx, `DELETE FROM zip_indexes WHERE book_id=?`, bookID); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE books SET epub_layout='',epub_layout_version='',reading_dir_hint=''
+WHERE id=? AND (epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>'')`, bookID)
+	return err
 }
 
 func (s *Store) ClearArchiveIndexes(ctx context.Context) error {
-	return s.deleteArchiveIndexes(ctx, `DELETE FROM zip_indexes`)
+	if err := s.deleteArchiveIndexes(ctx, `DELETE FROM zip_indexes`); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE books SET epub_layout='',epub_layout_version='',reading_dir_hint=''
+WHERE epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>''`)
+	return err
+}
+
+func normalizeEPUBExpectedMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), EPUBModeForceImages) {
+		return EPUBModeForceImages
+	}
+	return EPUBModeAuto
+}
+
+// RecordEPUBArchiveIndexBuild persists zip_indexes for an EPUB book only when
+// its current epub_mode_override still matches expectedMode ("auto"/"" vs "force_images").
+// Returns written=false when a concurrent mode switch invalidated this probe.
+func (s *Store) RecordEPUBArchiveIndexBuild(
+	ctx context.Context,
+	bookID, version, indexJSON string,
+	pageCount int,
+	duration time.Duration,
+	expectedMode string,
+) (bool, error) {
+	now := nowText()
+	modeGuard := normalizeEPUBExpectedMode(expectedMode)
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO zip_indexes(
+ book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at
+)
+SELECT ?,?,?,?,?,?,?
+FROM books
+WHERE id=?
+  AND (CASE WHEN epub_mode_override = 'force_images' THEN 'force_images' ELSE 'auto' END) = ?
+ON CONFLICT(book_id) DO UPDATE SET
+ version=excluded.version,
+ page_count=excluded.page_count,
+ index_json=excluded.index_json,
+ index_duration_ns=excluded.index_duration_ns,
+ updated_at=excluded.updated_at`,
+		bookID, version, pageCount, indexJSON, maxDurationNS(duration), now, now,
+		bookID, modeGuard)
+	if err != nil {
+		return false, err
+	}
+	changed, countErr := res.RowsAffected()
+	written := changed > 0 || countErr != nil
+	if written {
+		s.InvalidateGlobalPerformance()
+	}
+	return written, nil
+}
+
+// RecordBookEPUBState updates the narrow EPUB layout/direction state columns on books
+// without bumping updated_at (avoiding unnecessary shelf cache invalidation).
+// expectedMode guards against concurrent epub_mode_override switches overwriting fresh state.
+func (s *Store) RecordBookEPUBState(ctx context.Context, bookID, version, layout, readingDir, expectedMode string) error {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return nil
+	}
+	layout = strings.ToLower(strings.TrimSpace(layout))
+	switch layout {
+	case "", EPUBLayoutComic, EPUBLayoutReflow, EPUBLayoutDRM:
+	default:
+		layout = ""
+	}
+	readingDir = strings.ToLower(strings.TrimSpace(readingDir))
+	if readingDir != "rtl" && readingDir != "ltr" {
+		readingDir = ""
+	}
+	modeGuard := normalizeEPUBExpectedMode(expectedMode)
+	_, err := s.db.ExecContext(ctx, `
+UPDATE books SET epub_layout=?,epub_layout_version=?,reading_dir_hint=?
+WHERE id=?
+  AND (CASE WHEN epub_mode_override = 'force_images' THEN 'force_images' ELSE 'auto' END) = ?
+  AND (epub_layout<>? OR epub_layout_version<>? OR reading_dir_hint<>?)`,
+		layout, version, readingDir, bookID, modeGuard, layout, version, readingDir)
+	return err
+}
+
+// SetBookEPUBModeOverride updates epub_mode_override on a book and the entire connected
+// component of linked union/source books, clearing stale EPUB layout state and zip_indexes
+// so the next probe rebuilds cleanly.
+func (s *Store) SetBookEPUBModeOverride(ctx context.Context, bookID, mode string) error {
+	normalized, ok := NormalizeEPUBModeOverride(mode)
+	if !ok {
+		return errors.New("invalid epub mode")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	seen := map[string]struct{}{bookID: {}}
+	ids := []string{bookID}
+	frontier := []string{bookID}
+	for len(frontier) > 0 {
+		var next []string
+		for _, chunk := range chunkStrings(frontier, sqlInChunkSize) {
+			ph := Placeholders(len(chunk))
+			qArgs := make([]any, 0, len(chunk)*2)
+			for _, id := range chunk {
+				qArgs = append(qArgs, id)
+			}
+			for _, id := range chunk {
+				qArgs = append(qArgs, id)
+			}
+			rows, err := tx.QueryContext(ctx, `
+SELECT source_book_id FROM union_book_sources WHERE union_book_id IN `+ph+`
+UNION
+SELECT union_book_id FROM union_book_sources WHERE source_book_id IN `+ph, qArgs...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var linked string
+				if err := rows.Scan(&linked); err != nil {
+					rows.Close()
+					return err
+				}
+				if linked != "" {
+					if _, dup := seen[linked]; !dup {
+						seen[linked] = struct{}{}
+						ids = append(ids, linked)
+						next = append(next, linked)
+					}
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+		}
+		frontier = next
+	}
+
+	var totalChanged int64
+	var countErr error
+	for _, chunk := range chunkStrings(ids, sqlInChunkSize) {
+		ph := Placeholders(len(chunk))
+		updArgs := make([]any, 0, len(chunk)+1)
+		updArgs = append(updArgs, normalized)
+		delArgs := make([]any, 0, len(chunk))
+		for _, id := range chunk {
+			updArgs = append(updArgs, id)
+			delArgs = append(delArgs, id)
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE books SET epub_mode_override=?,epub_layout='',epub_layout_version='',reading_dir_hint=''
+WHERE id IN `+ph, updArgs...); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM zip_indexes WHERE book_id IN `+ph, delArgs...)
+		if err != nil {
+			return err
+		}
+		changed, cErr := res.RowsAffected()
+		totalChanged += changed
+		if cErr != nil {
+			countErr = cErr
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if totalChanged > 0 || countErr != nil {
+		s.invalidateArchiveIndexStats()
+	}
+	return nil
 }
 
 func (s *Store) deleteArchiveIndexes(ctx context.Context, query string, args ...any) error {

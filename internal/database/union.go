@@ -315,17 +315,18 @@ type unionPhysSeries struct {
 }
 
 type unionMergedBook struct {
-	ID             string
-	FileID         string
-	Name           string
-	Size           int64
-	PickCode       string
-	SHA1           string
-	FileCreatedAt  sql.NullString
-	FileModifiedAt sql.NullString
-	NumberSort     float64
-	WinPriority    int
-	Sources        []unionBookSrcRef
+	ID               string
+	FileID           string
+	Name             string
+	Size             int64
+	PickCode         string
+	SHA1             string
+	FileCreatedAt    sql.NullString
+	FileModifiedAt   sql.NullString
+	NumberSort       float64
+	EPUBModeOverride string
+	WinPriority      int
+	Sources          []unionBookSrcRef
 }
 
 type unionBookSrcRef struct {
@@ -379,17 +380,18 @@ type existingUnionSeries struct {
 }
 
 type existingUnionBook struct {
-	ID             string
-	SeriesID       string
-	FileID         string
-	ParentCID      string
-	Name           string
-	Size           int64
-	PickCode       string
-	SHA1           string
-	FileCreatedAt  sql.NullString
-	FileModifiedAt sql.NullString
-	NumberSort     float64
+	ID               string
+	SeriesID         string
+	FileID           string
+	ParentCID        string
+	Name             string
+	Size             int64
+	PickCode         string
+	SHA1             string
+	FileCreatedAt    sql.NullString
+	FileModifiedAt   sql.NullString
+	NumberSort       float64
+	EPUBModeOverride string
 }
 
 type unionBookRow struct {
@@ -417,10 +419,12 @@ type unionSeriesChange struct {
 
 type unionBookChange struct {
 	unionBookRow
-	insert         bool
-	update         bool
-	replaceSources bool
-	archiveChanged bool
+	insert             bool
+	update             bool
+	replaceSources     bool
+	archiveChanged     bool
+	epubModeChanged    bool
+	syncForceSourceIDs []string
 }
 
 const (
@@ -442,7 +446,7 @@ const insertUnionSeriesPrefix = `INSERT INTO series(
 ) VALUES `
 const insertUnionBookPrefix = `INSERT INTO books(
  id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
- file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id
+ file_created_at,file_modified_at,number_sort,epub_mode_override,created_at,updated_at,seen_scan_id
 ) VALUES `
 const insertUnionSeriesSrcPrefix = `INSERT INTO union_series_sources(union_series_id,priority,source_series_id,source_library_id) VALUES `
 const insertUnionBookSrcPrefix = `INSERT INTO union_book_sources(union_book_id,priority,source_book_id,source_library_id,source_size) VALUES `
@@ -555,8 +559,10 @@ WHERE id=?`)
 
 func writeUnionBookChanges(ctx context.Context, tx *sql.Tx, libraryID, now string, changes []unionBookChange, incremental bool) (bool, error) {
 	var inserts, updates []unionBookRow
-	var sourceDeletes, archiveChanges []string
+	var sourceDeletes, archiveChanges, epubStateResets, syncForceSources []string
 	var sources []unionBookSrcRow
+	seenReset := make(map[string]struct{})
+	seenSyncForce := make(map[string]struct{})
 	for _, change := range changes {
 		mb := change.Book
 		if change.insert {
@@ -575,15 +581,30 @@ func writeUnionBookChanges(ctx context.Context, tx *sql.Tx, libraryID, now strin
 		if change.archiveChanged {
 			archiveChanges = append(archiveChanges, mb.ID)
 		}
+		if change.archiveChanged || change.epubModeChanged {
+			if _, dup := seenReset[mb.ID]; !dup {
+				seenReset[mb.ID] = struct{}{}
+				epubStateResets = append(epubStateResets, mb.ID)
+			}
+		}
+		for _, srcID := range change.syncForceSourceIDs {
+			if srcID == "" {
+				continue
+			}
+			if _, dup := seenSyncForce[srcID]; !dup {
+				seenSyncForce[srcID] = struct{}{}
+				syncForceSources = append(syncForceSources, srcID)
+			}
+		}
 	}
 	if err := execChunkedDelete(ctx, tx, `DELETE FROM union_book_sources WHERE union_book_id IN `, sourceDeletes); err != nil {
 		return false, err
 	}
-	if err := insertUnionRows(ctx, tx, insertUnionBookPrefix, `(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'union')`, unionBookBatchRows, 14,
+	if err := insertUnionRows(ctx, tx, insertUnionBookPrefix, `(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'union')`, unionBookBatchRows, 15,
 		inserts, func(args []any, row unionBookRow) []any {
 			mb := row.Book
 			return append(args, mb.ID, row.SeriesID, libraryID, mb.FileID, row.ParentCID, mb.Name,
-				mb.Size, mb.PickCode, mb.SHA1, mb.FileCreatedAt, mb.FileModifiedAt, mb.NumberSort, now, now)
+				mb.Size, mb.PickCode, mb.SHA1, mb.FileCreatedAt, mb.FileModifiedAt, mb.NumberSort, mb.EPUBModeOverride, now, now)
 		}); err != nil {
 		return false, err
 	}
@@ -591,7 +612,7 @@ func writeUnionBookChanges(ctx context.Context, tx *sql.Tx, libraryID, now strin
 		stmt, err := tx.PrepareContext(ctx, `
 UPDATE books SET
  series_id=?,file_id=?,parent_cid=?,name=?,size=?,pick_code=?,sha1=?,
- file_created_at=?,file_modified_at=?,number_sort=?,updated_at=?
+ file_created_at=?,file_modified_at=?,number_sort=?,epub_mode_override=?,updated_at=?
 WHERE id=?`)
 		if err != nil {
 			return false, err
@@ -601,7 +622,7 @@ WHERE id=?`)
 			mb := row.Book
 			if _, err := stmt.ExecContext(ctx,
 				row.SeriesID, mb.FileID, row.ParentCID, mb.Name, mb.Size, mb.PickCode, mb.SHA1,
-				mb.FileCreatedAt, mb.FileModifiedAt, mb.NumberSort, now, mb.ID,
+				mb.FileCreatedAt, mb.FileModifiedAt, mb.NumberSort, mb.EPUBModeOverride, now, mb.ID,
 			); err != nil {
 				return false, err
 			}
@@ -613,8 +634,40 @@ WHERE id=?`)
 		}); err != nil {
 		return false, err
 	}
-	if err := execChunkedDelete(ctx, tx, `DELETE FROM zip_indexes WHERE book_id IN `, archiveChanges); err != nil {
+	if err := execChunkedDelete(ctx, tx, `DELETE FROM zip_indexes WHERE book_id IN `, epubStateResets); err != nil {
 		return false, err
+	}
+	if len(epubStateResets) > 0 {
+		for _, chunk := range chunkStrings(epubStateResets, sqlInChunkSize) {
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			if _, err := tx.ExecContext(ctx, `
+UPDATE books SET epub_layout='',epub_layout_version='',reading_dir_hint=''
+WHERE id IN `+Placeholders(len(chunk))+` AND (epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>'')`, args...); err != nil {
+				return false, err
+			}
+		}
+	}
+	if len(syncForceSources) > 0 {
+		for _, chunk := range chunkStrings(syncForceSources, sqlInChunkSize) {
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			ph := Placeholders(len(chunk))
+			if _, err := tx.ExecContext(ctx, `
+DELETE FROM zip_indexes WHERE book_id IN `+ph+`
+ AND EXISTS (SELECT 1 FROM books b WHERE b.id=zip_indexes.book_id AND b.epub_mode_override<>'force_images')`, args...); err != nil {
+				return false, err
+			}
+			if _, err := tx.ExecContext(ctx, `
+UPDATE books SET epub_mode_override='force_images',epub_layout='',epub_layout_version='',reading_dir_hint=''
+WHERE id IN `+ph+` AND epub_mode_override<>'force_images'`, args...); err != nil {
+				return false, err
+			}
+		}
 	}
 	if incremental && len(archiveChanges) > 0 {
 		// Keep the need to refresh the ComicInfo cache across cancellation or restart,
@@ -634,7 +687,7 @@ SELECT ?,value FROM json_each(?) WHERE true ON CONFLICT DO NOTHING`, libraryID, 
 			return false, err
 		}
 	}
-	return len(archiveChanges) > 0, nil
+	return len(archiveChanges) > 0 || len(epubStateResets) > 0 || len(syncForceSources) > 0, nil
 }
 
 func nullStrEqual(a, b sql.NullString) bool {
@@ -891,6 +944,7 @@ FROM series WHERE library_id=?`, unionLibraryID)
 	// 2. Load physical member books AND existing union books in a single scan (no ORDER BY temp sort).
 	// Use a sequential table scan when scanning a large catalog to avoid hundreds of thousands of random index lookups.
 	existingBooks := make(map[string]existingUnionBook)
+	physForceImages := make(map[string]struct{})
 	if len(unionLib.UnionLayers) > 0 || len(existingSeries) > 0 {
 		libArgs := make([]any, len(scanLibIDs))
 		for i, lid := range scanLibIDs {
@@ -908,7 +962,7 @@ FROM series WHERE library_id=?`, unionLibraryID)
 		}
 		bRows, err := q.QueryContext(ctx, `
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
- b.file_created_at,b.file_modified_at,b.number_sort
+ b.file_created_at,b.file_modified_at,b.number_sort,b.epub_mode_override
 FROM books b
 WHERE `+whereCol+` IN `+Placeholders(len(libArgs)), libArgs...)
 		if err != nil {
@@ -916,25 +970,32 @@ WHERE `+whereCol+` IN `+Placeholders(len(libArgs)), libArgs...)
 		}
 		for bRows.Next() {
 			var (
-				bid, sid, lid, fid, pcid, name, pick, sha1 string
-				size                                       int64
-				fcre, fmod                                 sql.NullString
-				numSort                                    float64
+				bid, sid, lid, fid, pcid, name, pick, sha1, epubMode string
+				size                                                 int64
+				fcre, fmod                                           sql.NullString
+				numSort                                              float64
 			)
-			if err := bRows.Scan(&bid, &sid, &lid, &fid, &pcid, &name, &size, &pick, &sha1, &fcre, &fmod, &numSort); err != nil {
+			if err := bRows.Scan(&bid, &sid, &lid, &fid, &pcid, &name, &size, &pick, &sha1, &fcre, &fmod, &numSort, &epubMode); err != nil {
 				bRows.Close()
 				return UnionRefreshStats{}, err
+			}
+			if epubMode != EPUBModeForceImages {
+				epubMode = ""
 			}
 			if lid == unionLibraryID {
 				existingBooks[bid] = existingUnionBook{
 					ID: bid, SeriesID: sid, FileID: fid, ParentCID: pcid, Name: name,
-					Size: size, PickCode: pick, SHA1: sha1, FileCreatedAt: fcre, FileModifiedAt: fmod, NumberSort: numSort,
+					Size: size, PickCode: pick, SHA1: sha1, FileCreatedAt: fcre, FileModifiedAt: fmod,
+					NumberSort: numSort, EPUBModeOverride: epubMode,
 				}
 				continue
 			}
 			sKey, ok := physSeriesKey[sid]
 			if !ok {
 				continue
+			}
+			if epubMode == EPUBModeForceImages {
+				physForceImages[bid] = struct{}{}
 			}
 			ms := seriesMap[sKey]
 			prio := physicalPriorities[lid]
@@ -945,25 +1006,31 @@ WHERE `+whereCol+` IN `+Placeholders(len(libArgs)), libArgs...)
 			mb, exists := ms.BooksByKey[bKey]
 			if !exists {
 				mb = &unionMergedBook{
-					ID:             id.Book(unionLibraryID, bKey),
-					FileID:         bKey,
-					Name:           name,
-					Size:           size,
-					PickCode:       pick,
-					SHA1:           sha1,
-					FileCreatedAt:  fcre,
-					FileModifiedAt: fmod,
-					WinPriority:    prio,
+					ID:               id.Book(unionLibraryID, bKey),
+					FileID:           bKey,
+					Name:             name,
+					Size:             size,
+					PickCode:         pick,
+					SHA1:             sha1,
+					FileCreatedAt:    fcre,
+					FileModifiedAt:   fmod,
+					EPUBModeOverride: epubMode,
+					WinPriority:      prio,
 				}
 				ms.BooksByKey[bKey] = mb
-			} else if prio < mb.WinPriority {
-				mb.Name = name
-				mb.Size = size
-				mb.PickCode = pick
-				mb.SHA1 = sha1
-				mb.FileCreatedAt = fcre
-				mb.FileModifiedAt = fmod
-				mb.WinPriority = prio
+			} else {
+				if epubMode == EPUBModeForceImages {
+					mb.EPUBModeOverride = EPUBModeForceImages
+				}
+				if prio < mb.WinPriority {
+					mb.Name = name
+					mb.Size = size
+					mb.PickCode = pick
+					mb.SHA1 = sha1
+					mb.FileCreatedAt = fcre
+					mb.FileModifiedAt = fmod
+					mb.WinPriority = prio
+				}
 			}
 			hasLayer := false
 			for _, existingSrc := range mb.Sources {
@@ -1141,15 +1208,33 @@ WHERE ub.library_id=?`, unionLibraryID)
 		_, seriesExists := existingSeries[ms.ID]
 		for _, mb := range ms.Books {
 			oldB, bExists := existingBooks[mb.ID]
+			if bExists && oldB.EPUBModeOverride == EPUBModeForceImages {
+				mb.EPUBModeOverride = EPUBModeForceImages
+			}
+			if mb.EPUBModeOverride != EPUBModeForceImages {
+				mb.EPUBModeOverride = ""
+			}
+			epubModeChanged := bExists && oldB.EPUBModeOverride != mb.EPUBModeOverride
+			var syncForceSources []string
+			if mb.EPUBModeOverride == EPUBModeForceImages {
+				for _, src := range mb.Sources {
+					if _, hasForce := physForceImages[src.BookID]; !hasForce {
+						syncForceSources = append(syncForceSources, src.BookID)
+					}
+				}
+			}
 			change := unionBookChange{
-				unionBookRow: unionBookRow{SeriesID: ms.ID, ParentCID: ms.CID, Book: mb},
-				insert:       !bExists,
+				unionBookRow:       unionBookRow{SeriesID: ms.ID, ParentCID: ms.CID, Book: mb},
+				insert:             !bExists,
+				epubModeChanged:    epubModeChanged,
+				syncForceSourceIDs: syncForceSources,
 			}
 			if bExists {
 				change.update = oldB.SeriesID != ms.ID || oldB.FileID != mb.FileID || oldB.ParentCID != ms.CID ||
 					oldB.Name != mb.Name || oldB.Size != mb.Size || oldB.PickCode != mb.PickCode ||
 					oldB.SHA1 != mb.SHA1 || !nullStrEqual(oldB.FileCreatedAt, mb.FileCreatedAt) ||
-					!nullStrEqual(oldB.FileModifiedAt, mb.FileModifiedAt) || oldB.NumberSort != mb.NumberSort
+					!nullStrEqual(oldB.FileModifiedAt, mb.FileModifiedAt) || oldB.NumberSort != mb.NumberSort ||
+					epubModeChanged
 			}
 			oldBSrc := existingBookSrc[mb.ID]
 			change.replaceSources = !unionBookSourcesEqual(oldBSrc, mb.Sources)
@@ -1164,10 +1249,13 @@ WHERE ub.library_id=?`, unionLibraryID)
 			if change.replaceSources {
 				totalCatalogOps += len(oldBSrc) + len(mb.Sources)
 			}
+			if len(change.syncForceSourceIDs) > 0 {
+				totalCatalogOps += len(change.syncForceSourceIDs)
+			}
 			if change.archiveChanged {
 				winningSrcChangedIDs = append(winningSrcChangedIDs, mb.ID)
 			}
-			if change.insert || change.update || change.replaceSources || change.archiveChanged {
+			if change.insert || change.update || change.replaceSources || change.archiveChanged || len(change.syncForceSourceIDs) > 0 {
 				if change.insert && !seriesExists {
 					newSeriesBooks[ms.ID] = append(newSeriesBooks[ms.ID], change)
 				} else {
@@ -1233,6 +1321,7 @@ WHERE ub.library_id=?`, unionLibraryID)
 	existingBooks = nil
 	existingSeriesSrc = nil
 	existingBookSrc = nil
+	physForceImages = nil
 
 	// Use a dedicated connection to reuse SQLite's page cache across write transactions.
 	var conn *sql.Conn
@@ -1843,7 +1932,7 @@ func syncUnionZipIndexesTx(
 	// Allow inheriting cached page_count from lower layers ONLY when source_size matches the winning union book size,
 	// keeping same-name different-size files strictly isolated.
 	rows, err := tx.QueryContext(ctx, `
-SELECT ub.id, z.version, z.page_count, z.index_duration_ns, z.created_at, z.updated_at
+SELECT ub.id, ub.name, z.version, z.page_count, z.index_duration_ns, z.created_at, z.updated_at
 FROM books ub INDEXED BY idx_books_library_size
 LEFT JOIN zip_indexes uz ON uz.book_id=ub.id
 CROSS JOIN union_book_sources ubs ON ubs.union_book_id=ub.id AND ubs.source_size=ub.size
@@ -1854,15 +1943,15 @@ ORDER BY ub.id ASC, ubs.priority ASC`, unionLibraryID)
 		return 0, err
 	}
 	type zipRow struct {
-		bookID, version, createdAt, updatedAt string
-		pageCount                             int
-		durationNS                            int64
+		bookID, name, version, createdAt, updatedAt string
+		pageCount                                   int
+		durationNS                                  int64
 	}
 	var toCopy []zipRow
 	seen := make(map[string]struct{})
 	for rows.Next() {
 		var r zipRow
-		if err := rows.Scan(&r.bookID, &r.version, &r.pageCount, &r.durationNS, &r.createdAt, &r.updatedAt); err != nil {
+		if err := rows.Scan(&r.bookID, &r.name, &r.version, &r.pageCount, &r.durationNS, &r.createdAt, &r.updatedAt); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -1870,6 +1959,11 @@ ORDER BY ub.id ASC, ubs.priority ASC`, unionLibraryID)
 			continue
 		}
 		seen[r.bookID] = struct{}{}
+		// EPUB index/layout records are strictly bound to their physical replica version;
+		// never copy placeholder '[]' summaries across EPUB replicas by size alone.
+		if IsEPUBFileName(r.name) {
+			continue
+		}
 		toCopy = append(toCopy, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -2308,6 +2402,7 @@ func (s *Store) UnionBookSourceBooks(ctx context.Context, unionBookID string) ([
 	rows, err := s.db.QueryContext(ctx, `
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.number_sort,b.created_at,b.updated_at,coalesce(z.page_count,0),
+ b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,
  ubs.priority,l.name,l.provider_type,coalesce(w.name,''),ubs.source_size
 FROM union_book_sources ubs
 JOIN books b ON b.id=ubs.source_book_id
@@ -2335,6 +2430,7 @@ ORDER BY ubs.priority ASC`, unionBookID)
 			&b.ID, &b.SeriesID, &b.LibraryID, &b.FileID, &b.ParentCID,
 			&b.Name, &b.Size, &b.PickCode, &b.SHA1, &fileCreated, &fileModified,
 			&b.NumberSort, &created, &updated, &b.PageCount,
+			&b.EPUBModeOverride, &b.EPUBLayout, &b.EPUBLayoutVersion, &b.ReadingDirHint,
 			&src.Priority, &src.SourceLibraryName, &src.ProviderType, &src.WebDAVAccountName, &src.SourceSize,
 		); err != nil {
 			return nil, nil, err

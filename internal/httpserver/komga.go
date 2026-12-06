@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +50,8 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/books", s.komgaBooks)
 	r.Post("/books/list", s.komgaBooksList)
 	r.Get("/books/{bookID}", s.komgaBookByID)
+	r.Get("/books/{bookID}/file", s.komgaBookFile)
+	r.Head("/books/{bookID}/file", s.komgaBookFile)
 	r.Get("/books/{bookID}/readlists", s.komgaBookReadLists)
 	r.Get("/books/{bookID}/next", s.komgaBookNext)
 	r.Get("/books/{bookID}/previous", s.komgaBookPrevious)
@@ -461,6 +464,9 @@ func (s *Server) komgaBookByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, ok, bookMeta)
+	if dir := bookReadingDirectionHint(book); dir != "" {
+		w.Header().Set("X-FK115-Reading-Direction", dir)
+	}
 	if r.Header.Get("X-FK115-Reader-Boot") == "1" {
 		// The scoped book and series above authorize this lookup. Match the
 		// series book order so the seeded reader can keep its existing URLs.
@@ -728,6 +734,32 @@ func bookProgressWriteContext(w http.ResponseWriter, r *http.Request) (context.C
 	return database.WithBookProgressOrder(ctx, strings.ToLower(writer), sequence), true
 }
 
+func (s *Server) komgaBookFile(w http.ResponseWriter, r *http.Request) {
+	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	reader, _, modTime, closer, err := s.archive.OpenBookStream(r.Context(), book)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book file not found.")
+			return
+		}
+		s.archiveErrorForBook(w, book.ID, err)
+		return
+	}
+	defer closer.Close()
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Content-Type", archive.FileMediaType(book.Name))
+	w.Header().Set("Content-Disposition", formatAttachmentDisposition(book.Name))
+	http.ServeContent(w, r, book.Name, modTime, reader)
+}
+
 func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {
 	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {
@@ -736,8 +768,19 @@ func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {
 	}
 	pages, err := s.archive.ListPages(r.Context(), book)
 	if err != nil {
-		s.archiveError(w, err)
+		s.archiveErrorForBook(w, book.ID, err)
 		return
+	}
+	if archive.IsEPUB(book.Name) {
+		dir := bookReadingDirectionHint(book)
+		if dir == "" {
+			if fresh, fErr := s.store.BookByID(r.Context(), book.ID); fErr == nil {
+				dir = bookReadingDirectionHint(fresh)
+			}
+		}
+		if dir != "" {
+			w.Header().Set("X-FK115-Reading-Direction", dir)
+		}
 	}
 	out := make([]map[string]any, 0, len(pages))
 	for _, page := range pages {
@@ -793,7 +836,7 @@ func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 			writeError(w, 404, "NOT_FOUND", "Page not found.")
 			return
 		}
-		s.archiveError(w, err)
+		s.archiveErrorForBook(w, book.ID, err)
 		return
 	}
 	data, mimeType, lowBandwidth := page.Data, page.Entry.MimeType, false
@@ -1240,14 +1283,39 @@ func bookDTOWithProgressAndMeta(
 	if links == nil {
 		links = []database.Link{}
 	}
-	return map[string]any{
+	isEPUB := archive.IsEPUB(item.Name)
+	epubLayout := bookEPUBLayout(item)
+	epubModeOverride := bookEPUBModeOverride(item)
+	readingDirHint := bookReadingDirectionHint(item)
+	fileDownloadURL := bookEPUBFileDownloadURL(item)
+
+	mediaProfile := "DIVINA"
+	epubDivinaCompatible := false
+	epubIsKepub := false
+	pagesCount := item.PageCount
+	if isEPUB {
+		epubIsKepub = archive.IsKEPUBFileName(item.Name)
+		if epubLayout == database.EPUBLayoutReflow || epubLayout == database.EPUBLayoutDRM {
+			mediaProfile = "EPUB"
+			epubDivinaCompatible = false
+			pagesCount = 0
+		} else {
+			mediaProfile = "DIVINA"
+			epubDivinaCompatible = true
+			if epubLayout == database.EPUBLayoutUnknown {
+				pagesCount = 0
+			}
+		}
+	}
+
+	dto := map[string]any{
 		"id": item.ID, "seriesId": item.SeriesID, "seriesTitle": seriesTitle,
 		"libraryId": item.LibraryID, "name": item.Name, "url": "", "number": int(item.NumberSort),
 		"created": created, "lastModified": updated, "fileLastModified": fileModified,
 		"sizeBytes": item.Size, "size": formatBytes(item.Size), "fileHash": item.SHA1,
 		"media": map[string]any{
-			"status": "READY", "mediaType": archive.MediaType(item.Name), "pagesCount": item.PageCount,
-			"comment": "", "mediaProfile": "DIVINA", "epubDivinaCompatible": false, "epubIsKepub": false,
+			"status": "READY", "mediaType": archive.MediaType(item.Name), "pagesCount": pagesCount,
+			"comment": "", "mediaProfile": mediaProfile, "epubDivinaCompatible": epubDivinaCompatible, "epubIsKepub": epubIsKepub,
 		},
 		"metadata": map[string]any{
 			"title": title, "titleLock": meta.TitleLock, "summary": meta.Summary, "summaryLock": meta.SummaryLock,
@@ -1263,7 +1331,10 @@ func bookDTOWithProgressAndMeta(
 			return bookReadProgressDTO(progress)
 		}(),
 		"deleted": false, "oneshot": series.EffectiveOneShot(),
+		"epubLayout": epubLayout, "epubModeOverride": epubModeOverride,
+		"readingDirectionHint": readingDirHint, "fileDownloadUrl": fileDownloadURL,
 	}
+	return dto
 }
 
 func bookReadProgressDTO(progress database.BookReadProgress) map[string]any {

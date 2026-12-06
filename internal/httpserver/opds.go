@@ -25,21 +25,22 @@ import (
 )
 
 const (
-	opdsMIMEFeedNav   = "application/atom+xml;profile=opds-catalog;kind=navigation;charset=utf-8"
-	opdsMIMEFeedAcq   = "application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8"
-	opdsMIMELinkNav   = "application/atom+xml;profile=opds-catalog;kind=navigation"
-	opdsMIMELinkAcq   = "application/atom+xml;profile=opds-catalog;kind=acquisition"
-	opdsMIMEOpenSrch  = "application/opensearchdescription+xml"
-	opdsRelSubsection = "subsection"
-	opdsRelStart      = "start"
-	opdsRelSelf       = "self"
-	opdsRelNext       = "next"
-	opdsRelPrev       = "previous"
-	opdsRelSearch     = "search"
-	opdsRelFacet      = "http://opds-spec.org/facet"
-	opdsRelImage      = "http://opds-spec.org/image"
-	opdsRelThumbnail  = "http://opds-spec.org/image/thumbnail"
-	opdsRelPSEStream  = "http://vaemendis.net/opds-pse/stream"
+	opdsMIMEFeedNav    = "application/atom+xml;profile=opds-catalog;kind=navigation;charset=utf-8"
+	opdsMIMEFeedAcq    = "application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8"
+	opdsMIMELinkNav    = "application/atom+xml;profile=opds-catalog;kind=navigation"
+	opdsMIMELinkAcq    = "application/atom+xml;profile=opds-catalog;kind=acquisition"
+	opdsMIMEOpenSrch   = "application/opensearchdescription+xml"
+	opdsRelSubsection  = "subsection"
+	opdsRelStart       = "start"
+	opdsRelSelf        = "self"
+	opdsRelNext        = "next"
+	opdsRelPrev        = "previous"
+	opdsRelSearch      = "search"
+	opdsRelFacet       = "http://opds-spec.org/facet"
+	opdsRelImage       = "http://opds-spec.org/image"
+	opdsRelThumbnail   = "http://opds-spec.org/image/thumbnail"
+	opdsRelAcquisition = "http://opds-spec.org/acquisition"
+	opdsRelPSEStream   = "http://vaemendis.net/opds-pse/stream"
 
 	opdsDefaultSeriesPageSize  = 30
 	opdsDefaultChapterPageSize = 100
@@ -393,7 +394,7 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Page not found.")
 			return
 		}
-		s.archiveError(w, err)
+		s.archiveErrorForBook(w, book.ID, err)
 		return
 	}
 
@@ -1337,7 +1338,7 @@ func (s *Server) opdsSuwayomiChapterMetadata(w http.ResponseWriter, r *http.Requ
 	// automatically re-indexes if the underlying archive file was replaced).
 	pages, lErr := s.listPagesDetached(r.Context(), book)
 	if lErr != nil {
-		s.archiveError(w, lErr)
+		s.archiveErrorForBook(w, book.ID, lErr)
 		return
 	}
 	pageCount := len(pages)
@@ -1895,31 +1896,44 @@ func buildKomgaOPDSBookEntry(
 	smallThumbHref := opdsKomgaBase + "/books/" + url.PathEscape(book.ID) + "/thumbnail/small"
 
 	var links []opdsLink
-	if book.PageCount > 0 {
-		// Standard Komga OPDS-PSE uses 1-based pse:lastRead (only when in-progress).
-		lastRead := 0
-		if hasProg && !prog.Completed && prog.Page != nil && *prog.Page > 0 {
-			lastRead = min(book.PageCount, *prog.Page)
+	isEPUB := archive.IsEPUB(book.Name)
+	epubLayout := bookEPUBLayout(book)
+	isNonComicEPUB := isEPUB && (epubLayout == database.EPUBLayoutReflow || epubLayout == database.EPUBLayoutDRM)
+	if !isNonComicEPUB {
+		if book.PageCount > 0 {
+			// Standard Komga OPDS-PSE uses 1-based pse:lastRead (only when in-progress).
+			lastRead := 0
+			if hasProg && !prog.Completed && prog.Page != nil && *prog.Page > 0 {
+				lastRead = min(book.PageCount, *prog.Page)
+			}
+			href := opdsKomgaBase + "/books/" + url.PathEscape(book.ID) + "/pages/{pageNumber}?zero_based=true&updateProgress=true"
+			if archive.IsPDF(book.Name) {
+				href += "&convert=jpeg"
+			}
+			links = append(links, opdsLink{
+				Rel:          opdsRelPSEStream,
+				Type:         "image/jpeg",
+				Href:         href,
+				Title:        "Page stream",
+				HasPSEStream: true,
+				PSECount:     book.PageCount,
+				PSELastRead:  lastRead,
+				PSELastDate:  opdsProgressDate(prog, hasProg),
+			})
+		} else {
+			links = append(links, opdsLink{
+				Rel:  opdsRelSubsection,
+				Type: opdsMIMELinkAcq,
+				Href: opdsKomgaBase + "/books/" + url.PathEscape(book.ID),
+			})
 		}
-		href := opdsKomgaBase + "/books/" + url.PathEscape(book.ID) + "/pages/{pageNumber}?zero_based=true&updateProgress=true"
-		if archive.IsPDF(book.Name) {
-			href += "&convert=jpeg"
-		}
+	}
+	if isEPUB {
 		links = append(links, opdsLink{
-			Rel:          opdsRelPSEStream,
-			Type:         "image/jpeg",
-			Href:         href,
-			Title:        "Page stream",
-			HasPSEStream: true,
-			PSECount:     book.PageCount,
-			PSELastRead:  lastRead,
-			PSELastDate:  opdsProgressDate(prog, hasProg),
-		})
-	} else {
-		links = append(links, opdsLink{
-			Rel:  opdsRelSubsection,
-			Type: opdsMIMELinkAcq,
-			Href: opdsKomgaBase + "/books/" + url.PathEscape(book.ID),
+			Rel:   opdsRelAcquisition,
+			Type:  "application/epub+zip",
+			Href:  bookFileDownloadURL(book.ID),
+			Title: "下载 EPUB 原文件",
 		})
 	}
 	links = append(links,
@@ -1998,8 +2012,15 @@ func (s *Server) renderKomgaBookEntries(
 
 func (s *Server) checkOPDSPDFPageCounts(ctx context.Context, books []database.Book) error {
 	var ids []string
-	for _, book := range books {
-		if book.PageCount > 0 && archive.IsPDF(book.Name) {
+	for i, book := range books {
+		if archive.IsEPUB(book.Name) {
+			layout := bookEPUBLayout(book)
+			if layout == database.EPUBLayoutReflow || layout == database.EPUBLayoutDRM {
+				books[i].PageCount = 0
+				continue
+			}
+		}
+		if book.PageCount > 0 && (archive.IsPDF(book.Name) || archive.IsEPUB(book.Name)) {
 			ids = append(ids, book.ID)
 		}
 	}
@@ -2011,7 +2032,7 @@ func (s *Server) checkOPDSPDFPageCounts(ctx context.Context, books []database.Bo
 		return err
 	}
 	for i, book := range books {
-		if book.PageCount > 0 && archive.IsPDF(book.Name) && versions[book.ID] != archive.BookVersion(book) {
+		if book.PageCount > 0 && (archive.IsPDF(book.Name) || archive.IsEPUB(book.Name)) && versions[book.ID] != archive.BookVersion(book) {
 			books[i].PageCount = 0
 		}
 	}
@@ -2139,13 +2160,15 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 	detailHref := opdsKomgaBase + "/books/" + url.PathEscape(book.ID)
 	selfHref := detailHref
 	isPDF := archive.IsPDF(book.Name)
+	isEPUB := archive.IsEPUB(book.Name)
+	isColdProtected := isPDF || isEPUB
 	if read {
 		selfHref += "/read"
 	}
-	if read || !isPDF {
+	if read || !isColdProtected {
 		pages, err := s.listPagesDetached(r.Context(), book)
 		if err != nil {
-			s.archiveError(w, err)
+			s.archiveErrorForBook(w, book.ID, err)
 			return
 		}
 		book.PageCount = len(pages)
@@ -2154,21 +2177,30 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 			return
 		}
 	} else if book.PageCount > 0 {
-		valid, err := s.store.HasArchiveIndexVersion(r.Context(), book.ID, archive.BookVersion(book))
-		if err != nil {
-			s.writeDBError(w, r, err)
-			return
-		}
-		if !valid {
+		if isEPUB && (bookEPUBLayout(book) == database.EPUBLayoutReflow || bookEPUBLayout(book) == database.EPUBLayoutDRM) {
 			book.PageCount = 0
+		} else {
+			valid, err := s.store.HasArchiveIndexVersion(r.Context(), book.ID, archive.BookVersion(book))
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+			if !valid {
+				book.PageCount = 0
+			}
 		}
 	}
 	meta, _ := s.store.SeriesMetadataByID(r.Context(), series)
 	prog, hasProg, _ := s.store.BookReadProgress(r.Context(), book.ID)
 	entry := buildKomgaOPDSBookEntry(book, opdsSeriesDisplayTitle(series, meta), meta, prog, hasProg, false)
-	if isPDF && book.PageCount == 0 {
-		entry.Links[0].Href = detailHref + "/read"
-		entry.Links[0].Title = "开始在线阅读"
+	if isColdProtected && book.PageCount == 0 {
+		for idx := range entry.Links {
+			if entry.Links[idx].Rel == opdsRelSubsection {
+				entry.Links[idx].Href = detailHref + "/read"
+				entry.Links[idx].Title = "开始在线阅读"
+				break
+			}
+		}
 	}
 
 	writeOPDSFeed(w, opdsFeed{

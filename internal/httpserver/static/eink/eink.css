@@ -204,6 +204,7 @@ nav a {
 }
 .tile-title { -webkit-flex: 1 1 auto; flex: 1 1 auto; min-width: 0; font-size: 13px; line-height: 16px; text-align: left; }
 .tile-status { -webkit-flex: 0 0 auto; flex: 0 0 auto; max-width: 85%; margin-left: 4px; font-size: 12px; line-height: 16px; }
+.tile-status-epub { background: #000000; color: #FFFFFF; padding: 0 3px; }
 
 #pager {
   display: -webkit-flex;

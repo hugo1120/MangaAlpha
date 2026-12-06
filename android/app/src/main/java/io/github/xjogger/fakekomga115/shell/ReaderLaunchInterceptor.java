@@ -94,15 +94,26 @@ public final class ReaderLaunchInterceptor {
         ReaderPreferences.Session session = new ReaderPreferences.Session(origin, local);
         if (!session.key.equals(sessionKey)) return null;
         try {
+            boolean refresh = data.getBooleanExtra("refresh", false);
             String progress = data.getStringExtra("progress");
             String userId = data.getStringExtra("userId");
-            if (progress != null && userId != null && !request.incognito) {
+            boolean hasProgress = progress != null && !request.incognito;
+            if (userId != null && (hasProgress || refresh)) {
                 JSONObject detail = new JSONObject().put("seriesId", request.seriesId)
                         .put("bookId", data.getStringExtra("bookId"))
                         .put("page", data.getIntExtra("page", request.page))
-                        .put("userId", userId).put("progress", new JSONArray(progress));
+                        .put("userId", userId)
+                        .put("progress", hasProgress ? new JSONArray(progress) : new JSONArray());
+                if (refresh) detail.put("refresh", true);
                 web.evaluateJavascript("window.dispatchEvent(new CustomEvent('mangaalpha:reader-return',{detail:"
                         + detail + "}));", null);
+                if (refresh && request.einkMode) {
+                    String currentUrl = web.getUrl();
+                    String path = currentUrl == null ? null : Uri.parse(currentUrl).getPath();
+                    if (path != null && ("/eink".equals(path) || path.startsWith("/eink/"))) {
+                        web.reload();
+                    }
+                }
             }
         } catch (JSONException ignored) {}
         Uri destination = data.getData();

@@ -2,7 +2,6 @@ package bangumi
 
 import (
 	"math"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -32,11 +31,7 @@ type VolumeMatchResult struct {
 }
 
 var (
-	vmKnownExts = map[string]bool{
-		".cbz": true, ".cbr": true, ".cb7": true, ".cbt": true,
-		".zip": true, ".rar": true, ".7z": true, ".tar": true,
-		".pdf": true, ".epub": true, ".mobi": true,
-	}
+	// Archive extension stripping is shared via StripArchiveExt in issue.go.
 
 	vmChapterRe                    = regexp.MustCompile(`(?i)(?:第?\s*\d+(?:\.\d+)?\s*[话話回]|(?:^|[^a-z0-9])(?:ch|chap|chapter|ep|episode)\.?[\s_-]*\d+)`)
 	vmExplicitVolRe                = regexp.MustCompile(`(?i)(?:第?\s*\d+(?:\.\d+)?\s*[卷册冊集巻]|(?:^|[^a-z0-9])(?:vol\.?|volume|v)[\s._-]*0*\d+)`)
@@ -244,12 +239,7 @@ type parsedMatchTankobon struct {
 }
 
 func stripArchiveExt(name string) string {
-	trimmed := strings.TrimSpace(name)
-	ext := strings.ToLower(filepath.Ext(trimmed))
-	if vmKnownExts[ext] {
-		return strings.TrimSpace(trimmed[:len(trimmed)-len(ext)])
-	}
-	return trimmed
+	return StripArchiveExt(name)
 }
 
 func isSingleChapterFilename(rawName string) bool {

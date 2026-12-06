@@ -1,0 +1,631 @@
+package extmeta
+
+import (
+	"context"
+	"encoding/json"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/cjk"
+)
+
+const (
+	matchTierIssueConflict  = 1 // Issue conflict fallback (both sides specify differing YYYY-MM)
+	matchTierFuzzy          = 2 // Prefix / contains / FTS hit without issue conflict
+	matchTierCoreExact      = 3 // Core exact match without issue conflict
+	matchTierCoreIssueExact = 4 // Core exact match WITH matching explicit magazine YYYY-MM issue
+	matchTierExactRaw       = 5 // Tier 1: Archive-ext-stripped full input == full title / title_jpn (or title_alt)
+	matchTierDirectID       = 6 // Direct numeric ID / token / URL lookup (manual SearchCandidates)
+)
+
+// StripArchiveExt removes a single trailing known comic/ebook archive extension
+// case-insensitively, preferring ".kepub.epub" first.
+func StripArchiveExt(raw string) string {
+	return bangumi.StripArchiveExt(raw)
+}
+
+type sidecarSearchPlan struct {
+	rawInputs      []string
+	exactRawKeys   map[string]bool
+	queryCoreKeys  []string
+	allQueryKeys   map[string]string
+	orderedQueries []string
+	authorKeys     []string
+	queryIssue     bangumi.MagazineIssue
+	hasQueryIssue  bool
+	queryMods      map[string]struct{}
+}
+
+type openMetaMatch struct {
+	cores           []string
+	authors         []string
+	issues          []bangumi.MagazineIssue
+	tier            int
+	exactRaw        bool
+	issueMatched    bool
+	issueConflict   bool
+	authorMatched   bool
+	authorConflict  bool
+	modifierMatched int
+	modifierExtra   int
+	rating          float64
+	hasCover        bool
+}
+
+var (
+	releaseBracketRe = regexp.MustCompile(`\[([^\[\]]+)\]|【([^【】]+)】|［([^［］]+)］`)
+	galleryTailAllRe = regexp.MustCompile(`(?:\s*(?:\[[^\[\]]*\]|【[^【】]*】|［[^［］]*］))+\s*$`)
+)
+
+func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawInputs []string) sidecarSearchPlan {
+	plan := sidecarSearchPlan{
+		exactRawKeys: make(map[string]bool),
+		allQueryKeys: make(map[string]string),
+		authorKeys:   titleKeys(authors),
+	}
+
+	cleanedTitles := make([]string, 0, len(titles))
+	for _, raw := range titles {
+		cleaned := firstNonEmpty(StripArchiveExt(raw), strings.TrimSpace(raw))
+		if cleaned != "" {
+			cleanedTitles = append(cleanedTitles, cleaned)
+		}
+	}
+
+	if len(explicitRawInputs) > 0 {
+		for _, raw := range explicitRawInputs {
+			cleaned := firstNonEmpty(StripArchiveExt(raw), strings.TrimSpace(raw))
+			if cleaned != "" && !slices.Contains(plan.rawInputs, cleaned) {
+				plan.rawInputs = append(plan.rawInputs, cleaned)
+			}
+		}
+	} else {
+		derivedCores := make(map[string]bool)
+		for _, t := range cleanedTitles {
+			if strings.ContainsAny(t, "[【(（［") {
+				core, _ := parseGalleryTitle(t)
+				ck := cjk.ExactTitleKey(core)
+				tk := cjk.ExactTitleKey(t)
+				if ck != "" && ck != tk {
+					derivedCores[ck] = true
+				}
+			}
+		}
+		for _, t := range cleanedTitles {
+			tk := cjk.ExactTitleKey(t)
+			if tk != "" && !derivedCores[tk] && !slices.Contains(plan.rawInputs, t) {
+				plan.rawInputs = append(plan.rawInputs, t)
+			}
+		}
+		if len(plan.rawInputs) == 0 && len(cleanedTitles) > 0 {
+			plan.rawInputs = append(plan.rawInputs, cleanedTitles[0])
+		}
+	}
+
+	for _, raw := range plan.rawInputs {
+		if k := cjk.ExactTitleKey(raw); k != "" {
+			plan.exactRawKeys[k] = true
+		}
+		if !plan.hasQueryIssue {
+			if issue, ok := bangumi.ExtractMagazineIssue(raw); ok {
+				plan.queryIssue = issue
+				plan.hasQueryIssue = true
+			}
+		}
+	}
+	if !plan.hasQueryIssue {
+		for _, t := range cleanedTitles {
+			if issue, ok := bangumi.ExtractMagazineIssue(t); ok {
+				plan.queryIssue = issue
+				plan.hasQueryIssue = true
+				break
+			}
+		}
+	}
+
+	plan.queryMods = extractReleaseModifiers(plan.rawInputs...)
+
+	addRecallQuery := func(q string, includeInScore bool) {
+		q = strings.TrimSpace(q)
+		key := cjk.ExactTitleKey(q)
+		if key == "" {
+			return
+		}
+		if _, exists := plan.allQueryKeys[key]; !exists {
+			plan.orderedQueries = append(plan.orderedQueries, q)
+			if includeInScore {
+				plan.allQueryKeys[key] = q
+			} else {
+				// Track key to avoid duplicate recall runs without polluting fuzzy score keys.
+				plan.allQueryKeys[key] = ""
+			}
+		} else if includeInScore && plan.allQueryKeys[key] == "" {
+			plan.allQueryKeys[key] = q
+		}
+	}
+
+	addCoreKey := func(core string) {
+		for _, k := range collectCoreKeys(core) {
+			if !slices.Contains(plan.queryCoreKeys, k) {
+				plan.queryCoreKeys = append(plan.queryCoreKeys, k)
+			}
+		}
+	}
+
+	addAuthorKeys := func(keys []string) {
+		for _, k := range keys {
+			if k != "" && !slices.Contains(plan.authorKeys, k) {
+				plan.authorKeys = append(plan.authorKeys, k)
+			}
+		}
+	}
+
+	// 1. Place full archive-ext-stripped raw inputs first so exact lookup always runs first.
+	for _, raw := range plan.rawInputs {
+		addRecallQuery(raw, true)
+	}
+
+	// 2. Process all candidate titles, extracting gallery cores, canonical issue keys,
+	//    and bidirectional magazine issue recall variants.
+	allSourceTitles := make([]string, 0, len(plan.rawInputs)+len(cleanedTitles))
+	allSourceTitles = append(allSourceTitles, plan.rawInputs...)
+	allSourceTitles = append(allSourceTitles, cleanedTitles...)
+
+	for _, title := range allSourceTitles {
+		addRecallQuery(title, true)
+		hasBrackets := strings.ContainsAny(title, "[【(（［")
+		if hasBrackets {
+			core, hints := parseGalleryTitle(title)
+			if core != "" {
+				addRecallQuery(core, true)
+				addCoreKey(core)
+				for _, variant := range bangumi.MagazineIssueQueryVariants(core) {
+					addRecallQuery(variant, false)
+				}
+			}
+			if gallery {
+				addAuthorKeys(hints)
+			}
+		} else {
+			addCoreKey(title)
+			for _, variant := range bangumi.MagazineIssueQueryVariants(title) {
+				addRecallQuery(variant, false)
+			}
+		}
+	}
+
+	return plan
+}
+
+func collectCoreKeys(cores ...string) []string {
+	var keys []string
+	add := func(v string) {
+		if k := cjk.ExactTitleKey(v); k != "" && !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	for _, core := range cores {
+		core = strings.TrimSpace(core)
+		if core == "" {
+			continue
+		}
+		add(core)
+		if canon, _, ok := bangumi.CanonicalizeMagazineIssue(core); ok {
+			add(canon)
+		}
+	}
+	return keys
+}
+
+func collectMagazineIssues(raws ...string) []bangumi.MagazineIssue {
+	var out []bangumi.MagazineIssue
+	for _, raw := range raws {
+		if issue, ok := bangumi.ExtractMagazineIssue(raw); ok {
+			if !slices.Contains(out, issue) {
+				out = append(out, issue)
+			}
+		}
+	}
+	return out
+}
+
+func evaluateIssueRelation(queryIssue bangumi.MagazineIssue, hasQueryIssue bool, candIssues []bangumi.MagazineIssue) (matched, conflict bool) {
+	if !hasQueryIssue || len(candIssues) == 0 {
+		return false, false
+	}
+	if slices.Contains(candIssues, queryIssue) {
+		return true, false
+	}
+	return false, true
+}
+
+func extractReleaseModifiers(raws ...string) map[string]struct{} {
+	mods := make(map[string]struct{})
+	for _, raw := range raws {
+		cleaned := firstNonEmpty(StripArchiveExt(raw), strings.TrimSpace(raw))
+		if cleaned == "" {
+			continue
+		}
+		tailSpan := galleryTailAllRe.FindStringIndex(cleaned)
+		tailStart := len(cleaned)
+		if tailSpan != nil {
+			tailStart = tailSpan[0]
+		}
+		for _, loc := range releaseBracketRe.FindAllStringSubmatchIndex(cleaned, -1) {
+			inner := ""
+			for g := 2; g+1 < len(loc); g += 2 {
+				if loc[g] >= 0 && loc[g+1] > loc[g] {
+					inner = strings.TrimSpace(cleaned[loc[g]:loc[g+1]])
+					break
+				}
+			}
+			if inner == "" {
+				continue
+			}
+			inTail := loc[0] >= tailStart
+			canonical, isPureCanonical := classifyReleaseModifier(inner)
+			for _, c := range canonical {
+				mods[c] = struct{}{}
+			}
+			if inTail && !isPureCanonical {
+				if key := cjk.ExactTitleKey(inner); key != "" {
+					mods["tag:"+key] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(mods) == 0 {
+		return nil
+	}
+	return mods
+}
+
+func classifyReleaseModifier(inner string) (buckets []string, pureCanonical bool) {
+	add := func(b string) {
+		if !slices.Contains(buckets, b) {
+			buckets = append(buckets, b)
+		}
+	}
+	matchAtom := func(atom string) (matched bool, pure bool) {
+		simp := strings.ToLower(strings.TrimSpace(bangumi.ToSimplified(atom)))
+		if simp == "" {
+			return false, false
+		}
+		switch simp {
+		case "chinese", "中国翻译", "中国翻訳", "中国语", "中文", "中译", "汉化", "繁中", "简中", "繁体", "简体", "chn", "cht", "chs":
+			add("lang:zh")
+			return true, true
+		case "english", "eng", "英文", "英文版", "英语":
+			add("lang:en")
+			return true, true
+		case "japanese", "jpn", "日文", "日版", "日语", "raw":
+			add("lang:ja")
+			return true, true
+		case "korean", "kor", "韩文", "韩版", "韩语":
+			add("lang:ko")
+			return true, true
+		case "decensored", "uncensored", "无修正", "去码", "去马", "步兵":
+			add("ed:decensored")
+			return true, true
+		case "censored", "有修正", "修正版", "骑兵":
+			add("ed:censored")
+			return true, true
+		case "digital", "dl版", "dl 版", "dl", "电子版", "数码版":
+			add("ed:digital")
+			return true, true
+		case "colorized", "full color", "fullcolor", "全彩", "全彩版", "彩色版", "彩版", "カラー":
+			add("ed:color")
+			return true, true
+		case "ongoing", "incomplete", "连载中", "未完":
+			add("ed:ongoing")
+			return true, true
+		case "revised", "修订版", "改订版":
+			add("ed:revised")
+			return true, true
+		}
+		if strings.Contains(simp, "汉化") || strings.Contains(simp, "中译") ||
+			strings.Contains(simp, "中国翻译") || strings.Contains(simp, "中国翻訳") ||
+			strings.Contains(simp, "中国语") || strings.Contains(simp, "中文") {
+			add("lang:zh")
+			return true, false
+		}
+		return false, false
+	}
+
+	if matched, pure := matchAtom(inner); matched {
+		return buckets, pure
+	}
+	parts := strings.FieldsFunc(inner, func(r rune) bool {
+		return r == ',' || r == '，' || r == '/' || r == '／' || r == '・' || r == '·'
+	})
+	if len(parts) > 1 {
+		allPure := true
+		anyMatched := false
+		for _, part := range parts {
+			m, p := matchAtom(part)
+			if m {
+				anyMatched = true
+			}
+			if !p {
+				allPure = false
+			}
+		}
+		if anyMatched {
+			return buckets, allPure
+		}
+	}
+	return nil, false
+}
+
+func compareModifiers(queryMods, candMods map[string]struct{}) (matched, extra int) {
+	if len(queryMods) == 0 {
+		return 0, 0
+	}
+	for k := range queryMods {
+		if _, ok := candMods[k]; ok {
+			matched++
+		}
+	}
+	for k := range candMods {
+		if _, ok := queryMods[k]; !ok {
+			extra++
+		}
+	}
+	return matched, extra
+}
+
+func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string]SearchMatch, plan sidecarSearchPlan) error {
+	type openRow struct {
+		title    string
+		titleAlt string
+		authors  []string
+		rating   float64
+		hasCover bool
+	}
+	loaded := make(map[string]openRow, len(hits))
+	if s.upstreamDB != nil && len(hits) > 0 {
+		cols, err := tableColumns(ctx, s.upstreamDB, "entries")
+		if err != nil {
+			return err
+		}
+		ids := make([]string, 0, len(hits))
+		for id := range hits {
+			ids = append(ids, id)
+		}
+		batch, err := json.Marshal(ids)
+		if err != nil {
+			return err
+		}
+		selTitle := "''"
+		if cols["title"] {
+			selTitle = "COALESCE(title,'')"
+		}
+		selAlt := "''"
+		if cols["title_alt"] {
+			selAlt = "COALESCE(title_alt,'')"
+		}
+		selAuthors := "''"
+		if cols["authors"] {
+			selAuthors = "COALESCE(authors,'')"
+		}
+		selRating := "0"
+		if cols["rating"] {
+			selRating = "COALESCE(rating,0)"
+		}
+		selCover := "0"
+		switch {
+		case cols["cover_url"] && cols["cover_blob"]:
+			selCover = "(trim(COALESCE(cover_url,'')) <> '' OR (cover_blob IS NOT NULL AND length(cover_blob) > 0))"
+		case cols["cover_url"]:
+			selCover = "(trim(COALESCE(cover_url,'')) <> '')"
+		case cols["cover_blob"]:
+			selCover = "(cover_blob IS NOT NULL AND length(cover_blob) > 0)"
+		}
+		query := "SELECT COALESCE(id,''), " + selTitle + ", " + selAlt + ", " + selAuthors + ", " + selRating + ", " + selCover +
+			" FROM entries WHERE id IN (SELECT value FROM json_each(?))"
+		rows, err := s.upstreamDB.QueryContext(ctx, query, string(batch))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, title, titleAlt, authorsRaw string
+			var rating float64
+			var hasCover bool
+			if err := rows.Scan(&id, &title, &titleAlt, &authorsRaw, &rating, &hasCover); err != nil {
+				return err
+			}
+			loaded[id] = openRow{
+				title:    title,
+				titleAlt: titleAlt,
+				authors:  parseFlexibleAuthorNames(authorsRaw),
+				rating:   rating,
+				hasCover: hasCover,
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+
+	for id, hit := range hits {
+		row, ok := loaded[id]
+		if !ok {
+			row = openRow{title: hit.Title}
+		}
+		var om openMetaMatch
+		om.rating = row.rating
+		om.hasCover = row.hasCover || hit.CoverURL != ""
+
+		core, titleAuthors := parseGalleryTitle(row.title)
+		altCore, altAuthors := parseGalleryTitle(row.titleAlt)
+		om.cores = collectCoreKeys(firstNonEmpty(core, row.title), firstNonEmpty(altCore, row.titleAlt))
+		om.issues = collectMagazineIssues(row.title, row.titleAlt)
+		om.issueMatched, om.issueConflict = evaluateIssueRelation(plan.queryIssue, plan.hasQueryIssue, om.issues)
+
+		allAuthors := append(titleKeys(row.authors), titleAuthors...)
+		allAuthors = append(allAuthors, altAuthors...)
+		om.authors = titleKeys(allAuthors)
+		om.authorMatched = sharesKey(plan.authorKeys, om.authors)
+		om.authorConflict = len(plan.authorKeys) > 0 && len(om.authors) > 0 && !om.authorMatched
+
+		candMods := extractReleaseModifiers(row.title, row.titleAlt)
+		om.modifierMatched, om.modifierExtra = compareModifiers(plan.queryMods, candMods)
+
+		rawTitleKey := firstNonEmpty(cjk.ExactTitleKey(row.title), hit.normTitle)
+		rawAltKey := firstNonEmpty(cjk.ExactTitleKey(row.titleAlt), hit.normAlt)
+		om.exactRaw = !om.issueConflict && ((rawTitleKey != "" && plan.exactRawKeys[rawTitleKey]) || (rawAltKey != "" && plan.exactRawKeys[rawAltKey]))
+
+		switch {
+		case om.issueConflict:
+			om.tier = matchTierIssueConflict
+			best := bestFuzzyScore(plan, rawTitleKey, rawAltKey, om.cores)
+			if best <= 0 {
+				best = 0.25
+			}
+			hit.Score = min(best, 0.45)
+			hit.MatchType = "fts"
+		case om.exactRaw:
+			om.tier = matchTierExactRaw
+			hit.Score = 1.0
+			hit.MatchType = "exact"
+		case sharesKey(plan.queryCoreKeys, om.cores):
+			switch {
+			case om.authorMatched:
+				hit.Score = 0.99
+			case om.authorConflict:
+				hit.Score = 0.90
+			default:
+				hit.Score = 0.96
+			}
+			if hit.exactKey && !om.authorConflict && hit.Score < 0.97 {
+				hit.Score = 0.97
+			}
+			switch {
+			case om.authorConflict:
+				om.tier = matchTierFuzzy
+			case om.issueMatched:
+				om.tier = matchTierCoreIssueExact
+			default:
+				om.tier = matchTierCoreExact
+			}
+			hit.MatchType = "core"
+		case hit.exactKey && !om.authorConflict:
+			om.tier = matchTierCoreExact
+			if hit.Score < 0.97 {
+				hit.Score = 0.97
+			}
+			hit.MatchType = "exact"
+		default:
+			om.tier = matchTierFuzzy
+			best := bestFuzzyScore(plan, rawTitleKey, rawAltKey, om.cores)
+			if best <= 0 {
+				best = 0.25
+			}
+			if om.authorConflict && best > 0.90 {
+				best = 0.90
+			}
+			hit.Score = best
+			hit.MatchType = "fts"
+		}
+		hit.tier = om.tier
+		hit.issueConflict = om.issueConflict
+		hit.openMeta = &om
+		hits[id] = hit
+	}
+	return nil
+}
+
+func bestFuzzyScore(plan sidecarSearchPlan, rawTitleKey, rawAltKey string, candCores []string) float64 {
+	var best float64
+	for qk, rawQ := range plan.allQueryKeys {
+		if rawQ == "" {
+			continue
+		}
+		if s := scoreTitleMatch(qk, rawTitleKey, rawAltKey); s > best {
+			best = s
+		}
+	}
+	for _, qk := range plan.queryCoreKeys {
+		for _, ck := range candCores {
+			if s := scoreNormalizedPair(qk, ck); s > best {
+				best = s
+			}
+		}
+	}
+	return best
+}
+
+func compareOpenMetaVersions(a, b *openMetaMatch) int {
+	switch {
+	case a.authorConflict != b.authorConflict:
+		if !a.authorConflict {
+			return -1
+		}
+		return 1
+	case a.modifierMatched != b.modifierMatched:
+		if a.modifierMatched > b.modifierMatched {
+			return -1
+		}
+		return 1
+	case a.modifierExtra != b.modifierExtra:
+		if a.modifierExtra < b.modifierExtra {
+			return -1
+		}
+		return 1
+	case a.authorMatched != b.authorMatched:
+		if a.authorMatched {
+			return -1
+		}
+		return 1
+	case a.rating > b.rating:
+		return -1
+	case a.rating < b.rating:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func compareSearchMatches(a, b SearchMatch) int {
+	if a.tier != b.tier {
+		if a.tier > b.tier {
+			return -1
+		}
+		return 1
+	}
+	if a.tier <= matchTierFuzzy {
+		if a.Score > b.Score {
+			return -1
+		}
+		if a.Score < b.Score {
+			return 1
+		}
+	}
+	if a.gallery != nil && b.gallery != nil {
+		if c := compareGalleryVersions(a.gallery, b.gallery); c != 0 {
+			return c
+		}
+		if a.Score > b.Score {
+			return -1
+		}
+		if a.Score < b.Score {
+			return 1
+		}
+		return strings.Compare(a.EntryID, b.EntryID)
+	}
+	if a.openMeta != nil && b.openMeta != nil {
+		if c := compareOpenMetaVersions(a.openMeta, b.openMeta); c != 0 {
+			return c
+		}
+	}
+	if a.Score > b.Score {
+		return -1
+	}
+	if a.Score < b.Score {
+		return 1
+	}
+	return strings.Compare(a.EntryID, b.EntryID)
+}

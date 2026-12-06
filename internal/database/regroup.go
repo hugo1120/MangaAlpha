@@ -236,7 +236,7 @@ FROM books b JOIN series s ON s.id=b.series_id WHERE b.library_id=?`, lib.ID)
 			group = &regroupSeries{groupID, parentCID, path.Base(dirPath), dirPath, oneShot, modified, nil}
 			if oneShot {
 				group.cid = id.OneShotCID(book.fileID)
-				group.name = strings.TrimSuffix(book.name, path.Ext(book.name))
+				group.name = StripArchiveExt(book.name)
 				group.relativePath = path.Join(dirPath, book.name)
 			}
 			groups[groupID] = group

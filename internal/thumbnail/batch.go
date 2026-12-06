@@ -101,16 +101,28 @@ func NewBatchManager(
 			return false, err
 		}
 		started := time.Now()
+		var coverData []byte
 		page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(ctx), book, 1)
 		if err != nil {
-			if errors.Is(err, archive.ErrArchivePasswordRequired) || errors.Is(err, archive.ErrArchivePasswordInvalid) ||
-				errors.Is(err, archive.ErrEncryptedPDF) {
-				// Skip locked encrypted archives silently during background cover generation.
+			if errors.Is(err, archive.ErrEPUBReflowUnsupported) {
+				coverData, err = archiveService.ReadEPUBCover(ctx, book)
+				if errors.Is(err, sql.ErrNoRows) || errors.Is(err, archive.ErrEPUBDRMUnsupported) {
+					return false, nil
+				}
+				if err != nil {
+					return false, err
+				}
+			} else if errors.Is(err, archive.ErrArchivePasswordRequired) || errors.Is(err, archive.ErrArchivePasswordInvalid) ||
+				errors.Is(err, archive.ErrEncryptedPDF) || errors.Is(err, archive.ErrEPUBDRMUnsupported) {
+				// Skip locked encrypted/DRM archives silently during background cover generation.
 				return false, nil
+			} else {
+				return false, err
 			}
-			return false, err
+		} else {
+			coverData = page.Data
 		}
-		if err := service.Generate(ctx, book, page.Data); err != nil {
+		if err := service.Generate(ctx, book, coverData); err != nil {
 			return false, err
 		}
 		if err := service.SetGenerationDuration(ctx, seriesID, time.Since(started)); err != nil {

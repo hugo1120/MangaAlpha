@@ -87,7 +87,7 @@ func intersectedScope(scope database.UserScope, libraries []string) database.Use
 }
 
 func comicTitle(book database.Book) string {
-	return strings.TrimSuffix(book.Name, filepath.Ext(book.Name))
+	return database.StripArchiveExt(book.Name)
 }
 
 func comicKey(book database.Book, device database.KoboDevice) CacheKey {
@@ -108,6 +108,9 @@ func (s *Service) CachedComicPageMaps(ctx context.Context, books []database.Book
 	keys := make(map[string]CacheKey, len(books))
 	names := make([]string, 0, len(books))
 	for _, book := range books {
+		if archive.IsEPUB(book.Name) {
+			continue
+		}
 		if !ComicSplitsSpreads(device) && book.PageCount > 0 {
 			continue
 		}
@@ -181,6 +184,10 @@ func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice,
 			return count, err
 		}
 		if !scope.DisplaysLibrary(book.LibraryID) {
+			continue
+		}
+		// EPUB/KEPUB books use direct passthrough streaming on Kobo; never enqueue implicit unpacking.
+		if archive.IsEPUB(book.Name) {
 			continue
 		}
 		if err := s.Queue.Enqueue(s.comicJob(ctx, device, book, explicit)); err != nil {

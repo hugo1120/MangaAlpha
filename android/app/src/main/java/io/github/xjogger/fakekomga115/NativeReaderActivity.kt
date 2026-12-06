@@ -57,6 +57,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
+import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedInfo
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
@@ -69,7 +71,9 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderSeries
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
 import io.github.xjogger.fakekomga115.reader.data.shouldOfferOneShotLowBandwidth
+import io.github.xjogger.fakekomga115.reader.model.DownloadedEpub
 import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
+import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.NativeReaderSettings
 import io.github.xjogger.fakekomga115.reader.model.NavBarMode
@@ -84,6 +88,7 @@ import io.github.xjogger.fakekomga115.reader.model.TapAction
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.ui.ChapterNavigator
 import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
+import io.github.xjogger.fakekomga115.reader.ui.EpubUnsupportedUiState
 import io.github.xjogger.fakekomga115.reader.ui.ReaderChromeVisibility
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBottomBar
 import io.github.xjogger.fakekomga115.reader.ui.ReaderColorOverlay
@@ -163,7 +168,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var closing = false
     private var showChrome by mutableStateOf(false)
     private var launchWeb = false
+    private var refreshDetail = false
     private var readingDirection by mutableStateOf(SeriesReadingDirection())
+    private var bookReadingDirectionHint by mutableStateOf<ReadingMode?>(null)
     private var inferredWebtoon by mutableStateOf(false)
     private var opening: Job? = null
     private var openingBookId: String? = null
@@ -180,11 +187,20 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var neighbors: Job? = null
     private var changingVolume: Job? = null
     private var exportingPage: Job? = null
+    private var downloadingEpub: Job? = null
+    private var epubErrorContext: EpubErrorContext? = null
+    private var epubNextBook by mutableStateOf<ReaderBook?>(null)
     private var pendingGallerySave: (() -> Unit)? = null
     private val galleryPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val save = pendingGallerySave ?: return@registerForActivityResult
         pendingGallerySave = null
         if (granted) save() else toast("需要存储权限才能保存到相册")
+    }
+    private var pendingEpubDownloadsSave: (() -> Unit)? = null
+    private val epubStoragePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val save = pendingEpubDownloadsSave ?: return@registerForActivityResult
+        pendingEpubDownloadsSave = null
+        if (granted) save() else toast("未检测到可打开 EPUB 的外部阅读器，需要存储权限才能保存到下载目录")
     }
     private var unlockJob: Job? = null
     private var pendingUnlock by mutableStateOf<PendingUnlock?>(null)
@@ -216,12 +232,18 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private enum class Sheet { MODE, ORIENTATION, SETTINGS }
     private data class PendingUnlock(val bookId: String, val retry: () -> Unit)
+    private data class EpubErrorContext(
+        val book: ReaderBook,
+        val info: EpubUnsupportedInfo,
+        val downloadPath: String?,
+        val cachedDownload: DownloadedEpub? = null,
+    )
 
     private val fallbackMode: ReadingMode
-        get() = readingDirection.resolve(config, inferredWebtoon, includeSeries = false)
+        get() = readingDirection.resolve(config, inferredWebtoon, includeSeries = false, bookHint = bookReadingDirectionHint)
 
     private val effectiveMode: ReadingMode
-        get() = readingDirection.resolve(config, inferredWebtoon)
+        get() = readingDirection.resolve(config, inferredWebtoon, bookHint = bookReadingDirectionHint)
 
     private val colorTabVisible: Boolean
         get() = sheet == Sheet.SETTINGS && selectedTab == ReaderColorTab
@@ -435,6 +457,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     it, ::finish, Modifier.align(Alignment.Center),
                     onEnableLowBandwidth = promptBookId?.let { id -> { enableLowBandwidth(id, null) } },
                     onIgnoreLowBandwidth = promptBookId?.let { id -> { dismissLowBandwidth(id) } },
+                    onSkipNextVolume = if (it.epubUnsupported != null && epubNextBook != null) ::skipUnsupportedEpubToNext else null,
+                    onDownloadOrOpenEpub = if (it.epubUnsupported?.canDownload == true) ::downloadOrOpenUnsupportedEpub else null,
                 )
             }
             ReaderFlashOverlay(flashColor)
@@ -496,6 +520,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         pageActionsTarget = null
         pageJumpOpen = false
         opening?.cancel()
+        downloadingEpub?.cancel()
+        downloadingEpub = null
+        pendingEpubDownloadsSave = null
+        epubErrorContext = null
+        epubNextBook = null
         removeViewer()
         if (openingBookId != id) {
             openingBookId = id
@@ -512,8 +541,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         applyAppearance()
         val retry = { openBook(id, requestedPage, requestedHalf) }
         opening = readerScope.launch {
+            var fetchedBook: ReaderBook? = null
             try {
-                val (loadedBook, loadedPages) = coroutineScope {
+                val (loadedBook, pagesResponse) = coroutineScope {
                     val started = SystemClock.elapsedRealtime()
                     var identified = false
                     val polling = launch {
@@ -551,6 +581,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                         }
                         val current = api.book(id)
                         if (current.seriesId != seriesId) throw IOException("Volume does not belong to series")
+                        fetchedBook = current
                         val availablePages = api.pages(id)
                         configuration.await()
                         account.await()
@@ -559,14 +590,19 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                         polling.cancel()
                     }
                 }
+                val loadedPages = pagesResponse.pages
                 if (loadedPages.isEmpty()) {
                     showError("此卷没有可阅读的页面。", retry)
                     return@launch
+                }
+                if (loadedBook.epubLayout == "unknown") {
+                    refreshDetail = true
                 }
                 val firstVolume = book == null
                 progress?.flush()
                 book = loadedBook
                 pages = loadedPages
+                bookReadingDirectionHint = pagesResponse.readingDirectionHint ?: loadedBook.readingDirectionHint
                 page = (if (requestedPage <= 0) loadedBook.resumePage else requestedPage).coerceIn(1, loadedPages.size)
                 pageHalf = requestedHalf
                 pageFinished = requestedHalf == PageHalf.FULL
@@ -589,7 +625,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: ReaderHttpError) {
-                if (error.archiveLocked) {
+                val epubInfo = error.epubUnsupported
+                if (epubInfo != null) {
+                    val targetBook = fetchedBook ?: ReaderBook(id, seriesId, "", "", 1)
+                    showEpubUnsupported(targetBook, epubInfo)
+                } else if (error.archiveLocked) {
                     val retryUnlock = { requestUnlock(id, error.code == "ARCHIVE_PASSWORD_INVALID", retry) }
                     showError("此卷需要解压密码。", retryUnlock)
                     retryUnlock()
@@ -658,7 +698,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private suspend fun loadConfiguration(series: ReaderSeries) {
         val metadata = series.data.optJSONObject("metadata") ?: JSONObject()
         seriesTitle = metadata.optString("title").ifBlank { series.data.optString("name") }
-        readingDirection = SeriesReadingDirection.fromMetadata(metadata, series.explicitDirectionSupported)
+        readingDirection = SeriesReadingDirection.fromMetadata(
+            metadata = metadata,
+            explicitDirectionSupported = series.explicitDirectionSupported,
+            readingDirectionLock = series.readingDirectionLock,
+        )
 
         val preferences = NativeReaderSettings(api, seriesId, einkMode)
         try {
@@ -677,11 +721,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun inspectWebtoon() {
         val current = book ?: return
         if (!resumed || !ready || selectedPage != page || inspectedWebtoon ||
-            !readingDirection.detectWebtoon(config) || inspecting?.isActive == true
+            !readingDirection.detectWebtoon(config, bookReadingDirectionHint) || inspecting?.isActive == true
         ) return
         inspecting = readerScope.launch {
             val webtoon = store.detectWebtoon(current, pages)
-            if (book == current && readingDirection.detectWebtoon(config)) {
+            if (book == current && readingDirection.detectWebtoon(config, bookReadingDirectionHint)) {
                 inspectedWebtoon = true
                 if (webtoon) {
                     inferredWebtoon = true
@@ -995,7 +1039,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (closing || status != null || lastPageError === error) return
         val current = book ?: return
         lastPageError = error
-        if (error is ReaderHttpError && error.archiveLocked) {
+        if (error is ReaderHttpError && error.epubUnsupported != null) {
+            removeViewer()
+            showEpubUnsupported(current, error.epubUnsupported!!)
+        } else if (error is ReaderHttpError && error.archiveLocked) {
             val retryUnlock = {
                 requestUnlock(current.id, error.code == "ARCHIVE_PASSWORD_INVALID") { recoverViewer() }
             }
@@ -1004,6 +1051,156 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         } else if (error is ReaderHttpError && error.status in SESSION_ERRORS) {
             removeViewer()
             showError(errorText(error))
+        }
+    }
+
+    private fun showEpubUnsupported(targetBook: ReaderBook, info: EpubUnsupportedInfo) {
+        cancelPageBackground()
+        stopFlash()
+        neighbors?.cancel()
+        downloadingEpub?.cancel()
+        downloadingEpub = null
+        pendingEpubDownloadsSave = null
+        sheet = null
+        colorPreview = null
+        pageActionsTarget = null
+        pageJumpOpen = false
+        progress?.flush()
+        book = targetBook
+        pages = emptyList()
+        previous = null
+        next = null
+        previousKnown = false
+        nextKnown = false
+        bookReadingDirectionHint = null
+        refreshDetail = true
+        viewport.visibility = View.INVISIBLE
+
+        val downloadPath = info.fileDownloadPath ?: targetBook.fileDownloadPath
+        val displayTitle = targetBook.title.ifBlank { targetBook.fileName }
+        epubErrorContext = EpubErrorContext(targetBook, info, downloadPath)
+        epubNextBook = null
+        status = ReaderStatus(
+            message = info.code.wireCode,
+            loading = false,
+            retry = null,
+            epubUnsupported = EpubUnsupportedUiState(
+                code = info.code,
+                bookTitle = displayTitle,
+                canDownload = downloadPath != null,
+            ),
+        )
+        applyAppearance()
+
+        neighbors = readerScope.launch {
+            val nextVolume = try {
+                api.sibling(targetBook, next = true)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            }
+            if (!closing && openingBookId == targetBook.id && epubErrorContext?.book?.id == targetBook.id) {
+                next = nextVolume
+                nextKnown = true
+                epubNextBook = nextVolume
+                updateEpubUnsupportedUi(targetBook.id) { currentUi ->
+                    currentUi.copy(nextBookTitle = nextVolume?.title?.ifBlank { nextVolume.fileName })
+                }
+            }
+        }
+    }
+
+    private fun updateEpubUnsupportedUi(
+        bookId: String,
+        transform: (EpubUnsupportedUiState) -> EpubUnsupportedUiState,
+    ) {
+        if (closing || epubErrorContext?.book?.id != bookId) return
+        val current = status ?: return
+        val ui = current.epubUnsupported ?: return
+        status = current.copy(epubUnsupported = transform(ui))
+    }
+
+    private fun skipUnsupportedEpubToNext() {
+        val nextVolume = epubNextBook ?: return
+        if (closing || downloadingEpub?.isActive == true) return
+        openBook(nextVolume.id, 1)
+    }
+
+    private fun downloadOrOpenUnsupportedEpub() {
+        val ctx = epubErrorContext ?: return
+        val downloadPath = ctx.downloadPath ?: return
+        if (closing || downloadingEpub?.isActive == true || !api.session.current()) return
+        val cached = ctx.cachedDownload
+        if (cached != null && cached.file.isFile && cached.file.length() > 0) {
+            downloadingEpub = readerScope.launch {
+                openOrSaveDownloadedEpub(ctx.book.id, cached)
+            }
+            return
+        }
+        updateEpubUnsupportedUi(ctx.book.id) {
+            it.copy(downloading = true, downloadProgress = "正在下载 EPUB…")
+        }
+        downloadingEpub = readerScope.launch {
+            try {
+                val fallbackName = ctx.book.fileName.ifBlank { ctx.book.title.ifBlank { ctx.book.id } }
+                val downloaded = EpubExportHelper.downloadToShareCache(
+                    this@NativeReaderActivity,
+                    api,
+                    downloadPath,
+                    fallbackName,
+                ) { loaded, total ->
+                    val label = EpubExportHelper.formatDownloadProgress(loaded, total)
+                    readerScope.launch {
+                        updateEpubUnsupportedUi(ctx.book.id) { currentUi ->
+                            if (currentUi.downloading) currentUi.copy(downloadProgress = label) else currentUi
+                        }
+                    }
+                }
+                if (closing || !api.session.current() || epubErrorContext?.book?.id != ctx.book.id) {
+                    if (!api.session.current()) downloaded.file.delete()
+                    return@launch
+                }
+                epubErrorContext = ctx.copy(cachedDownload = downloaded)
+                updateEpubUnsupportedUi(ctx.book.id) { it.copy(downloading = false, downloadProgress = null) }
+                openOrSaveDownloadedEpub(ctx.book.id, downloaded)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                toast(if (error is ReaderHttpError) errorText(error) else "下载 EPUB 失败，请重试。")
+            } finally {
+                updateEpubUnsupportedUi(ctx.book.id) { it.copy(downloading = false, downloadProgress = null) }
+            }
+        }
+    }
+
+    private suspend fun openOrSaveDownloadedEpub(bookId: String, downloaded: DownloadedEpub) {
+        if (closing || !api.session.current() || epubErrorContext?.book?.id != bookId) return
+        if (EpubExportHelper.launchExternalViewer(this, downloaded)) return
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingEpubDownloadsSave = {
+                downloadingEpub = readerScope.launch {
+                    saveDownloadedEpubToDownloads(bookId, downloaded)
+                }
+            }
+            epubStoragePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            saveDownloadedEpubToDownloads(bookId, downloaded)
+        }
+    }
+
+    private suspend fun saveDownloadedEpubToDownloads(bookId: String, downloaded: DownloadedEpub) {
+        if (closing || !api.session.current() || epubErrorContext?.book?.id != bookId) return
+        try {
+            EpubExportHelper.saveToDownloads(this@NativeReaderActivity, downloaded)
+            toast("未检测到电子书阅读器，已保存到「下载/MangaAlpha」")
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            toast("未检测到可打开 EPUB 的外部阅读器，请安装电子书阅读器或通过 Kobo 无线同步阅读")
         }
     }
 
@@ -1062,11 +1259,21 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         verifyingUnlock = false
     }
 
-    private fun errorText(error: Throwable): String = when ((error as? ReaderHttpError)?.status) {
-        401, 409 -> "登录账号已更改或会话已过期，请返回书架重新打开。"
-        403 -> "当前账号没有操作权限。"
-        404 -> "此卷不存在或当前账号无法访问。"
-        else -> "请求失败，请检查连接后重试。"
+    private fun errorText(error: Throwable): String {
+        val httpError = error as? ReaderHttpError
+        httpError?.epubUnsupported?.let { info ->
+            return when (info.code) {
+                EpubUnsupportedCode.REFLOW -> "该文件为文字排版型 EPUB，不支持按漫画页面阅读。"
+                EpubUnsupportedCode.DRM -> "该 EPUB 文件受 DRM 加密保护，暂不支持解析阅读。"
+                EpubUnsupportedCode.INVALID -> "无法解析该 EPUB 文件。"
+            }
+        }
+        return when (httpError?.status) {
+            401, 409 -> "登录账号已更改或会话已过期，请返回书架重新打开。"
+            403 -> "当前账号没有操作权限。"
+            404 -> "此卷不存在或当前账号无法访问。"
+            else -> "请求失败，请检查连接后重试。"
+        }
     }
 
     private fun refreshSettings() {
@@ -1094,7 +1301,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             old.flashEveryPages != updated.flashEveryPages || old.flashColor != updated.flashColor ||
             old.flashDurationMillis != updated.flashDurationMillis
         ) stopFlash()
-        if (!readingDirection.detectWebtoon(updated)) {
+        if (!readingDirection.detectWebtoon(updated, bookReadingDirectionHint)) {
             inspecting?.cancel()
             inspecting = null
         }
@@ -1377,6 +1584,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         neighbors?.cancel()
         changingVolume?.cancel()
         exportingPage?.cancel()
+        downloadingEpub?.cancel()
+        pendingEpubDownloadsSave = null
         stopFlash()
         readerScope.launch {
             withTimeoutOrNull(6_500) { progress?.flush()?.join() }
@@ -1390,14 +1599,15 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private fun deliverResult() {
         val changed = progress?.changed.orEmpty()
-        if (!launchWeb && changed.isEmpty()) return
+        if (!launchWeb && changed.isEmpty() && !refreshDetail) return
         val result = Intent()
-        book?.let { current ->
-            result.putExtra("bookId", current.id).putExtra("page", page)
-            if (launchWeb) {
+        val currentBookId = book?.id ?: openingBookId
+        if (currentBookId != null) {
+            result.putExtra("bookId", currentBookId).putExtra("page", page)
+            if (launchWeb && book != null) {
                 result.data = Uri.parse(api.origin.url).buildUpon()
                     .appendPath("reader").appendPath("series").appendPath(seriesId)
-                    .appendPath("book").appendPath(current.id).appendQueryParameter("page", page.toString())
+                    .appendPath("book").appendPath(currentBookId).appendQueryParameter("page", page.toString())
                     .build()
             }
         }
@@ -1407,7 +1617,13 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 updates.put(JSONObject().put("bookId", it.book.id).put("seriesId", it.book.seriesId)
                     .put("page", it.page).put("total", it.total).put("completed", it.completed))
             }
-            result.putExtra("progress", updates.toString()).putExtra("userId", api.userId)
+            result.putExtra("progress", updates.toString())
+        }
+        if (refreshDetail) {
+            result.putExtra("refresh", true)
+        }
+        if ((changed.isNotEmpty() && !incognito) || refreshDetail) {
+            result.putExtra("userId", api.userId)
         }
         setResult(RESULT_OK, result)
     }
@@ -1422,6 +1638,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     override fun onDestroy() {
         pendingGallerySave = null
+        pendingEpubDownloadsSave = null
         if (::viewport.isInitialized) removeViewer()
         readerScope.cancel()
         if (::store.isInitialized) ReaderWrites.scope.launch(Dispatchers.IO) { store.close() }

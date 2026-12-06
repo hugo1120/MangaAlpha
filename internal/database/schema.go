@@ -207,6 +207,10 @@ CREATE TABLE IF NOT EXISTS books (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   seen_scan_id TEXT NOT NULL,
+  epub_mode_override TEXT NOT NULL DEFAULT '',
+  epub_layout TEXT NOT NULL DEFAULT '',
+  epub_layout_version TEXT NOT NULL DEFAULT '',
+  reading_dir_hint TEXT NOT NULL DEFAULT '',
   UNIQUE(library_id, file_id),
   FOREIGN KEY(series_id) REFERENCES series(id) ON DELETE CASCADE,
   FOREIGN KEY(library_id) REFERENCES libraries(id) ON DELETE CASCADE

@@ -192,6 +192,10 @@ func applyMigrations(db *sql.DB) error {
 		{"series_metadata", "reading_direction_inferred", "INTEGER NOT NULL DEFAULT 0"},
 		{"bangumi_tracker_records", "remote_ep_status", "INTEGER NOT NULL DEFAULT 0"},
 		{"bangumi_tracker_records", "last_local_ep", "INTEGER NOT NULL DEFAULT 0"},
+		{"books", "epub_mode_override", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "epub_layout", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "epub_layout_version", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "reading_dir_hint", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, migration := range migrations {
 		if err := addColumnIfMissing(db, migration.table, migration.column, migration.definition); err != nil {

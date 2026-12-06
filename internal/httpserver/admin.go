@@ -152,6 +152,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Delete("/books/{bookID}/cover", s.deleteBookCustomCover)
 		ar.Patch("/books/{bookID}/cover-source", s.patchBookCoverSource)
 		ar.Post("/books/{bookID}/comicinfo/refresh", s.refreshBookComicInfo)
+		ar.Post("/books/{bookID}/epub-mode", s.postBookEPUBMode)
 		s.registerBookBangumiRoutes(ar, "manual")
 		ar.Get("/cache", s.cacheStats)
 		ar.Get("/kobo/queue", s.koboQueueStatus)
@@ -1807,7 +1808,7 @@ func (s *Server) seriesBookMaintenanceStats(ctx context.Context, seriesID string
 	result := make(map[string]seriesBookMaintenance, len(books))
 	for _, book := range books {
 		result[book.ID] = seriesBookMaintenance{
-			IndexStatus:      indexStatusInline(indexStats[book.ID], archive.BookVersion(book)),
+			IndexStatus:      indexStatusInlineForBook(book, indexStats[book.ID], archive.BookVersion(book)),
 			DownloadStat:     downloadStatInline(downloadStats[book.ID]),
 			InferredProgress: pageProgressInline(pageProgresses[book.ID]),
 		}
@@ -1898,10 +1899,23 @@ func (s *Server) buildBookRichDetail(
 	}
 
 	currentVer := archive.BookVersion(book)
+	epubLayout := bookEPUBLayout(book)
 	indexText := "尚未建立当前文件版本索引"
 	indexDuration := ""
 	indexUpdated := ""
-	if hasIndexStats && indexStats.Version == currentVer {
+	if archive.IsEPUB(book.Name) && (epubLayout == database.EPUBLayoutReflow || epubLayout == database.EPUBLayoutDRM) {
+		if epubLayout == database.EPUBLayoutReflow {
+			indexText = "文字重排 EPUB（已探明，暂不支持漫画分页）"
+		} else {
+			indexText = "DRM 受保护 EPUB（暂不支持在线阅读）"
+		}
+		if hasIndexStats && indexStats.Version == currentVer {
+			if indexStats.HasDuration {
+				indexDuration = formatDuration(indexStats.Duration)
+			}
+			indexUpdated = webTime(indexStats.CompletedAt)
+		}
+	} else if hasIndexStats && indexStats.Version == currentVer {
 		indexText = strconv.Itoa(indexStats.PageCount) + " 页（已建索引）"
 		if indexStats.HasDuration {
 			indexDuration = formatDuration(indexStats.Duration)
@@ -2035,39 +2049,44 @@ func (s *Server) buildBookRichDetail(
 	s.addEffectiveBookCover(r, book.ID, rawBookMeta)
 
 	return map[string]any{
-		"book":               bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, hasProgress, bookMeta),
-		"rawBookMeta":        rawBookMeta,
-		"seriesId":           series.ID,
-		"seriesTitle":        seriesMeta.Title,
-		"seriesBangumiBound": seriesMeta.BgmSubjectID != nil && *seriesMeta.BgmSubjectID > 0,
-		"originalSeries":     series.Name,
-		"libraryId":          library.ID,
-		"libraryName":        library.Name,
-		"providerType":       library.ProviderType,
-		"webdavAccountName":  library.WebDAVAccountName,
-		"unionSources":       unionSources,
-		"relativePath":       webBookPath(series, book),
-		"archiveType":        webArchiveType(book.Name),
-		"encrypted":          encrypted,
-		"unlocked":           unlocked,
-		"coverCandidates":    candidateDetails,
-		"bgmVolume":          bgmVolume,
-		"extSource":          extSource,
-		"previousBookId":     prevBookID,
-		"nextBookId":         nextBookID,
-		"indexStatus":        indexText,
-		"indexDuration":      indexDuration,
-		"indexUpdated":       indexUpdated,
-		"downloadSpeed":      dlSpeed,
-		"downloadBytes":      dlBytes,
-		"downloadAt":         dlUpdated,
-		"inferred":           inferred,
+		"book":                 bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, hasProgress, bookMeta),
+		"rawBookMeta":          rawBookMeta,
+		"seriesId":             series.ID,
+		"seriesTitle":          seriesMeta.Title,
+		"seriesBangumiBound":   seriesMeta.BgmSubjectID != nil && *seriesMeta.BgmSubjectID > 0,
+		"originalSeries":       series.Name,
+		"libraryId":            library.ID,
+		"libraryName":          library.Name,
+		"providerType":         library.ProviderType,
+		"webdavAccountName":    library.WebDAVAccountName,
+		"unionSources":         unionSources,
+		"relativePath":         webBookPath(series, book),
+		"archiveType":          webArchiveType(book.Name),
+		"bookFormat":           inferBookFormat(book.Name),
+		"epubLayout":           epubLayout,
+		"epubModeOverride":     bookEPUBModeOverride(book),
+		"readingDirectionHint": bookReadingDirectionHint(book),
+		"fileDownloadUrl":      bookEPUBFileDownloadURL(book),
+		"encrypted":            encrypted,
+		"unlocked":             unlocked,
+		"coverCandidates":      candidateDetails,
+		"bgmVolume":            bgmVolume,
+		"extSource":            extSource,
+		"previousBookId":       prevBookID,
+		"nextBookId":           nextBookID,
+		"indexStatus":          indexText,
+		"indexDuration":        indexDuration,
+		"indexUpdated":         indexUpdated,
+		"downloadSpeed":        dlSpeed,
+		"downloadBytes":        dlBytes,
+		"downloadAt":           dlUpdated,
+		"inferred":             inferred,
 	}, nil
 }
 
 // cachedBookEncryption reports the known state of the current archive version.
 func (s *Server) cachedBookEncryption(ctx context.Context, book database.Book, meta database.BookMetadata) (encrypted, unlocked bool, err error) {
-	if archive.IsPDF(book.Name) {
+	if archive.IsPDF(book.Name) || archive.IsEPUB(book.Name) {
 		return false, false, nil
 	}
 	version := archive.BookVersion(book)
@@ -2089,6 +2108,73 @@ func (s *Server) cachedBookEncryption(ctx context.Context, book database.Book, m
 		}
 	}
 	return meta.ComicInfoVersion == version && meta.ComicInfoStatus == archive.ComicInfoSkippedEncrypted, false, nil
+}
+
+func (s *Server) postBookEPUBMode(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	book, err := s.store.BookByID(ctx, chi.URLParam(r, "bookID"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	if !archive.IsEPUB(book.Name) {
+		writeError(w, http.StatusBadRequest, "NOT_EPUB", "仅 EPUB/KEPUB 书卷支持切换图像提取模式。")
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
+		return
+	}
+	if _, ok := database.NormalizeEPUBModeOverride(req.Mode); !ok || strings.TrimSpace(req.Mode) == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_EPUB_MODE", `mode must be "auto" or "force_images".`)
+		return
+	}
+	if err := s.store.SetBookEPUBModeOverride(ctx, book.ID, req.Mode); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	affectedIDs := []string{book.ID}
+	if srcIDs, uErr := s.store.UnionBookSourceIDs(ctx, book.ID); uErr == nil && len(srcIDs) > 0 {
+		affectedIDs = append(affectedIDs, srcIDs...)
+	}
+	if s.cache != nil {
+		if err := s.cache.DeleteBookPages(ctx, affectedIDs); err != nil {
+			s.logger.Warn("purge epub page cache after mode switch", "book", book.ID, "error", err)
+		}
+	}
+	book, err = s.store.BookByID(ctx, book.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	pages, listErr := s.archive.ListPages(ctx, book)
+	if listErr != nil && !errors.Is(listErr, archive.ErrEPUBReflowUnsupported) && !errors.Is(listErr, archive.ErrEPUBDRMUnsupported) {
+		s.archiveErrorForBook(w, book.ID, listErr)
+		return
+	}
+	book, err = s.store.BookByID(ctx, book.ID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"bookId":               book.ID,
+		"epubModeOverride":     bookEPUBModeOverride(book),
+		"epubLayout":           bookEPUBLayout(book),
+		"pageCount":            len(pages),
+		"readingDirectionHint": bookReadingDirectionHint(book),
+		"fileDownloadUrl":      bookEPUBFileDownloadURL(book),
+	})
 }
 
 func (s *Server) bangumiStatus(w http.ResponseWriter, r *http.Request) {

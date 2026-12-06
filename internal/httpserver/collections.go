@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
 
 func collectionDTO(c database.Collection) map[string]any {
@@ -524,7 +525,8 @@ func (s *Server) serveSeriesThumbOrPlaceholder(w http.ResponseWriter, r *http.Re
 		s.writeKomgaThumbnailFallback(w, r, nil)
 		return
 	}
-	data, ok, err := s.thumbs.GetForThumbnail(r.Context(), seriesID)
+	thumbCtx := thumbnail.WithThumbnailDefer(r.Context(), r.URL.Query().Get("defer") == "1")
+	data, ok, err := s.thumbs.GetForThumbnail(thumbCtx, seriesID)
 	if writeThumbnailCanceled(w, r, err) {
 		return
 	}

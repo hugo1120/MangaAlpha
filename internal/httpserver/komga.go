@@ -936,7 +936,8 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 		s.komgaBookPlaceholderThumbnail(w, r)
 		return
 	}
-	data, ok, err := s.thumbs.GetBookCoverForThumbnail(r.Context(), id)
+	thumbCtx := thumbnail.WithThumbnailDefer(r.Context(), r.URL.Query().Get("defer") == "1")
+	data, ok, err := s.thumbs.GetBookCoverForThumbnail(thumbCtx, id)
 	if writeThumbnailCanceled(w, r, err) {
 		return
 	}
@@ -979,7 +980,8 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 	if s.thumbs == nil {
 		_, err = s.store.SeriesByID(r.Context(), id)
 	} else {
-		data, ok, err = s.thumbs.GetForThumbnail(r.Context(), id)
+		thumbCtx := thumbnail.WithThumbnailDefer(r.Context(), r.URL.Query().Get("defer") == "1")
+		data, ok, err = s.thumbs.GetForThumbnail(thumbCtx, id)
 	}
 	if writeThumbnailCanceled(w, r, err) {
 		return

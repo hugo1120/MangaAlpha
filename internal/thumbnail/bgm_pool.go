@@ -23,18 +23,33 @@ var (
 )
 
 type coverWarmProbeKey struct{}
+type thumbnailDeferKey struct{}
+
+// WithThumbnailDefer records whether the HTTP caller opted into fast 503
+// warming responses (?defer=1) vs expecting an immediate image or placeholder.
+func WithThumbnailDefer(ctx context.Context, deferEnabled bool) context.Context {
+	return context.WithValue(ctx, thumbnailDeferKey{}, deferEnabled)
+}
+
+func thumbnailDeferFromContext(ctx context.Context) (enabled bool, set bool) {
+	enabled, set = ctx.Value(thumbnailDeferKey{}).(bool)
+	return enabled, set
+}
 
 type coverWarmProbe struct {
 	queued     chan struct{}
+	localDisk  chan struct{}
 	aborted    chan struct{}
 	queuedOnce sync.Once
+	localOnce  sync.Once
 	abortOnce  sync.Once
 }
 
 func newCoverWarmProbe() *coverWarmProbe {
 	return &coverWarmProbe{
-		queued:  make(chan struct{}),
-		aborted: make(chan struct{}),
+		queued:    make(chan struct{}),
+		localDisk: make(chan struct{}),
+		aborted:   make(chan struct{}),
 	}
 }
 
@@ -55,6 +70,13 @@ func (p *coverWarmProbe) markQueued() {
 		return
 	}
 	p.queuedOnce.Do(func() { close(p.queued) })
+}
+
+func (p *coverWarmProbe) markLocalDisk() {
+	if p == nil {
+		return
+	}
+	p.localOnce.Do(func() { close(p.localDisk) })
 }
 
 func (p *coverWarmProbe) abort() {

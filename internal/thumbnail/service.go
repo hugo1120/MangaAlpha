@@ -56,7 +56,14 @@ var errBangumiCoverUnavailable = errors.New("Bangumi cover unavailable")
 // ErrCoverWarming indicates that cover resolution is continuing in the background.
 var ErrCoverWarming = errors.New("cover is warming")
 
-var foregroundBudget = 1500 * time.Millisecond
+const (
+	defaultForegroundBudget   = 1500 * time.Millisecond
+	localDiskForegroundBudget = 15 * time.Second
+)
+
+var foregroundBudget = defaultForegroundBudget
+
+var nonDeferForegroundBudget = 4 * time.Second
 
 var queuedForegroundBudget = 60 * time.Millisecond
 
@@ -349,8 +356,14 @@ func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, 
 	}
 	probe := newCoverWarmProbe()
 	ready := make(chan result, 1)
+	deferEnabled, deferSet := thumbnailDeferFromContext(ctx)
+	customBudget := foregroundBudget != defaultForegroundBudget
 	budget := foregroundBudget
-	deadline := time.Now().Add(budget)
+	if deferSet && !deferEnabled && !customBudget {
+		budget = nonDeferForegroundBudget
+	}
+	started := time.Now()
+	deadline := started.Add(budget)
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	go func() {
@@ -360,21 +373,40 @@ func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, 
 		ready <- result{data, found, err}
 	}()
 	queuedCh := probe.queued
+	if deferSet && !deferEnabled && !customBudget {
+		// Non-defer clients (Mihon, OPDS, raw <img>) receive a 200 placeholder on
+		// timeout and do not auto-retry, so never fast-bail them in 60ms.
+		queuedCh = nil
+	}
+	localCh := probe.localDisk
+	if customBudget {
+		localCh = nil
+	}
+	resetTimer := func(d time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(max(time.Millisecond, d))
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			probe.abort()
 			return Data{}, false, ctx.Err()
+		case <-localCh:
+			localCh = nil
+			queuedCh = nil
+			if localDeadline := started.Add(localDiskForegroundBudget); localDeadline.After(deadline) {
+				deadline = localDeadline
+				resetTimer(time.Until(deadline))
+			}
 		case <-queuedCh:
 			queuedCh = nil
 			if queuedWait := queuedForegroundBudget; queuedWait > 0 && time.Now().Add(queuedWait).Before(deadline) {
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(queuedWait)
+				resetTimer(queuedWait)
 			}
 		case <-timer.C:
 			select {
@@ -796,6 +828,7 @@ func (s *Service) importedCover(ctx context.Context, ref string) Data {
 	if cached, err := os.ReadFile(path); err == nil && len(cached) > 0 {
 		return Data{Bytes: cached, MediaType: detectImageMediaType(cached)}
 	}
+	coverWarmProbeFromContext(ctx).markLocalDisk()
 	for ctx.Err() == nil {
 		result := s.importedFlight.DoChan(ref, func() (any, error) {
 			return s.generateImportedCover(ctx, ref, path)

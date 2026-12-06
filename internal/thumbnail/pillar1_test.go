@@ -558,3 +558,27 @@ VALUES(?,?,0,'bangumi','')`, id, 5000+i); err != nil {
 		t.Fatal("aborted queued subject 5014 was erroneously negative-cached")
 	}
 }
+
+func TestNonDeferBudgetAndLocalDiskWarming(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Non-defer callers must wait through queue contention instead of 60ms fast-bailing.
+	data, found, err := waitForThumbnail(WithThumbnailDefer(ctx, false), func(rctx context.Context) (Data, bool, error) {
+		coverWarmProbeFromContext(rctx).markQueued()
+		time.Sleep(150 * time.Millisecond)
+		return Data{Bytes: []byte("real"), MediaType: "image/jpeg"}, true, nil
+	})
+	if err != nil || !found || string(data.Bytes) != "real" {
+		t.Fatalf("non-defer queued wait = (%q, %v, %v), want real cover", data.Bytes, found, err)
+	}
+
+	// 2. Local disk derivation extends deadline past 1.5s foregroundBudget even under CPU contention.
+	data, found, err = waitForThumbnail(WithThumbnailDefer(ctx, true), func(rctx context.Context) (Data, bool, error) {
+		coverWarmProbeFromContext(rctx).markLocalDisk()
+		time.Sleep(1650 * time.Millisecond)
+		return Data{Bytes: []byte("derived"), MediaType: "image/jpeg"}, true, nil
+	})
+	if err != nil || !found || string(data.Bytes) != "derived" {
+		t.Fatalf("local-disk derivation wait = (%q, %v, %v), want derived cover", data.Bytes, found, err)
+	}
+}

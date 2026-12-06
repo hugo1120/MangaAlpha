@@ -158,6 +158,7 @@ class ReaderPageStoreTest {
                 val first = launch { store.prefetch(book, pages[0]) }
                 assertEquals(1, withTimeout(5_000) { backgroundStarted.receive() })
                 val queued = launch { store.prefetch(book, pages[1]) }
+                withTimeout(5_000) { store.awaitBackgroundAttachedForTest(book, pages[1]) }
 
                 // Foreground read for queued page 2 promotes out of background queue immediately,
                 // and foreground read for unprefetched page 3 passes active background work too.
@@ -168,6 +169,7 @@ class ReaderPageStoreTest {
                 // Foreground read for active page 1 shares the in-flight fetch without starting a duplicate,
                 // and cancelling the background caller does not interrupt the foreground caller.
                 val visiblePage1 = async { store.open(book, pages[0]).use { it.read() } }
+                withTimeout(5_000) { store.awaitForegroundAttachedForTest(book, pages[0]) }
                 first.cancelAndJoin()
                 releaseBackground.complete(Unit)
                 assertEquals(1, withTimeout(5_000) { visiblePage1.await() })
@@ -196,6 +198,7 @@ class ReaderPageStoreTest {
             val foreground = async { store.open(book, page).use { it.readBytes() } }
             withTimeout(5_000) { fetchStarted.await() }
             val background = launch { store.prefetch(book, page) }
+            withTimeout(5_000) { store.awaitBackgroundAttachedForTest(book, page) }
 
             background.cancelAndJoin()
             allowFinish.complete(Unit)
@@ -225,7 +228,7 @@ class ReaderPageStoreTest {
             withTimeout(5_000) { started.await() }
 
             val fg = async { store.open(book, page).use { it.read() } }
-            // Give foreground a moment to attach, then cancel background.
+            withTimeout(5_000) { store.awaitForegroundAttachedForTest(book, page) }
             bg.cancelAndJoin()
             assertTrue(fg.isActive)
             finish.complete(Unit)
@@ -262,6 +265,7 @@ class ReaderPageStoreTest {
             val fg = launch { store.open(book, page).close() }
             withTimeout(5_000) { started.await() }
             val bg = launch { store.prefetch(book, page) }
+            withTimeout(5_000) { store.awaitBackgroundAttachedForTest(book, page) }
 
             bg.cancelAndJoin()
             assertFalse(cancelled.isCompleted)

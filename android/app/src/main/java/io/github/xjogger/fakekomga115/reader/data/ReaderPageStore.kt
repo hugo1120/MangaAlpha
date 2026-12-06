@@ -87,9 +87,16 @@ internal class ReaderPageStore(
         lateinit var job: Job
     }
 
+    private class WaiterSignalForTest(
+        val key: PageCacheKey,
+        val background: Boolean,
+        val attached: CompletableDeferred<Unit> = CompletableDeferred(),
+    )
+
     private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val files = LinkedHashMap<PageCacheKey, Cached>(16, 0.75f, true)
     private val inFlight = mutableMapOf<PageCacheKey, InFlightDownload>()
+    private val waiterSignalsForTest = mutableListOf<WaiterSignalForTest>()
     private val visibleFetches = Semaphore(3)
     private val backgroundFetches = Semaphore(1)
     private var bytes = 0L
@@ -380,6 +387,7 @@ internal class ReaderPageStore(
                                 existing.hasForeground = true
                                 existing.promoted.complete(Unit)
                             }
+                            notifyWaiterAttachedForTestLocked(key, background)
                             existing
                         } else {
                             val created = InFlightDownload(key, page, page.cacheRevision, background)
@@ -394,6 +402,7 @@ internal class ReaderPageStore(
                                 }
                             }
                             inFlight[key] = created
+                            notifyWaiterAttachedForTestLocked(key, background)
                             created
                         }
                     }
@@ -438,6 +447,57 @@ internal class ReaderPageStore(
         } catch (error: Throwable) {
             runCatching { opened?.close() }
             throw error
+        }
+    }
+
+    internal suspend fun awaitForegroundAttachedForTest(
+        book: ReaderBook,
+        page: ReaderPage,
+        original: Boolean = false,
+    ) = awaitWaiterAttachedForTest(book, page, background = false, original = original)
+
+    internal suspend fun awaitBackgroundAttachedForTest(
+        book: ReaderBook,
+        page: ReaderPage,
+        original: Boolean = false,
+    ) = awaitWaiterAttachedForTest(book, page, background = true, original = original)
+
+    private suspend fun awaitWaiterAttachedForTest(
+        book: ReaderBook,
+        page: ReaderPage,
+        background: Boolean,
+        original: Boolean,
+    ) {
+        val key = PageCacheKey(book.id, page.number, lowBw = !original && lowBandwidth, original = original)
+        val signal = synchronized(files) {
+            checkOpen()
+            val active = inFlight[key]
+            val attached = active != null && active.revision == page.cacheRevision &&
+                if (background) active.backgroundWaiters > 0 else active.foregroundWaiters > 0
+            if (attached) {
+                null
+            } else {
+                WaiterSignalForTest(key, background).also { waiterSignalsForTest.add(it) }
+            }
+        } ?: return
+        try {
+            signal.attached.await()
+        } finally {
+            synchronized(files) {
+                waiterSignalsForTest.remove(signal)
+            }
+        }
+    }
+
+    private fun notifyWaiterAttachedForTestLocked(key: PageCacheKey, background: Boolean) {
+        if (waiterSignalsForTest.isEmpty()) return
+        val iterator = waiterSignalsForTest.iterator()
+        while (iterator.hasNext()) {
+            val signal = iterator.next()
+            if (signal.key == key && signal.background == background) {
+                signal.attached.complete(Unit)
+                iterator.remove()
+            }
         }
     }
 
@@ -619,6 +679,8 @@ internal class ReaderPageStore(
             closed = true
             inFlight.values.forEach { it.job.cancel() }
             inFlight.clear()
+            waiterSignalsForTest.forEach { it.attached.cancel(CancellationException("Reader closed")) }
+            waiterSignalsForTest.clear()
             files.clear()
             directory.deleteRecursively()
         }

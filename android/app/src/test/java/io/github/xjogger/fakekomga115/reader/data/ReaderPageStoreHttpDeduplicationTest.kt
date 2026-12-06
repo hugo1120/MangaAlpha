@@ -86,6 +86,7 @@ class ReaderPageStoreHttpDeduplicationTest {
             val foreground = async(Dispatchers.IO) { store.open(book, coldPage).use { it.readBytes() } }
             assertTrue(withContext(Dispatchers.IO) { firstRequestEntered.await(5, TimeUnit.SECONDS) })
             val background = launch(Dispatchers.IO) { store.prefetch(book, coldPage) }
+            withTimeout(5_000) { store.awaitBackgroundAttachedForTest(book, coldPage) }
 
             // Cancel background prefetch while HTTP request is in flight; foreground must succeed.
             background.cancelAndJoin()

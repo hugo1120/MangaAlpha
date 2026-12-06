@@ -544,20 +544,15 @@ func decodeAlternateTitleTexts(raw string) []string {
 
 func (s *Store) rebuildSeriesFTS(ctx context.Context) error {
 	s.ftsMu.Lock()
-	err := func() error {
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO series_search_fts(series_search_fts) VALUES('delete-all')`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM search_fts_dirty WHERE kind='s'`); err != nil {
 			return err
 		}
-		return tx.Commit()
-	}()
+		return nil
+	})
 	s.ftsMu.Unlock()
 	if err != nil {
 		return err
@@ -801,20 +796,15 @@ func (r bookFTSRow) indexText() string {
 
 func (s *Store) rebuildBooksFTS(ctx context.Context) error {
 	s.ftsMu.Lock()
-	err := func() error {
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO books_search_fts(books_search_fts) VALUES('delete-all')`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM search_fts_dirty WHERE kind='b'`); err != nil {
 			return err
 		}
-		return tx.Commit()
-	}()
+		return nil
+	})
 	s.ftsMu.Unlock()
 	if err != nil {
 		return err
@@ -984,11 +974,12 @@ func (s *Store) syncDirtySearchFTSKind(ctx context.Context, kind string, limit i
 }
 
 func (s *Store) upsertSeriesFTSRowsLocked(ctx context.Context, rows []seriesFTSRow, deletedRowIDs []int64, clearDirty []dirtyRowItem, deleteBeforeInsert bool) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var deleteFTSStmt *sql.Stmt
 	if deleteBeforeInsert || len(deletedRowIDs) > 0 {
@@ -1046,15 +1037,16 @@ INSERT INTO series_search_fts(
 			}
 		}
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func (s *Store) upsertBookFTSRowsLocked(ctx context.Context, rows []bookFTSRow, deletedRowIDs []int64, clearDirty []dirtyRowItem, deleteBeforeInsert bool) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var deleteFTSStmt *sql.Stmt
 	if deleteBeforeInsert || len(deletedRowIDs) > 0 {
@@ -1101,7 +1093,7 @@ INSERT INTO books_search_fts(rowid, name_fts) VALUES(?,?)`)
 			}
 		}
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 // NotifyBookSearchDirty wakes the search worker after a committed batch of book metadata writes.

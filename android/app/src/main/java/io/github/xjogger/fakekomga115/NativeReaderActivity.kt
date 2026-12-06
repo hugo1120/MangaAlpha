@@ -60,6 +60,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedInfo
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.data.ProgressUpdate
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -269,8 +270,17 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
         einkMode = intent.getBooleanExtra("einkMode", false)
         api = ReaderApi(session, AppBootstrapPrefs(this).deviceId())
+        ReaderPreferences.cachedIdentity(session)?.let { cached ->
+            api.seedIdentity(cached.userId, cached.isAdmin, cached.rolesKnown)
+        }
+        savedInstanceState?.getString("userId")?.let(api::seedUserId)
         incognito = intent.getBooleanExtra("incognito", false)
-        progress = ReaderProgress(api, incognito)
+        refreshDetail = savedInstanceState?.getBoolean("refreshDetail", false) ?: false
+        progress = ReaderProgress(this, api, incognito).apply {
+            savedInstanceState?.getString("changedProgress")?.let { raw ->
+                restoreSaved(parseSavedProgress(raw))
+            }
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = finish()
         })
@@ -545,9 +555,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             try {
                 val (loadedBook, pagesResponse) = coroutineScope {
                     val started = SystemClock.elapsedRealtime()
-                    var identified = false
                     val polling = launch {
-                        pollLoadStatus({ if (identified) api.loadStatus(id) else null }) { result ->
+                        pollLoadStatus({ if (api.userId != null || api.identified) api.loadStatus(id) else null }) { result ->
                             val loading = status?.takeIf { it.loading } ?: return@pollLoadStatus
                             val elapsed = SystemClock.elapsedRealtime() - started
                             val active = result?.takeIf { it.active }
@@ -561,12 +570,16 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                         }
                     }
                     try {
-                        api.identify()
-                        identified = true
-                        val configuration = async {
-                            if (settings == null) loadConfiguration(api.series(seriesId))
+                        val identifyDeferred = async {
+                            if (!api.identified) api.identify()
                         }
-                        val account = async {
+                        val seriesDeferred = async {
+                            if (settings == null) api.series(seriesId) else null
+                        }
+                        val rawSettingsDeferred = async {
+                            if (settings == null) fetchRawSettings() else null
+                        }
+                        val accountDeferred = async {
                             if (lowBandwidthState == null) {
                                 try {
                                     lowBandwidthState = withTimeoutOrNull(2_500) { api.fetchLowBandwidthState() }
@@ -579,12 +592,30 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                                 }
                             }
                         }
-                        val current = api.book(id)
+                        val bookDeferred = async { api.book(id) }
+                        val pagesDeferred = async {
+                            try {
+                                Result.success(api.pages(id))
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (error: Throwable) {
+                                Result.failure(error)
+                            }
+                        }
+
+                        identifyDeferred.await()
+                        progress?.replayPersisted()
+                        val current = bookDeferred.await()
                         if (current.seriesId != seriesId) throw IOException("Volume does not belong to series")
                         fetchedBook = current
-                        val availablePages = api.pages(id)
-                        configuration.await()
-                        account.await()
+                        val availablePages = pagesDeferred.await().getOrThrow()
+                        if (settings == null) {
+                            applyConfiguration(checkNotNull(seriesDeferred.await()), rawSettingsDeferred.await())
+                        } else {
+                            seriesDeferred.await()
+                            rawSettingsDeferred.await()
+                        }
+                        accountDeferred.await()
                         current to availablePages
                     } finally {
                         polling.cancel()
@@ -695,7 +726,21 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         renderViewer()
     }
 
-    private suspend fun loadConfiguration(series: ReaderSeries) {
+    private suspend fun fetchRawSettings(): JSONObject? = try {
+        api.settings()
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (error: ReaderHttpError) {
+        when {
+            error.status == 400 -> JSONObject()
+            error.status in SESSION_ERRORS -> throw error
+            else -> null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private suspend fun applyConfiguration(series: ReaderSeries, rawSettings: JSONObject?) {
         val metadata = series.data.optJSONObject("metadata") ?: JSONObject()
         seriesTitle = metadata.optString("title").ifBlank { series.data.optString("name") }
         readingDirection = SeriesReadingDirection.fromMetadata(
@@ -705,14 +750,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         )
 
         val preferences = NativeReaderSettings(api, seriesId, einkMode)
-        try {
-            preferences.load()
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (error: ReaderHttpError) {
-            if (error.status in SESSION_ERRORS) throw error
-        } catch (_: Exception) {
-            // The reader can continue with defaults while preferences are unavailable.
+        if (rawSettings != null) {
+            preferences.loadFrom(rawSettings)
         }
         settings = preferences
         refreshSettings()
@@ -800,13 +839,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
     }
 
-    private fun renderViewer(force: Boolean = false) {
+    private fun renderViewer(force: Boolean = false, layout: Configuration = resources.configuration) {
         val current = book ?: return
         val snapshot = config ?: return
         if (status != null || closing) return
         val mode = effectiveMode
         val webtoon = mode.isWebtoonType
-        val layout = resources.configuration
         val wideScreen = layout.orientation == Configuration.ORIENTATION_LANDSCAPE || layout.smallestScreenWidthDp >= 600
         val split = if (webtoon) snapshot.webtoonDualPageSplit else snapshot.dualPageSplit
         val doublePages = (mode == ReadingMode.LEFT_TO_RIGHT || mode == ReadingMode.RIGHT_TO_LEFT) && !split &&
@@ -917,7 +955,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun prefetchNext() {
         val current = book ?: return
         prefetch?.cancel()
-        val upcoming = pages.subList(page, minOf(page + 4, pages.size))
+        val upcoming = selectPrefetchPages(pages, page, viewer?.adjacentPreloadedPages.orEmpty())
+        if (upcoming.isEmpty()) {
+            prefetch = null
+            return
+        }
         prefetch = readerScope.launch {
             for (entry in upcoming) {
                 try {
@@ -1431,12 +1473,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
     }
 
-    private fun applyAppearance() {
+    private fun applyAppearance(configuration: Configuration = resources.configuration) {
         if (!::root.isInitialized || closing) return
         val snapshot = config
         val background = if (einkMode) AndroidColor.WHITE else snapshot?.background?.let {
-            if (it == ReaderBackground.AUTO) detectedBackground ?: it.fallbackColor(resources.configuration)
-            else it.fallbackColor(resources.configuration)
+            if (it == ReaderBackground.AUTO) detectedBackground ?: it.fallbackColor(configuration)
+            else it.fallbackColor(configuration)
         } ?: AndroidColor.BLACK
         root.setBackgroundColor(background)
 
@@ -1474,7 +1516,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val insets = WindowCompat.getInsetsController(window, root)
         insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         val darkIcons = einkMode || if (chromeVisible) {
-            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES
+            (configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES
         } else {
             AndroidColor.luminance(background) > .5f
         }
@@ -1511,8 +1553,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        renderViewer()
-        applyAppearance()
+        renderViewer(layout = newConfig)
+        applyAppearance(newConfig)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1526,6 +1568,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (::api.isInitialized && !api.session.current()) {
             finish()
             return
+        }
+        if (::api.isInitialized && api.userId != null) {
+            progress?.replayPersisted()
         }
         val current = book
         if (ready && current != null && status == null && selectedPage == page) {
@@ -1553,6 +1598,14 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             outState.putString("pageHalf", anchor.half.name)
             outState.putBoolean("sessionLowBandwidth", sessionLowBandwidth)
             outState.putBoolean("dismissedForBook", dismissedForBook)
+        }
+        if (::api.isInitialized) {
+            api.userId?.let { outState.putString("userId", it) }
+        }
+        outState.putBoolean("refreshDetail", refreshDetail)
+        val changed = progress?.changed.orEmpty()
+        if (changed.isNotEmpty() && !incognito) {
+            outState.putString("changedProgress", serializeSavedProgress(changed))
         }
         super.onSaveInstanceState(outState)
     }
@@ -1599,7 +1652,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private fun deliverResult() {
         val changed = progress?.changed.orEmpty()
-        if (!launchWeb && changed.isEmpty() && !refreshDetail) return
+        val hasPending = progress?.hasPending == true && !incognito
+        if (!launchWeb && changed.isEmpty() && !refreshDetail && !hasPending) return
         val result = Intent()
         val currentBookId = book?.id ?: openingBookId
         if (currentBookId != null) {
@@ -1612,17 +1666,15 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             }
         }
         if (changed.isNotEmpty() && !incognito) {
-            val updates = JSONArray()
-            changed.toList().takeLast(64).forEach {
-                updates.put(JSONObject().put("bookId", it.book.id).put("seriesId", it.book.seriesId)
-                    .put("page", it.page).put("total", it.total).put("completed", it.completed))
-            }
-            result.putExtra("progress", updates.toString())
+            result.putExtra("progress", serializeSavedProgress(changed))
         }
         if (refreshDetail) {
             result.putExtra("refresh", true)
         }
-        if ((changed.isNotEmpty() && !incognito) || refreshDetail) {
+        if (hasPending) {
+            result.putExtra("syncPending", true)
+        }
+        if ((changed.isNotEmpty() && !incognito) || refreshDetail || hasPending) {
             result.putExtra("userId", api.userId)
         }
         setResult(RESULT_OK, result)
@@ -1675,4 +1727,34 @@ internal fun readerHalfNumber(spec: ViewerSpec?, half: PageHalf): Int? = when {
     spec == null || !spec.dualPageSplit || half == PageHalf.FULL -> null
     half == spec.pageHalves().first() -> 1
     else -> 2
+}
+
+internal fun selectPrefetchPages(
+    pages: List<ReaderPage>,
+    currentPage: Int,
+    skipPages: Set<Int>,
+    maxCount: Int = 4,
+): List<ReaderPage> {
+    if (pages.isEmpty() || maxCount <= 0) return emptyList()
+    val startIndex = currentPage.coerceIn(0, pages.size)
+    return pages.asSequence()
+        .drop(startIndex)
+        .filter { it.number !in skipPages }
+        .take(maxCount)
+        .toList()
+}
+
+internal fun serializeSavedProgress(entries: Collection<ProgressUpdate>): String {
+    val updates = JSONArray()
+    entries.toList().takeLast(64).forEach { updates.put(it.toJson()) }
+    return updates.toString()
+}
+
+internal fun parseSavedProgress(raw: String): List<ProgressUpdate> {
+    val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+    return buildList {
+        for (index in 0 until array.length()) {
+            array.optJSONObject(index)?.let(ProgressUpdate::fromJson)?.let(::add)
+        }
+    }
 }

@@ -421,3 +421,97 @@ func TestCacheEvictionRejectsSymlinkOutsideRoot(t *testing.T) {
 		t.Fatalf("external file was changed: %v", err)
 	}
 }
+
+func TestGetFreshNonBlockingUnderSQLiteLockAndThrottledFlush(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "cache-nonblock.db")
+	store, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	dir := t.TempDir()
+	seedMgr, err := New(store, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "range:nonblock"
+	if err := seedMgr.Put(ctx, TypeRange, key, []byte("payload-bytes"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedMgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE cache_entries SET last_access_at='2000-01-01T00:00:00Z' WHERE cache_key=?`, key); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a fresh Manager so the key is not yet in the 5-minute throttle map.
+	mgr, err := New(store, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an exclusive SQLite write lock so any synchronous UPDATE in GetFresh would block or fail.
+	locker, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(0)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	lockTx, err := locker.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockTx.Rollback()
+
+	// With a short deadline while SQLite holds an exclusive write lock, a disk hit MUST
+	// return (data, true, nil) immediately without waiting for SQLite or timing out.
+	shortCtx, cancelShort := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancelShort()
+	started := time.Now()
+	got, hit, err := mgr.GetFresh(shortCtx, TypeRange, key, time.Hour)
+	if err != nil || !hit || string(got) != "payload-bytes" {
+		t.Fatalf("GetFresh under SQLite write lock: hit=%v data=%q err=%v", hit, got, err)
+	}
+	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+		t.Fatalf("GetFresh blocked for %s under SQLite write lock", elapsed)
+	}
+
+	// Release lock and Close() to flush the throttled last_access_at asynchronously.
+	if err := lockTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var updatedAccess string
+	if err := store.DB().QueryRowContext(ctx, `SELECT last_access_at FROM cache_entries WHERE cache_key=?`, key).Scan(&updatedAccess); err != nil {
+		t.Fatal(err)
+	}
+	if updatedAccess == "2000-01-01T00:00:00Z" || updatedAccess == "" {
+		t.Fatalf("expected Close() to flush throttled last_access_at, still %q", updatedAccess)
+	}
+
+	// Verify throttle suppresses immediate re-touch within the 5-minute window.
+	mgr2, err := New(store, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr2.Close()
+	if _, hit, err := mgr2.GetFresh(ctx, TypeRange, key, time.Hour); err != nil || !hit {
+		t.Fatalf("first GetFresh on mgr2: hit=%v err=%v", hit, err)
+	}
+	mgr2.touchMu.Lock()
+	clear(mgr2.touchPending) // Simulate flushed state while keeping touchLast throttle timestamp.
+	mgr2.touchMu.Unlock()
+	if _, hit, err := mgr2.GetFresh(ctx, TypeRange, key, time.Hour); err != nil || !hit {
+		t.Fatalf("second GetFresh on mgr2: hit=%v err=%v", hit, err)
+	}
+	mgr2.touchMu.Lock()
+	pendingAfterThrottle := len(mgr2.touchPending)
+	mgr2.touchMu.Unlock()
+	if pendingAfterThrottle != 0 {
+		t.Fatalf("expected throttled second GetFresh to skip pending queue, got %d pending", pendingAfterThrottle)
+	}
+}

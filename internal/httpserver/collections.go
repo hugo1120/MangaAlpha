@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -215,6 +214,9 @@ func (s *Server) komgaCollectionThumbnail(w http.ResponseWriter, r *http.Request
 		return
 	}
 	seriesID, err := s.store.CollectionFirstVisibleSeriesID(r.Context(), id)
+	if writeThumbnailCanceled(w, r, err) {
+		return
+	}
 	if err != nil || seriesID == "" {
 		s.writeKomgaThumbnailFallback(w, r, nil)
 		return
@@ -482,6 +484,9 @@ func (s *Server) komgaReadListThumbnail(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	seriesID, err := s.store.ReadListFirstVisibleSeriesID(r.Context(), id)
+	if writeThumbnailCanceled(w, r, err) {
+		return
+	}
 	if err != nil || seriesID == "" {
 		s.writeKomgaThumbnailFallback(w, r, nil)
 		return
@@ -512,11 +517,17 @@ func (s *Server) komgaBookReadLists(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveSeriesThumbOrPlaceholder(w http.ResponseWriter, r *http.Request, seriesID string) {
+	if writeThumbnailCanceled(w, r, nil) {
+		return
+	}
 	if s.thumbs == nil {
 		s.writeKomgaThumbnailFallback(w, r, nil)
 		return
 	}
 	data, ok, err := s.thumbs.GetForThumbnail(r.Context(), seriesID)
+	if writeThumbnailCanceled(w, r, err) {
+		return
+	}
 	if err != nil || !ok {
 		// Preserve the default fallback for collection, read list and OPDS covers.
 		if r.URL.Query().Get("placeholder") != "0" {
@@ -525,10 +536,7 @@ func (s *Server) serveSeriesThumbOrPlaceholder(w http.ResponseWriter, r *http.Re
 		s.writeKomgaThumbnailFallback(w, r, err)
 		return
 	}
-	w.Header().Set("Content-Type", data.MediaType)
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("Content-Length", strconv.Itoa(len(data.Bytes)))
-	_, _ = w.Write(data.Bytes)
+	s.writeKomgaCover(w, r, data)
 }
 
 func (s *Server) komgaAuthorsV2(w http.ResponseWriter, r *http.Request) {

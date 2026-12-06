@@ -480,18 +480,13 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 }
 
 func (s *Service) markTankobonBackfillComplete(ctx context.Context, archiveDB *sql.DB, signature string) error {
-	tx, err := s.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `
+	return s.withArchiveTx(ctx, archiveDB, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
 INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
-WHERE settings.value<>excluded.value`, settingArchiveSyncedBooksDump, signature, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+WHERE settings.value<>excluded.value`, settingArchiveSyncedBooksDump, signature, time.Now().UTC().Format(time.RFC3339Nano))
 		return err
-	}
-	return s.commitForArchive(tx, archiveDB)
+	})
 }
 
 func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, hasISBN bool, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations, clearCompletion bool) (int, int, error) {
@@ -528,50 +523,48 @@ func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB,
 }
 
 func (s *Service) commitTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, targets map[string]tankobonSeriesRow, before []tankobonBookRow, updates []tankobonBookUpdate, clearCompletion bool) error {
-	tx, err := s.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	// Revalidate all inputs that can change the match or its allowed fields
-	// after the outside-transaction read, including concurrent manual edits.
-	current, err := loadTankobonBookBatch(ctx, tx, targets)
-	if err != nil {
-		return err
-	}
-	if !slices.Equal(before, current) {
-		return database.ErrMetadataChanged
-	}
-	visible, searchDirty, err := writeTankobonBookUpdates(ctx, tx, updates)
-	if err != nil {
-		return err
-	}
-	if visible {
-		if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1 WHERE id=1`); err != nil {
+	var searchDirty bool
+	err := s.withArchiveTx(ctx, archiveDB, func(tx *sql.Tx) error {
+		// Revalidate all inputs that can change the match or its allowed fields
+		// after the outside-transaction read, including concurrent manual edits.
+		current, err := loadTankobonBookBatch(ctx, tx, targets)
+		if err != nil {
 			return err
 		}
-	}
-	if clearCompletion {
-		// A forced pass for the same dump must also resume after a partial write.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key=?`, settingArchiveSyncedBooksDump); err != nil {
+		if !slices.Equal(before, current) {
+			return database.ErrMetadataChanged
+		}
+		visible, dirty, err := writeTankobonBookUpdates(ctx, tx, updates)
+		if err != nil {
 			return err
 		}
-	}
-	err = s.commitForArchive(tx, archiveDB)
+		searchDirty = dirty
+		if visible {
+			if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1 WHERE id=1`); err != nil {
+				return err
+			}
+		}
+		if clearCompletion {
+			// A forced pass for the same dump must also resume after a partial write.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key=?`, settingArchiveSyncedBooksDump); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err == nil && searchDirty {
 		s.store.NotifyBookSearchDirty()
 	}
 	return err
 }
 
-func (s *Service) commitForArchive(tx *sql.Tx, archiveDB *sql.DB) error {
+func (s *Service) withArchiveTx(ctx context.Context, archiveDB *sql.DB, fn func(*sql.Tx) error) error {
 	s.archive.mu.RLock()
 	defer s.archive.mu.RUnlock()
 	if s.archive.db != archiveDB {
 		return errors.New("Bangumi archive changed during tankobon backfill")
 	}
-	return tx.Commit()
+	return s.store.WithTx(ctx, fn)
 }
 
 func writeTankobonBookUpdates(ctx context.Context, tx *sql.Tx, updates []tankobonBookUpdate) (visible, searchDirty bool, err error) {

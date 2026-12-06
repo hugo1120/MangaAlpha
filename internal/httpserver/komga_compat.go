@@ -214,44 +214,37 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 // Android reader preferences preserve JSON field types. The legacy WebUI merge
 // uses string fields. Read and write the Android value in the same SQLite transaction.
 func (s *Server) mergeAndroidReaderSetting(ctx context.Context, key string, changes map[string]json.RawMessage) error {
-	tx, err := s.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	userID := database.UserIDFromContext(ctx)
-	var current string
-	err = tx.QueryRowContext(ctx, "SELECT value FROM client_settings WHERE user_id=? AND key=?", userID, key).Scan(&current)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(current), &fields) != nil || fields == nil {
-		fields = make(map[string]json.RawMessage)
-	}
-	for field, value := range changes {
-		if string(value) == "null" {
-			delete(fields, field)
-		} else {
-			fields[field] = value
+	return s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		userID := database.UserIDFromContext(ctx)
+		var current string
+		err := tx.QueryRowContext(ctx, "SELECT value FROM client_settings WHERE user_id=? AND key=?", userID, key).Scan(&current)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
-	}
-	value, err := json.Marshal(fields)
-	if err != nil {
-		return err
-	}
-	if len(value) > maxClientSettingValueLength {
-		return database.ErrClientSettingTooLarge
-	}
-	_, err = tx.ExecContext(ctx, `
+		var fields map[string]json.RawMessage
+		if json.Unmarshal([]byte(current), &fields) != nil || fields == nil {
+			fields = make(map[string]json.RawMessage)
+		}
+		for field, value := range changes {
+			if string(value) == "null" {
+				delete(fields, field)
+			} else {
+				fields[field] = value
+			}
+		}
+		value, err := json.Marshal(fields)
+		if err != nil {
+			return err
+		}
+		if len(value) > maxClientSettingValueLength {
+			return database.ErrClientSettingTooLarge
+		}
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO client_settings(user_id,key,value,allow_unauthenticated,updated_at) VALUES(?,?,?,0,?)
 ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value,allow_unauthenticated=0,updated_at=excluded.updated_at`,
-		userID, key, string(value), time.Now().UTC().Format(time.RFC3339Nano))
-	if err != nil {
+			userID, key, string(value), time.Now().UTC().Format(time.RFC3339Nano))
 		return err
-	}
-	return tx.Commit()
+	})
 }
 
 func validateClientSetting(key string, value *string) error {

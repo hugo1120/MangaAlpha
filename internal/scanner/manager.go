@@ -1083,15 +1083,7 @@ WHERE id=? AND cancel_requested=0`,
 
 func (m *Manager) writeTx(ctx context.Context, write func(*sql.Tx) error) error {
 	return database.RetryOnBusyDefault(ctx, func() error {
-		tx, err := m.store.DB().BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		if err := write(tx); err != nil {
-			return err
-		}
-		return tx.Commit()
+		return m.store.WithTx(ctx, write)
 	})
 }
 

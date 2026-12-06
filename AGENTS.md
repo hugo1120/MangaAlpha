@@ -1,38 +1,47 @@
 # AGENTS.md
 
-本文档面向 AI 编程助手、书库管理 Agent 以及参与二次开发与 PR 贡献的开发者。
-- 若你是参与代码修改的 **贡献者 / AI 编程助手**，开始修改前请先阅读 `CONTRIBUTING.md`、`README.md`、`SECURITY.md`、`docs/ARCHITECTURE.md`、`docs/METADATA_SOURCES.md` 与 `docs/AGENT_API.md`。
-- 若你是通过 HTTP 接口管理运行中书库的 **运维 / 整理 Agent**，请直接阅读 `docs/AGENT_API.md` 并请求 `GET /api/agent/v1/manifest`。
+本文档面向参与代码修改的 **开发者 / AI 编程助手**，以及通过 HTTP 接口治理运行中书库的 **运维 / 整理 Agent**。
+- **修改代码前**：先阅读 `CONTRIBUTING.md`、`SECURITY.md`、`docs/ARCHITECTURE.md`、`docs/INVARIANTS.md` 与所在子目录的就近 `AGENTS.md`。
+- **HTTP 运维 Agent**：直接阅读 `docs/AGENT_API.md` 并请求 `GET /api/agent/v1/manifest`。
 
-## 项目目标与核心约束
+## 五道防线契约闭环（必读）
 
-这是一个轻量、纯 Go（`CGO_ENABLED=0`）自包含的 Komga / OPDS 兼容漫画服务端，内置响应式书架、简体中文网页阅读器、Bangumi 元数据刮削与单向进度追踪器、完整多用户分权隔离体系与 Agent 管理接口，支持 115 Open API、服务器本地 / SMB 挂载目录、WebDAV（CloudDrive2 / OpenList / NAS）与联合库（OverlayFS 分层叠加）四类书库形态。核心约束：
+1. **改前必查不变量**：修改任意子系统前，**必须**先查阅 [docs/INVARIANTS.md](docs/INVARIANTS.md) 对应故障域章节，以及当前目录的就近 `AGENTS.md`（`internal/database/AGENTS.md`、`internal/httpserver/AGENTS.md`、`web/reader/AGENTS.md`、`android/AGENTS.md`）。
+2. **新增隐藏假设必同步落盘**：若改动引入任何新的隐藏假设（缓存键格式、触发器列集合、只读路径懒写回、连接池并发预算、联合库属性传播、跨层事件或桥接钩子），**必须在同一提交**更新 `docs/INVARIANTS.md` 并补齐可执行门禁单测（Go 门禁见 `internal/httpserver/invariants_gate_test.go`，前端门禁见 `scripts/invariants-gate.test.cjs`）。
+3. **跨层回归验证**：涉及阅读器、详情页、电纸书、手势或 Kobo 的改动，除单元测试外须在本地或 `Extended Verification` 工作流验证 `web/reader/*.e2e.py` 全套 5 项 Playwright 端到端用例。
 
-1. **零隐式拆包与扫描只读目录结构 + 空挂载点保护（核心铁律，所有后续开发必须严格遵守）**：
-   - **扫库阶段**只列出 115 / 本地（含 SMB）/ WebDAV 的目录和文件名、大小、时间等元数据，绝不读取归档内部字节。
-   - **初始元数据与封面**一律只从离线数据库（Bangumi 离线索引、Komga `database.sqlite`、开放离线包等）及已缓存记录获取。
-   - **严禁在扫库、离线元数据刮削、书架浏览或详情加载过程中隐式打开或读取任何漫画归档字节（包括本地与 SMB 挂载书库）**。一切必须读取归档内部字节才能获得的信息（页索引、`ComicInfo.xml`、归档第 1 页封面等），只允许在「**用户真正打开/阅读该文件时顺带按需缓存**」，或「**管理员显式触发批量任务 / 主动开启的可选定时选项**」中执行。
-   - 对于已有书籍记录的本地/SMB 与 WebDAV 书库，若根目录扫描返回 `0` 项（如 SMB 断连未挂载），必须拒绝提交扫描以保护历史数据。
-2. **严格按需流式读取（含加密归档）**：115 与 WebDAV 仅在用户真正打开阅读具体漫画归档（或显式批量维护任务）时通过 HTTP Range 分块读取（WebDAV 同时对 `PROPFIND` 与 `Range` 实施令牌桶限速）；本地与 SMB 挂载目录同样遵循上述零隐式拆包铁律，真正读文件时直接通过 `*os.File`（`io.ReaderAt`）随机读取，自动跳过 Range 分块磁盘缓存。ZIP（ZipCrypto / WinZip AES）与非固实 RAR4/RAR5 加密包同样保持纯 Go 按页流式解密，严禁整包下载。
-3. **多用户分权与强制鉴权（1 主管理员 + N 普通用户）**：
-   - 未完成首次主管理员设密前，除 `/health`、`/setup`、公开静态资源与初始 Claim 端点外拒绝一切业务请求；设密完成后永久关闭初始化入口。
-   - API 统一支持 Session Cookie、`HTTP Basic Auth`、`Authorization: Bearer <key>` 与 `X-API-Key: <key>`；状态变更请求对浏览器 Session 与 Basic Auth 实施同源 CSRF 校验，SPA 与内置阅读器写请求附带 `X-FK115-User-Id` 校验防切号错写。
-   - 普通用户仅由管理员在 `/admin` 创建（禁止自助注册、禁止自行改用户名）；所有后台管理接口、元数据写接口、书库/存储源/任务/日志、明文加密密码本及 `/api/agent/v1/*` 必须受 `requireAdmin` 严格 `403` 拦截。
-   - 新增或修改任何与用户相关的 SQL/HTTP/SSE 逻辑时，必须严格遵守 `database.UserScope`（`user_id`、`AllowsLibrary`、`AllowNSFW` / `ShowNSFW`）隔离：阅读进度、进度重置墓碑、阅读历史、在读列表、收藏夹、阅读列表、客户端设置、内置阅读器 `localStorage`、SSE 推送、会话、API Key、油猴配对与 Bangumi 追踪器均按用户完全隔离；空书库白名单必须 fail-closed（返回空结果，严禁回退为不过滤）。
-4. **隐藏书库、联合库与 NSFW 分级隔离**：
-   - **隐藏书库（`libraries.enabled = 0`）**：保留全部数据库记录与缓存，但在前台书架、Komga 客户端、OPDS、阅读器直链（统一返回 `404`）及扫描/刮削任务中完全隔离，隐藏瞬间自动取消该库进行中任务。
-   - **联合库（`provider_type = 'union'`）**：成员物理库对前台隐藏；对无成员库授权的普通用户不得在响应中暴露受限成员库元信息；任意物理源为 NSFW 时（未锁定 `nsfw_lock`），联合库系列必须保守继承 `is_nsfw = 1`。
-   - **NSFW 分级与按账号控制**：Bangumi 命中条目**仅**依据官方布尔字段 `nsfw == true` 标记 `is_nsfw`（严禁将 `nsfw == false` 但带用户标签的普通条目误判为 NSFW），`gallery_v1` 离线图库源仅当 `category`（忽略大小写）严格等于 `"Non-H"` 时判为非 NSFW，未匹配条目辅助识别显式成人路径词；所有自动批量刮削与增量同步（含全量重刮）均须保护 `match_origin IN ('manual', 'agent')`、存量升级绑定与 `*Lock` 字段锁；普通用户仅在 `allow_nsfw = 1 && show_nsfw = 1` 时可见 NSFW 作品。
-5. **保持 100% 纯 Go 无 CGO + 跨平台兼容**：必须同时兼容 Linux、macOS、Windows（`-H=windowsgui` 系统托盘模式）与 Android `gomobile` 原生封装。
-6. **数据库迁移与大库性能约束**：
-   - 所有 Schema 变更必须在 `internal/database/migrations.go` 中做到幂等、事务安全、保留既有主管理员数据与 `collections.rowid` 等兼容约束，并补充存量旧库升级单测；SQLite 主库 DSN 保持 WAL + `_txlock=immediate` 使并发写事务正确遵守 `busy_timeout`。
-   - 真实部署可达 10 万系列 / 50 万+单册，避免在热路径引入 N+1 查询、全表扫描或未分批的大 `IN (...)`。
+## 核心架构铁律
 
-## 开发与构建命令
+1. **零隐式拆包与空挂载点保护**：
+   - 扫库只读取 115 / 本地（含 SMB）/ WebDAV 的目录层级、文件名、大小与修改时间，**严禁读取归档内部字节**；初始元数据与封面仅取自离线数据库与已缓存记录。
+   - **严禁**在扫库、离线刮削、书架浏览、详情加载、Kobo `library/sync` 或 `HEAD /download` 中隐式打开漫画归档或触发整包转码；归档内部字节仅允许在「用户真正阅读/下载」或「管理员显式任务/主动开启的可选定时项」中按需读取。
+   - 对已有书籍的本地/SMB 与 WebDAV 书库，根目录返回 `0` 项时必须拒绝提交扫描以防断连清空历史数据。
+2. **按需流式读取（含加密与 EPUB/PDF）**：
+   - 115 与 WebDAV 仅按 HTTP `Range` 分块流式读取（WebDAV 对 `PROPFIND` 与 `Range` 统一限速）；本地/SMB 直接通过 `*os.File` 随机读取并跳过 Range 磁盘缓存；ZIP（ZipCrypto/WinZip AES）、非固实 RAR4/RAR5、PDF 与无 DRM `.epub`/`.kepub.epub` 均保持纯 Go 按页流式读取，严禁静默整包下载。
+3. **多用户 RBAC 与 `UserScope` Fail-Closed 隔离**：
+   - 首次主管理员设密前仅开放 `/health`、`/setup`、公开静态资源与 Claim 端点，完成后永久关闭初始化入口；普通用户仅由管理员在 `/admin` 创建（禁止自助注册与自行改名）。
+   - 后台管理、元数据写接口、书库/存储源/任务/日志、明文加密密码本及 `/api/agent/v1/*` 必须经 `requireAdmin` 返回 `403`；浏览器 Session / Basic Auth 写请求实施同源 CSRF 校验，SPA/阅读器写请求校验 `X-FK115-User-Id`。
+   - 一切用户相关 SQL / HTTP / SSE / 缓存逻辑必须严格受 `database.UserScope`（`user_id`、`AllowsLibrary`、`AllowNSFW` / `ShowNSFW`）约束；空书库白名单必须 fail-closed 返回空结果，严禁回退为不过滤。
+4. **隐藏书库、联合库与 NSFW 隔离**：
+   - **隐藏书库（`enabled = 0`）**：保留记录与缓存，但对前台、Komga、OPDS、阅读器直链（返回 `404`）与任务彻底隔离，隐藏/删除瞬间取消进行中任务。
+   - **联合库（`provider_type = 'union'`）**：成员物理库对前台隐藏，不得向无权用户暴露成员库信息；任意物理源为 NSFW 且未锁定 `nsfw_lock` 时保守继承 `is_nsfw = 1`。
+   - **NSFW 分级**：Bangumi 仅按官方 `nsfw == true` 标记，`gallery_v1` 仅当 `category` 严格等于 `"Non-H"`（忽略大小写）判为非 NSFW，未匹配条目辅以显式路径词；自动刮削与增量同步必须保护 `match_origin IN ('manual','agent')`、存量绑定与 `*Lock` 字段锁；普通用户仅 `allow_nsfw = 1 && show_nsfw = 1` 可见。
+5. **100% 纯 Go（`CGO_ENABLED=0`）与跨平台兼容**：同时兼容 Linux、macOS、Windows（`-H=windowsgui` 托盘）与 Android `gomobile` 原生封装，禁止引入 CGO 依赖。
+6. **幂等迁移与大库性能（10 万系列 / 50 万+单册）**：
+   - 所有 Schema 变更必须在 `internal/database/migrations.go` 幂等且事务安全，保留主管理员、`115` 既有 ID 公式与 `collections.rowid` 等兼容约束；主库保持 WAL + `_txlock=immediate` 并统一经 `WithTx`/`beginTx` 管理写事务。
+   - 避免热路径 N+1、全表扫描、`zip_indexes.index_json` 溢出页扫描与未分批的大 `IN (...)`。
+
+## 安全与前端红线
+
+- **零隐私泄露**：严禁将真实 Token、密码、Cookie、API Key、`downurl`、内网 IP、本机路径或私有域名写入日志、代码、测试或文档。
+- **响应缓存边界**：受保护页图仅在 `?u=<userId>` 匹配的非 `/raw` 请求启用浏览器私有缓存；裸页图、`/raw`、占位回退图与 `u` 不匹配请求必须 `Cache-Control: private, no-store`；未登录态与公开接口不得暴露版本号或代号（详见 `SECURITY.md`）。
+- **前端样式与轮询**：全部颜色走 `static/ui/app.css` 双主题 CSS 变量，复用既有组件，不引入外部 UI 库/CDN，保证桌面与 `360px ~ 390px` 竖屏双主题无横向溢出；空闲状态严禁无条件轮询。
+
+## 开发与验证命令
 
 ```bash
 bash scripts/build-reader.sh
-node --check internal/httpserver/static/ui/app.js
+node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/eink/eink.js
 node --test scripts/*.test.cjs
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v
 gofmt -w cmd internal
@@ -43,40 +52,19 @@ CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
 CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
 ```
 
-提示：若本地缺少 Go / Node / Playwright / Android 工具链，可直接在个人 Fork 开启 GitHub Actions 运行零 Secret 依赖的 `CI`、`Android` 与手动触发的 `Performance Benchmark` 工作流（详见 `CONTRIBUTING.md` 与 `scripts/perf/README.md`）。
+> `internal/httpserver/static/reader_dist/` 产物已由 `.gitignore` 忽略（保留 `placeholder.txt` 支持纯 Go 测试）；改动 `web/reader/` 或正式打包前须先运行 `bash scripts/build-reader.sh`。缺少本地工具链时可在个人 Fork 启用零 Secret 的 `CI`、`Android` 与 `Performance Benchmark` 工作流。
 
-注意：`internal/httpserver/static/reader_dist/` 的编译产物已被 `.gitignore` 忽略（仅保留 `placeholder.txt` 使无前端产物的纯 Go 单测可直接编译）。改动 `web/reader/` 或正式打包二进制/镜像前必须先运行 `bash scripts/build-reader.sh`（或 `make build`）。
+## 目录索引
 
-## 目录职责
-
-- `cmd/server`：CLI 参数、Windows 系统托盘（`tray_windows.go`）、信号处理和进程生命周期。
-- `cmd/perfseed` + `internal/perfbench` + `scripts/perf`：纯合成大库性能回归测试套件（`smoke`/`medium`/`c1` 50 万卷合成生成器、Go HTTP 分位数基准、回环 Mock WebDAV/Range 与 Playwright LAN/WAN 跨版本交错对比；详见 `scripts/perf/README.md`）。
-- `internal/app`：组装数据库、115、WebDAV、Bangumi、扫描器、流水线、缓存、归档、缩略图、维护与 HTTP 服务，暴露 `Start()` / `ListenAddr()` / `Shutdown()` / `Close()`。
-- `internal/buildinfo`：版本号与 3.x 大版本代号元信息。
-- `internal/database`：SQLite schema、幂等升级迁移、多用户与权限表（`users.go`）、鉴权哈希（`argon2id` + `SHA-256`）、多存储源、联合库（`union.go`）、目录搜索与无内容 FTS5 索引（`catalog.go` / `search.go`）、多源元数据配置与顺延链表（`metadata_sources.go`）、已落库分卷元数据的系列聚合（`series_books_metadata.go`）、收藏夹与阅读列表（`collections.go`）、阅读进度与历史墓碑（`progress.go`）、OPDS 映射（`opds.go`）、书架缓存（`shelf_cache.go`）。
-- `internal/cjk`：基于 OpenCC 开放词典生成的 4,543 组繁简/异体字/日文新字体搜索折叠字表。
-- `internal/oneonefive`：115 Open SDK 封装、Token 自动刷新、限速、目录列表与 `downurl` 获取。
-- `internal/localfs`：本地与 SMB 挂载目录校验、免多余 `stat` 高效遍历、系统垃圾文件过滤与目录浏览。
-- `internal/webdav`：多账号 WebDAV `PROPFIND` 目录遍历、连接测试、全局请求限速（含 `FetchRange`）与 HTTP `Range` 读取。
-- `internal/scanner`：多存储源统一递归扫描、空挂载点防清空保护、普通模式与 One-Shots 事务暂存转换。
-- `internal/pipeline`：单库与联合库定时/手动自动化流水线调度（扫库 → 联合刷新 → 多源增量刮削 → 补封面）。
-- `internal/archive`：统一归档打开器（115/WebDAV 走 `RemoteReaderAt` + Range 缓存；本地/SMB 文件走原生 `*os.File`）及普通/加密 ZIP、RAR 索引与单页流式解压。
-- `internal/bangumi`：目录名清洗器、`bangumi/Archive` 多源离线 SQLite 索引库与定时更新、`api.bgm.tv` 实时授权客户端（含 NSFW 5 道防泄露防线）、独立代理与每用户 Bangumi OAuth/PAT 单向进度追踪器。
-- `internal/extmeta`：声明式元数据市场（`mangaalpha-repo-v1`）、纯 Go 流式解压（`.zst`/`.gz`/`.zip`）、只读双规范离线 SQLite（`mangaalpha_meta_v1` / `gallery_v1`）+ Sidecar FTS5/SHA-1 索引、标签翻译词典、社区脱敏映射包、包内 `ComicInfo.xml`/`galleryinfo.txt` 解析、防 SSRF（兼容透明代理 Fake-IP）客户端与限速熔断外部封面缓存。
-- `internal/cache`：Range block 与已解压页面的磁盘缓存与 LRU 淘汰。
-- `internal/thumbnail`：封面服务（`auto`/`bangumi`/`book` 优先级与按需 `singleflight` 懒缓存）及批量首卷封面任务。
-- `internal/maintenance`：Series / Book 手动索引与封面维护任务。
-- `internal/diagnostics`：全平台脱敏诊断日志缓冲与导出。
-- `internal/updater`：跨平台 24 小时版本更新检测。
-- `internal/httpserver`：鉴权与多用户 RBAC 中间件（`auth.go` / `security.go` / `users.go`）、内置书架与 `/admin` / `/account` SPA（`static/ui/`）、内置阅读器静态托管（`static/reader_dist/`）、管理 API（`/admin/api`）、Agent API（`agent.go` / `agent_extmeta.go`，扩展源发现、绑定与多源刮削调度）、Komga v1/v2 兼容 API（`komga*.go` / `collections.go` / `sse.go`）与双入口 OPDS v1.2 / OPDS-PSE（`opds.go`）。
-- `web/reader` + `scripts/build-reader.sh`：基于上游 `Suwayomi-WebUI`（MPL-2.0）的简体中文 `/reader/*` Komga REST 宿主适配层（`KomgaHostBridge.ts` + `apply-host.py`）与确定性构建脚本。
-- `mobile` + `android`：官方 Android 客户端，支持直接连接远端服务器或通过 `gomobile` 启动本机服务。包含 SAF 目录授权、无原生顶栏的 WebView 书架、原生设置与基于 Mihon 的 Compose 阅读器（`android.reader.*` 设置命名空间）。
-
-## 安全与红线规则
-
-- 绝不把真实 Token、WebDAV 密码、代理密码、压缩包明文密码、Session Cookie、API Key、真实 `downurl` 或私人共享目录路径写入日志、代码或测试夹具。
-- 绝不在本公开仓库中引入任何私有仓库域名、内网 IP、本机用户名路径或内部业务标识。
-- 已有 `115` 书库的 `Library` / `Series` / `Book` ID 生成公式不可更改，确保旧版数据库无缝原地升级。
-- 受权限保护的漫画正文页图仅在 `?u=<userId>` 与当前账号匹配的非 `/raw` 请求中启用浏览器私有缓存。裸页图、`/raw`、占位回退图与用户作用域不匹配的页图或封面响应须携带 `Cache-Control: private, no-store`。真实封面缓存规则详见 `SECURITY.md`。未登录态与公开只读接口不得暴露服务端版本号或代号。
-- 前端 UI 改动必须与 `internal/httpserver/static/ui/app.css` 视觉体系保持一致：全部颜色走现有暗/亮双主题 CSS 变量（不硬编码色值）、复用既有 `.card`/`.btn`/`.badge`/`.data-table`/`openModal`/`toast` 组件、不引入外部 UI 库或 CDN，且保证桌面与手机竖屏（`360px ~ 390px`）双主题无横向溢出。
-- 前端任务进度严禁在空闲状态下无条件轮询刷屏；仅当存在 `queued`/`running` 任务且页面处于前台可见状态时才按需轮询。
+- `docs/INVARIANTS.md`：六大故障域架构不变量与隐藏假设台账（改动前必读）。
+- `cmd/server` / `cmd/perfseed`：服务端入口（含 Windows 托盘）与 50 万卷合成基准生成器。
+- `internal/app`：全服务组装、`Start()`/`Shutdown()`/`Close()` 资源生命周期编排。
+- `internal/buildinfo`：版本号、大版本代号（`v4.x` / 历史 `v3.x`）与稳定版判定。
+- `internal/database`（含就近 `AGENTS.md`）：SQLite schema/迁移、`WithTx`、RBAC、`UserScope`、联合库、FTS5、书架缓存与进度墓碑。
+- `internal/archive` / `internal/cache`：统一归档流式打开器（ZIP/RAR/PDF/EPUB）、加密解密、Range/页缓存与异步访问时间落盘。
+- `internal/oneonefive` / `internal/localfs` / `internal/webdav` / `internal/scanner` / `internal/pipeline`：四类存储源遍历、限速、扫库与流水线。
+- `internal/bangumi` / `internal/extmeta` / `internal/cjk`：Bangumi 离线/实时检索与追踪、多源元数据市场/Sidecar、SSRF 防护与 OpenCC 繁简折叠。
+- `internal/thumbnail` / `internal/kobo` / `internal/maintenance` / `internal/diagnostics` / `internal/updater`：封面服务与单飞池、Kobo 同步与纯 Go KePub 转换、维护任务、脱敏诊断与自升级。
+- `internal/httpserver`（含就近 `AGENTS.md`）：鉴权与 CSRF、模块化书架 SPA（`static/ui/src/`）、电纸书壳（`static/eink/`）、管理/Agent/Komga/OPDS/Kobo 接口。
+- `web/reader`（含就近 `AGENTS.md`）：基于 `Suwayomi-WebUI` 的简体中文 `/reader/*` 宿主适配与 5 套 Playwright E2E 脚本。
+- `mobile` + `android`（含就近 `AGENTS.md`）：官方 Android 客户端（远端/本机 `gomobile` 双模式、SAF、WebView 代理与 Mihon Compose 原生阅读器）。

@@ -243,6 +243,20 @@ func (s *Server) koboMetadata(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, []any{i.metadata(s.koboEndpoint(r))})
 }
 
+func koboHashRevision(parts ...string) string {
+	encoded, _ := json.Marshal(parts)
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+func koboComicCacheKey(book database.Book, device database.KoboDevice) kobo.CacheKey {
+	revision := koboHashRevision(archive.BookVersion(book), database.StripArchiveExt(book.Name))
+	if kobo.ComicSplitsSpreads(device) {
+		revision = koboHashRevision(revision, "comic-page-map-v1")
+	}
+	return kobo.CacheKey{BookID: book.ID, ProfileHash: kobo.ProfileHash(device), Revision: revision}
+}
+
 func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 	i, err := s.koboLookup(r)
 	if err != nil {
@@ -259,8 +273,11 @@ func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	book := i.book
 	if archive.IsEPUB(book.Name) {
-		reader, _, modTime, closer, err := s.archive.OpenBookStream(r.Context(), book)
+		reader, _, modTime, closer, err := s.archive.OpenBookStream(database.WithOptionalCacheWrites(r.Context(), s.logger), book)
 		if err != nil {
+			if writeThumbnailCanceled(w, r, err) {
+				return
+			}
 			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
 				http.NotFound(w, r)
 			} else {
@@ -275,8 +292,25 @@ func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, book.Name, modTime, reader)
 		return
 	}
-	file, err := s.kobo.EnsureComic(r.Context(), koboDevice(r).ID, book.ID)
+	downloadName := database.StripArchiveExt(book.Name) + ".kepub.epub"
+	if r.Method == http.MethodHead {
+		if s.kobo != nil && s.kobo.Cache != nil {
+			if file, ok := s.kobo.Cache.Get(koboComicCacheKey(book, koboDevice(r))); ok {
+				serveKoboFile(w, r, file, downloadName, "application/epub+zip")
+				return
+			}
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Content-Type", "application/epub+zip")
+		w.Header().Set("Content-Disposition", formatAttachmentDisposition(downloadName))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	file, err := s.kobo.EnsureComic(database.WithOptionalCacheWrites(r.Context(), s.logger), koboDevice(r).ID, book.ID)
 	if err != nil {
+		if writeThumbnailCanceled(w, r, err) {
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			http.NotFound(w, r)
 		} else {
@@ -284,7 +318,7 @@ func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	serveKoboFile(w, r, file, database.StripArchiveExt(book.Name)+".kepub.epub", "application/epub+zip")
+	serveKoboFile(w, r, file, downloadName, "application/epub+zip")
 }
 
 func serveKoboFile(w http.ResponseWriter, r *http.Request, path, name, mediaType string) {
@@ -337,14 +371,25 @@ func (s *Server) koboThumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if i.book.ID != "" && s.thumbs != nil {
-		if cover, ok, _ := s.thumbs.GetBookCover(r.Context(), i.book.ID); ok {
+		cover, ok, err := s.thumbs.GetBookCover(r.Context(), i.book.ID)
+		if writeThumbnailCanceled(w, r, err) {
+			return
+		}
+		if err == nil && ok {
 			writeBookCover(w, cover)
 			return
 		}
-		if cover, ok, _ := s.thumbs.Get(r.Context(), i.book.SeriesID); ok {
+		cover, ok, err = s.thumbs.Get(r.Context(), i.book.SeriesID)
+		if writeThumbnailCanceled(w, r, err) {
+			return
+		}
+		if err == nil && ok {
 			writeBookCover(w, cover)
 			return
 		}
+	}
+	if writeThumbnailCanceled(w, r, nil) {
+		return
 	}
 	s.writeUncachedPlaceholder(w)
 }

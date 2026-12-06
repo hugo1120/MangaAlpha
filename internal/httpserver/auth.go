@@ -685,6 +685,7 @@ func (s *Server) authLoginHandler(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.BindSessionDeviceID(r.Context(), rawToken, user.ID, devID)
 	}
 	s.setSessionCookies(w, r, rawToken, req.Remember)
+	w.Header().Set("Clear-Site-Data", `"cache"`)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"userId":       user.ID,
 		"username":     user.Username,
@@ -701,6 +702,7 @@ func (s *Server) authLogoutHandler(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.DeleteSession(r.Context(), tok)
 	}
 	s.clearSessionCookies(w, r)
+	w.Header().Set("Clear-Site-Data", `"cache"`)
 	w.WriteHeader(http.StatusNoContent)
 }
 

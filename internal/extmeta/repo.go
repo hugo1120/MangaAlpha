@@ -219,6 +219,7 @@ func FetchRepoManifest(ctx context.Context, client *http.Client, rawURL string) 
 	}
 	if client == nil {
 		client = NewSafeHTTPClient("", 30*time.Second)
+		defer client.CloseIdleConnections()
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)

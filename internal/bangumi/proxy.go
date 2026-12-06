@@ -113,6 +113,8 @@ func NewBangumiTransport(proxyURL string, responseHeaderTimeout time.Duration) (
 	}).DialContext
 	base.TLSHandshakeTimeout = 15 * time.Second
 	base.ResponseHeaderTimeout = responseHeaderTimeout
+	base.MaxIdleConns = 64
+	base.MaxIdleConnsPerHost = 16
 	base.IdleConnTimeout = 90 * time.Second
 	if parsedProxy != nil {
 		base.Proxy = http.ProxyURL(parsedProxy)

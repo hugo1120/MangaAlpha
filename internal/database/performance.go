@@ -3,7 +3,9 @@ package database
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -53,14 +55,18 @@ func (s *Store) ArchiveIndexRawForVersion(
 	bookID, version string,
 ) (string, bool, error) {
 	var raw string
+	var pageCount int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT index_json FROM zip_indexes WHERE book_id=? AND version=?`,
-		bookID, version).Scan(&raw)
+		`SELECT index_json, page_count FROM zip_indexes WHERE book_id=? AND version=?`,
+		bookID, version).Scan(&raw, &pageCount)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return "", false, nil
 		}
 		return "", false, err
+	}
+	if pageCount > 0 && strings.TrimSpace(raw) == "[]" {
+		return "", false, nil
 	}
 	return raw, true, nil
 }
@@ -71,7 +77,7 @@ func (s *Store) HasArchiveIndexVersion(
 ) (bool, error) {
 	var exists int
 	err := s.db.QueryRowContext(ctx, `
-SELECT 1 FROM zip_indexes WHERE book_id=? AND version=?`, bookID, version).Scan(&exists)
+SELECT 1 FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id=? AND version=?`, bookID, version).Scan(&exists)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return false, nil
@@ -90,7 +96,7 @@ func (s *Store) ArchiveIndexVersions(ctx context.Context, bookIDs []string) (map
 			args[i] = id
 		}
 		rows, err := s.db.QueryContext(ctx,
-			`SELECT book_id,version FROM zip_indexes WHERE book_id IN `+Placeholders(len(chunk)), args...)
+			`SELECT book_id,version FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id IN `+Placeholders(len(chunk)), args...)
 		if err != nil {
 			return nil, err
 		}
@@ -212,11 +218,12 @@ func (s *Store) SetBookEPUBModeOverride(ctx context.Context, bookID, mode string
 	if !ok {
 		return errors.New("invalid epub mode")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	seen := map[string]struct{}{bookID: {}}
 	ids := []string{bookID}
@@ -288,7 +295,7 @@ WHERE id IN `+ph, updArgs...); err != nil {
 			countErr = cErr
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return err
 	}
 	if totalChanged > 0 || countErr != nil {
@@ -316,7 +323,7 @@ func (s *Store) ArchiveIndexStats(
 	var durationNS int64
 	err := s.db.QueryRowContext(ctx, `
 SELECT book_id,version,page_count,index_duration_ns,updated_at
-FROM zip_indexes WHERE book_id=?`, bookID).Scan(
+FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id=?`, bookID).Scan(
 		&stats.BookID, &stats.Version, &stats.PageCount, &durationNS, &updated,
 	)
 	if err != nil {
@@ -339,7 +346,7 @@ func (s *Store) ArchiveIndexStatsBySeries(
 SELECT z.book_id,z.version,z.page_count,z.index_duration_ns,z.updated_at,
  b.name,b.number_sort,b.series_id,b.library_id
 FROM books b
-CROSS JOIN zip_indexes z ON z.book_id=b.id
+CROSS JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.series_id=?`, seriesID)
 	if err != nil {
 		return nil, err
@@ -364,29 +371,274 @@ WHERE b.series_id=?`, seriesID)
 	return out, rows.Err()
 }
 
+const (
+	downloadStatsFlushDelay = 500 * time.Millisecond
+	downloadStatsMaxPending = 1024
+	downloadStatsBusyGrace  = 250 * time.Millisecond
+	downloadStatsSyncGrace  = 1500 * time.Millisecond
+	downloadStatsMaxRetries = 4
+)
+
+type pendingDownloadStat struct {
+	bytes      int64
+	durationNS int64
+	samples    int64
+	updatedAt  string
+}
+
+const upsertBookDownloadStatsSQL = `
+INSERT INTO book_download_stats(book_id,series_id,bytes,duration_ns,samples,updated_at)
+SELECT id,series_id,?,?,?,? FROM books WHERE id=?
+ON CONFLICT(book_id) DO UPDATE SET
+ series_id=excluded.series_id,
+ bytes=book_download_stats.bytes+excluded.bytes,
+ duration_ns=book_download_stats.duration_ns+excluded.duration_ns,
+ samples=book_download_stats.samples+excluded.samples,
+ updated_at=excluded.updated_at`
+
 func (s *Store) RecordBookDownload(
 	ctx context.Context,
 	book Book,
 	bytes int64,
 	duration time.Duration,
 ) error {
-	if bytes <= 0 || duration <= 0 {
+	if bytes <= 0 || duration <= 0 || book.ID == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO book_download_stats(book_id,series_id,bytes,duration_ns,samples,updated_at)
-SELECT id,series_id,?,?,1,? FROM books WHERE id=?
-ON CONFLICT(book_id) DO UPDATE SET
- series_id=excluded.series_id,
- bytes=book_download_stats.bytes+excluded.bytes,
- duration_ns=book_download_stats.duration_ns+excluded.duration_ns,
- samples=book_download_stats.samples+1,
- updated_at=excluded.updated_at`,
-		bytes, maxDurationNS(duration), nowText(), book.ID)
-	if err == nil {
-		s.InvalidateGlobalPerformance()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	delta := pendingDownloadStat{
+		bytes:      bytes,
+		durationNS: maxDurationNS(duration),
+		samples:    1,
+		updatedAt:  nowText(),
+	}
+	if OptionalCacheWrites(ctx) {
+		s.enqueueDownloadStat(book.ID, delta)
+		return nil
+	}
+	queued, hasQueued := s.takePendingDownloadStat(book.ID)
+	toWrite := delta
+	if hasQueued {
+		toWrite = mergePendingDownloadStat(queued, delta)
+	}
+	if err := s.writeDownloadStatBounded(ctx, book.ID, toWrite, downloadStatsSyncGrace); err != nil {
+		if IsBusyError(err) {
+			s.enqueueDownloadStat(book.ID, toWrite)
+		} else if hasQueued {
+			s.enqueueDownloadStat(book.ID, queued)
+		}
+		return err
+	}
+	s.InvalidateGlobalPerformance()
+	return nil
+}
+
+func mergePendingDownloadStat(a, b pendingDownloadStat) pendingDownloadStat {
+	out := pendingDownloadStat{
+		bytes:      a.bytes + b.bytes,
+		durationNS: a.durationNS + b.durationNS,
+		samples:    a.samples + b.samples,
+		updatedAt:  a.updatedAt,
+	}
+	if b.updatedAt > out.updatedAt {
+		out.updatedAt = b.updatedAt
+	}
+	return out
+}
+
+func (s *Store) enqueueDownloadStat(bookID string, delta pendingDownloadStat) {
+	s.downloadMu.Lock()
+	if s.downloadClosed {
+		s.downloadMu.Unlock()
+		return
+	}
+	if s.downloadPending == nil {
+		s.downloadPending = make(map[string]pendingDownloadStat)
+	}
+	if s.downloadStop == nil {
+		s.downloadStop = make(chan struct{})
+	}
+	if cur, exists := s.downloadPending[bookID]; exists {
+		s.downloadPending[bookID] = mergePendingDownloadStat(cur, delta)
+	} else if len(s.downloadPending) < downloadStatsMaxPending {
+		s.downloadPending[bookID] = delta
+	}
+	if !s.downloadWorkerRunning {
+		s.downloadWorkerRunning = true
+		s.downloadWG.Add(1)
+		go s.runDownloadStatsWorker()
+	}
+	s.downloadMu.Unlock()
+}
+
+func (s *Store) takePendingDownloadStat(bookID string) (pendingDownloadStat, bool) {
+	s.downloadMu.Lock()
+	defer s.downloadMu.Unlock()
+	if len(s.downloadPending) == 0 {
+		return pendingDownloadStat{}, false
+	}
+	delta, ok := s.downloadPending[bookID]
+	if ok {
+		delete(s.downloadPending, bookID)
+	}
+	return delta, ok
+}
+
+func (s *Store) peekPendingDownloadStat(bookID string) (pendingDownloadStat, bool) {
+	s.downloadMu.Lock()
+	defer s.downloadMu.Unlock()
+	if len(s.downloadPending) == 0 {
+		return pendingDownloadStat{}, false
+	}
+	delta, ok := s.downloadPending[bookID]
+	return delta, ok
+}
+
+func (s *Store) stopDownloadStatsWorker() {
+	if s == nil {
+		return
+	}
+	s.downloadMu.Lock()
+	if !s.downloadClosed {
+		s.downloadClosed = true
+		if s.downloadStop != nil {
+			close(s.downloadStop)
+		}
+	}
+	s.downloadMu.Unlock()
+	s.downloadWG.Wait()
+	// Flush any remaining pending entries synchronously before closing s.db.
+	s.flushDownloadStatsOnce()
+}
+
+func (s *Store) runDownloadStatsWorker() {
+	defer s.downloadWG.Done()
+	retries := 0
+	for {
+		delay := downloadStatsFlushDelay
+		if retries > 0 {
+			delay = min(downloadStatsFlushDelay<<retries, 2*time.Second)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-s.downloadStop:
+			timer.Stop()
+		case <-timer.C:
+		}
+		err := s.flushDownloadStatsOnce()
+		s.downloadMu.Lock()
+		if err != nil && IsBusyError(err) && !s.downloadClosed && retries < downloadStatsMaxRetries {
+			retries++
+			s.downloadMu.Unlock()
+			continue
+		}
+		retries = 0
+		if s.downloadClosed || len(s.downloadPending) == 0 {
+			s.downloadWorkerRunning = false
+			s.downloadMu.Unlock()
+			return
+		}
+		s.downloadMu.Unlock()
+	}
+}
+
+func (s *Store) flushDownloadStatsOnce() error {
+	s.downloadMu.Lock()
+	if len(s.downloadPending) == 0 {
+		s.downloadMu.Unlock()
+		return nil
+	}
+	batch := s.downloadPending
+	s.downloadPending = make(map[string]pendingDownloadStat)
+	s.downloadMu.Unlock()
+
+	if s.db == nil {
+		return nil
+	}
+	writeCtx, cancel := context.WithTimeout(context.Background(), downloadStatsBusyGrace)
+	defer cancel()
+	err := s.writeDownloadStatsBatch(writeCtx, batch, downloadStatsBusyGrace)
+	if err != nil {
+		if IsBusyError(err) {
+			s.downloadMu.Lock()
+			if !s.downloadClosed {
+				for bookID, delta := range batch {
+					if cur, exists := s.downloadPending[bookID]; exists {
+						s.downloadPending[bookID] = mergePendingDownloadStat(cur, delta)
+					} else if len(s.downloadPending) < downloadStatsMaxPending {
+						s.downloadPending[bookID] = delta
+					}
+				}
+			}
+			s.downloadMu.Unlock()
+		}
+		return err
+	}
+	s.InvalidateGlobalPerformance()
+	return nil
+}
+
+func (s *Store) connWithBoundedBusy(ctx context.Context, maxBusy time.Duration) (*sql.Conn, func(), error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var previous int64
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&previous); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	target := min(previous, max(int64(0), maxBusy.Milliseconds()))
+	if target == previous {
+		return conn, func() { _ = conn.Close() }, nil
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout="+strconv.FormatInt(target, 10)); err != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	return conn, func() {
+		defer conn.Close()
+		restoreCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, err := conn.ExecContext(restoreCtx, "PRAGMA busy_timeout="+strconv.FormatInt(previous, 10)); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}, nil
+}
+
+func (s *Store) writeDownloadStatBounded(ctx context.Context, bookID string, delta pendingDownloadStat, maxBusy time.Duration) error {
+	conn, release, err := s.connWithBoundedBusy(ctx, maxBusy)
+	if err != nil {
+		return err
+	}
+	defer release()
+	_, err = conn.ExecContext(ctx, upsertBookDownloadStatsSQL,
+		delta.bytes, delta.durationNS, delta.samples, delta.updatedAt, bookID)
 	return err
+}
+
+func (s *Store) writeDownloadStatsBatch(ctx context.Context, batch map[string]pendingDownloadStat, maxBusy time.Duration) error {
+	conn, release, err := s.connWithBoundedBusy(ctx, maxBusy)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return withConnTx(ctx, conn, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, upsertBookDownloadStatsSQL)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for bookID, delta := range batch {
+			if _, err := stmt.ExecContext(ctx, delta.bytes, delta.durationNS, delta.samples, delta.updatedAt, bookID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) BookDownloadStats(
@@ -404,9 +656,32 @@ FROM book_download_stats WHERE book_id=?`, bookID).Scan(
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
+			if delta, hasPending := s.peekPendingDownloadStat(bookID); hasPending {
+				var seriesID string
+				if qErr := s.db.QueryRowContext(ctx, `SELECT series_id FROM books WHERE id=?`, bookID).Scan(&seriesID); qErr == nil {
+					stats = DownloadStats{
+						BookID:      bookID,
+						SeriesID:    seriesID,
+						Bytes:       delta.bytes,
+						Duration:    time.Duration(delta.durationNS),
+						Samples:     delta.samples,
+						UpdatedAt:   parseTime(delta.updatedAt),
+						HasDownload: delta.bytes > 0 && delta.durationNS > 0,
+					}
+					return stats, true, nil
+				}
+			}
 			return DownloadStats{}, false, nil
 		}
 		return DownloadStats{}, false, err
+	}
+	if delta, hasPending := s.peekPendingDownloadStat(bookID); hasPending {
+		stats.Bytes += delta.bytes
+		durationNS += delta.durationNS
+		stats.Samples += delta.samples
+		if delta.updatedAt > updated {
+			updated = delta.updatedAt
+		}
 	}
 	stats.Duration = time.Duration(durationNS)
 	stats.UpdatedAt = parseTime(updated)
@@ -459,7 +734,7 @@ SELECT count(*) FROM books WHERE series_id=?`, seriesID).Scan(&stats.BooksCount)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT z.book_id,z.version,z.index_duration_ns,z.updated_at
 FROM books b
-CROSS JOIN zip_indexes z ON z.book_id=b.id
+CROSS JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.series_id=?`, seriesID)
 	if err != nil {
 		return SeriesPerformanceStats{}, err

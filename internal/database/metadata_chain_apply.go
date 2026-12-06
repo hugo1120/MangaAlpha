@@ -29,11 +29,12 @@ type ChainSeriesMatch struct {
 // ApplyMetadataChain commits a series projection, its aligned books, and sparse
 // source data together. Imported candidates survive when a source goes away.
 func (s *Store) ApplyMetadataChain(ctx context.Context, series Series, match ChainSeriesMatch) (SeriesMetadata, []string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return SeriesMetadata{}, nil, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if err := deferSeriesBooksMetadataTx(ctx, tx, series.ID); err != nil {
 		return SeriesMetadata{}, nil, err
 	}
@@ -69,7 +70,7 @@ func (s *Store) ApplyMetadataChain(ctx context.Context, series Series, match Cha
 	if err := recomputeSeriesBooksMetadataTx(ctx, tx, series.ID); err != nil {
 		return SeriesMetadata{}, nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return SeriesMetadata{}, nil, err
 	}
 	if booksChanged || len(match.Books) > 0 || match.Replace {

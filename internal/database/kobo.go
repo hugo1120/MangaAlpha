@@ -317,11 +317,12 @@ func (s *Store) CommitKoboSync(ctx context.Context, deviceID, previousPoint, nex
 	if previousPoint == nextPoint || !json.Valid([]byte(nextPoint)) {
 		return errors.New("invalid next Kobo sync point")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	err = koboAffected(tx.ExecContext(ctx, `UPDATE kobo_devices SET sync_point_json=?,last_sync_at=?
 WHERE user_id=? AND id=? AND sync_point_json=? AND last_sync_at<=?`,
 		nextPoint, at, UserIDFromContext(ctx), deviceID, previousPoint, at))
@@ -355,7 +356,7 @@ revision=excluded.revision,is_removed=excluded.is_removed,updated_at=excluded.up
 			return err
 		}
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 // ListKoboSyncedBooksByUser returns only current, opted-in catalog metadata.

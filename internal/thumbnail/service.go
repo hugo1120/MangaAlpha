@@ -56,7 +56,9 @@ var errBangumiCoverUnavailable = errors.New("Bangumi cover unavailable")
 // ErrCoverWarming indicates that cover resolution is continuing in the background.
 var ErrCoverWarming = errors.New("cover is warming")
 
-var foregroundBudget = 4 * time.Second
+var foregroundBudget = 1500 * time.Millisecond
+
+var queuedForegroundBudget = 60 * time.Millisecond
 
 type bgmNSFWFailure struct {
 	consecutive int
@@ -97,12 +99,13 @@ type Service struct {
 	bgmFlight        singleflight.Group
 	importedFlight   singleflight.Group
 	importedSem      chan struct{}
-	bgmSem           chan struct{}
+	bgmSlots         *bgmSlotPool
 	bgmMu            sync.RWMutex
 	bgmFailures      map[string]time.Time
 	bgmNSFWFailures  map[string]bgmNSFWFailure
 	bgmUserEpoch     map[string]uint64
 	bgmEpoch         uint64
+	bgmClearEpoch    uint64
 
 	externalMu             sync.RWMutex
 	externalFetcher        ExternalCoverFetcher
@@ -115,8 +118,13 @@ type Service struct {
 	bookThumbnailDir  string
 	bookCoverDir      string
 	bookBgmDir        string
+	legacyBgmDir      string
 	bookCoverMu       sync.RWMutex
 	bookThumbnailMu   sync.RWMutex
+
+	migrateCancel context.CancelFunc
+	migrateDone   chan struct{}
+	closeOnce     sync.Once
 
 	operationMu  sync.RWMutex
 	statsCleanup atomic.Uint64
@@ -136,13 +144,15 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 	if err := os.MkdirAll(bgmDir, 0o700); err != nil {
 		return nil, err
 	}
+	legacyBgmDir := filepath.Join(dataDir, "bangumi")
 	service := &Service{
 		store: store, root: root, bgmDir: bgmDir, logger: logger,
 		importedCoversDir: filepath.Join(dataDir, "imported-covers"),
 		bookThumbnailDir:  filepath.Join(dataDir, "book-thumbnails"),
 		bookCoverDir:      filepath.Join(dataDir, "book-covers"),
-		bookBgmDir:        filepath.Join(dataDir, "bangumi"),
-		bgmSem:            make(chan struct{}, 6),
+		bookBgmDir:        bgmDir,
+		legacyBgmDir:      legacyBgmDir,
+		bgmSlots:          newBgmSlotPool(defaultBgmConcurrency, defaultBgmMaxQueue),
 		importedSem:       make(chan struct{}, max(2, min(4, runtime.NumCPU()))),
 		bgmFailures:       make(map[string]time.Time),
 		bgmNSFWFailures:   make(map[string]bgmNSFWFailure),
@@ -152,7 +162,41 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 	if err := service.cleanupOrphans(context.Background()); err != nil && logger != nil {
 		logger.Warn("clean orphan series thumbnails", "error", err)
 	}
+	if filepath.Clean(legacyBgmDir) != filepath.Clean(bgmDir) {
+		migrateCtx, migrateCancel := context.WithCancel(context.Background())
+		service.migrateCancel = migrateCancel
+		service.migrateDone = make(chan struct{})
+		go service.migrateLegacyBangumiCovers(migrateCtx)
+	}
 	return service, nil
+}
+
+// Close stops background cover maintenance such as legacy Bangumi cover migration.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		if s.migrateCancel != nil {
+			s.migrateCancel()
+		}
+		if s.migrateDone != nil {
+			<-s.migrateDone
+		}
+	})
+}
+
+// WaitLegacyMigration blocks until the startup legacy Bangumi cover migration finishes or ctx ends.
+func (s *Service) WaitLegacyMigration(ctx context.Context) error {
+	if s == nil || s.migrateDone == nil {
+		return nil
+	}
+	select {
+	case <-s.migrateDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Service) SetBangumiCoverFetcher(fetcher CoverFetcher) {
@@ -303,27 +347,45 @@ func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, 
 		found bool
 		err   error
 	}
+	probe := newCoverWarmProbe()
 	ready := make(chan result, 1)
-	timer := time.NewTimer(foregroundBudget)
+	budget := foregroundBudget
+	deadline := time.Now().Add(budget)
+	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	go func() {
-		downloadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), backgroundBudget)
+		downloadCtx, cancel := context.WithTimeout(withCoverWarmProbe(context.WithoutCancel(ctx), probe), backgroundBudget)
 		defer cancel()
 		data, found, err := resolve(downloadCtx)
 		ready <- result{data, found, err}
 	}()
-	select {
-	case <-ctx.Done():
-		return Data{}, false, ctx.Err()
-	case <-timer.C:
+	queuedCh := probe.queued
+	for {
 		select {
+		case <-ctx.Done():
+			probe.abort()
+			return Data{}, false, ctx.Err()
+		case <-queuedCh:
+			queuedCh = nil
+			if queuedWait := queuedForegroundBudget; queuedWait > 0 && time.Now().Add(queuedWait).Before(deadline) {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(queuedWait)
+			}
+		case <-timer.C:
+			select {
+			case result := <-ready:
+				return result.data, result.found, result.err
+			default:
+				return Data{}, false, ErrCoverWarming
+			}
 		case result := <-ready:
 			return result.data, result.found, result.err
-		default:
-			return Data{}, false, ErrCoverWarming
 		}
-	case result := <-ready:
-		return result.data, result.found, result.err
 	}
 }
 
@@ -420,6 +482,10 @@ func (s *Service) GetOrFetchBangumiCover(ctx context.Context, subjectID int64, c
 }
 
 func (s *Service) getOrFetchBangumiCover(ctx context.Context, subjectID int64, previewURL string, nsfwSeries bool) (Data, error) {
+	return s.getOrFetchBangumiCoverWithPublic(ctx, subjectID, previewURL, nsfwSeries, false)
+}
+
+func (s *Service) getOrFetchBangumiCoverWithPublic(ctx context.Context, subjectID int64, previewURL string, nsfwSeries, knownPublic bool) (Data, error) {
 	if subjectID <= 0 {
 		return Data{}, errors.New("invalid Bangumi subject ID")
 	}
@@ -431,7 +497,7 @@ func (s *Service) getOrFetchBangumiCover(ctx context.Context, subjectID int64, p
 		sum := sha256.Sum256([]byte(previewURL))
 		diskFull = filepath.Join(s.bgmDir, fmt.Sprintf("preview_%d_%x.jpg", subjectID, sum))
 	}
-	return s.fetchBangumiCover(ctx, subjectID, previewURL, diskFull, nsfwSeries, false)
+	return s.fetchBangumiCover(ctx, subjectID, previewURL, diskFull, nsfwSeries, knownPublic)
 }
 
 func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverURL, diskFull string, nsfwSeries, knownPublic bool) (Data, error) {
@@ -446,12 +512,24 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 	if s.bgmFetcher == nil && (!knownPublic || s.publicBgmFetcher == nil) {
 		return Data{}, errors.New("Bangumi cover fetcher is not configured")
 	}
-	flightKey := fmt.Sprintf("%s:%t:%s", scope.UserID, publicOnly, diskFull)
+	flightKey := "pub:" + diskFull
+	if !publicOnly {
+		flightKey = fmt.Sprintf("%s:false:%s", scope.UserID, diskFull)
+	}
+	probe := coverWarmProbeFromContext(ctx)
+	s.bgmSlots.enter(flightKey, probe)
+	left := false
+	leave := func() {
+		if !left {
+			left = true
+			s.bgmSlots.leave(flightKey)
+		}
+	}
+	defer leave()
+
 	result := s.bgmFlight.DoChan(flightKey, func() (any, error) {
-		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer cancel()
 		s.bgmMu.RLock()
-		failureUntil, epoch, userEpoch := s.bgmFailures[flightKey], s.bgmEpoch, s.bgmUserEpoch[scope.UserID]
+		failureUntil, epoch, userEpoch, clearEpoch := s.bgmFailures[flightKey], s.bgmEpoch, s.bgmUserEpoch[scope.UserID], s.bgmClearEpoch
 		s.bgmMu.RUnlock()
 		if raw := s.readBangumiCover(diskFull, publicOnly); len(raw) > 0 {
 			return raw, nil
@@ -459,12 +537,16 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 		if time.Now().Before(failureUntil) {
 			return nil, errBangumiCoverUnavailable
 		}
-		select {
-		case s.bgmSem <- struct{}{}:
-			defer func() { <-s.bgmSem }()
-		case <-dlCtx.Done():
-			return nil, dlCtx.Err()
+		queueCtx, queueCancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		releaseSlot, err := s.bgmSlots.acquire(queueCtx, flightKey)
+		queueCancel()
+		if err != nil {
+			return nil, err
 		}
+		defer releaseSlot()
+
+		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer cancel()
 		if raw := s.readBangumiCover(diskFull, publicOnly); len(raw) > 0 {
 			return raw, nil
 		}
@@ -472,13 +554,13 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 			return nil, errBangumiCoverUnavailable
 		}
 		var fetched []byte
-		var err error
 		if knownPublic && s.publicBgmFetcher != nil {
 			fetched, err = s.publicBgmFetcher(dlCtx, coverURL, subjectID)
 		} else {
 			if knownPublic {
-				scope.AllowNSFW, scope.ShowNSFW = false, false
-				dlCtx = database.WithUserScope(dlCtx, scope)
+				fetchScope := scope
+				fetchScope.AllowNSFW, fetchScope.ShowNSFW = false, false
+				dlCtx = database.WithUserScope(dlCtx, fetchScope)
 			}
 			fetched, err = s.bgmFetcher(dlCtx, coverURL, subjectID)
 		}
@@ -491,7 +573,7 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 				if isPermanentBangumiCoverError(err) {
 					ttl = bgmFailureTTL
 				}
-				s.cacheBangumiCoverFailure(flightKey, scope.UserID, epoch, userEpoch, ttl)
+				s.cacheBangumiCoverFailure(flightKey, scope.UserID, publicOnly, epoch, userEpoch, ttl)
 			}
 			return nil, err
 		}
@@ -500,12 +582,31 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 			s.recordBangumiNSFWResult(scope.UserID, epoch, userEpoch, err)
 		}
 		if err != nil {
-			s.cacheBangumiCoverFailure(flightKey, scope.UserID, epoch, userEpoch, bgmFailureTTL)
+			s.cacheBangumiCoverFailure(flightKey, scope.UserID, publicOnly, epoch, userEpoch, bgmFailureTTL)
 			return nil, err
 		}
+		// Write temp files outside s.bgmMu so concurrent hot cover reads are never blocked by disk I/O.
+		dir := filepath.Dir(diskFull)
+		tmpCover, err := writeTempCacheFile(dir, ".bgm-*", compressed)
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(tmpCover)
+		var tmpPub string
+		if publicOnly {
+			tmpPub, err = writeTempCacheFile(dir, ".bgm-pub-*", nil)
+			if err != nil {
+				return nil, err
+			}
+			defer os.Remove(tmpPub)
+		}
+
 		s.bgmMu.Lock()
 		defer s.bgmMu.Unlock()
-		if raw := readBangumiCoverFile(diskFull, publicOnly); len(raw) > 0 {
+		if s.bgmClearEpoch != clearEpoch {
+			return compressed, nil
+		}
+		if raw := s.readBangumiCoverLocked(diskFull, publicOnly); len(raw) > 0 {
 			return raw, nil
 		}
 		if !publicOnly {
@@ -513,25 +614,32 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 				return nil, err
 			}
 		}
-		if err := writeAtomic(diskFull, compressed); err != nil {
+		if err := os.Rename(tmpCover, diskFull); err != nil {
 			return nil, err
 		}
 		if publicOnly {
-			if err := writeAtomic(diskFull+".public", nil); err != nil {
+			if err := os.Rename(tmpPub, diskFull+".public"); err != nil {
 				return nil, err
 			}
 		}
 		delete(s.bgmFailures, flightKey)
 		return compressed, nil
 	})
-	select {
-	case <-ctx.Done():
-		return Data{}, ctx.Err()
-	case fetched := <-result:
-		if fetched.Err != nil {
-			return Data{}, fetched.Err
+	abortedCh := probe.abortedChan()
+	for {
+		select {
+		case <-ctx.Done():
+			leave()
+			return Data{}, ctx.Err()
+		case <-abortedCh:
+			abortedCh = nil
+			leave()
+		case fetched := <-result:
+			if fetched.Err != nil {
+				return Data{}, fetched.Err
+			}
+			return Data{Bytes: fetched.Val.([]byte), MediaType: "image/jpeg"}, nil
 		}
-		return Data{Bytes: fetched.Val.([]byte), MediaType: "image/jpeg"}, nil
 	}
 }
 
@@ -570,7 +678,35 @@ func (s *Service) recordBangumiNSFWResult(userID string, epoch, userEpoch uint64
 func (s *Service) readBangumiCover(path string, publicOnly bool) []byte {
 	s.bgmMu.RLock()
 	defer s.bgmMu.RUnlock()
-	return readBangumiCoverFile(path, publicOnly)
+	return s.readBangumiCoverLocked(path, publicOnly)
+}
+
+func (s *Service) readBangumiCoverLocked(path string, publicOnly bool) []byte {
+	if raw, exists := readBangumiCoverFileStatus(path, publicOnly); exists {
+		return raw
+	}
+	if s.legacyBgmDir != "" && filepath.Clean(s.legacyBgmDir) != filepath.Clean(s.bgmDir) &&
+		filepath.Clean(filepath.Dir(path)) == filepath.Clean(s.bgmDir) {
+		base := filepath.Base(path)
+		if canonicalBangumiCoverPattern.MatchString(base) {
+			return readBangumiCoverFile(filepath.Join(s.legacyBgmDir, base), publicOnly)
+		}
+	}
+	return nil
+}
+
+func readBangumiCoverFileStatus(path string, publicOnly bool) ([]byte, bool) {
+	if publicOnly {
+		if _, err := os.Stat(path + ".public"); err != nil {
+			_, existErr := os.Stat(path)
+			return nil, existErr == nil
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
 }
 
 func readBangumiCoverFile(path string, publicOnly bool) []byte {
@@ -588,10 +724,10 @@ func isPermanentBangumiCoverError(err error) bool {
 	return errors.As(err, &unavailable) && unavailable.CoverUnavailable()
 }
 
-func (s *Service) cacheBangumiCoverFailure(key, userID string, epoch, userEpoch uint64, ttl time.Duration) {
+func (s *Service) cacheBangumiCoverFailure(key, userID string, publicOnly bool, epoch, userEpoch uint64, ttl time.Duration) {
 	s.bgmMu.Lock()
 	defer s.bgmMu.Unlock()
-	if epoch != s.bgmEpoch || userEpoch != s.bgmUserEpoch[userID] {
+	if epoch != s.bgmEpoch || (!publicOnly && userEpoch != s.bgmUserEpoch[userID]) {
 		return
 	}
 	now := time.Now()
@@ -658,7 +794,7 @@ func (s *Service) importedCover(ctx context.Context, ref string) Data {
 		return Data{}
 	}
 	if cached, err := os.ReadFile(path); err == nil && len(cached) > 0 {
-		return Data{Bytes: cached, MediaType: "image/jpeg"}
+		return Data{Bytes: cached, MediaType: detectImageMediaType(cached)}
 	}
 	for ctx.Err() == nil {
 		result := s.importedFlight.DoChan(ref, func() (any, error) {
@@ -679,7 +815,7 @@ func (s *Service) importedCover(ctx context.Context, ref string) Data {
 
 func (s *Service) generateImportedCover(ctx context.Context, ref, path string) (Data, error) {
 	if cached, err := os.ReadFile(path); err == nil && len(cached) > 0 {
-		return Data{Bytes: cached, MediaType: "image/jpeg"}, nil
+		return Data{Bytes: cached, MediaType: detectImageMediaType(cached)}, nil
 	}
 	select {
 	case <-ctx.Done():
@@ -700,16 +836,22 @@ func (s *Service) generateImportedCover(ctx context.Context, ref, path string) (
 		return original, nil
 	}
 	jpg, width, height, err := compressWithMaxEdge(raw, 420)
-	if err != nil || (len(jpg) >= len(raw) && mediaType != "image/png" && config.Width <= 420 && config.Height <= 420) {
+	if err != nil {
 		return original, nil
 	}
-	if writeAtomic(path, jpg) == nil {
-		originalPath, _ := importedcover.Path(s.importedCoversDir, ref)
-		if _, err := os.Stat(originalPath); os.IsNotExist(err) {
-			_ = os.Remove(path)
+	chosen := Data{Bytes: jpg, MediaType: "image/jpeg", Width: width, Height: height}
+	if len(jpg) >= len(raw) && mediaType != "image/png" && config.Width <= 420 && config.Height <= 420 {
+		chosen = Data{Bytes: raw, MediaType: mediaType, Width: config.Width, Height: config.Height}
+	}
+	if len(chosen.Bytes) > 0 {
+		if writeAtomic(path, chosen.Bytes) == nil {
+			originalPath, _ := importedcover.Path(s.importedCoversDir, ref)
+			if _, err := os.Stat(originalPath); os.IsNotExist(err) {
+				_ = os.Remove(path)
+			}
 		}
 	}
-	return Data{Bytes: jpg, MediaType: "image/jpeg", Width: width, Height: height}, nil
+	return chosen, nil
 }
 
 func (s *Service) coverRatingAllowed(ctx context.Context, nsfw, known bool) bool {
@@ -754,15 +896,58 @@ func (s *Service) getOneShotBookCustomCover(ctx context.Context, series database
 	return Data{}
 }
 
+func (s *Service) unionSeriesCoverCandidates(ctx context.Context, unionSeriesID string) []database.SeriesCoverCandidate {
+	scope, scoped := database.UserScopeFromContext(ctx)
+	showNSFW := s.store.ShowNSFW(ctx)
+	rows, err := s.store.DB().QueryContext(ctx, `
+SELECT uss.source_series_id,uss.source_library_id,l.enabled,coalesce(sm.is_nsfw,0)
+FROM union_series_sources uss
+JOIN libraries l ON l.id=uss.source_library_id
+LEFT JOIN series_metadata sm ON sm.series_id=uss.source_series_id
+WHERE uss.union_series_id=?
+ORDER BY uss.priority ASC`, unionSeriesID)
+	if err != nil {
+		return nil
+	}
+	type memberRef struct {
+		seriesID string
+	}
+	var members []memberRef
+	for rows.Next() {
+		var srcSeriesID, srcLibID string
+		var enabled, memberNSFW bool
+		if err := rows.Scan(&srcSeriesID, &srcLibID, &enabled, &memberNSFW); err != nil {
+			rows.Close()
+			return nil
+		}
+		if !enabled || (memberNSFW && !showNSFW) || (scoped && !scope.AllowsLibrary(srcLibID)) {
+			continue
+		}
+		members = append(members, memberRef{seriesID: srcSeriesID})
+	}
+	if err := rows.Close(); err != nil || rows.Err() != nil || len(members) == 0 {
+		return nil
+	}
+	var out []database.SeriesCoverCandidate
+	for _, member := range members {
+		list, err := s.store.ListSeriesCoverCandidates(ctx, member.seriesID)
+		if err != nil {
+			continue
+		}
+		out = append(out, list...)
+	}
+	return out
+}
+
 func (s *Service) getPreferredCover(ctx context.Context, series database.Series) (Data, bool) {
 	seriesID := series.ID
 	var bgmID sql.NullInt64
-	var mode, coverPath, sourceID, entryID, coverURL string
-	var nsfw bool
+	var mode, sourceID, entryID, coverURL string
+	var nsfw, nsfwLock bool
 	err := s.store.DB().QueryRowContext(ctx, `
-SELECT bgm_subject_id,cover_source,bgm_cover_path,ext_source_id,ext_entry_id,ext_cover_url,is_nsfw
-FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPath, &sourceID, &entryID, &coverURL, &nsfw)
-	if err != nil {
+SELECT bgm_subject_id,cover_source,ext_source_id,ext_entry_id,ext_cover_url,is_nsfw,nsfw_lock
+FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &sourceID, &entryID, &coverURL, &nsfw, &nsfwLock)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Data{}, false
 	}
 	if _, scoped := database.UserScopeFromContext(ctx); !scoped {
@@ -772,6 +957,16 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 	if err != nil {
 		return Data{}, false
 	}
+	memberCandidatesLoaded := false
+	var memberCandidates []database.SeriesCoverCandidate
+	loadMemberCandidates := func() []database.SeriesCoverCandidate {
+		if !memberCandidatesLoaded {
+			memberCandidatesLoaded = true
+			memberCandidates = s.unionSeriesCoverCandidates(ctx, seriesID)
+		}
+		return memberCandidates
+	}
+
 	s.externalMu.RLock()
 	fetch := s.externalFetcher
 	fallback := s.nsfwFallbackFetcher
@@ -784,14 +979,8 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 		raw, mediaType, _ := fetch(ctx, sourceID, entryID, ref)
 		return Data{Bytes: raw, MediaType: mediaType}
 	}
-	fetchBangumi := func(subjectID int64, isNSFW bool) Data {
-		data, err := s.getOrFetchBangumiCover(ctx, subjectID, "", isNSFW && s.store.ShowNSFW(ctx))
-		if err == nil && subjectID == bgmID.Int64 {
-			expected := fmt.Sprintf("bgm_%d.jpg", subjectID)
-			if coverPath != expected {
-				_ = s.store.SetSeriesBgmCoverPath(ctx, seriesID, subjectID, expected)
-			}
-		}
+	fetchBangumi := func(subjectID int64, isNSFW, knownPublic bool) Data {
+		data, _ := s.getOrFetchBangumiCoverWithPublic(ctx, subjectID, "", isNSFW && s.store.ShowNSFW(ctx), knownPublic)
 		return data
 	}
 	fetchCandidate := func(c database.SeriesCoverCandidate) Data {
@@ -803,7 +992,7 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 			return s.importedCover(ctx, c.CoverRef)
 		case database.CoverKindBangumi:
 			id, _ := strconv.ParseInt(c.EntryID, 10, 64)
-			return fetchBangumi(id, c.IsNSFW)
+			return fetchBangumi(id, c.IsNSFW, c.NSFWKnown && !c.IsNSFW)
 		case database.CoverKindHTTPURL:
 			return fetchExternal(c.SourceID, c.EntryID, c.CoverRef)
 		}
@@ -813,6 +1002,15 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 		if candidate.SourceID == database.CoverCandidateSourceManual {
 			if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
 				return data, false
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		for _, candidate := range loadMemberCandidates() {
+			if candidate.SourceID == database.CoverCandidateSourceManual {
+				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
+					return data, false
+				}
 			}
 		}
 	}
@@ -837,8 +1035,20 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 			return true
 		}
 	}
+	hasOwnImported := slices.ContainsFunc(candidates, func(c database.SeriesCoverCandidate) bool {
+		return c.CoverKind == database.CoverKindImportedFile
+	})
 	for _, candidate := range candidates {
 		if candidate.SourceID != database.CoverCandidateSourceManual && preferred(candidate) {
+			if !hasOwnImported && mode != database.CoverSourceBangumi && candidate.RankOrder > 0 {
+				for _, mc := range loadMemberCandidates() {
+					if mc.RankOrder < candidate.RankOrder && preferred(mc) {
+						if data := fetchCandidate(mc); len(data.Bytes) > 0 {
+							return data, oneShotCustomChecked
+						}
+					}
+				}
+			}
 			if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
 				return data, oneShotCustomChecked
 			}
@@ -847,7 +1057,7 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 	// An explicit legacy Bangumi choice still applies when a series gains its first external candidate.
 	if mode == database.CoverSourceBangumi && bgmID.Int64 > 0 &&
 		!slices.ContainsFunc(candidates, func(c database.SeriesCoverCandidate) bool { return c.CoverKind == database.CoverKindBangumi }) {
-		if data := fetchBangumi(bgmID.Int64, nsfw); len(data.Bytes) > 0 {
+		if data := fetchBangumi(bgmID.Int64, nsfw, !nsfw && !nsfwLock); len(data.Bytes) > 0 {
 			return data, oneShotCustomChecked
 		}
 	}
@@ -859,18 +1069,47 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &coverPat
 		}
 	}
 	if len(candidates) == 0 {
+		for _, candidate := range loadMemberCandidates() {
+			if candidate.SourceID != database.CoverCandidateSourceManual && preferred(candidate) {
+				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
+					return data, oneShotCustomChecked
+				}
+			}
+		}
 		if mode != database.CoverSourceBangumi {
 			if data := fetchExternal(sourceID, entryID, coverURL); len(data.Bytes) > 0 {
 				return data, oneShotCustomChecked
 			}
 			if bgmID.Int64 > 0 {
-				if data := fetchBangumi(bgmID.Int64, nsfw); len(data.Bytes) > 0 {
+				if data := fetchBangumi(bgmID.Int64, nsfw, !nsfw && !nsfwLock); len(data.Bytes) > 0 {
 					return data, oneShotCustomChecked
 				}
 			}
 		} else if coverURL != "" {
 			if data := fetchExternal(sourceID, entryID, coverURL); len(data.Bytes) > 0 {
 				return data, oneShotCustomChecked
+			}
+		}
+		for _, candidate := range loadMemberCandidates() {
+			if candidate.SourceID != database.CoverCandidateSourceManual && !preferred(candidate) {
+				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
+					return data, oneShotCustomChecked
+				}
+			}
+		}
+	} else {
+		for _, candidate := range loadMemberCandidates() {
+			if preferred(candidate) {
+				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
+					return data, oneShotCustomChecked
+				}
+			}
+		}
+		for _, candidate := range loadMemberCandidates() {
+			if !preferred(candidate) {
+				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
+					return data, oneShotCustomChecked
+				}
 			}
 		}
 	}
@@ -889,9 +1128,10 @@ func (s *Service) BangumiStats(ctx context.Context) (Stats, error) {
 	s.bgmMu.RLock()
 	defer s.bgmMu.RUnlock()
 	var st Stats
+	seen := make(map[string]struct{})
 	dirs := []string{s.bgmDir}
-	if s.bgmDir != s.bookBgmDir {
-		dirs = append(dirs, s.bookBgmDir)
+	if s.legacyBgmDir != "" && filepath.Clean(s.legacyBgmDir) != filepath.Clean(s.bgmDir) {
+		dirs = append(dirs, s.legacyBgmDir)
 	}
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
@@ -906,7 +1146,11 @@ func (s *Service) BangumiStats(ctx context.Context) (Stats, error) {
 			if entry.IsDir() || filepath.Ext(name) != ".jpg" || (dir != s.bgmDir && !isBangumiCoverFile(name)) {
 				continue
 			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
 			if info, err := entry.Info(); err == nil {
+				seen[name] = struct{}{}
 				st.Files++
 				st.Bytes += info.Size()
 			}
@@ -925,6 +1169,7 @@ func (s *Service) ClearBangumiCovers(ctx context.Context) error {
 	defer s.invalidateFallbackCoverCache()
 	s.bgmMu.Lock()
 	defer s.bgmMu.Unlock()
+	s.bgmClearEpoch++
 	s.invalidateBangumiCoverFailuresLocked()
 	if err := os.RemoveAll(s.bgmDir); err != nil {
 		return err
@@ -932,8 +1177,8 @@ func (s *Service) ClearBangumiCovers(ctx context.Context) error {
 	if err := os.MkdirAll(s.bgmDir, 0o700); err != nil {
 		return err
 	}
-	if s.bookBgmDir != s.bgmDir {
-		entries, err := os.ReadDir(s.bookBgmDir)
+	if s.legacyBgmDir != "" && filepath.Clean(s.legacyBgmDir) != filepath.Clean(s.bgmDir) {
+		entries, err := os.ReadDir(s.legacyBgmDir)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
@@ -941,7 +1186,7 @@ func (s *Service) ClearBangumiCovers(ctx context.Context) error {
 			if entry.IsDir() || !isBangumiCoverFile(strings.TrimSuffix(entry.Name(), ".public")) {
 				continue
 			}
-			if err := os.Remove(filepath.Join(s.bookBgmDir, entry.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err := os.Remove(filepath.Join(s.legacyBgmDir, entry.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
 		}

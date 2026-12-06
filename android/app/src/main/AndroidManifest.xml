@@ -30,7 +30,7 @@
         <activity android:name=".NativeReaderActivity" android:exported="false"
             android:theme="@style/NativeReaderTheme" android:windowSoftInputMode="adjustResize"
             android:enableOnBackInvokedCallback="true"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden" />
         <receiver android:name=".InstallStatusReceiver" android:exported="false" />
         <provider
             android:name="androidx.core.content.FileProvider"

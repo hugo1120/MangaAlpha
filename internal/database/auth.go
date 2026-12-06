@@ -85,11 +85,12 @@ func (s *Store) ClaimAdmin(ctx context.Context, username, password string) (Admi
 		return AdminUser{}, err
 	}
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return AdminUser{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var exists int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE id=?`, PrimaryAdminUserID).Scan(&exists); err != nil {
@@ -116,7 +117,7 @@ ON CONFLICT(id) DO UPDATE SET username=excluded.username,password_hash=excluded.
 		username, hash, now, now); err != nil {
 		return AdminUser{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return AdminUser{}, err
 	}
 	s.clearBasicAuthCache()
@@ -219,11 +220,12 @@ func (s *Store) UpdateUserCredentials(
 		}
 	}
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return User{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	if !strings.EqualFold(targetUsername, cur.Username) {
 		var dup int
@@ -265,7 +267,7 @@ UPDATE auth_admin SET username=?,password_hash=?,updated_at=? WHERE id=1`,
 			return User{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return User{}, err
 	}
 	s.clearBasicAuthCache()
@@ -616,11 +618,12 @@ func (s *Store) DeleteAPIKey(ctx context.Context, id string) error {
 func (s *Store) DeleteAPIKeyForUser(ctx context.Context, userID, id string) error {
 	userID = normalizeUserID(userID)
 	id = strings.TrimSpace(id)
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	res, err := tx.ExecContext(ctx, `DELETE FROM auth_api_keys WHERE user_id=? AND id=?`,
 		userID, id)
 	if err != nil {
@@ -633,7 +636,7 @@ func (s *Store) DeleteAPIKeyForUser(ctx context.Context, userID, id string) erro
 		userID, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 // DeleteAPIKeysByNamePrefix removes API keys owned by the current user whose name equals prefix or starts with prefix + " ".
@@ -647,11 +650,12 @@ func (s *Store) DeleteAPIKeysByNamePrefixForUser(ctx context.Context, userID, pr
 		return 0, nil
 	}
 	userID = normalizeUserID(userID)
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	res, err := tx.ExecContext(ctx, `
 DELETE FROM auth_api_keys
 WHERE user_id=? AND (name=? OR name LIKE ? ESCAPE '\')`,
@@ -670,7 +674,7 @@ WHERE user_id=? AND auth_kind='apikey' AND api_key_id NOT IN (SELECT id FROM aut
 			return 0, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return 0, err
 	}
 	return n, nil

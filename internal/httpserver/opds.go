@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
+	"image/draw"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
@@ -42,9 +44,10 @@ const (
 	opdsRelAcquisition = "http://opds-spec.org/acquisition"
 	opdsRelPSEStream   = "http://vaemendis.net/opds-pse/stream"
 
-	opdsDefaultSeriesPageSize  = 30
-	opdsDefaultChapterPageSize = 100
-	opdsIndexDetachedTimeout   = 45 * time.Second
+	opdsDefaultSeriesPageSize      = 30
+	opdsDefaultChapterPageSize     = 100
+	opdsIndexDetachedTimeout       = 45 * time.Second
+	opdsDetachedIndexMaxConcurrent = 4
 )
 
 // --- Atom / OPDS XML Model & Deterministic Serializer ---
@@ -324,11 +327,29 @@ func parsePositiveInt64(raw string) (int64, bool) {
 }
 
 // listPagesDetached indexes a single book on demand while detaching from short client
-// timeouts (such as KOReader's 5s FEED_BLOCK_TIMEOUT). If a slow remote archive exceeds
-// the client timeout, the index finishes in the background so the next tap succeeds immediately.
+// timeouts (such as KOReader's 5s FEED_BLOCK_TIMEOUT). Already-indexed books bypass the
+// detached semaphore for instant SQLite reads; at most opdsDetachedIndexMaxConcurrent
+// cold archives may index in the background at once so detached goroutines never pile up.
 func (s *Server) listPagesDetached(ctx context.Context, book database.Book) ([]archive.PageEntry, error) {
 	if s.archive == nil {
 		return nil, archive.ErrUnsupportedArchive
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.store != nil && book.PageCount > 0 {
+		if valid, err := s.store.HasArchiveIndexVersion(ctx, book.ID, archive.BookVersion(book)); err == nil && valid {
+			return s.archive.ListPages(database.WithOptionalCacheWrites(ctx, s.logger), book)
+		}
+	}
+	sem := s.opdsIndexSem
+	if sem == nil {
+		return s.archive.ListPages(database.WithOptionalCacheWrites(ctx, s.logger), book)
+	}
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 	type result struct {
 		pages []archive.PageEntry
@@ -336,9 +357,10 @@ func (s *Server) listPagesDetached(ctx context.Context, book database.Book) ([]a
 	}
 	ch := make(chan result, 1)
 	go func() {
+		defer func() { <-sem }()
 		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opdsIndexDetachedTimeout)
 		defer cancel()
-		pages, err := s.archive.ListPages(bgCtx, book)
+		pages, err := s.archive.ListPages(database.WithOptionalCacheWrites(bgCtx, s.logger), book)
 		ch <- result{pages: pages, err: err}
 	}()
 	select {
@@ -349,13 +371,45 @@ func (s *Server) listPagesDetached(ctx context.Context, book database.Book) ([]a
 	}
 }
 
-func convertImageToJPEG(raw []byte, mimeType string) ([]byte, string) {
+func convertImageToJPEG(ctx context.Context, raw []byte, mimeType string) ([]byte, string) {
 	if strings.EqualFold(mimeType, "image/jpeg") {
 		return raw, "image/jpeg"
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxResamplePixels/cfg.Height ||
+		cfg.Width > 65535 || cfg.Height > 65535 {
+		return raw, mimeType
+	}
+	if format == "png" && len(raw) > 24 && raw[24] == 16 && cfg.Width*cfg.Height > maxResamplePixels/2 {
+		return raw, mimeType
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case lowBandwidthWorkers <- struct{}{}:
+	case <-ctx.Done():
+		return raw, mimeType
+	}
+	defer func() { <-lowBandwidthWorkers }()
+	if ctx.Err() != nil {
+		return raw, mimeType
 	}
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return raw, mimeType
+	}
+	isOpaque := false
+	if opaque, ok := img.(interface{ Opaque() bool }); ok {
+		isOpaque = opaque.Opaque()
+	}
+	if !isOpaque {
+		bounds := img.Bounds()
+		dst := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
+		draw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+		draw.Draw(dst, dst.Bounds(), img, bounds.Min, draw.Over)
+		img = dst
 	}
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 88}); err != nil {
@@ -405,8 +459,11 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 		}
 	} else if r.URL.Query().Get("low_bw") != "0" {
 		if convert := strings.TrimSpace(r.URL.Query().Get("convert")); strings.EqualFold(convert, "jpeg") || strings.EqualFold(convert, "jpg") {
-			data, mimeType = convertImageToJPEG(data, mimeType)
+			data, mimeType = convertImageToJPEG(r.Context(), data, mimeType)
 		}
+	}
+	if writeThumbnailCanceled(w, r, nil) {
+		return
 	}
 	if err := writePageImage(w, data, mimeType, lowBandwidth); err != nil {
 		return
@@ -2142,6 +2199,32 @@ func (s *Server) opdsKomgaBookRead(w http.ResponseWriter, r *http.Request) {
 	s.opdsKomgaBookFeed(w, r, true)
 }
 
+func (s *Server) isRemoteBook(ctx context.Context, book database.Book) (bool, error) {
+	lib, err := s.store.LibraryBasic(ctx, book.LibraryID)
+	if err != nil {
+		return false, err
+	}
+	switch lib.EffectiveProvider() {
+	case database.ProviderLocal:
+		return false, nil
+	case database.ProviderUnion:
+		sources, _, err := s.store.UnionBookSourceBooks(ctx, book.ID)
+		if err != nil {
+			return false, err
+		}
+		if len(sources) == 0 {
+			return true, nil
+		}
+		srcLib, err := s.store.LibraryBasic(ctx, sources[0].LibraryID)
+		if err != nil {
+			return false, err
+		}
+		return srcLib.EffectiveProvider() != database.ProviderLocal, nil
+	default:
+		return true, nil
+	}
+}
+
 func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read bool) {
 	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {
@@ -2162,6 +2245,18 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 	isPDF := archive.IsPDF(book.Name)
 	isEPUB := archive.IsEPUB(book.Name)
 	isColdProtected := isPDF || isEPUB
+	if !read && !isColdProtected {
+		remote, rErr := s.isRemoteBook(r.Context(), book)
+		if rErr != nil {
+			if errors.Is(rErr, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
+				return
+			}
+			s.writeDBError(w, r, rErr)
+			return
+		}
+		isColdProtected = remote
+	}
 	if read {
 		selfHref += "/read"
 	}
@@ -2251,12 +2346,15 @@ func (s *Server) opdsKomgaBookThumbnail(w http.ResponseWriter, r *http.Request) 
 	}
 	if s.thumbs != nil {
 		data, found, err := s.thumbs.GetBookCover(r.Context(), book.ID)
+		if writeThumbnailCanceled(w, r, err) {
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 			return
 		}
 		if err == nil && found {
-			writeBookCover(w, data)
+			s.writeKomgaCover(w, r, data)
 			return
 		}
 	}

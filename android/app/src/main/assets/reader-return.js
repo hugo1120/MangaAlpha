@@ -1,5 +1,14 @@
 (() => {
-    if (window.__mangaAlphaReaderReturn) return;
+    function hasNativeReaderReturnHandler() {
+        if (typeof window.__mangaalphaOnReaderReturn === 'function') return true;
+        const root = typeof document !== 'undefined' ? document.documentElement : null;
+        return Boolean(root && typeof root.getAttribute === 'function' && (
+            root.getAttribute('data-reader-return-native') === '1' ||
+            root.getAttribute('data-mangaalpha-reader-return') === 'native'
+        ));
+    }
+
+    if (window.__mangaAlphaReaderReturn || hasNativeReaderReturnHandler()) return;
     window.__mangaAlphaReaderReturn = true;
 
     function node(tag, className, text = '') {
@@ -105,6 +114,7 @@
     }
 
     async function refreshContinue(userId, headers) {
+        if (hasNativeReaderReturnHandler()) return;
         const target = document.getElementById('home-continue');
         if (!target || location.pathname !== '/') return;
         const raw = localStorage.getItem(`fk115_display.${userId}.homeContinueSize`);
@@ -114,7 +124,7 @@
         const response = await fetch(`/admin/api/bookshelf/continue-reading?size=${size}&merge_bangumi=${merge}`, {headers});
         if (!response.ok) return;
         const {content} = await response.json();
-        if (!target.isConnected || location.pathname !== '/') return;
+        if (hasNativeReaderReturnHandler() || !target.isConnected || location.pathname !== '/') return;
         if (!content?.length) {
             target.replaceChildren();
             return;
@@ -164,6 +174,7 @@
     }
 
     window.addEventListener('mangaalpha:reader-return', event => {
+        if (hasNativeReaderReturnHandler()) return;
         const {userId, progress} = event.detail || {};
         if (!userId || !Array.isArray(progress) || !progress.length) return;
         const updates = new Map(progress.map(entry => [entry.bookId, entry]));

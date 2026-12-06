@@ -1,9 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
+const { readAppJSSource } = require('./ui-bundle.cjs');
 
-const source = readFileSync('internal/httpserver/static/ui/app.js', 'utf8');
+const source = readAppJSSource();
 
 test('policy options and account preference controls use the settings contract', async () => {
   const options = source.match(/<select id="low-bandwidth-policy"[\s\S]*?<\/select>/)[0];

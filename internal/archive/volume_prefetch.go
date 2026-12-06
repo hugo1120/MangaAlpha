@@ -14,6 +14,9 @@ import (
 const (
 	defaultVolumePrefetchRemainingPages = 10
 	maxVolumePrefetchRemainingPages     = 100
+	volumePrefetchPermanentCooldown     = 15 * time.Minute
+	volumePrefetchTransientCooldown     = 60 * time.Second
+	maxVolumePrefetchFailures           = 1024
 )
 
 type volumeIndexBuilder func(context.Context, database.Book) ([]PageEntry, error)
@@ -38,8 +41,10 @@ type VolumeIndexPrefetcher struct {
 	jobs   chan volumePrefetchJob
 	wg     sync.WaitGroup
 
-	mu      sync.Mutex
-	pending map[string]struct{}
+	mu       sync.Mutex
+	pending  map[string]struct{}
+	failures map[string]time.Time
+	nowFn    func() time.Time
 }
 
 func newVolumeIndexPrefetcher(
@@ -51,11 +56,95 @@ func newVolumeIndexPrefetcher(
 	prefetcher := &VolumeIndexPrefetcher{
 		store: store, buildIndex: buildIndex, logger: logger,
 		ctx: ctx, cancel: cancel, jobs: make(chan volumePrefetchJob, 64),
-		pending: make(map[string]struct{}),
+		pending:  make(map[string]struct{}),
+		failures: make(map[string]time.Time),
+		nowFn:    time.Now,
 	}
 	prefetcher.wg.Add(1)
 	go prefetcher.worker()
 	return prefetcher
+}
+
+func (p *VolumeIndexPrefetcher) now() time.Time {
+	if p == nil {
+		return time.Now()
+	}
+	p.mu.Lock()
+	fn := p.nowFn
+	p.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (p *VolumeIndexPrefetcher) setNowFunc(fn func() time.Time) {
+	p.mu.Lock()
+	p.nowFn = fn
+	p.mu.Unlock()
+}
+
+func (p *VolumeIndexPrefetcher) isCoolingDown(nextKey string) bool {
+	now := p.now()
+	p.mu.Lock()
+	until, ok := p.failures[nextKey]
+	if ok && !now.Before(until) {
+		delete(p.failures, nextKey)
+		ok = false
+	}
+	p.mu.Unlock()
+	return ok && now.Before(until)
+}
+
+func (p *VolumeIndexPrefetcher) recordFailure(nextKey string, err error) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	ttl := volumePrefetchTransientCooldown
+	if isPermanentVolumePrefetchError(err) {
+		ttl = volumePrefetchPermanentCooldown
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.failures) >= maxVolumePrefetchFailures {
+		for k, until := range p.failures {
+			if !now.Before(until) {
+				delete(p.failures, k)
+			}
+		}
+		if len(p.failures) >= maxVolumePrefetchFailures {
+			for k := range p.failures {
+				delete(p.failures, k)
+				break
+			}
+		}
+	}
+	p.failures[nextKey] = now.Add(ttl)
+}
+
+func (p *VolumeIndexPrefetcher) clearFailure(nextKey string) {
+	p.mu.Lock()
+	delete(p.failures, nextKey)
+	p.mu.Unlock()
+}
+
+func isPermanentVolumePrefetchError(err error) bool {
+	return errors.Is(err, ErrSolidRAR) ||
+		errors.Is(err, ErrUnsupportedArchive) ||
+		errors.Is(err, ErrInvalidZIP) ||
+		errors.Is(err, ErrInvalidRAR) ||
+		errors.Is(err, ErrInvalidPDF) ||
+		errors.Is(err, ErrInvalidEPUB) ||
+		errors.Is(err, ErrUnsupportedZIP) ||
+		errors.Is(err, ErrUnsupportedRAR) ||
+		errors.Is(err, ErrEPUBReflowUnsupported) ||
+		errors.Is(err, ErrMultiVolumeRAR) ||
+		errors.Is(err, ErrEncryptedRAR) ||
+		errors.Is(err, ErrEncryptedPDF) ||
+		errors.Is(err, ErrEPUBDRMUnsupported) ||
+		errors.Is(err, ErrArchivePasswordRequired) ||
+		errors.Is(err, ErrArchivePasswordInvalid)
 }
 
 func (p *VolumeIndexPrefetcher) Trigger(
@@ -141,10 +230,16 @@ func (p *VolumeIndexPrefetcher) process(job volumePrefetchJob) {
 		return
 	}
 
+	nextKey := next.ID + "\x00" + BookVersion(next)
+	if p.isCoolingDown(nextKey) {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(p.ctx, 10*time.Minute)
 	defer cancel()
 	pages, err := p.buildIndex(ctx, next)
 	if err != nil {
+		p.recordFailure(nextKey, err)
 		p.logger.Warn(
 			"next volume index prefetch failed",
 			"book", next.ID,
@@ -152,6 +247,7 @@ func (p *VolumeIndexPrefetcher) process(job volumePrefetchJob) {
 		)
 		return
 	}
+	p.clearFailure(nextKey)
 	p.logger.Info(
 		"next volume index prefetched",
 		"current_book", job.book.ID,

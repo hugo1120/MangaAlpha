@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
@@ -117,7 +116,6 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 	}
 	pageMaps := s.kobo.CachedComicPageMaps(ctx, positionedBooks, device, !replay)
 	results := make([]any, 0, len(next.Page))
-	newBooks := make([]database.Book, 0, len(next.Page))
 	for _, c := range next.Page {
 		id := c.ItemType + ":" + c.ItemID
 		i, active := items[id]
@@ -140,9 +138,6 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 			"BookEntitlement": koboEntitlement(id, i.created(), i.modified(), false),
 			"BookMetadata":    i.metadata(base), "ReadingState": s.koboReadingState(i, progress, pageMaps[i.book.ID]),
 		}})
-		if !replay && i.book.ID != "" && !archive.IsEPUB(i.book.Name) {
-			newBooks = append(newBooks, i.book)
-		}
 	}
 	if !replay {
 		encoded, err := json.Marshal(next)
@@ -158,11 +153,6 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			s.writeDBError(w, r, err)
 			return
-		}
-	}
-	if len(newBooks) != 0 {
-		if _, err := s.kobo.EnqueueComics(ctx, device.ID, newBooks, false); err != nil {
-			s.logger.Warn("Unable to enqueue Kobo sync conversions")
 		}
 	}
 	w.Header().Set("x-kobo-synctoken", koboCursor(next.Cursor))

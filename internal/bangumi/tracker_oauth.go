@@ -36,16 +36,116 @@ const (
 	TrackerAuthModeOAuth = "oauth"
 	TrackerAuthModePAT   = "pat"
 
-	oauthBackgroundCheckInterval = 12 * time.Hour
-	oauthBackgroundRefreshWindow = 72 * time.Hour
-	oauthSyncRefreshWindow       = 24 * time.Hour
-	patWarnSoonWindow            = 30 * 24 * time.Hour
+	oauthBackgroundCheckInterval  = 12 * time.Hour
+	oauthBackgroundRefreshWindow  = 72 * time.Hour
+	oauthSyncRefreshWindow        = 24 * time.Hour
+	patWarnSoonWindow             = 30 * 24 * time.Hour
+	oauthInvalidGrantCooldown     = 15 * time.Minute
+	oauthTransientFailureCooldown = 5 * time.Minute
 )
 
 var (
-	ErrOAuthNotConfigured  = errors.New("当前未使用 Bangumi OAuth 授权或缺少 refresh_token")
-	ErrOAuthExchangeFailed = errors.New("Bangumi OAuth 授权换取令牌失败")
+	ErrOAuthNotConfigured    = errors.New("当前未使用 Bangumi OAuth 授权或缺少 refresh_token")
+	ErrOAuthExchangeFailed   = errors.New("Bangumi OAuth 授权换取令牌失败")
+	ErrOAuthRefreshCooldown  = errors.New("Bangumi OAuth 刷新冷却中，请稍后重试或重新授权")
+	errOAuthEmptyAccessToken = errors.New("Bangumi OAuth refresh returned empty access_token")
 )
+
+type oauthRefreshCooldown struct {
+	refreshToken string
+	until        time.Time
+	consecutive  int
+	lastErr      string
+}
+
+type oauthHTTPError struct {
+	statusCode int
+	oauthErr   string
+	err        error
+}
+
+func (e *oauthHTTPError) Error() string { return e.err.Error() }
+func (e *oauthHTTPError) Unwrap() error { return e.err }
+
+func isOAuthPermanentRefreshError(err error) bool {
+	if errors.Is(err, errOAuthEmptyAccessToken) {
+		return true
+	}
+	var httpErr *oauthHTTPError
+	if errors.As(err, &httpErr) {
+		if httpErr.statusCode == http.StatusBadRequest || httpErr.statusCode == http.StatusUnauthorized {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(httpErr.oauthErr)) {
+		case "invalid_grant", "invalid_client", "unauthorized_client":
+			return true
+		}
+	}
+	return false
+}
+
+func (tm *trackerManager) oauthCooldownErr(userID, refreshToken string) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		userID = database.PrimaryAdminUserID
+	}
+	now := tm.svc.now().UTC()
+	tm.cooldownMu.Lock()
+	state, ok := tm.oauthCooldowns[userID]
+	tm.cooldownMu.Unlock()
+	if !ok || state.refreshToken != refreshToken || !now.Before(state.until) {
+		return nil
+	}
+	if state.lastErr != "" {
+		return fmt.Errorf("%w: %s", ErrOAuthRefreshCooldown, state.lastErr)
+	}
+	return ErrOAuthRefreshCooldown
+}
+
+func (tm *trackerManager) recordOAuthRefreshFailure(userID, refreshToken string, err error, cleanErr string) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		userID = database.PrimaryAdminUserID
+	}
+	now := tm.svc.now().UTC()
+	tm.cooldownMu.Lock()
+	defer tm.cooldownMu.Unlock()
+	state := tm.oauthCooldowns[userID]
+	if state.refreshToken != refreshToken {
+		state = oauthRefreshCooldown{refreshToken: refreshToken}
+	}
+	state.consecutive++
+	state.lastErr = cleanErr
+	if isOAuthPermanentRefreshError(err) {
+		state.until = now.Add(oauthInvalidGrantCooldown)
+	} else if state.consecutive >= 2 {
+		backoff := oauthTransientFailureCooldown
+		if state.consecutive >= 4 {
+			backoff = oauthInvalidGrantCooldown
+		}
+		state.until = now.Add(backoff)
+	}
+	tm.oauthCooldowns[userID] = state
+}
+
+func (tm *trackerManager) clearOAuthCooldown(userID string) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		userID = database.PrimaryAdminUserID
+	}
+	tm.cooldownMu.Lock()
+	delete(tm.oauthCooldowns, userID)
+	tm.cooldownMu.Unlock()
+}
+
+func (tm *trackerManager) clearAllOAuthCooldowns() {
+	tm.cooldownMu.Lock()
+	clear(tm.oauthCooldowns)
+	tm.cooldownMu.Unlock()
+}
 
 type oauthTokenResponse struct {
 	AccessToken      string `json:"access_token"`
@@ -154,8 +254,10 @@ func (tm *trackerManager) ExchangeOAuthCode(ctx context.Context, code, redirectU
 		expiresAt = ts.UTC().Format(time.RFC3339)
 	}
 
-	tm.refreshMu.Lock()
-	defer tm.refreshMu.Unlock()
+	userID := database.UserIDFromContext(ctx)
+	userLock := tm.userRefreshLock(userID)
+	userLock.Lock()
+	defer userLock.Unlock()
 
 	latest := tm.loadConfig(ctx)
 	latest.Token = strings.TrimSpace(tokResp.AccessToken)
@@ -178,7 +280,8 @@ func (tm *trackerManager) ExchangeOAuthCode(ctx context.Context, code, redirectU
 	if err := tm.saveUserConfig(ctx, latest); err != nil {
 		return TrackerStatus{}, err
 	}
-	tm.svc.invalidateUserCoverFailures(database.UserIDFromContext(ctx))
+	tm.clearOAuthCooldown(userID)
+	tm.svc.invalidateUserCoverFailures(userID)
 
 	diagnostics.Default().Record(diagnostics.Event{
 		Level:     diagnostics.LevelInfo,
@@ -200,8 +303,10 @@ func (tm *trackerManager) RefreshOAuthToken(ctx context.Context, force bool) (Tr
 }
 
 func (tm *trackerManager) refreshOAuthToken(ctx context.Context, force bool, window time.Duration) error {
-	tm.refreshMu.Lock()
-	defer tm.refreshMu.Unlock()
+	userID := database.UserIDFromContext(ctx)
+	userLock := tm.userRefreshLock(userID)
+	userLock.Lock()
+	defer userLock.Unlock()
 
 	cfg := tm.loadConfig(ctx)
 	if cfg.AuthMode != TrackerAuthModeOAuth || strings.TrimSpace(cfg.RefreshToken) == "" {
@@ -216,6 +321,11 @@ func (tm *trackerManager) refreshOAuthToken(ctx context.Context, force bool, win
 	}
 
 	prevRefreshToken := strings.TrimSpace(cfg.RefreshToken)
+	if !force {
+		if coolErr := tm.oauthCooldownErr(userID, prevRefreshToken); coolErr != nil {
+			return coolErr
+		}
+	}
 	clientID, clientSecret, _ := tm.effectiveOAuthApp(cfg)
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
@@ -231,7 +341,7 @@ func (tm *trackerManager) refreshOAuthToken(ctx context.Context, force bool, win
 			return true, nil
 		}
 		return tm.svc.store.UpdateUserBangumiTrackerOAuthRefresh(ctx, prevRefreshToken, database.UserBangumiTracker{
-			UserID:           database.UserIDFromContext(ctx),
+			UserID:           userID,
 			AccessToken:      updatedCfg.Token,
 			RefreshToken:     updatedCfg.RefreshToken,
 			ExpiresAt:        updatedCfg.ExpiresAt,
@@ -252,6 +362,7 @@ func (tm *trackerManager) refreshOAuthToken(ctx context.Context, force bool, win
 				cleanErr = strings.ReplaceAll(cleanErr, secret, "xxxxx")
 			}
 		}
+		tm.recordOAuthRefreshFailure(userID, prevRefreshToken, err, cleanErr)
 		cfg.LastRefreshError = cleanErr
 		_, _ = saveRefreshConditionally(cfg)
 		diagnostics.Default().Record(diagnostics.Event{
@@ -265,7 +376,8 @@ func (tm *trackerManager) refreshOAuthToken(ctx context.Context, force bool, win
 		return errors.New(cleanErr)
 	}
 	if strings.TrimSpace(tokResp.AccessToken) == "" {
-		errMsg := "Bangumi OAuth refresh returned empty access_token"
+		errMsg := errOAuthEmptyAccessToken.Error()
+		tm.recordOAuthRefreshFailure(userID, prevRefreshToken, errOAuthEmptyAccessToken, errMsg)
 		cfg.LastRefreshError = errMsg
 		_, _ = saveRefreshConditionally(cfg)
 		return errors.New(errMsg)
@@ -303,7 +415,8 @@ func (tm *trackerManager) refreshOAuthToken(ctx context.Context, force bool, win
 		return ErrOAuthNotConfigured
 	}
 
-	tm.svc.invalidateUserCoverFailures(database.UserIDFromContext(ctx))
+	tm.clearOAuthCooldown(userID)
+	tm.svc.invalidateUserCoverFailures(userID)
 	diagnostics.Default().RecordVerbose(diagnostics.Event{
 		Level:     diagnostics.LevelInfo,
 		Component: "bangumi",
@@ -343,9 +456,11 @@ func (tm *trackerManager) postOAuthToken(ctx context.Context, form url.Values) (
 			desc = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
 		if strings.EqualFold(parsed.Error, "invalid_grant") {
-			return oauthTokenResponse{}, fmt.Errorf("%w: %s（授权码或 Refresh Token 已失效，请重新点击 Bangumi OAuth 授权）", ErrOAuthExchangeFailed, desc)
+			wrapped := fmt.Errorf("%w: %s（授权码或 Refresh Token 已失效，请重新点击 Bangumi OAuth 授权）", ErrOAuthExchangeFailed, desc)
+			return oauthTokenResponse{}, &oauthHTTPError{statusCode: resp.StatusCode, oauthErr: parsed.Error, err: wrapped}
 		}
-		return oauthTokenResponse{}, fmt.Errorf("%w: %s", ErrOAuthExchangeFailed, desc)
+		wrapped := fmt.Errorf("%w: %s", ErrOAuthExchangeFailed, desc)
+		return oauthTokenResponse{}, &oauthHTTPError{statusCode: resp.StatusCode, oauthErr: parsed.Error, err: wrapped}
 	}
 	return parsed, nil
 }

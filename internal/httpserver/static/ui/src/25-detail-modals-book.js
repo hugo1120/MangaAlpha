@@ -1,0 +1,1777 @@
+  // --- Bangumi Match Modal ---
+
+  function bgmSignedDelta(value) {
+    const n = Number(value || 0);
+    return `${n > 0 ? '+' : ''}${n.toFixed(2)}`;
+  }
+
+  function bgmScoreBreakdownHTML(candidate) {
+    const b = candidate && candidate.breakdown;
+    if (!b) return '';
+    const parts = [
+      `标题 ${Number(b.titleScore || 0).toFixed(2)}${b.exactTitle ? '（完全一致）' : ''}`,
+      `平台 ${bgmSignedDelta(b.platformDelta)}`,
+      `系列 ${bgmSignedDelta(b.seriesBonus)}`,
+      `版本 ${bgmSignedDelta(b.editionDelta)}`,
+      `作者 ${bgmSignedDelta(b.authorDelta)}`,
+    ];
+    if (Number(b.scanlatorPenalty || 0) !== 0) parts.push(`扫图组 ${bgmSignedDelta(b.scanlatorPenalty)}`);
+    if (Number(b.shortTitlePenalty || 0) !== 0) parts.push(`短标题 ${bgmSignedDelta(b.shortTitlePenalty)}`);
+    parts.push(`人气 ${bgmSignedDelta(b.popularityBonus)}`);
+    parts.push(`合计 ${Number(b.final || 0).toFixed(2)}`);
+    return `<details style="margin-top:5px;font-size:12px;color:var(--text-muted)"><summary style="cursor:pointer">评分明细</summary><div style="margin-top:3px">${esc(parts.join(' · '))}</div></details>`;
+  }
+
+  function stripArchiveExt(raw) {
+    const text = String(raw == null ? '' : raw).trim();
+    if (!text) return '';
+    if (/\.kepub\.epub$/i.test(text)) {
+      const stem = text.slice(0, -11);
+      return stem.trim() ? stem : text;
+    }
+    const m = text.match(/\.(cbz|cbr|cb7|cbt|zip|rar|7z|tar|pdf|epub|kepub|mobi|azw3)$/i);
+    if (m) {
+      const stem = text.slice(0, -m[0].length);
+      return stem.trim() ? stem : text;
+    }
+    return text;
+  }
+
+  function openBangumiMatchModal(seriesID, detail) {
+    const rawMeta = detail.rawMeta || {};
+    const hasExtBind = Boolean(rawMeta.extSourceId && rawMeta.extEntryId);
+    const initialSearchQuery = stripArchiveExt(detail.originalName);
+    const defaultHint = '支持直接粘贴 Subject ID（如 24596）或 https://bgm.tv/subject/... 链接（部分受限条目需登录 bgm.tv 才能在网页端打开）。';
+    const extDefaultHint = '支持输入作品关键词、外部条目 ID 或规范链接（将查询本地离线索引并自动应用关联标签词典）。';
+    openModal({
+      title: `元数据匹配 / 绑定 · ${detail.originalName}`,
+      subheadHTML: `
+        <div id="bgm-source-switcher-wrap" class="extmeta-source-switcher" style="display:none">
+          <label for="bgm-source-select" style="font-size:12.5px;font-weight:600;color:var(--text-secondary);flex-shrink:0">数据源：</label>
+          <select id="bgm-source-select">
+            <option value="bangumi" selected>Bangumi（内置在线 + 离线索引）</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+          <input type="text" id="bgm-search-q" value="${esc(initialSearchQuery)}" placeholder="输入漫画标题关键词、Bangumi 条目 ID 或 bgm.tv 链接" style="flex:1 1 200px;min-width:0;height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+          <button type="button" class="btn btn-primary" id="bgm-search-btn">搜索候选</button>
+          <button type="button" class="btn" id="bgm-auto-btn">自动清洗匹配</button>
+          ${rawMeta.bgmSubjectId ? `<button type="button" class="btn" id="bgm-clear-btn">解除绑定 (#${rawMeta.bgmSubjectId})</button>` : ''}
+          ${hasExtBind ? `<button type="button" class="btn" id="extmeta-clear-btn">解除扩展源绑定</button>` : ''}
+        </div>
+        <div id="bgm-parsed-hint" class="bgm-parsed-hint">${defaultHint}</div>
+      `,
+      bodyHTML: `
+        <div id="bgm-candidates-box"><div class="boot-splash" style="min-height:140px"><div class="spinner"></div><p>正在搜索候选条目…</p></div></div>
+      `,
+      onMount: () => {
+        const searchInput = document.getElementById('bgm-search-q');
+        const box = document.getElementById('bgm-candidates-box');
+        const hint = document.getElementById('bgm-parsed-hint');
+        const sourceWrap = document.getElementById('bgm-source-switcher-wrap');
+        const sourceSelect = document.getElementById('bgm-source-select');
+        const openRouteSeq = routeSeq;
+        let searchID = 0;
+        let mutating = false;
+        let activeSource = 'bangumi';
+        const autoBtn = document.getElementById('bgm-auto-btn');
+        const clearBtn = document.getElementById('bgm-clear-btn');
+        const clearExtBtn = document.getElementById('extmeta-clear-btn');
+        const searchBtn = document.getElementById('bgm-search-btn');
+
+        const setMutating = (busy) => {
+          mutating = busy;
+          if (autoBtn) autoBtn.disabled = busy;
+          if (clearBtn) clearBtn.disabled = busy;
+          if (clearExtBtn) clearExtBtn.disabled = busy;
+          if (sourceSelect) sourceSelect.disabled = busy;
+          box.querySelectorAll('button[data-bind-bgm],button[data-bind-ext-entry]').forEach((b) => { b.disabled = busy; });
+        };
+
+        const populateExternalSources = (ov) => {
+          const allSources = (ov && Array.isArray(ov.sources)) ? ov.sources : [];
+          if (typeof state === 'object' && state) {
+            const nameMap = Object.assign({}, state.extSourceNames || {});
+            allSources.forEach((s) => { if (s && s.id && s.name) nameMap[s.id] = s.name; });
+            state.extSourceNames = nameMap;
+          }
+          const readyOffline = allSources.filter((s) => s && s.kind === 'offline_sqlite' && s.ready);
+          if (!sourceSelect || !sourceWrap || readyOffline.length === 0) return;
+          const prevVal = sourceSelect.value || 'bangumi';
+          sourceSelect.innerHTML = `<option value="bangumi">Bangumi（内置在线 + 离线索引）</option>` + readyOffline.map((s) => {
+            const note = [s.schemaType || '', s.enabled === false ? '未启用' : ''].filter(Boolean).join(' · ');
+            return `<option value="${esc(s.id)}">${esc(s.name)}${note ? ` (${esc(note)})` : ''}</option>`;
+          }).join('');
+          if (readyOffline.some((s) => s.id === prevVal)) sourceSelect.value = prevVal;
+          else sourceSelect.value = 'bangumi';
+          sourceWrap.style.display = '';
+        };
+
+        const renderBangumiCandidates = (cands, noteHTML = '') => {
+          if (cands.length === 0) {
+            box.innerHTML = noteHTML + `<div class="empty-box">未找到匹配的 Bangumi 书籍条目，请尝试缩短关键词或直接输入 Bangumi Subject ID。</div>`;
+            return;
+          }
+          box.innerHTML = noteHTML + cands.map((c) => {
+            const imgURL = `/admin/api/bangumi/subjects/${encodeURIComponent(c.id)}/cover${c.coverUrl ? `?u=${encodeURIComponent(c.coverUrl)}` : ''}`;
+            const authorsTxt = (c.authors || []).map((a) => a.name).join(' / ');
+            return `
+                <div class="bgm-candidate">
+                  <img loading="lazy" src="${esc(imgURL)}" alt="">
+                  <div style="flex:1;min-width:0">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      <strong style="font-size:15px">${esc(c.nameCn || c.name)}</strong>
+                      <span class="badge badge-bgm">#${c.id} · ${esc(c.platformLabel || '漫画')}</span>
+                      ${c.nsfw ? `<span class="badge badge-danger">NSFW</span>` : ''}
+                      ${c.score ? `<span class="badge">★ ${Number(c.score).toFixed(1)}</span>` : ''}
+                      ${c.confidence ? `<span class="badge badge-accent">匹配度 ${Math.round(c.confidence * 100)}%</span>` : ''}
+                    </div>
+                    ${c.nameCn && c.name && c.name !== c.nameCn ? `<div style="font-size:12px;color:var(--text-muted)">原名：${esc(c.name)}</div>` : ''}
+                    <div style="font-size:12px;color:var(--text-secondary);margin-top:3px">
+                      ${authorsTxt ? `作者：${esc(authorsTxt)} · ` : ''}
+                      ${c.publisher ? `出版社：${esc(c.publisher)} · ` : ''}
+                      ${c.releaseDate ? `发售：${esc(c.releaseDate)}` : ''}
+                    </div>
+                    ${c.summary ? `<div style="font-size:12px;color:var(--text-muted);margin-top:5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(c.summary)}</div>` : ''}
+                    ${bgmScoreBreakdownHTML(c)}
+                  </div>
+                  <div class="bgm-candidate-actions">
+                    <button type="button" class="btn btn-primary btn-sm" data-bind-bgm="${c.id}">选用此条目</button>
+                    <a href="https://bgm.tv/subject/${c.id}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">查看 ↗</a>
+                  </div>
+                </div>`;
+          }).join('');
+
+          box.querySelectorAll('button[data-bind-bgm]').forEach((btn) => {
+            btn.disabled = mutating;
+            btn.onclick = async () => {
+              if (mutating) return;
+              const subjectId = Number(btn.getAttribute('data-bind-bgm'));
+              setMutating(true);
+              try {
+                await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/bind`, {
+                  method: 'POST',
+                  body: { subjectId },
+                });
+                bumpCoverVersion();
+                state.taxonomies.loaded = false;
+                toast(`已绑定 Bangumi #${subjectId}`);
+                if (box.isConnected && openRouteSeq === routeSeq) {
+                  closeModal();
+                  renderSeriesDetail(seriesID);
+                }
+              } catch (err) {
+                toast(err.message, 'error');
+                if (box.isConnected) setMutating(false);
+              }
+            };
+          });
+        };
+
+        const renderExternalCandidates = (sourceId, cands) => {
+          if (!cands || cands.length === 0) {
+            box.innerHTML = `<div class="empty-box">在该扩展数据源中未找到匹配条目，请尝试修改关键词或直接粘贴外部条目 ID / 规范链接。</div>`;
+            return;
+          }
+          box.innerHTML = cands.map((c) => {
+            const cSrcID = c.sourceId || sourceId;
+            const cEntryID = String(c.entryId || '');
+            const mainTitle = c.displayTitle || c.title || c.titleAlt || cEntryID;
+            const originalTitles = Array.from(new Set([c.title, c.titleAlt])).filter((value) => value && value !== mainTitle);
+            const imgURL = `/admin/api/metadata/sources/${encodeURIComponent(cSrcID)}/entries/${encodeURIComponent(cEntryID)}/cover`;
+            const authorsList = Array.isArray(c.authors)
+              ? c.authors.map((a) => (typeof a === 'string' ? a : (a && a.name) || '')).filter(Boolean)
+              : [];
+            const tagsList = Array.isArray(c.tags) ? c.tags.filter(Boolean) : [];
+            const rawScore = Number(c.score || 0);
+            const scoreBadge = rawScore > 0
+              ? (rawScore <= 1 ? `匹配度 ${Math.round(rawScore * 100)}%` : `匹配度 ${rawScore.toFixed(2)}`)
+              : '';
+            return `
+              <div class="bgm-candidate">
+                <img loading="lazy" src="${esc(imgURL)}" alt="" onerror="this.style.visibility='hidden'">
+                <div style="flex:1;min-width:0">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <strong style="font-size:15px;overflow-wrap:anywhere">${esc(mainTitle)}</strong>
+                    <span class="badge badge-accent">#${esc(cEntryID)}</span>
+                    ${c.category ? `<span class="badge">${esc(c.category)}</span>` : ''}
+                    ${c.isNsfw ? `<span class="badge badge-danger">NSFW</span>` : ''}
+                    ${Number(c.rating || 0) > 0 ? `<span class="badge">★ ${Number(c.rating).toFixed(1)}</span>` : ''}
+                    ${scoreBadge ? `<span class="badge badge-success">${esc(scoreBadge)}</span>` : ''}
+                    ${c.matchReason ? `<span class="badge">${esc(c.matchReason)}</span>` : ''}
+                  </div>
+                  ${originalTitles.map((value) => `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;overflow-wrap:anywhere">原文：${esc(value)}</div>`).join('')}
+                  ${authorsList.length > 0 ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:3px">作者：${esc(authorsList.join(' / '))}</div>` : ''}
+                  ${tagsList.length > 0 ? `
+                    <div class="extmeta-cand-tags">
+                      ${tagsList.slice(0, 14).map((t) => `<span class="extmeta-cand-tag" title="${esc(t)}">${esc(t)}</span>`).join('')}
+                      ${tagsList.length > 14 ? `<span class="extmeta-cand-tag">+${tagsList.length - 14}</span>` : ''}
+                    </div>` : ''}
+                  ${c.summary ? `<div style="font-size:12px;color:var(--text-muted);margin-top:5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(c.summary)}</div>` : ''}
+                </div>
+                <div class="bgm-candidate-actions">
+                  <button type="button" class="btn btn-primary btn-sm" data-bind-ext-src="${esc(cSrcID)}" data-bind-ext-entry="${esc(cEntryID)}">绑定此条目</button>
+                </div>
+              </div>`;
+          }).join('');
+
+          box.querySelectorAll('button[data-bind-ext-entry]').forEach((btn) => {
+            btn.disabled = mutating;
+            btn.onclick = async () => {
+              if (mutating) return;
+              const srcID = btn.getAttribute('data-bind-ext-src') || sourceId;
+              const entryID = btn.getAttribute('data-bind-ext-entry') || '';
+              if (!srcID || !entryID) return;
+              setMutating(true);
+              try {
+                await api(`/admin/api/series/${encodeURIComponent(seriesID)}/metadata/bind`, {
+                  method: 'POST',
+                  body: { sourceId: srcID, entryId: entryID },
+                });
+                bumpCoverVersion();
+                state.taxonomies.loaded = false;
+                toast(`已绑定扩展条目 #${entryID}`);
+                if (box.isConnected && openRouteSeq === routeSeq) {
+                  closeModal();
+                  renderSeriesDetail(seriesID);
+                }
+              } catch (err) {
+                toast(err.message, 'error');
+                if (box.isConnected) setMutating(false);
+              }
+            };
+          });
+        };
+
+        const doSearch = async (qVal) => {
+          const id = ++searchID;
+          const targetSource = activeSource;
+          box.innerHTML = `<div class="boot-splash" style="min-height:140px"><div class="spinner"></div><p>${targetSource === 'bangumi' ? '正在搜索 Bangumi…' : '正在检索扩展数据源…'}</p></div>`;
+          try {
+            if (targetSource === 'bangumi') {
+              const res = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/candidates?q=${encodeURIComponent(qVal)}`);
+              if (id !== searchID || !box.isConnected) return;
+              const parsed = res.parsed || {};
+              hint.textContent = parsed.candidates && parsed.candidates.length > 0
+                ? `清洗候选词：${parsed.candidates.join(' / ')}${parsed.authors && parsed.authors.length ? ` · 识别作者：${parsed.authors.join('、')}` : ''}${parsed.publisher ? ` · 版本/出版社：${parsed.publisher}` : ''}`
+                : defaultHint;
+              hint.title = hint.textContent;
+              renderBangumiCandidates(res.candidates || []);
+              return;
+            }
+            const res = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/metadata/candidates?sourceId=${encodeURIComponent(targetSource)}&q=${encodeURIComponent(qVal)}`);
+            if (id !== searchID || !box.isConnected) return;
+            hint.textContent = extDefaultHint;
+            hint.title = extDefaultHint;
+            renderExternalCandidates(res.sourceId || targetSource, res.candidates || []);
+          } catch (err) {
+            if (id !== searchID || !box.isConnected) return;
+            box.innerHTML = `<div class="empty-box" style="color:var(--danger)">${esc(err.message)}</div>`;
+          }
+        };
+
+        if (sourceSelect) {
+          sourceSelect.onchange = () => {
+            activeSource = sourceSelect.value || 'bangumi';
+            const isBgm = activeSource === 'bangumi';
+            if (autoBtn) autoBtn.style.display = isBgm ? '' : 'none';
+            searchInput.placeholder = isBgm
+              ? '输入漫画标题关键词、Bangumi 条目 ID 或 bgm.tv 链接'
+              : '输入作品关键词、外部条目 ID 或规范链接';
+            hint.textContent = isBgm ? defaultHint : extDefaultHint;
+            hint.title = hint.textContent;
+            doSearch(isBgm ? '' : searchInput.value.trim());
+          };
+        }
+
+        if (searchBtn) searchBtn.onclick = () => doSearch(searchInput.value.trim());
+        searchInput.addEventListener('keydown', (e) => {
+          if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+          e.preventDefault();
+          doSearch(searchInput.value.trim());
+        });
+        if (autoBtn) {
+          autoBtn.onclick = async () => {
+            if (mutating || activeSource !== 'bangumi') return;
+            const id = ++searchID;
+            setMutating(true);
+            try {
+              const res = await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/auto`, { method: 'POST', body: {} });
+              if (res.matched) {
+                bumpCoverVersion();
+                state.taxonomies.loaded = false;
+                toast('自动匹配成功！');
+                if (box.isConnected && openRouteSeq === routeSeq) {
+                  closeModal();
+                  renderSeriesDetail(seriesID);
+                }
+                return;
+              }
+              if (id !== searchID || !box.isConnected) return;
+              const cands = res.candidates || [];
+              const threshold = Number(res.threshold || 0.72);
+              if (cands.length > 0) {
+                const best = Math.round(Number(cands[0].confidence || 0) * 100);
+                const note = `<div class="empty-box" style="margin-bottom:10px;color:var(--text-secondary)">自动匹配未通过：最高 ${best}% 低于阈值 ${Math.round(threshold * 100)}%。下面是评分最高的 ${cands.length} 个候选，展开“评分明细”可以看到每一项加减分。</div>`;
+                renderBangumiCandidates(cands, note);
+                toast('自动匹配置信度不足，已列出评分最高的候选', 'error');
+              } else {
+                box.innerHTML = `<div class="empty-box" style="color:var(--danger)">自动匹配没有找到任何候选：可能是标题清洗后为空，或 Bangumi 本地索引与在线搜索都没有命中。</div>`;
+                toast('自动匹配没有找到候选', 'error');
+              }
+            } catch (err) {
+              if (id === searchID) toast(err.message, 'error');
+            } finally {
+              if (box.isConnected) setMutating(false);
+            }
+          };
+        }
+        if (clearBtn) {
+          clearBtn.onclick = async () => {
+            if (mutating) return;
+            const confirmed = await confirmModal('确认解除 Bangumi 绑定并恢复原始目录标题与首卷封面？', {
+              title: '解除 Bangumi 绑定',
+              confirmText: '确认解除',
+            });
+            if (!confirmed || mutating || !box.isConnected || openRouteSeq !== routeSeq) return;
+            setMutating(true);
+            try {
+              await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/bind`, { method: 'DELETE' });
+              bumpCoverVersion();
+              toast('已解除 Bangumi 绑定');
+              if (box.isConnected && openRouteSeq === routeSeq) {
+                closeModal();
+                renderSeriesDetail(seriesID);
+              }
+            } catch (err) {
+              toast(err.message, 'error');
+              if (box.isConnected) setMutating(false);
+            }
+          };
+        }
+        if (clearExtBtn) {
+          clearExtBtn.onclick = async () => {
+            if (mutating) return;
+            const confirmed = await confirmModal('确认解除当前作品的扩展数据源绑定？', {
+              title: '解除扩展源绑定',
+              confirmText: '确认解除',
+            });
+            if (!confirmed || mutating || !box.isConnected || openRouteSeq !== routeSeq) return;
+            setMutating(true);
+            try {
+              await api(`/admin/api/series/${encodeURIComponent(seriesID)}/metadata/bind`, { method: 'DELETE' });
+              bumpCoverVersion();
+              state.taxonomies.loaded = false;
+              toast('已解除扩展源绑定');
+              if (box.isConnected && openRouteSeq === routeSeq) {
+                closeModal();
+                renderSeriesDetail(seriesID);
+              }
+            } catch (err) {
+              toast(err.message, 'error');
+              if (box.isConnected) setMutating(false);
+            }
+          };
+        }
+
+        if (detail && detail.metadataOverview) {
+          populateExternalSources(detail.metadataOverview);
+        } else if (detail && Array.isArray(detail.metadataSources)) {
+          populateExternalSources({ sources: detail.metadataSources });
+        } else {
+          api('/admin/api/metadata/overview')
+            .then((ov) => {
+              if (!box.isConnected || openRouteSeq !== routeSeq) return;
+              populateExternalSources(ov);
+            })
+            .catch(() => {});
+        }
+
+        doSearch('');
+      },
+    });
+  }
+
+  // --- Metadata Edit Modal ---
+
+  function openMetadataEditModal(seriesID, detail) {
+    const isOneShot = Boolean(detail && (detail.effectiveOneShot ?? detail.series?.oneshot))
+      && Array.isArray(detail.books) && detail.books.length === 1;
+    if (isOneShot) {
+      return openOneShotMetadataEditModal(seriesID, detail);
+    }
+    const m = detail.rawMeta || {};
+    const genresStr = (m.genres || []).join(', ');
+    const tagsStr = (m.tags || []).join(', ');
+    openModal({
+      title: '编辑系列元数据（手动保存后自动锁定对应字段）',
+      bodyHTML: `
+        <div class="grid-2">
+          <div class="field">
+            <div class="field-label-row"><label for="em-title">显示标题</label><label class="check-row"><input type="checkbox" id="em-title-lock" ${m.titleLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="em-title" value="${esc(m.title || detail.originalName)}">
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-sort">排序标题</label><label class="check-row"><input type="checkbox" id="em-sort-lock" ${m.titleSortLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="em-sort" value="${esc(m.titleSort || m.title || detail.originalName)}">
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-status">连载状态</label><label class="check-row"><input type="checkbox" id="em-status-lock" ${m.statusLock ? 'checked' : ''}>锁定</label></div>
+            <select id="em-status">
+              <option value="ONGOING" ${m.status === 'ONGOING' ? 'selected' : ''}>ONGOING（连载中）</option>
+              <option value="ENDED" ${m.status === 'ENDED' ? 'selected' : ''}>ENDED（已完结）</option>
+              <option value="HIATUS" ${m.status === 'HIATUS' ? 'selected' : ''}>HIATUS（休刊）</option>
+              <option value="ABANDONED" ${m.status === 'ABANDONED' ? 'selected' : ''}>ABANDONED（中止）</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-dir">阅读方向</label><label class="check-row"><input type="checkbox" id="em-dir-lock" ${m.readingDirectionLock ? 'checked' : ''}>锁定</label></div>
+            <select id="em-dir">
+              <option value="">未指定（沿用阅读器默认）</option>
+              <option value="RIGHT_TO_LEFT" ${m.readingDirection === 'RIGHT_TO_LEFT' ? 'selected' : ''}>右翻日漫 (RIGHT_TO_LEFT)</option>
+              <option value="LEFT_TO_RIGHT" ${m.readingDirection === 'LEFT_TO_RIGHT' ? 'selected' : ''}>左翻国漫/美漫 (LEFT_TO_RIGHT)</option>
+              <option value="WEBTOON" ${m.readingDirection === 'WEBTOON' ? 'selected' : ''}>条漫 (WEBTOON)</option>
+              <option value="VERTICAL" ${m.readingDirection === 'VERTICAL' ? 'selected' : ''}>纵向分页 (VERTICAL)</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-pub">出版社</label><label class="check-row"><input type="checkbox" id="em-pub-lock" ${m.publisherLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="em-pub" value="${esc(m.publisher || '')}">
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-date">发售日期</label><label class="check-row"><input type="checkbox" id="em-date-lock" ${m.releaseDateLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="em-date" placeholder="YYYY-MM-DD" value="${esc(m.releaseDate || '')}">
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-nsfw">NSFW 分级标记</label><label class="check-row"><input type="checkbox" id="em-nsfw-lock" ${m.nsfwLock ? 'checked' : ''}>锁定</label></div>
+            <select id="em-nsfw">
+              <option value="false" ${!m.isNsfw ? 'selected' : ''}>普通作品（非 NSFW）</option>
+              <option value="true" ${m.isNsfw ? 'selected' : ''}>NSFW（受后台显示开关控制）</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label-row"><label for="em-genres">分类 Genres（英文逗号分隔）</label><label class="check-row"><input type="checkbox" id="em-genres-lock" ${m.genresLock ? 'checked' : ''}>锁定</label></div>
+          <input type="text" id="em-genres" value="${esc(genresStr)}">
+        </div>
+        <div class="field">
+          <div class="field-label-row"><label for="em-tags">标签 Tags（英文逗号分隔）</label><label class="check-row"><input type="checkbox" id="em-tags-lock" ${m.tagsLock ? 'checked' : ''}>锁定</label></div>
+          <input type="text" id="em-tags" value="${esc(tagsStr)}">
+        </div>
+        <div class="field">
+          <div class="field-label-row"><label for="em-sum">简介 Summary</label><label class="check-row"><input type="checkbox" id="em-sum-lock" ${m.summaryLock ? 'checked' : ''}>锁定</label></div>
+          <textarea id="em-sum">${esc(m.summary || '')}</textarea>
+        </div>
+      `,
+      footHTML: `
+        <button type="button" class="btn" id="em-unlock-all">全部解除锁定</button>
+        <button type="button" class="btn btn-primary" id="em-save">保存元数据</button>
+      `,
+      onMount: () => {
+        document.getElementById('em-unlock-all').onclick = () => {
+          ['em-title-lock', 'em-sort-lock', 'em-status-lock', 'em-dir-lock', 'em-pub-lock', 'em-date-lock', 'em-nsfw-lock', 'em-genres-lock', 'em-tags-lock', 'em-sum-lock']
+            .forEach((id) => { document.getElementById(id).checked = false; });
+        };
+        document.getElementById('em-save').onclick = async () => {
+          const splitCSV = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
+          const patch = {
+            title: document.getElementById('em-title').value.trim(),
+            titleLock: document.getElementById('em-title-lock').checked,
+            titleSort: document.getElementById('em-sort').value.trim(),
+            titleSortLock: document.getElementById('em-sort-lock').checked,
+            status: document.getElementById('em-status').value,
+            statusLock: document.getElementById('em-status-lock').checked,
+            readingDirectionLock: document.getElementById('em-dir-lock').checked,
+            publisher: document.getElementById('em-pub').value.trim(),
+            publisherLock: document.getElementById('em-pub-lock').checked,
+            releaseDate: document.getElementById('em-date').value.trim(),
+            releaseDateLock: document.getElementById('em-date-lock').checked,
+            isNsfw: document.getElementById('em-nsfw').value === 'true',
+            nsfwLock: document.getElementById('em-nsfw-lock').checked,
+            genres: splitCSV(document.getElementById('em-genres').value),
+            genresLock: document.getElementById('em-genres-lock').checked,
+            tags: splitCSV(document.getElementById('em-tags').value),
+            tagsLock: document.getElementById('em-tags-lock').checked,
+            summary: document.getElementById('em-sum').value.trim(),
+            summaryLock: document.getElementById('em-sum-lock').checked,
+          };
+          const readingDirection = document.getElementById('em-dir').value;
+          if (readingDirection !== (m.readingDirection || '')) patch.readingDirection = readingDirection;
+          try {
+            await api(`/api/v1/series/${encodeURIComponent(seriesID)}/metadata`, {
+              method: 'PATCH',
+              body: patch,
+            });
+            state.taxonomies.loaded = false;
+            closeModal();
+            const visible = await renderSeriesDetail(seriesID, {
+              nsfwHiddenNotice: patch.isNsfw === true
+                ? '元数据已保存。该作品已标记为 NSFW，在当前显示设置下已隐藏。'
+                : '',
+            });
+            if (visible !== false) toast('元数据已保存');
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      },
+    });
+  }
+
+  function openOneShotMetadataEditModal(seriesID, detail) {
+    const m = detail.rawMeta || {};
+    const oneShotDetail = detail.oneShotBookDetail || {};
+    const book = oneShotDetail.book || (detail.books && detail.books[0]) || {};
+    const bm = book.metadata || {};
+    const rawBook = oneShotDetail.rawBookMeta || (detail.bookExtras && detail.bookExtras[book.id]) || {};
+    const fileName = book.name || '';
+    const fileTitle = fileName.replace(/\.[^.]*$/, '');
+    const displayBookTitle = (bm.title || '').trim();
+    const fallbackBookTitle = displayBookTitle === fileName || displayBookTitle === fileTitle ? '' : displayBookTitle;
+    const customBookTitle = rawBook.title == null ? fallbackBookTitle : String(rawBook.title).trim();
+
+    const formatAuthors = (arr) => (Array.isArray(arr) ? arr : [])
+      .map((a) => (a && a.name ? (a.role && a.role !== 'writer' ? `${a.name} | ${a.role}` : a.name) : ''))
+      .filter(Boolean)
+      .join('\n');
+    const genresStr = (m.genres || []).join(', ');
+    const tagsStr = (m.tags || []).join(', ');
+    const seriesAuthorsText = formatAuthors(m.authors);
+    const bookAuthorsText = formatAuthors(Array.isArray(rawBook.authors) ? rawBook.authors : []);
+    const bookTagsText = (Array.isArray(rawBook.tags) ? rawBook.tags : (Array.isArray(bm.tags) ? bm.tags : [])).join('\n');
+    const bookLinksText = (Array.isArray(rawBook.links) ? rawBook.links : (Array.isArray(bm.links) ? bm.links : []))
+      .map((l) => (l && l.url ? (l.label ? `${l.label} | ${l.url}` : l.url) : ''))
+      .filter(Boolean)
+      .join('\n');
+    const bookNumberInit = rawBook.number != null ? String(rawBook.number) : String(bm.number || '');
+    const bookNumSortInit = rawBook.numberSort != null
+      ? String(rawBook.numberSort)
+      : (bm.numberSort != null ? String(bm.numberSort) : '');
+    const bookReleaseDateInit = rawBook.releaseDate != null ? String(rawBook.releaseDate) : String(bm.releaseDate || '');
+    const bookIsbnInit = rawBook.isbn != null ? String(rawBook.isbn) : String(bm.isbn || '');
+    const bookSummaryInit = rawBook.summary != null ? String(rawBook.summary) : String(bm.summary || '');
+    const bookLock = (key) => Boolean(rawBook[key] ?? bm[key]);
+
+    openModal({
+      title: '编辑单篇元数据（作品与单卷分组 · 同事务保存）',
+      maxWidth: '720px',
+      bodyHTML: `
+        <section class="oneshot-meta-group" id="os-meta-group-series">
+          <div class="oneshot-meta-group-head">
+            <h4>作品（系列）元数据</h4>
+            <button type="button" class="btn btn-sm" id="em-unlock-series">解除本组锁定</button>
+          </div>
+          <p class="oneshot-meta-group-hint">用于书架展示、分类筛选、NSFW 分级与系列级锁定；未修改字段不会覆盖已有锁定值。</p>
+          <div class="grid-2">
+            <div class="field">
+              <div class="field-label-row"><label for="em-title">显示标题</label><label class="check-row"><input type="checkbox" id="em-title-lock" ${m.titleLock ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="em-title" value="${esc(m.title || detail.originalName)}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-sort">排序标题</label><label class="check-row"><input type="checkbox" id="em-sort-lock" ${m.titleSortLock ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="em-sort" value="${esc(m.titleSort || m.title || detail.originalName)}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-status">连载状态</label><label class="check-row"><input type="checkbox" id="em-status-lock" ${m.statusLock ? 'checked' : ''}>锁定</label></div>
+              <select id="em-status">
+                <option value="ONGOING" ${m.status === 'ONGOING' ? 'selected' : ''}>ONGOING（连载中）</option>
+                <option value="ENDED" ${m.status === 'ENDED' ? 'selected' : ''}>ENDED（已完结）</option>
+                <option value="HIATUS" ${m.status === 'HIATUS' ? 'selected' : ''}>HIATUS（休刊）</option>
+                <option value="ABANDONED" ${m.status === 'ABANDONED' ? 'selected' : ''}>ABANDONED（中止）</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-dir">阅读方向</label><label class="check-row"><input type="checkbox" id="em-dir-lock" ${m.readingDirectionLock ? 'checked' : ''}>锁定</label></div>
+              <select id="em-dir">
+                <option value="">未指定（沿用阅读器默认）</option>
+                <option value="RIGHT_TO_LEFT" ${m.readingDirection === 'RIGHT_TO_LEFT' ? 'selected' : ''}>右翻日漫 (RIGHT_TO_LEFT)</option>
+                <option value="LEFT_TO_RIGHT" ${m.readingDirection === 'LEFT_TO_RIGHT' ? 'selected' : ''}>左翻国漫/美漫 (LEFT_TO_RIGHT)</option>
+                <option value="WEBTOON" ${m.readingDirection === 'WEBTOON' ? 'selected' : ''}>条漫 (WEBTOON)</option>
+                <option value="VERTICAL" ${m.readingDirection === 'VERTICAL' ? 'selected' : ''}>纵向分页 (VERTICAL)</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-pub">出版社</label><label class="check-row"><input type="checkbox" id="em-pub-lock" ${m.publisherLock ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="em-pub" value="${esc(m.publisher || '')}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-date">发售日期</label><label class="check-row"><input type="checkbox" id="em-date-lock" ${m.releaseDateLock ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="em-date" placeholder="YYYY-MM-DD" value="${esc(m.releaseDate || '')}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="em-nsfw">NSFW 分级标记</label><label class="check-row"><input type="checkbox" id="em-nsfw-lock" ${m.nsfwLock ? 'checked' : ''}>锁定</label></div>
+              <select id="em-nsfw">
+                <option value="false" ${!m.isNsfw ? 'selected' : ''}>普通作品（非 NSFW）</option>
+                <option value="true" ${m.isNsfw ? 'selected' : ''}>NSFW（受后台显示开关控制）</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-authors">作品作者（每行一位，格式：<code>姓名 | 角色</code>）</label><label class="check-row"><input type="checkbox" id="em-authors-lock" ${m.authorsLock ? 'checked' : ''}>锁定</label></div>
+            <textarea id="em-authors" placeholder="例如：藤本树 | writer">${esc(seriesAuthorsText)}</textarea>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-genres">分类 Genres（英文逗号分隔）</label><label class="check-row"><input type="checkbox" id="em-genres-lock" ${m.genresLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="em-genres" value="${esc(genresStr)}">
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="em-tags">作品标签 Tags（英文逗号分隔）</label><label class="check-row"><input type="checkbox" id="em-tags-lock" ${m.tagsLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="em-tags" value="${esc(tagsStr)}">
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <div class="field-label-row"><label for="em-sum">作品简介 Summary</label><label class="check-row"><input type="checkbox" id="em-sum-lock" ${m.summaryLock ? 'checked' : ''}>锁定</label></div>
+            <textarea id="em-sum">${esc(m.summary || '')}</textarea>
+          </div>
+        </section>
+
+        <section class="oneshot-meta-group" id="os-meta-group-book">
+          <div class="oneshot-meta-group-head">
+            <h4>单篇（文件 / 单卷）元数据</h4>
+            <button type="button" class="btn btn-sm" id="em-unlock-book">解除本组锁定</button>
+          </div>
+          <p class="oneshot-meta-group-hint">作用于唯一单卷文件（${esc(fileName || book.id || '单卷')}），支持独立 9 字段锁定与清空，与上方作品字段同事务原子保存。</p>
+          <div class="grid-2">
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-title">单卷标题</label><label class="check-row"><input type="checkbox" id="bm-edit-title-lock" ${bookLock('titleLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="bm-edit-title" value="${esc(customBookTitle)}"${customBookTitle ? '' : ` placeholder="留空默认显示文件名：${esc(fileName)}"`}>
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-number">单卷编号 (number)</label><label class="check-row"><input type="checkbox" id="bm-edit-number-lock" ${bookLock('numberLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="bm-edit-number" value="${esc(bookNumberInit)}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-numberSort">排序值 (numberSort)</label><label class="check-row"><input type="checkbox" id="bm-edit-numberSort-lock" ${bookLock('numberSortLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="number" step="any" id="bm-edit-numberSort" value="${esc(bookNumSortInit)}">
+              <label class="check-row" style="margin-top:4px"><input type="checkbox" id="bm-edit-clear-numberSort"><span>清除自定义排序（恢复按文件名排序${rawBook.numberSortExplicit ? ' · 当前已覆盖' : ''}）</span></label>
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-releaseDate">单卷发售日期</label><label class="check-row"><input type="checkbox" id="bm-edit-releaseDate-lock" ${bookLock('releaseDateLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="bm-edit-releaseDate" placeholder="YYYY-MM-DD" value="${esc(bookReleaseDateInit)}">
+            </div>
+            <div class="field">
+              <div class="field-label-row"><label for="bm-edit-isbn">ISBN</label><label class="check-row"><input type="checkbox" id="bm-edit-isbn-lock" ${bookLock('isbnLock') ? 'checked' : ''}>锁定</label></div>
+              <input type="text" id="bm-edit-isbn" value="${esc(bookIsbnInit)}">
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-authors">单卷作者（每行一位，格式：<code>姓名 | 角色</code>）</label><label class="check-row"><input type="checkbox" id="bm-edit-authors-lock" ${bookLock('authorsLock') ? 'checked' : ''}>锁定</label></div>
+            <textarea id="bm-edit-authors" placeholder="留空表示继承作品作者">${esc(bookAuthorsText)}</textarea>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-tags">单卷标签 Tags（每行一个，保留标签内的逗号）</label><label class="check-row"><input type="checkbox" id="bm-edit-tags-lock" ${bookLock('tagsLock') ? 'checked' : ''}>锁定</label></div>
+            <textarea id="bm-edit-tags" placeholder="每行一个标签，将自动聚合至作品详情与标签筛选">${esc(bookTagsText)}</textarea>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-links">外部链接（每行一条，格式：<code>标签 | URL</code> 或直接填 URL）</label><label class="check-row"><input type="checkbox" id="bm-edit-links-lock" ${bookLock('linksLock') ? 'checked' : ''}>锁定</label></div>
+            <textarea id="bm-edit-links" placeholder="例如：Bangumi | https://bgm.tv/subject/...">${esc(bookLinksText)}</textarea>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <div class="field-label-row"><label for="bm-edit-summary">单卷简介 Summary</label><label class="check-row"><input type="checkbox" id="bm-edit-summary-lock" ${bookLock('summaryLock') ? 'checked' : ''}>锁定</label></div>
+            <textarea id="bm-edit-summary" placeholder="作品简介留空时将自动回退展示此简介">${esc(bookSummaryInit)}</textarea>
+          </div>
+        </section>
+      `,
+      footHTML: `
+        <button type="button" class="btn" id="em-unlock-all">全部解除锁定</button>
+        <button type="button" class="btn btn-primary" id="em-save">保存元数据</button>
+      `,
+      onMount: () => {
+        const lines = (value) => value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        const splitCSV = (value) => value.split(',').map((x) => x.trim()).filter(Boolean);
+        const parseAuthors = (value) => lines(value).map((line) => {
+          const pipe = line.indexOf('|');
+          return pipe < 0
+            ? { name: line, role: 'writer' }
+            : { name: line.slice(0, pipe).trim(), role: line.slice(pipe + 1).trim() || 'writer' };
+        }).filter((author) => author.name);
+        const parseLinks = (value) => lines(value).map((line) => {
+          const pipe = line.indexOf('|');
+          return pipe < 0
+            ? { label: 'Link', url: line }
+            : { label: line.slice(0, pipe).trim() || 'Link', url: line.slice(pipe + 1).trim() };
+        }).filter((link) => link.url);
+
+        const seriesFieldDefs = [
+          { key: 'title', lockKey: 'titleLock', inputId: 'em-title', lockId: 'em-title-lock' },
+          { key: 'titleSort', lockKey: 'titleSortLock', inputId: 'em-sort', lockId: 'em-sort-lock' },
+          { key: 'status', lockKey: 'statusLock', inputId: 'em-status', lockId: 'em-status-lock' },
+          { key: 'readingDirection', lockKey: 'readingDirectionLock', inputId: 'em-dir', lockId: 'em-dir-lock' },
+          { key: 'publisher', lockKey: 'publisherLock', inputId: 'em-pub', lockId: 'em-pub-lock' },
+          { key: 'releaseDate', lockKey: 'releaseDateLock', inputId: 'em-date', lockId: 'em-date-lock' },
+          { key: 'isNsfw', lockKey: 'nsfwLock', inputId: 'em-nsfw', lockId: 'em-nsfw-lock', parse: (v) => v === 'true' },
+          { key: 'authors', lockKey: 'authorsLock', inputId: 'em-authors', lockId: 'em-authors-lock', parse: parseAuthors },
+          { key: 'genres', lockKey: 'genresLock', inputId: 'em-genres', lockId: 'em-genres-lock', parse: splitCSV },
+          { key: 'tags', lockKey: 'tagsLock', inputId: 'em-tags', lockId: 'em-tags-lock', parse: splitCSV },
+          { key: 'summary', lockKey: 'summaryLock', inputId: 'em-sum', lockId: 'em-sum-lock' },
+        ].map((def) => {
+          const input = document.getElementById(def.inputId);
+          const lock = document.getElementById(def.lockId);
+          return { ...def, input, lock, initialValue: input.value.trim(), initialLock: lock.checked };
+        });
+
+        const bookFields = ['title', 'number', 'numberSort', 'releaseDate', 'isbn', 'authors', 'tags', 'links', 'summary']
+          .map((key) => {
+            const input = document.getElementById('bm-edit-' + key);
+            const lock = document.getElementById('bm-edit-' + key + '-lock');
+            return { key, input, lock, initialValue: input.value.trim(), initialLock: lock.checked };
+          });
+
+        const numSortEl = bookFields.find(({ key }) => key === 'numberSort').input;
+        const clearNumSortEl = document.getElementById('bm-edit-clear-numberSort');
+        if (clearNumSortEl && numSortEl) {
+          clearNumSortEl.onchange = () => {
+            numSortEl.disabled = Boolean(clearNumSortEl.checked);
+          };
+        }
+        const unlockSeriesBtn = document.getElementById('em-unlock-series');
+        if (unlockSeriesBtn) {
+          unlockSeriesBtn.onclick = () => {
+            seriesFieldDefs.forEach(({ lock }) => { lock.checked = false; });
+          };
+        }
+        const unlockBookBtn = document.getElementById('em-unlock-book');
+        if (unlockBookBtn) {
+          unlockBookBtn.onclick = () => {
+            bookFields.forEach(({ lock }) => { lock.checked = false; });
+          };
+        }
+        const unlockAllBtn = document.getElementById('em-unlock-all');
+        if (unlockAllBtn) {
+          unlockAllBtn.onclick = () => {
+            seriesFieldDefs.forEach(({ lock }) => { lock.checked = false; });
+            bookFields.forEach(({ lock }) => { lock.checked = false; });
+          };
+        }
+
+        const saveBtn = document.getElementById('em-save');
+        if (saveBtn) {
+          saveBtn.onclick = async () => {
+            if (saveBtn.disabled) return;
+            const seriesPatch = {};
+            for (const f of seriesFieldDefs) {
+              if (f.lock.checked !== f.initialLock) seriesPatch[f.lockKey] = f.lock.checked;
+              const val = f.input.value.trim();
+              if (val !== f.initialValue) {
+                seriesPatch[f.key] = f.parse ? f.parse(val) : val;
+              }
+            }
+
+            const bookParsers = { authors: parseAuthors, tags: lines, links: parseLinks };
+            const bookPatch = { bookId: book.id };
+            for (const { key, input, lock, initialValue, initialLock } of bookFields) {
+              if (lock.checked !== initialLock) bookPatch[key + 'Lock'] = lock.checked;
+              const value = input.value.trim();
+              if (key !== 'numberSort') {
+                if (value !== initialValue) bookPatch[key] = bookParsers[key] ? bookParsers[key](value) : value;
+                continue;
+              }
+              if (clearNumSortEl && clearNumSortEl.checked) {
+                bookPatch.clearNumberSort = true;
+              } else if (input.validity?.badInput || (value && !Number.isFinite(Number(value)))) {
+                toast('排序值 (numberSort) 必须是有效数字', 'error');
+                return;
+              } else if (value && value !== initialValue && (!initialValue || Number(value) !== Number(initialValue))) {
+                bookPatch.numberSort = Number(value);
+              }
+            }
+
+            if (Object.keys(seriesPatch).length === 0 && Object.keys(bookPatch).length === 1) {
+              closeModal();
+              return;
+            }
+
+            saveBtn.disabled = true;
+            try {
+              await api(`/admin/api/series/${encodeURIComponent(seriesID)}/oneshot-metadata`, {
+                method: 'PATCH',
+                body: { ...seriesPatch, bookPatch },
+              });
+              if (!saveBtn.isConnected) return;
+              state.taxonomies.loaded = false;
+              closeModal();
+              const visible = await renderSeriesDetail(seriesID, {
+                nsfwHiddenNotice: seriesPatch.isNsfw === true
+                  ? '元数据已保存。该作品已标记为 NSFW，在当前显示设置下已隐藏。'
+                  : '',
+              });
+              if (visible !== false) toast('单篇元数据已保存');
+            } catch (err) {
+              if (saveBtn.isConnected) saveBtn.disabled = false;
+              toast(err.message, 'error');
+            }
+          };
+        }
+      },
+    });
+  }
+
+  function openBookUnlockModal(bookID, bookTitle, { unlocked = false, onUnlocked } = {}) {
+    openModal({
+      title: `解锁加密归档 · ${bookTitle}`,
+      maxWidth: '460px',
+      bodyHTML: `
+        <p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">
+          ${unlocked
+            ? '当前归档已绑定有效解压密码。若压缩包密码已更换，可在此输入新密码重新验证并更新绑定。'
+            : '输入压缩包解压密码后将立即流式校验并建立页数索引；成功后同目录加密归档也会自动复用密码。'}
+        </p>
+        <form id="unlock-archive-form">
+          <div class="field" style="margin-bottom:0">
+            <label for="unlock-archive-password">解压密码</label>
+            <input type="password" id="unlock-archive-password" autocomplete="off" placeholder="请输入压缩包密码" required>
+          </div>
+        </form>
+      `,
+      footHTML: `
+        <button type="button" class="btn" id="unlock-archive-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="unlock-archive-submit">验证并解锁</button>
+      `,
+      onMount: () => {
+        const form = document.getElementById('unlock-archive-form');
+        const pwInput = document.getElementById('unlock-archive-password');
+        const cancelBtn = document.getElementById('unlock-archive-cancel');
+        const submitBtn = document.getElementById('unlock-archive-submit');
+        if (typeof focusIfDesktop === 'function' && pwInput) focusIfDesktop(pwInput);
+        if (cancelBtn) cancelBtn.onclick = () => closeModal();
+        const doUnlock = async () => {
+          if (!submitBtn || submitBtn.disabled) return;
+          const password = pwInput ? pwInput.value : '';
+          if (!password) {
+            toast('请输入解压密码', 'error');
+            return;
+          }
+          submitBtn.disabled = true;
+          try {
+            const res = await api(`/admin/api/books/${encodeURIComponent(bookID)}/unlock`, {
+              method: 'POST',
+              body: { password },
+            });
+            if (!submitBtn.isConnected) return;
+            bumpCoverVersion();
+            toast(res && Number(res.pageCount) > 0 ? `加密归档已解锁（共 ${res.pageCount} 页）` : '加密归档已解锁');
+            closeModal();
+            if (typeof onUnlocked === 'function') onUnlocked(res);
+          } catch (err) {
+            if (submitBtn.isConnected) submitBtn.disabled = false;
+            toast(err.message || '解压密码错误或解锁失败', 'error');
+          }
+        };
+        if (submitBtn) submitBtn.onclick = doUnlock;
+        if (form) {
+          form.onsubmit = (e) => {
+            e.preventDefault();
+            doUnlock();
+          };
+        }
+      },
+    });
+  }
+
+  // --- Book Detail View (/book/:id & /books/:id) ---
+
+  function comicInfoStatusMeta(status) {
+    switch (String(status || '').trim()) {
+      case 'parsed': return { label: 'ComicInfo：已解析', cls: 'badge-success' };
+      case 'absent': return { label: 'ComicInfo：归档无 XML', cls: '' };
+      case 'skipped_solid': return { label: 'ComicInfo：固实 RAR 跳过', cls: 'badge-warn' };
+      case 'skipped_encrypted': return { label: 'ComicInfo：加密归档跳过', cls: 'badge-warn' };
+      case 'skipped_unsupported': return { label: 'ComicInfo：格式不支持跳过', cls: 'badge-warn' };
+      default: return { label: 'ComicInfo：未读取', cls: '' };
+    }
+  }
+
+  function bookSafeHttpURL(raw) {
+    const val = String(raw || '').trim();
+    return /^https?:\/\/\S+$/i.test(val) ? val : '';
+  }
+
+  function openBookCoverModal(bookID, bookTitle, rawBookMeta, coverImage, manageButton, opts = {}) {
+    const coverURL = `/admin/api/books/${encodeURIComponent(bookID)}/cover`;
+    const userId = currentUserId();
+    const headers = { 'X-FK115-User-Id': userId };
+    const sources = [
+      ['auto', '自动', '按顺延链候选优先级自动选取，最后回退已缓存首页。'],
+      ['ext', '优先离线库封面', '优先使用 Komga DB 等离线扩展源封面。'],
+      ['bangumi', '优先 Bangumi 单卷封面', '优先使用绑定的 Bangumi 单行本封面。'],
+      ['book', '仅用归档首页（已缓存）', '跳过元数据封面，使用已缓存的第 1 页缩略图。'],
+    ];
+    const sourceLabels = {
+      custom: '自定义封面',
+      ext: '离线库封面',
+      bangumi: 'Bangumi 单卷封面',
+      book: '归档首页（已缓存）',
+      placeholder: '默认占位图',
+    };
+    let mode = 'file';
+    openModal({
+      title: `管理单卷封面 · ${bookTitle}`,
+      maxWidth: '520px',
+      bodyHTML: `
+        <div class="book-cover-status" aria-live="polite">
+          <strong>当前实际显示：</strong><span id="bkc-effective"></span>
+          <div class="field-hint" id="bkc-custom-note" hidden>当前已设置自定义封面，自定义封面始终优先显示；清除后按下方自动策略生效。</div>
+        </div>
+        <section class="modal-form-section">
+          <h4>自定义封面</h4>
+          <div class="segmented extmeta-modal-tabs" role="tablist">
+            <button type="button" data-bkc-tab="file" class="active">上传本地图片</button>
+            <button type="button" data-bkc-tab="url">指定图片 URL</button>
+          </div>
+          <div id="bkc-pane-file">
+            <div class="field">
+              <label for="bkc-file">选择封面图片文件（JPG / PNG / WebP / GIF）</label>
+              <input type="file" id="bkc-file" accept="image/*">
+              <div class="extmeta-file-meta" id="bkc-file-meta">保存后立即使用新封面。</div>
+            </div>
+            <div class="extmeta-upload-progress" id="bkc-upload-progress-wrap" style="display:none">
+              <div style="font-size:12px;color:var(--accent);margin-bottom:5px" id="bkc-upload-status">正在上传…</div>
+              <div class="progress-track"><span id="bkc-upload-bar" style="width:0%"></span></div>
+            </div>
+          </div>
+          <div id="bkc-pane-url" style="display:none">
+            <div class="field" style="margin-bottom:0">
+              <label for="bkc-url">远程封面图片 URL（仅支持 http / https）</label>
+              <input type="url" id="bkc-url" value="${esc(rawBookMeta.customCoverUrl || '')}" placeholder="https://example.com/cover.jpg">
+              <div class="field-hint">保存后，服务端将校验并抓取图片作为新封面。</div>
+            </div>
+          </div>
+          <div class="book-cover-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="bkc-submit">保存封面</button>
+            <button type="button" class="btn btn-sm" id="bkc-clear" hidden>清除自定义封面</button>
+          </div>
+        </section>
+        <section class="modal-form-section">
+          <h4 id="bkc-strategy-label">自动封面来源策略</h4>
+          <div class="book-cover-strategies" role="group" aria-labelledby="bkc-strategy-label">
+            ${sources.map(([id, label, hint]) => `
+              <button type="button" class="btn" data-book-cover-src="${id}" aria-pressed="false">
+                <strong>${label}</strong><span>${hint}</span>
+              </button>`).join('')}
+          </div>
+        </section>
+      `,
+      onMount: (body) => {
+        const paneFile = document.getElementById('bkc-pane-file');
+        const paneUrl = document.getElementById('bkc-pane-url');
+        const fileInput = document.getElementById('bkc-file');
+        const fileMeta = document.getElementById('bkc-file-meta');
+        const urlInput = document.getElementById('bkc-url');
+        const progWrap = document.getElementById('bkc-upload-progress-wrap');
+        const progBar = document.getElementById('bkc-upload-bar');
+        const progStatus = document.getElementById('bkc-upload-status');
+        const submitBtn = document.getElementById('bkc-submit');
+        const clearBtn = document.getElementById('bkc-clear');
+        const status = document.getElementById('bkc-effective');
+        const customNote = document.getElementById('bkc-custom-note');
+        const tabs = Array.from(body.querySelectorAll('button[data-bkc-tab]'));
+        const strategies = Array.from(body.querySelectorAll('button[data-book-cover-src]'));
+        const active = () => submitBtn.isConnected && currentUserId() === userId;
+        const setBusy = (busy) => {
+          [submitBtn, clearBtn, fileInput, urlInput, ...tabs, ...strategies].forEach((el) => { el.disabled = busy; });
+        };
+        const paint = () => {
+          const { coverSource, effectiveCoverSource, effectiveCoverLabel, hasCustomCover } = rawBookMeta;
+          const effective = effectiveCoverSource || (hasCustomCover ? 'custom' : '');
+          status.textContent = effectiveCoverLabel || sourceLabels[effective] || '暂未提供';
+          customNote.hidden = clearBtn.hidden = !hasCustomCover;
+          const strategy = { external: 'ext', archive: 'book' }[coverSource] || coverSource;
+          const selected = sources.some(([id]) => id === strategy) ? strategy : 'auto';
+          strategies.forEach((btn) => {
+            btn.setAttribute('aria-pressed', String(btn.getAttribute('data-book-cover-src') === selected));
+          });
+        };
+        const updateCover = async (request, message, { customSaved = false } = {}) => {
+          if (!active() || submitBtn.disabled) return;
+          setBusy(true);
+          if (manageButton) manageButton.disabled = true;
+          try {
+            const res = await request();
+            if (currentUserId() !== userId) return;
+            Object.assign(rawBookMeta, res);
+            if (customSaved && typeof opts.onCustomSaved === 'function') {
+              await opts.onCustomSaved(res);
+              if (currentUserId() !== userId) return;
+            }
+            bumpCoverVersion();
+            if (coverImage && coverImage.isConnected) {
+              coverImage.src = typeof opts.coverSrcFor === 'function'
+                ? opts.coverSrcFor(state.coverVer)
+                : coverThumbURL('books', bookID);
+            }
+            if (!active()) return;
+            if (Object.hasOwn(res, 'customCoverUrl')) urlInput.value = rawBookMeta.customCoverUrl || '';
+            paint();
+            toast(message);
+          } catch (err) {
+            if (active()) toast(err.message, 'error');
+          } finally {
+            progWrap.style.display = 'none';
+            if (manageButton) manageButton.disabled = false;
+            if (active()) setBusy(false);
+          }
+        };
+
+        tabs.forEach((tabBtn) => {
+          tabBtn.onclick = () => {
+            mode = tabBtn.getAttribute('data-bkc-tab');
+            tabs.forEach((other) => other.classList.toggle('active', other === tabBtn));
+            paneFile.style.display = mode === 'file' ? '' : 'none';
+            paneUrl.style.display = mode === 'url' ? '' : 'none';
+          };
+        });
+
+        fileInput.onchange = () => {
+          const file = fileInput.files?.[0];
+          fileMeta.textContent = file
+            ? `已选择：${file.name}（${fmtBytes(file.size || 0)}）`
+            : '保存后立即使用新封面。';
+        };
+        submitBtn.onclick = async () => {
+          if (!active() || submitBtn.disabled) return;
+          if (mode === 'file') {
+            const file = fileInput.files?.[0];
+            if (!file) {
+              toast('请先选择要上传的封面图片', 'error');
+              return;
+            }
+            const fd = new FormData();
+            fd.append('file', file);
+            progWrap.style.display = '';
+            progBar.style.width = '0%';
+            progStatus.textContent = `准备上传 ${file.name}…`;
+            return updateCover(() => xhrUploadFormData(coverURL, fd, {
+              onProgress: ({ loaded, total, computable, pct }) => {
+                progBar.style.width = `${computable ? pct : 35}%`;
+                progStatus.textContent = computable
+                  ? `正在上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）`
+                  : `正在上传：${fmtBytes(loaded)}…`;
+              },
+            }), '单卷自定义封面已上传', { customSaved: true });
+          }
+          const url = urlInput.value.trim();
+          if (!bookSafeHttpURL(url)) {
+            toast('请输入有效的 http / https 图片地址', 'error');
+            return;
+          }
+          return updateCover(() => api(coverURL, { method: 'POST', headers, body: { url } }), '单卷自定义封面已保存', { customSaved: true });
+        };
+        clearBtn.onclick = async () => {
+          if (!active() || clearBtn.disabled || clearBtn.hidden) return;
+          const confirmed = await confirmModal('确认清除此卷的自定义封面并恢复自动策略？', {
+            title: '清除自定义封面', confirmText: '确认清除',
+          });
+          if (!confirmed) return;
+          return updateCover(() => api(coverURL, { method: 'DELETE', headers }), '已清除自定义封面');
+        };
+        strategies.forEach((btn) => {
+          btn.onclick = () => {
+            const coverSource = btn.getAttribute('data-book-cover-src');
+            return updateCover(() => api(`${coverURL}-source`, { method: 'PATCH', headers, body: { coverSource } }),
+              '单卷封面来源已切换');
+          };
+        });
+        paint();
+      },
+    });
+  }
+
+  function openBookMetadataEditModal(bookID, detail) {
+    const b = detail.book || {};
+    const m = b.metadata || {};
+    const raw = detail.rawBookMeta || {};
+    const fileName = b.name || '';
+    const fileTitle = fileName.replace(/\.[^.]*$/, '');
+    const displayTitle = (m.title || '').trim();
+    // Older detail responses use the filename without its extension as the display title.
+    const fallbackTitle = displayTitle === fileName || displayTitle === fileTitle ? '' : displayTitle;
+    const customTitle = raw.title == null ? fallbackTitle : String(raw.title).trim();
+    const authorsText = (Array.isArray(m.authors) ? m.authors : [])
+      .map((a) => (a && a.name ? (a.role && a.role !== 'writer' ? `${a.name} | ${a.role}` : a.name) : ''))
+      .filter(Boolean)
+      .join('\n');
+    const tagsText = (Array.isArray(m.tags) ? m.tags : []).join('\n');
+    const linksText = (Array.isArray(m.links) ? m.links : [])
+      .map((l) => (l && l.url ? (l.label ? `${l.label} | ${l.url}` : l.url) : ''))
+      .filter(Boolean)
+      .join('\n');
+    const numSortInit = m.numberSort != null ? String(m.numberSort) : '';
+
+    openModal({
+      title: '编辑单卷元数据（支持 9 字段逐项锁定）',
+      bodyHTML: `
+        <div class="grid-2">
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-title">卷标题</label><label class="check-row"><input type="checkbox" id="bm-edit-title-lock" ${m.titleLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="bm-edit-title" value="${esc(customTitle)}"${customTitle ? '' : ` placeholder="留空默认显示文件名：${esc(fileName)}"`}>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-number">卷号 (number)</label><label class="check-row"><input type="checkbox" id="bm-edit-number-lock" ${m.numberLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="bm-edit-number" value="${esc(m.number || '')}">
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-numberSort">排序值 (numberSort)</label><label class="check-row"><input type="checkbox" id="bm-edit-numberSort-lock" ${m.numberSortLock ? 'checked' : ''}>锁定</label></div>
+            <input type="number" step="any" id="bm-edit-numberSort" value="${esc(numSortInit)}">
+            <label class="check-row" style="margin-top:4px"><input type="checkbox" id="bm-edit-clear-numberSort"><span>清除自定义排序（恢复按文件名排序${raw.numberSortExplicit ? ' · 当前已覆盖' : ''}）</span></label>
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-releaseDate">发售日期</label><label class="check-row"><input type="checkbox" id="bm-edit-releaseDate-lock" ${m.releaseDateLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="bm-edit-releaseDate" placeholder="YYYY-MM-DD" value="${esc(m.releaseDate || '')}">
+          </div>
+          <div class="field">
+            <div class="field-label-row"><label for="bm-edit-isbn">ISBN</label><label class="check-row"><input type="checkbox" id="bm-edit-isbn-lock" ${m.isbnLock ? 'checked' : ''}>锁定</label></div>
+            <input type="text" id="bm-edit-isbn" value="${esc(m.isbn || '')}">
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label-row"><label for="bm-edit-authors">作者（每行一位，格式：<code>姓名 | 角色</code>，角色留空默认 writer）</label><label class="check-row"><input type="checkbox" id="bm-edit-authors-lock" ${m.authorsLock ? 'checked' : ''}>锁定</label></div>
+          <textarea id="bm-edit-authors" placeholder="例如：尾田荣一郎 | writer">${esc(authorsText)}</textarea>
+        </div>
+        <div class="field">
+          <div class="field-label-row"><label for="bm-edit-tags">标签 Tags（每行一个，保留标签内的逗号）</label><label class="check-row"><input type="checkbox" id="bm-edit-tags-lock" ${m.tagsLock ? 'checked' : ''}>锁定</label></div>
+          <textarea id="bm-edit-tags" placeholder="每行一个标签，例如 History, Modern">${esc(tagsText)}</textarea>
+        </div>
+        <div class="field">
+          <div class="field-label-row"><label for="bm-edit-links">外部链接（每行一条，格式：<code>标签 | URL</code> 或直接填 URL）</label><label class="check-row"><input type="checkbox" id="bm-edit-links-lock" ${m.linksLock ? 'checked' : ''}>锁定</label></div>
+          <textarea id="bm-edit-links" placeholder="例如：Bangumi | https://bgm.tv/subject/...">${esc(linksText)}</textarea>
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <div class="field-label-row"><label for="bm-edit-summary">单卷简介 Summary</label><label class="check-row"><input type="checkbox" id="bm-edit-summary-lock" ${m.summaryLock ? 'checked' : ''}>锁定</label></div>
+          <textarea id="bm-edit-summary">${esc(m.summary || '')}</textarea>
+        </div>
+      `,
+      footHTML: `
+        <button type="button" class="btn" id="bm-edit-unlock-all">全部解除锁定</button>
+        <button type="button" class="btn btn-primary" id="bm-edit-save">保存卷元数据</button>
+      `,
+      onMount: () => {
+        const fields = ['title', 'number', 'numberSort', 'releaseDate', 'isbn', 'authors', 'tags', 'links', 'summary']
+          .map((key) => {
+            const input = document.getElementById('bm-edit-' + key);
+            const lock = document.getElementById('bm-edit-' + key + '-lock');
+            return { key, input, lock, initialValue: input.value.trim(), initialLock: lock.checked };
+          });
+        const numSortEl = fields.find(({ key }) => key === 'numberSort').input;
+        const clearNumSortEl = document.getElementById('bm-edit-clear-numberSort');
+        if (clearNumSortEl && numSortEl) {
+          clearNumSortEl.onchange = () => {
+            numSortEl.disabled = Boolean(clearNumSortEl.checked);
+          };
+        }
+        const unlockBtn = document.getElementById('bm-edit-unlock-all');
+        if (unlockBtn) {
+          unlockBtn.onclick = () => {
+            fields.forEach(({ lock }) => { lock.checked = false; });
+          };
+        }
+        const saveBtn = document.getElementById('bm-edit-save');
+        if (saveBtn) {
+          saveBtn.onclick = async () => {
+            if (saveBtn.disabled) return;
+            const lines = (value) => value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+            const parsers = {
+              authors: (value) => lines(value).map((line) => {
+                const pipe = line.indexOf('|');
+                return pipe < 0
+                  ? { name: line, role: 'writer' }
+                  : { name: line.slice(0, pipe).trim(), role: line.slice(pipe + 1).trim() || 'writer' };
+              }).filter((author) => author.name),
+              tags: lines,
+              links: (value) => lines(value).map((line) => {
+                const pipe = line.indexOf('|');
+                return pipe < 0
+                  ? { label: 'Link', url: line }
+                  : { label: line.slice(0, pipe).trim() || 'Link', url: line.slice(pipe + 1).trim() };
+              }).filter((link) => link.url),
+            };
+
+            const patch = {};
+            for (const { key, input, lock, initialValue, initialLock } of fields) {
+              if (lock.checked !== initialLock) patch[key + 'Lock'] = lock.checked;
+              const value = input.value.trim();
+              if (key !== 'numberSort') {
+                if (value !== initialValue) patch[key] = parsers[key] ? parsers[key](value) : value;
+                continue;
+              }
+              if (clearNumSortEl.checked) {
+                patch.clearNumberSort = true;
+              } else if (input.validity?.badInput || (value && !Number.isFinite(Number(value)))) {
+                toast('排序值 (numberSort) 必须是有效数字', 'error');
+                return;
+              } else if (value && value !== initialValue && (!initialValue || Number(value) !== Number(initialValue))) {
+                patch.numberSort = Number(value);
+              }
+            }
+            if (Object.keys(patch).length === 0) {
+              closeModal();
+              return;
+            }
+
+            saveBtn.disabled = true;
+            try {
+              await api(`/api/v1/books/${encodeURIComponent(bookID)}/metadata`, {
+                method: 'PATCH',
+                body: patch,
+              });
+              if (!saveBtn.isConnected) return;
+              toast('单卷元数据已保存');
+              closeModal();
+              renderBookDetail(bookID);
+            } catch (err) {
+              if (saveBtn.isConnected) saveBtn.disabled = false;
+              toast(err.message, 'error');
+            }
+          };
+        }
+      },
+    });
+  }
+
+  function openBookBangumiModal(bookID, seriesBangumiBound, selectedID, opts = {}) {
+    const seq = routeSeq;
+    const uid = currentUserId();
+    const base = `/admin/api/books/${encodeURIComponent(bookID)}/bangumi`;
+    const isCurrent = () => uid && uid === currentUserId() && seq === routeSeq;
+    const scoped = { headers: { 'X-FK115-User-Id': uid }, isCurrent };
+    openModal({
+      title: '选择 Bangumi 单卷',
+      maxWidth: '620px',
+      bodyHTML: `
+        <div class="field" id="bkb-filter-field">
+          <label for="bkb-filter">筛选关联书籍</label>
+          <input id="bkb-filter" type="search" placeholder="标题、卷号或关系">
+        </div>
+        <button type="button" class="btn btn-sm" id="bkb-refresh">刷新在线关联</button>
+        <p class="book-bangumi-status" id="bkb-status" role="status"></p>
+        <div id="bkb-candidates"></div>`,
+      footHTML: '<button type="button" class="book-bangumi-clear" id="bkb-clear" hidden>清除当前卷匹配</button>',
+      onMount: () => {
+        const filter = document.getElementById('bkb-filter');
+        const filterField = document.getElementById('bkb-filter-field');
+        const list = document.getElementById('bkb-candidates');
+        const status = document.getElementById('bkb-status');
+        const refresh = document.getElementById('bkb-refresh');
+        const clear = document.getElementById('bkb-clear');
+        let candidates = [];
+        let busy = false;
+        let useLive = false;
+        let seriesBound = seriesBangumiBound;
+        let currentID = Number(selectedID || 0);
+
+        const active = () => isCurrent() && list.isConnected;
+        const normalized = (value) => String(value || '').normalize('NFKC').toLowerCase().trim();
+        const setBusy = (value) => {
+          busy = value;
+          refresh.disabled = value || !seriesBound;
+          clear.disabled = value;
+          list.querySelectorAll('button[data-bkb-subject]').forEach((button) => {
+            button.disabled = value;
+          });
+        };
+        const save = async (candidate) => {
+          if (busy || !active() || (candidate && !seriesBound)) return;
+          const subjectID = Number(candidate?.subjectId || 0);
+          setBusy(true);
+          const method = subjectID ? 'PUT' : 'DELETE';
+          try {
+            const result = await api(`${base}/binding${subjectID && useLive ? '?live=1' : ''}`, {
+              ...scoped, method, ...(subjectID ? { body: { subjectId: subjectID } } : {}),
+            });
+            if (!isCurrent()) return;
+            if (active()) closeModal();
+            bumpCoverVersion();
+            const boundNSFW = Boolean(subjectID && (result?.isNsfw ?? candidate?.isNsfw));
+            const visible = typeof opts.onSaved === 'function'
+              ? await opts.onSaved(boundNSFW)
+              : await renderBookDetail(bookID, { boundNSFW });
+            if (visible && isCurrent()) toast(subjectID ? '已更新单卷 Bangumi 匹配' : '已清除当前卷匹配');
+          } catch (err) {
+            if (active()) {
+              status.textContent = err.message;
+              toast(err.message, 'error');
+            }
+          } finally {
+            if (active()) setBusy(false);
+          }
+        };
+        const paint = () => {
+          filterField.hidden = refresh.hidden = !seriesBound;
+          clear.hidden = currentID <= 0;
+          if (!seriesBound) {
+            status.textContent = '所属系列未绑定 Bangumi，暂不支持重新选择关联书籍';
+            list.innerHTML = '';
+            return;
+          }
+          const query = normalized(filter.value).split(/\s+/).filter(Boolean);
+          const visible = candidates.filter((item) => {
+            const searchable = normalized([item.name, item.nameCn, item.relationLabel, item.relatedSeriesName].join(' '));
+            return query.every((part) => searchable.includes(part));
+          });
+          const groups = [
+            ['tankobon', '单行本'],
+            ['related', '番外 / 前传 / 画集 / 其他关联书籍'],
+            ['parent', '所属系列'],
+          ];
+          list.innerHTML = groups.map(([group, label]) => {
+            const items = visible.filter((item) => item.group === group);
+            if (!items.length) return '';
+            return `<section class="book-bangumi-group">
+              <h4>${esc(label)}</h4>
+              ${items.map((item) => {
+                const subjectID = Number(item.subjectId);
+                const selected = item.selected || subjectID === currentID;
+                const title = item.nameCn || item.name;
+                const cover = bookSafeHttpURL(item.coverUrl);
+                return `<button type="button" class="card book-bangumi-candidate" data-bkb-subject="${subjectID}"
+                  aria-pressed="${Boolean(selected)}">
+                  ${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}
+                  <span class="book-bangumi-candidate-info">
+                    <strong>${esc(title)}</strong>
+                    ${item.name && item.name !== title ? `<span>${esc(item.name)}</span>` : ''}
+                    ${item.relatedSeriesName ? `<span>${esc(item.relatedSeriesName)}</span>` : ''}
+                    <span class="book-bangumi-candidate-labels">
+                      <span class="badge">${esc(item.relationLabel || '关联书籍')}</span>
+                      ${item.isNsfw ? '<span class="badge badge-danger" title="绑定此条目会将所属系列标记为 NSFW">NSFW</span>' : ''}
+                      ${item.date ? `<span>${esc(item.date)}</span>` : ''}
+                      ${selected ? '<span class="badge badge-accent">当前匹配</span>' : ''}
+                    </span>
+                  </span>
+                </button>`;
+              }).join('')}
+            </section>`;
+          }).join('') || '<p class="book-bangumi-status">没有符合条件的关联书籍</p>';
+          list.querySelectorAll('button[data-bkb-subject]').forEach((button) => {
+            button.disabled = busy;
+            const candidate = visible.find((item) => Number(item.subjectId) === Number(button.getAttribute('data-bkb-subject')));
+            if (candidate) button.onclick = () => save(candidate);
+          });
+        };
+        const load = async (live = false) => {
+          if (busy || !active()) return;
+          setBusy(true);
+          status.textContent = live ? '正在刷新在线关联…' : '正在读取关联书籍…';
+          try {
+            const data = await api(`${base}/candidates${live ? '?live=1' : ''}`, scoped);
+            if (!active()) return;
+            seriesBound = data.seriesBound;
+            currentID = Number(data.currentSubjectId || 0);
+            candidates = data.candidates || [];
+            useLive = live;
+            status.textContent = data.liveUnavailable ? '在线关联暂不可用，当前显示离线结果' : '';
+            paint();
+          } catch (err) {
+            if (active()) status.textContent = err.message;
+          } finally {
+            if (active()) setBusy(false);
+          }
+        };
+        if (!seriesBound) paint();
+        clear.hidden = currentID <= 0;
+        clear.onclick = () => save();
+        refresh.onclick = () => load(true);
+        filter.oninput = paint;
+        return load();
+      },
+    });
+  }
+
+  async function renderBookDetail(bookID, { boundNSFW = false, silent = false, signal = null, throwOnAccessError = false, throwOnError = false } = {}) {
+    const seq = routeSeq;
+    const reqSeq = (state.bookDetailReqSeq = (state.bookDetailReqSeq || 0) + 1);
+    const uid = state.auth.userId || '';
+    const pathname = location.pathname;
+    const prevScrollX = silent && typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = silent && typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    if (!silent) {
+      renderShell('libraries', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在读取单册详情…</p></div>`);
+    }
+    const isCurrent = () => reqSeq === state.bookDetailReqSeq && seq === routeSeq &&
+      uid === currentUserId() && location.pathname === pathname;
+    const opts = signal ? { isCurrent, signal } : { isCurrent };
+    try {
+      const detail = await api(`/admin/api/books/${encodeURIComponent(bookID)}/detail`, opts);
+      if (!isCurrent()) return false;
+      paintBookDetail(bookID, detail, []);
+      if (isAdminUser()) {
+        void api(`/admin/api/maintenance-jobs?targetType=book&targetId=${encodeURIComponent(bookID)}&limit=6`, opts)
+          .then((jobs) => {
+            const box = document.getElementById('book-maint-jobs');
+            if (!isCurrent() || !box) return;
+            box.innerHTML = renderMaintJobRows(jobs);
+            bindMaintCancelButtons(box, () => pollBookMaint(bookID));
+            if ((jobs || []).some((j) => j.status === 'queued' || j.status === 'running')) {
+              schedulePoll(() => pollBookMaint(bookID), 1800, seq);
+            }
+          }).catch(() => {});
+      }
+      if (silent && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
+      }
+      return true;
+    } catch (err) {
+      if (reqSeq !== state.bookDetailReqSeq || seq !== routeSeq || (state.auth.userId || '') !== uid) return false;
+      if (boundNSFW && !state.auth.showNsfw && (err.status === 404 || err.code === 'NOT_FOUND')) {
+        toast('已绑定 Bangumi。所属系列已标记为 NSFW，在当前显示设置下已隐藏。');
+        navigate('/libraries');
+        return false;
+      }
+      if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
+      if (!silent) {
+        document.title = 'MangaAlpha';
+        const content = document.getElementById('page-content');
+        if (content) {
+          content.innerHTML = `<section class="section"><div class="empty-box">无法加载该单册：${esc(err.message)} <a href="/" data-nav class="btn btn-sm">返回书架首页</a></div></section>`;
+        } else {
+          toast(err.message, 'error');
+        }
+      }
+      return false;
+    }
+  }
+
+  function paintBookDetail(bookID, detail, jobs) {
+    closeActionMenu();
+    const rawBook = detail.book || {};
+    const b = typeof mergePendingBookProgress === 'function' ? mergePendingBookProgress(rawBook) : rawBook;
+    const meta = b.metadata || {};
+    const rawBookMeta = detail.rawBookMeta ||= {};
+    const rp = b.readProgress;
+    const pgCount = (b.media && b.media.pagesCount) || 0;
+    const epubLayout = String(detail.epubLayout || b.epubLayout || '').trim();
+    const epubModeOverride = String(detail.epubModeOverride || b.epubModeOverride || '').trim();
+    const fileDownloadUrl = String(detail.fileDownloadUrl || b.fileDownloadUrl || '').trim();
+    const isNonComicEPUB = epubLayout === 'reflow' || epubLayout === 'drm';
+    const canToggleEPUBMode = Boolean(fileDownloadUrl && epubLayout !== 'drm');
+    const inProgress = rp && !rp.completed && rp.page > 0;
+    const startPg = inProgress ? rp.page : 1;
+    const resetAction = inProgress ? actionMenuItem('重置未读', 'id="bk-mark-unread"') : '';
+    const admin = Boolean(isAdminUser() || (state.auth && state.auth.isAdmin === undefined && state.auth.role === 'admin'));
+    const bookTitle = (meta.title || '').trim() || b.name || '单册详情';
+    const epubBadgeHTML = epubLayout === 'reflow'
+      ? '<span class="badge badge-warn" data-epub-badge="reflow">EPUB · 文本</span>'
+      : epubLayout === 'drm'
+        ? '<span class="badge badge-danger" data-epub-badge="drm">EPUB · DRM</span>'
+        : '';
+    const epubNoticeHTML = epubLayout === 'reflow'
+      ? '<div class="epub-notice" id="book-epub-notice" role="status"><span>该文件为文字排版型 EPUB，不支持在线按页看图，可下载原文件或通过 Kobo 无线同步阅读。</span></div>'
+      : epubLayout === 'drm'
+        ? '<div class="epub-notice is-drm" id="book-epub-notice" role="status"><span>该 EPUB 受 DRM 保护，暂不支持在线解析阅读，可下载原文件。</span></div>'
+        : '';
+    const bookPrimaryActionHTML = isNonComicEPUB
+      ? (fileDownloadUrl ? `<a href="${esc(fileDownloadUrl)}" download class="btn btn-primary" id="bk-download-epub">下载 EPUB</a>` : '')
+      : `<a href="/reader/series/${encodeURIComponent(detail.seriesId)}/book/${encodeURIComponent(bookID)}?page=${startPg}" class="btn btn-primary">
+              ▶ ${inProgress ? `继续阅读（第 ${rp.page} 页）` : '立即在线阅读'}
+            </a>${fileDownloadUrl ? `<a href="${esc(fileDownloadUrl)}" download class="btn" id="bk-download-epub">下载 EPUB</a>` : ''}`;
+    const displayIndexStatus = detail.indexStatus || (epubLayout === 'reflow' ? '文本排版' : epubLayout === 'drm' ? 'DRM 受保护' : '—');
+    const ciMeta = comicInfoStatusMeta(rawBookMeta.comicInfoStatus);
+    const authors = Array.isArray(meta.authors) ? meta.authors : [];
+    const tags = Array.isArray(meta.tags) ? meta.tags : [];
+    const safeLinks = (Array.isArray(meta.links) ? meta.links : [])
+      .map((l) => ({ label: (l && l.label) || (l && l.url) || '链接', url: bookSafeHttpURL(l && l.url) }))
+      .filter((l) => l.url);
+    document.title = `${bookTitle} · MangaAlpha`;
+
+    const content = document.getElementById('page-content');
+    if (!content) return;
+
+    content.innerHTML = `
+      <div style="margin-bottom:12px;font-size:13px;color:var(--text-muted);overflow-wrap:anywhere;word-break:break-word">
+        <a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav data-nav-back style="color:var(--accent)">← ${b.oneshot ? '返回作品' : '返回系列'}：${esc(detail.seriesTitle || detail.originalSeries)}</a>
+      </div>
+
+      <section class="detail-hero">
+        <div class="detail-cover-col">
+          <div class="detail-cover-frame">
+            <img id="book-cover-img" src="${coverThumbURL('books', bookID)}" alt="${esc(bookTitle)}">
+          </div>
+          ${admin ? '<button type="button" class="btn btn-sm" id="bk-manage-cover">管理封面</button>' : ''}
+        </div>
+
+        <div class="detail-main">
+          <div class="detail-badges">
+            <span class="badge">${esc(detail.libraryName)}</span>
+            <span class="badge">${esc(providerLabel(detail.providerType, detail.webdavAccountName))}</span>
+            <span class="badge badge-accent">${esc(detail.archiveType)}</span>
+            ${epubBadgeHTML}
+            ${epubModeOverride === 'force_images' ? '<span class="badge badge-accent" data-epub-mode-badge="force_images">强制按图片页提取</span>' : ''}
+            ${rp && rp.completed
+              ? `<span class="badge badge-success">已读完</span>`
+              : rp && rp.page > 0
+                ? `<span class="badge badge-accent">阅读中 · 第 ${rp.page}${pgCount > 0 ? ` / ${pgCount}` : ''} 页</span>`
+                : `<span class="badge">未读</span>`}
+            ${b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(bookID)}">待同步</span>` : ''}
+            ${detail.encrypted
+              ? `<span class="badge ${detail.unlocked ? 'badge-success' : 'badge-warn'}">${detail.unlocked ? '加密归档 · 已解锁' : '加密归档 · 未解锁'}</span>`
+              : ''}
+            <span class="badge ${ciMeta.cls}">${esc(ciMeta.label)}</span>
+            ${rawBookMeta.seriesGroup ? `<span class="badge" title="来自 ComicInfo SeriesGroup">分组：${esc(rawBookMeta.seriesGroup)}</span>` : ''}
+            ${rawBookMeta.storyArc ? `<span class="badge" title="来自 ComicInfo StoryArc">故事线：${esc(rawBookMeta.storyArc)}${rawBookMeta.storyArcNumber ? ` #${esc(rawBookMeta.storyArcNumber)}` : ''}</span>` : ''}
+            ${Number(rawBookMeta.bgmSubjectId || 0) > 0 ? `<a href="https://bgm.tv/subject/${Number(rawBookMeta.bgmSubjectId)}" target="_blank" rel="noopener noreferrer" class="badge badge-bgm" title="若打开提示“数据库中没有查询您所指定的条目”，说明该条目在 Bangumi 网页端受登录保护，请先在浏览器登录 bgm.tv 账号后再访问">Bangumi #${Number(rawBookMeta.bgmSubjectId)} ↗</a>` : ''}
+            ${rawBookMeta.extSourceId && rawBookMeta.extEntryId ? `<span class="badge badge-accent">扩展源 #${esc(rawBookMeta.extEntryId)}</span>` : ''}
+          </div>
+
+          <h1>${esc(bookTitle)}</h1>
+          <div class="detail-orig">
+            ${b.name && b.name !== bookTitle ? `<div>原始文件名：<strong>${esc(b.name)}</strong></div>` : ''}
+            <div>${b.oneshot ? '所属作品' : '所属系列'}：<a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav style="color:var(--accent)">${esc(detail.seriesTitle || detail.originalSeries || '')}</a></div>
+            <div>所属书库：<strong>${esc(detail.libraryName)}</strong>（${esc(providerLabel(detail.providerType, detail.webdavAccountName))}）</div>
+            <div>相对路径：${esc(detail.relativePath)}</div>
+          </div>
+
+          <div class="book-meta-facts">
+            <div class="book-meta-fact">
+              <div class="book-meta-fact-label">卷号</div>
+              <div class="book-meta-fact-val">${esc(meta.number || '—')}</div>
+            </div>
+            <div class="book-meta-fact">
+              <div class="book-meta-fact-label">排序值 (numberSort)</div>
+              <div class="book-meta-fact-val">${meta.numberSort != null ? esc(String(meta.numberSort)) : '—'}${rawBookMeta.numberSortExplicit ? ' <span class="badge badge-accent">自定义</span>' : ''}</div>
+            </div>
+            <div class="book-meta-fact">
+              <div class="book-meta-fact-label">发售日</div>
+              <div class="book-meta-fact-val">${esc(meta.releaseDate || '—')}</div>
+            </div>
+            <div class="book-meta-fact">
+              <div class="book-meta-fact-label">ISBN</div>
+              <div class="book-meta-fact-val">${esc(meta.isbn || '—')}</div>
+            </div>
+          </div>
+
+          ${Array.isArray(detail.unionSources) && detail.unionSources.length > 0 ? `
+            <div class="union-source-box">
+              <div style="font-weight:600">联合库多副本来源（读取失败时按优先级自动回退）</div>
+              ${detail.unionSources.map((src, idx) => {
+                const isActiveLayer = src.active !== undefined ? Boolean(src.active) : idx === 0;
+                return `
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+                  <span class="badge ${isActiveLayer ? 'badge-success' : ''}">${isActiveLayer ? `生效层 #${idx + 1}` : `备用层 #${idx + 1}`}</span>
+                  <strong>${esc(src.sourceLibraryName)}</strong>
+                  <span style="color:var(--text-muted)">${esc(providerLabel(src.providerType, src.webdavAccountName))} · ${fmtBytes(src.sourceSize)}</span>
+                </div>`;
+              }).join('')}
+            </div>` : ''}
+
+          ${epubNoticeHTML}
+          <div class="detail-cta" style="margin-top:16px">
+            ${bookPrimaryActionHTML}
+            ${detail.previousBookId ? `<a href="/book/${encodeURIComponent(detail.previousBookId)}" data-nav class="btn">← 上一卷</a>` : ''}
+            ${detail.nextBookId ? `<a href="/book/${encodeURIComponent(detail.nextBookId)}" data-nav class="btn">下一卷 →</a>` : ''}
+            <button type="button" class="btn" id="bk-add-readlist">+ 阅读列表</button>
+            ${detail.encrypted ? `<button type="button" class="btn" id="bk-unlock-archive">${detail.unlocked ? '重新解锁归档' : '解锁加密归档'}</button>` : ''}
+            ${rp?.completed
+              ? '<button type="button" class="btn" id="bk-mark-unread">标为未读</button>'
+              : '<button type="button" class="btn" id="bk-mark-read">标为已读</button>'}
+            ${admin ? renderActionMenu('管理 ▾', `
+              <div class="action-menu-group-label">元数据</div>
+              ${actionMenuItem('编辑卷元数据', 'id="bk-edit-meta"')}
+              ${detail.seriesBangumiBound || Number(rawBookMeta.bgmSubjectId || 0) > 0
+                ? actionMenuItem(detail.seriesBangumiBound ? '选择 Bangumi 单卷' : '管理单卷 Bangumi 匹配', 'id="bk-bind-bangumi"')
+                : ''}
+              ${actionMenuItem('读取 ComicInfo.xml', 'id="bk-refresh-comicinfo"')}
+              <div class="action-menu-divider"></div>
+              <div class="action-menu-group-label">归档索引</div>
+              ${actionMenuItem('生成归档索引', 'id="bk-idx-build"')}
+              ${actionMenuItem('强制重建归档索引', 'id="bk-idx-force"')}
+              ${canToggleEPUBMode ? actionMenuItem(
+                epubModeOverride === 'force_images' ? '恢复自动判定' : '按图片页提取',
+                `id="bk-epub-mode-toggle" data-epub-next-mode="${epubModeOverride === 'force_images' ? 'auto' : 'force_images'}"`,
+              ) : ''}
+              ${resetAction ? `<div class="action-menu-divider"></div>${resetAction}` : ''}
+            `, '管理', '') : resetAction ? renderActionMenu('⋯', resetAction, '阅读状态操作', '') : ''}
+          </div>
+          <div id="book-readlists-bar" class="chip-group" style="display:none;margin-top:12px"></div>
+
+          ${meta.summary ? `<p class="detail-summary">${esc(meta.summary)}</p>` : ''}
+
+          ${authors.length > 0 ? `
+            <div class="chip-group">
+              <span style="font-size:12px;color:var(--text-muted)">作者：</span>
+              ${authors.map((a) => `<a href="/libraries?author=${encodeURIComponent(a.name)}" data-nav class="chip">${esc(a.name)}${a.role && a.role !== 'writer' ? ` (${esc(a.role)})` : ''}</a>`).join('')}
+            </div>` : ''}
+
+          ${tags.length > 0 ? `
+            <div class="chip-group">
+              <span style="font-size:12px;color:var(--text-muted)">标签：</span>
+              ${tags.map((t) => `<a href="/libraries?tag=${encodeURIComponent(t)}" data-nav class="chip"># ${esc(t)}</a>`).join('')}
+            </div>` : ''}
+
+          ${safeLinks.length > 0 ? `
+            <div class="chip-group">
+              <span style="font-size:12px;color:var(--text-muted)">链接：</span>
+              ${safeLinks.map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer" class="chip">${esc(l.label)} ↗</a>`).join('')}
+            </div>` : ''}
+
+          <div class="stat-grid" style="margin-top:18px">
+            <div class="stat-box"><div class="k">文件大小</div><div class="v" style="font-size:17px">${esc(b.size)}</div></div>
+            <div class="stat-box"><div class="k">${isNonComicEPUB ? '排版 / 索引状态' : '页数 / 索引状态'}</div><div class="v" style="font-size:15px">${esc(displayIndexStatus)}${detail.indexDuration ? ` (${esc(detail.indexDuration)})` : ''}</div></div>
+            <div class="stat-box"><div class="k">真实下载速度</div><div class="v" style="font-size:15px">${esc(detail.downloadSpeed)}${detail.downloadBytes ? ` · ${esc(detail.downloadBytes)}` : ''}</div></div>
+            ${detail.inferred ? `<div class="stat-box"><div class="k">推断加载进度</div><div class="v" style="font-size:14px">最近 ${esc(detail.inferred.last)}<br>最大 ${esc(detail.inferred.max)}</div></div>` : ''}
+          </div>
+
+          ${admin ? `<div id="book-maint-jobs">${renderMaintJobRows(jobs)}</div>` : ''}
+        </div>
+      </section>
+    `;
+
+    document.getElementById('bk-add-readlist').onclick = () => {
+      openAddBookToReadListModal(bookID, bookTitle, () => loadBookReadListsBar(bookID));
+    };
+    loadBookReadListsBar(bookID);
+    const unlockBookBtn = document.getElementById('bk-unlock-archive');
+    if (unlockBookBtn) {
+      unlockBookBtn.onclick = () => {
+        if (typeof openBookUnlockModal === 'function') {
+          openBookUnlockModal(bookID, bookTitle, {
+            unlocked: Boolean(detail.unlocked),
+            onUnlocked: () => renderBookDetail(bookID),
+          });
+        }
+      };
+    }
+    const markBookReadBtn = document.getElementById('bk-mark-read');
+    if (markBookReadBtn) markBookReadBtn.onclick = async () => {
+      const activeUid = currentUserId();
+      if (typeof clearPendingProgressForBook === 'function') {
+        clearPendingProgressForBook(activeUid, bookID);
+      }
+      try {
+        await api(`/api/v1/books/${encodeURIComponent(bookID)}/read-progress`, { method: 'PATCH', body: { completed: true } });
+        if (typeof clearPendingProgressForBook === 'function') {
+          clearPendingProgressForBook(activeUid, bookID);
+        }
+        renderBookDetail(bookID);
+      } catch (err) { toast(err.message, 'error'); }
+    };
+    const markBookUnreadBtn = document.getElementById('bk-mark-unread');
+    if (markBookUnreadBtn) markBookUnreadBtn.onclick = async () => {
+      const activeUid = currentUserId();
+      if (typeof clearPendingProgressForBook === 'function') {
+        clearPendingProgressForBook(activeUid, bookID);
+      }
+      try {
+        await api(`/api/v1/books/${encodeURIComponent(bookID)}/read-progress`, { method: 'DELETE' });
+        if (typeof clearPendingProgressForBook === 'function') {
+          clearPendingProgressForBook(activeUid, bookID);
+        }
+        renderBookDetail(bookID);
+      } catch (err) { toast(err.message, 'error'); }
+    };
+    if (admin) {
+      const coverImg = document.getElementById('book-cover-img');
+      const manageCover = document.getElementById('bk-manage-cover');
+      manageCover.onclick = () => {
+        if (!manageCover.disabled) openBookCoverModal(bookID, bookTitle, rawBookMeta, coverImg, manageCover);
+      };
+      const editBookMetaBtn = document.getElementById('bk-edit-meta');
+      if (editBookMetaBtn) {
+        editBookMetaBtn.onclick = () => openBookMetadataEditModal(bookID, detail);
+      }
+      const bindBangumiBtn = document.getElementById('bk-bind-bangumi');
+      if (bindBangumiBtn) {
+        bindBangumiBtn.onclick = () => openBookBangumiModal(bookID, detail.seriesBangumiBound, rawBookMeta.bgmSubjectId);
+      }
+      const refreshCiBtn = document.getElementById('bk-refresh-comicinfo');
+      if (refreshCiBtn) {
+        refreshCiBtn.onclick = async () => {
+          refreshCiBtn.disabled = true;
+          refreshCiBtn.textContent = '读取中…';
+          try {
+            const res = await api(`/admin/api/books/${encodeURIComponent(bookID)}/comicinfo/refresh`, {
+              method: 'POST',
+              body: { force: true },
+            });
+            const status = res && res.status;
+            const msgMap = {
+              parsed: '已从归档解析 ComicInfo.xml',
+              absent: '归档内未找到 ComicInfo.xml',
+              skipped_solid: '固实 RAR 归档已跳过 ComicInfo 解析',
+              skipped_encrypted: '加密归档已跳过 ComicInfo 解析',
+              skipped_unsupported: '当前归档格式暂不支持 ComicInfo 解析',
+            };
+            toast(msgMap[status] || 'ComicInfo 刷新完成');
+            renderBookDetail(bookID);
+          } catch (err) {
+            if (refreshCiBtn.isConnected) {
+              refreshCiBtn.disabled = false;
+              refreshCiBtn.textContent = '读取 ComicInfo.xml';
+            }
+            toast(err.message, 'error');
+          }
+        };
+      }
+      const startBookIdx = async (force) => {
+        const seq = routeSeq;
+        const uid = currentUserId();
+        try {
+          await api('/admin/api/maintenance-jobs', { method: 'POST', body: { operation: 'book_index', bookId: bookID, force } });
+          if (seq !== routeSeq || uid !== currentUserId()) return;
+          toast('归档索引任务已提交');
+          navigate('/admin?tab=jobs&section=maint');
+        } catch (err) { toast(err.message, 'error'); }
+      };
+      const btnBuild = document.getElementById('bk-idx-build');
+      const btnForce = document.getElementById('bk-idx-force');
+      if (btnBuild) btnBuild.onclick = () => startBookIdx(false);
+      if (btnForce) btnForce.onclick = () => startBookIdx(true);
+      const epubModeBtn = document.getElementById('bk-epub-mode-toggle');
+      if (epubModeBtn) {
+        epubModeBtn.onclick = async () => {
+          const seq = routeSeq;
+          const uid = currentUserId();
+          const nextMode = epubModeBtn.getAttribute('data-epub-next-mode') === 'auto' ? 'auto' : 'force_images';
+          const prevLabel = epubModeBtn.textContent;
+          epubModeBtn.disabled = true;
+          epubModeBtn.textContent = '处理中…';
+          try {
+            const res = await api(`/admin/api/books/${encodeURIComponent(bookID)}/epub-mode`, {
+              method: 'POST',
+              headers: { 'X-FK115-User-Id': uid },
+              body: { mode: nextMode },
+            });
+            if (seq !== routeSeq || uid !== currentUserId()) return;
+            if (typeof bumpCoverVersion === 'function') bumpCoverVersion();
+            toast(nextMode === 'force_images'
+              ? (res && Number(res.pageCount || 0) > 0 ? `已切换为按图片页提取（共 ${res.pageCount} 页）` : '已切换为按图片页提取')
+              : '已恢复自动判定');
+            renderBookDetail(bookID);
+          } catch (err) {
+            if (epubModeBtn.isConnected) {
+              epubModeBtn.disabled = false;
+              epubModeBtn.textContent = prevLabel;
+            }
+            toast(err.message, 'error');
+          }
+        };
+      }
+      bindMaintCancelButtons(content, () => pollBookMaint(bookID));
+      if (jobs.some((j) => j.status === 'queued' || j.status === 'running')) {
+        schedulePoll(() => pollBookMaint(bookID), 1800, typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0));
+      }
+    }
+  }
+
+  async function pollBookMaint(bookID) {
+    const pathname = location.pathname;
+    const routeBookID = pathname.match(/^\/books?\/([^/]+)$/)?.[1];
+    if (routeBookID !== encodeURIComponent(bookID) && routeBookID !== bookID) return;
+    const seq = routeSeq;
+    const uid = currentUserId();
+    const isCurrent = () => uid && seq === routeSeq && pathname === location.pathname && uid === currentUserId();
+    if (!isCurrent()) return;
+    const opts = { headers: { 'X-FK115-User-Id': uid }, isCurrent };
+    try {
+      const jobs = await api(`/admin/api/maintenance-jobs?targetType=book&targetId=${encodeURIComponent(bookID)}&limit=6`, opts);
+      if (!isCurrent()) return;
+      const box = document.getElementById('book-maint-jobs');
+      if (box) {
+        box.innerHTML = renderMaintJobRows(jobs || []);
+        bindMaintCancelButtons(box, () => pollBookMaint(bookID));
+      }
+      if ((jobs || []).some((j) => j.status === 'queued' || j.status === 'running')) {
+        schedulePoll(() => pollBookMaint(bookID), 1800, seq);
+      } else {
+        stopPolling(seq);
+        const detail = await api(`/admin/api/books/${encodeURIComponent(bookID)}/detail`, opts);
+        if (!isCurrent()) return;
+        bumpCoverVersion();
+        paintBookDetail(bookID, detail, jobs || []);
+      }
+    } catch (_) { if (isCurrent()) stopPolling(seq); }
+  }

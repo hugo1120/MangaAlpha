@@ -406,11 +406,12 @@ func (s *Store) CreateUser(ctx context.Context, in CreateUserInput) (User, error
 		return User{}, err
 	}
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return User{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var dup int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE username=? COLLATE NOCASE`, username).Scan(&dup); err != nil {
@@ -434,7 +435,7 @@ VALUES(?,?,?,'user',1,?,?,0,?,?)`,
 			return User{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return User{}, err
 	}
 	s.clearBasicAuthCache()
@@ -452,11 +453,12 @@ type UpdateUserInput struct {
 func (s *Store) UpdateUser(ctx context.Context, userID string, in UpdateUserInput) (User, error) {
 	userID = strings.TrimSpace(userID)
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return User{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var cur User
 	var enabledInt, allLibsInt, allowNSFWInt, showNSFWInt int
@@ -552,7 +554,7 @@ WHERE user_id=? AND library_id NOT IN (SELECT library_id FROM user_library_acces
 			return User{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return User{}, err
 	}
 	s.clearBasicAuthCache()
@@ -576,11 +578,12 @@ func (s *Store) ResetUserPassword(ctx context.Context, userID, newPassword strin
 		return err
 	}
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	res, err := tx.ExecContext(ctx, `UPDATE users SET password_hash=?,updated_at=? WHERE id=? AND role<>?`, hash, now, userID, RoleAdmin)
 	if err != nil {
 		return err
@@ -597,7 +600,7 @@ func (s *Store) ResetUserPassword(ctx context.Context, userID, newPassword strin
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_client_connections WHERE user_id=?`, userID); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return err
 	}
 	s.clearBasicAuthCache()
@@ -636,11 +639,12 @@ func (s *Store) UpdateUserPreferences(ctx context.Context, userID string, show *
 		mode, _, err := s.UserLowBandwidth(ctx, userID)
 		return UserPreferences{AllowNSFW: u.AllowNSFW, ShowNSFW: u.ShowNSFW, HiddenLibraryIDs: u.HiddenLibraryIDs, LowBandwidthMode: mode}, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return UserPreferences{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var prefs UserPreferences
 	if err := tx.QueryRowContext(ctx, `
@@ -677,7 +681,7 @@ SELECT (allow_nsfw<>0 OR role=? COLLATE NOCASE), show_nsfw, low_bandwidth_mode F
 	if err != nil {
 		return UserPreferences{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return UserPreferences{}, err
 	}
 	return prefs, nil
@@ -694,23 +698,57 @@ func setUserShowNSFWTx(ctx context.Context, tx *sql.Tx, userID string, show bool
 }
 
 func replaceUserHiddenLibrariesTx(ctx context.Context, tx *sql.Tx, userID string, hiddenIDs []string, now string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM user_hidden_libraries WHERE user_id=?`, userID); err != nil {
+	current, err := loadUserHiddenLibraryIDs(ctx, tx, userID)
+	if err != nil {
 		return err
 	}
 	ids, _ := json.Marshal(cleanStringSliceCaseSensitive(hiddenIDs))
-	if _, err := tx.ExecContext(ctx, `
-INSERT INTO user_hidden_libraries(user_id, library_id, created_at)
-SELECT u.id, l.id, ?
+	rows, err := tx.QueryContext(ctx, `
+SELECT l.id
 FROM users u
 CROSS JOIN json_each(?) ids
 CROSS JOIN libraries l ON l.id=ids.value
 WHERE u.id=? AND (u.role=? COLLATE NOCASE OR u.all_libraries<>0 OR EXISTS (
   SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id
-))`, now, string(ids), userID, RoleAdmin); err != nil {
+))
+ORDER BY l.id`, string(ids), userID, RoleAdmin)
+	if err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1`)
-	return err
+	target := make([]string, 0)
+	for rows.Next() {
+		var lid string
+		if err := rows.Scan(&lid); err != nil {
+			rows.Close()
+			return err
+		}
+		target = append(target, lid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if slices.Equal(current, target) {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_hidden_libraries WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	if len(target) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO user_hidden_libraries(user_id, library_id, created_at) VALUES(?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, lid := range target {
+		if _, err := stmt.ExecContext(ctx, userID, lid, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) KickUserSessions(ctx context.Context, userID string) (int64, error) {
@@ -731,11 +769,12 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 	if cur.IsAdmin() || userID == PrimaryAdminUserID {
 		return ErrCannotModifyAdmin
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	stmts := []string{
 		`DELETE FROM auth_sessions WHERE user_id=?`,
@@ -757,7 +796,7 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return err
 	}
 	s.clearBasicAuthCache()

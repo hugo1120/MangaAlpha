@@ -93,12 +93,11 @@ func (m *Manager) lookupFallbackCover(ctx context.Context, series database.Serie
 	value, err, _ := m.fallbackFlight.Do(key, func() (any, error) {
 		m.mu.RLock()
 		cached := m.fallbackCovers[series.ID]
+		m.mu.RUnlock()
 		if time.Now().Before(cached.expiresAt) {
-			m.mu.RUnlock()
 			return cached.hint, nil
 		}
-		hint, err := m.findFallbackCoverLocked(ctx, series)
-		m.mu.RUnlock()
+		hint, err := m.findFallbackCover(ctx, series)
 		if err != nil {
 			return nil, err
 		}
@@ -124,7 +123,7 @@ func (m *Manager) lookupFallbackCover(ctx context.Context, series database.Serie
 	return value.(fallbackCoverHint), nil
 }
 
-func (m *Manager) findFallbackCoverLocked(ctx context.Context, series database.Series) (fallbackCoverHint, error) {
+func (m *Manager) findFallbackCover(ctx context.Context, series database.Series) (fallbackCoverHint, error) {
 	meta, err := m.store.SeriesMetadataByID(ctx, series)
 	if err != nil {
 		return fallbackCoverHint{}, err
@@ -161,19 +160,28 @@ func (m *Manager) findFallbackCoverLocked(ctx context.Context, series database.S
 			ids = append(ids, src.ID)
 		}
 	}
-	var lookupErr error
+	type sidecarSnapshot struct {
+		id      string
+		sidecar *SidecarStore
+	}
+	snapshots := make([]sidecarSnapshot, 0, len(ids))
+	m.mu.RLock()
 	for _, id := range ids {
-		sidecar := m.sidecars[id]
-		if sidecar == nil {
-			continue
+		if sidecar := m.sidecars[id]; sidecar != nil {
+			snapshots = append(snapshots, sidecarSnapshot{id: id, sidecar: sidecar})
 		}
-		entry, _, err := matchSidecarTitle(ctx, sidecar, titles, authors, true)
+	}
+	m.mu.RUnlock()
+
+	var lookupErr error
+	for _, item := range snapshots {
+		entry, _, err := matchSidecarTitle(ctx, item.sidecar, titles, authors, true)
 		if err != nil {
 			lookupErr = errors.Join(lookupErr, err)
 			continue
 		}
 		if entry != nil {
-			return fallbackCoverHint{id, entry.EntryID, entry.CoverURL}, nil
+			return fallbackCoverHint{item.id, entry.EntryID, entry.CoverURL}, nil
 		}
 	}
 	return fallbackCoverHint{}, lookupErr

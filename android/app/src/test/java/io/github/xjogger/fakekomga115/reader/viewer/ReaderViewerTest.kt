@@ -882,6 +882,115 @@ class ReaderViewerTest {
         }
     }
 
+    @Test
+    fun pagerAdjacentPreloadedPagesTracksNextSpreadAcrossModes() {
+        val singlePages = (1..4).map { ReaderPage(it, PageSize(400, 800)) }
+        withViewer(ReadingMode.LEFT_TO_RIGHT, pages = singlePages, pageTransitions = false) { viewer, _, _ ->
+            assertEquals(setOf(2), viewer.adjacentPreloadedPages)
+            viewer.move(true)
+            assertEquals(setOf(3), viewer.adjacentPreloadedPages)
+            viewer.seek(4)
+            assertEquals(emptySet<Int>(), viewer.adjacentPreloadedPages)
+        }
+
+        val doublePages = (1..6).map { ReaderPage(it, PageSize(400, 800)) }
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT,
+            pages = doublePages,
+            pageTransitions = false,
+            configure = { it.copy(doublePages = true) },
+        ) { viewer, _, _ ->
+            assertEquals(setOf(3, 4), viewer.adjacentPreloadedPages)
+            viewer.move(true)
+            assertEquals(setOf(5, 6), viewer.adjacentPreloadedPages)
+        }
+
+        val splitPages = listOf(ReaderPage(1, PageSize(1200, 800)), ReaderPage(2, PageSize(400, 800)))
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT,
+            pages = splitPages,
+            pageTransitions = false,
+            configure = { it.copy(dualPageSplit = true) },
+        ) { viewer, _, _ ->
+            // On first half of page 1, offscreenPageLimit mounts second half of page 1 (not page 2 yet).
+            assertEquals(setOf(1), viewer.adjacentPreloadedPages)
+            viewer.move(true)
+            // On second half of page 1, offscreenPageLimit mounts page 2.
+            assertEquals(setOf(2), viewer.adjacentPreloadedPages)
+        }
+    }
+
+    @Test
+    fun pagerRecyclesOffscreenDownsampledBaseBitmapsWhenSettled() {
+        val pageBytes = png(800, 1200)
+        val createdBitmaps = mutableListOf<Bitmap>()
+        val renderBase: (InputStream, Rect?, Boolean, Int, Int, DownsampleFilter, Int) -> Bitmap? =
+            { _, _, _, width, height, _, _ ->
+                Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888).also {
+                    synchronized(createdBitmaps) { createdBitmaps += it }
+                }
+            }
+        fun tiledPageAt(viewer: ReaderViewer, position: Int): ViewGroup {
+            val holder = checkNotNull(row(viewer, position)) as ViewGroup
+            val spread = holder.getChildAt(0) as ViewGroup
+            return spread.getChildAt(0) as ViewGroup
+        }
+        fun field(target: Any, name: String): Any? =
+            target.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(target)
+        fun setReadyImage(image: SubsamplingScaleImageView, bitmap: Bitmap) {
+            val frame = Bitmap.createBitmap(image.width.coerceAtLeast(1), image.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            try {
+                image.setImage(ImageSource.cachedBitmap(bitmap))
+                image.draw(Canvas(frame))
+            } finally {
+                frame.recycle()
+            }
+        }
+
+        val pages = (1..3).map { ReaderPage(it, PageSize(800, 1200)) }
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT,
+            pages = pages,
+            pageTransitions = false,
+            configure = { it.copy(downsampleFilter = DownsampleFilter.MITCHELL) },
+            fetchImage = { pageBytes },
+            renderBase = renderBase,
+        ) { viewer, _, _ ->
+            eventually {
+                val p1 = (row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup
+                val p2 = (row(viewer, 2) as? ViewGroup)?.getChildAt(0) as? ViewGroup
+                p1 != null && p1.childCount == 1 && p2 != null && p2.childCount == 1
+            }
+            val tile1 = tiledPageAt(viewer, 1)
+            val tile2 = tiledPageAt(viewer, 2)
+            val image1 = tile1.getChildAt(0) as SubsamplingScaleImageView
+            val image2 = tile2.getChildAt(0) as SubsamplingScaleImageView
+            val source1 = Bitmap.createBitmap(800, 1200, Bitmap.Config.ARGB_8888)
+            val source2 = Bitmap.createBitmap(800, 1200, Bitmap.Config.ARGB_8888)
+            try {
+                setReadyImage(image1, source1)
+                setReadyImage(image2, source2)
+                eventually { field(tile1, "base") != null }
+                val base1 = checkNotNull(field(tile1, "base") as? Bitmap)
+                assertFalse(base1.isRecycled)
+                // Offscreen page 2 must not keep a redundant base bitmap while page 1 is active.
+                assertNull(field(tile2, "base"))
+
+                viewer.move(true)
+                layout(viewer.view)
+                eventually { field(tile2, "base") != null && field(tile1, "base") == null }
+                assertTrue(base1.isRecycled)
+                val base2 = checkNotNull(field(tile2, "base") as? Bitmap)
+                assertFalse(base2.isRecycled)
+            } finally {
+                image1.recycle()
+                image2.recycle()
+                source1.recycle()
+                source2.recycle()
+            }
+        }
+    }
+
     private fun withViewer(
         mode: ReadingMode,
         scale: ScaleType = ScaleType.FIT_SCREEN,

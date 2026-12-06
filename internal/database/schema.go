@@ -741,6 +741,21 @@ CREATE INDEX IF NOT EXISTS idx_series_effective_oneshot ON series(library_id, id
 WHERE one_shot = 1 OR (one_shot_override = 1 AND books_count = 1);
 `
 
+const zipIndexesSummaryIndex = `CREATE INDEX IF NOT EXISTS idx_zip_indexes_summary ON zip_indexes(book_id, version, page_count, index_duration_ns, created_at, updated_at)`
+
+const booksPerformanceIndexes = `
+CREATE INDEX IF NOT EXISTS idx_books_library_size ON books(library_id, size);
+CREATE INDEX IF NOT EXISTS idx_books_series_size ON books(series_id, size);
+CREATE INDEX IF NOT EXISTS idx_books_sort_mod ON books(COALESCE(file_modified_at, updated_at) DESC, name COLLATE NOCASE ASC, id ASC, library_id);
+CREATE INDEX IF NOT EXISTS idx_books_sort_cre ON books(COALESCE(file_created_at, created_at) DESC, name COLLATE NOCASE ASC, id ASC, library_id);
+CREATE INDEX IF NOT EXISTS idx_books_lib_sort_mod ON books(library_id, COALESCE(file_modified_at, updated_at) DESC, name COLLATE NOCASE ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_books_lib_sort_cre ON books(library_id, COALESCE(file_created_at, created_at) DESC, name COLLATE NOCASE ASC, id ASC);
+`
+
+const seriesMetadataPublisherNSFWIndex = `CREATE INDEX IF NOT EXISTS idx_series_metadata_pub_nsfw_series ON series_metadata(publisher COLLATE NOCASE, is_nsfw, series_id)`
+
+const bookMetadataNSFWIndex = `CREATE INDEX IF NOT EXISTS idx_book_metadata_nsfw ON book_metadata(book_id) WHERE bgm_is_nsfw = 1`
+
 const legacyCoverRefIndexes = `
 CREATE INDEX IF NOT EXISTS idx_series_metadata_legacy_blob ON series_metadata(ext_cover_url)
 WHERE ext_cover_url GLOB 'sqlite-blob://*';
@@ -831,6 +846,7 @@ CREATE TABLE IF NOT EXISTS book_metadata (
 );
 CREATE INDEX IF NOT EXISTS idx_book_metadata_bgm ON book_metadata(bgm_subject_id);
 CREATE INDEX IF NOT EXISTS idx_book_metadata_ext ON book_metadata(ext_source_id,ext_entry_id);
+CREATE INDEX IF NOT EXISTS idx_book_metadata_nsfw ON book_metadata(book_id) WHERE bgm_is_nsfw = 1;
 
 CREATE TABLE IF NOT EXISTS book_thumbnails (
   book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,

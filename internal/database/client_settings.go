@@ -71,11 +71,12 @@ func (s *Store) DeleteClientSetting(ctx context.Context, key string) error {
 // MergeReaderClientSetting applies a field patch against the latest user value
 // in the same write transaction. A nil value removes the corresponding field.
 func (s *Store) MergeReaderClientSetting(ctx context.Context, key string, changes map[string]*string, maxBytes int) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	userID := UserIDFromContext(ctx)
 	var previous string
 	err = tx.QueryRowContext(ctx, "SELECT value FROM client_settings WHERE user_id=? AND key=?", userID, key).Scan(&previous)
@@ -106,7 +107,7 @@ ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value,allow_unauthenticate
 		userID, key, string(raw), nowText()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func (s *Store) ClientSettingValue(ctx context.Context, key string) (string, bool, error) {

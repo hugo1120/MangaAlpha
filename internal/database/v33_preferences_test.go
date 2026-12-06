@@ -91,8 +91,13 @@ func TestV33HiddenLibrariesMigrationAndVisibility(t *testing.T) {
 		t.Fatalf("normalized hidden library IDs = %v, %v", hidden, err)
 	}
 	after, err := s.shelfRevision(ctx, false)
-	if err != nil || after.catalog <= before.catalog {
-		t.Fatalf("shelf revision did not advance: %v -> %v, %v", before, after, err)
+	if err != nil || after.catalog != before.catalog {
+		t.Fatalf("personal hidden libraries must not bump global catalog revision: %v -> %v, %v", before, after, err)
+	}
+	// Repeating the same hidden library set should also be a no-op.
+	hiddenAgain, err := s.SetUserHiddenLibraries(ctx, user.ID, []string{"a", "b", "union"})
+	if err != nil || !slices.Equal(hiddenAgain, []string{"a", "b", "union"}) {
+		t.Fatalf("repeat hidden library IDs = %v, %v", hiddenAgain, err)
 	}
 	if err := applyMigrations(s.db); err != nil {
 		t.Fatal(err)

@@ -152,10 +152,21 @@ WHERE status IN ('queued','running')`, now)
 }
 
 func (s *Service) now() time.Time {
-	if s != nil && s.nowFunc != nil {
-		return s.nowFunc()
+	if s != nil {
+		s.mu.Lock()
+		fn := s.nowFunc
+		s.mu.Unlock()
+		if fn != nil {
+			return fn()
+		}
 	}
 	return time.Now()
+}
+
+func (s *Service) setNowFunc(fn func() time.Time) {
+	s.mu.Lock()
+	s.nowFunc = fn
+	s.mu.Unlock()
 }
 
 // Stop cancels background Bangumi work so shutdown can drain it.
@@ -182,6 +193,9 @@ func (s *Service) Close() error {
 	}
 	if s.tracker != nil {
 		s.tracker.Close()
+	}
+	if s.live != nil {
+		s.live.CloseIdleConnections()
 	}
 	return s.archive.Close()
 }
@@ -277,6 +291,7 @@ func (s *Service) SetAPITransportForTest(transport http.RoundTripper) {
 	s.live.clientMu.Lock()
 	defer s.live.clientMu.Unlock()
 	s.live.http = newLiveHTTPClient(transport)
+	s.live.customTestTransport = true
 }
 
 // SetOAuthBaseURLForTest overrides the Bangumi OAuth base URL (https://bgm.tv) in automated tests.
@@ -461,6 +476,10 @@ func (s *Service) ImportArchiveZip(ctx context.Context, zipPath, dumpName, creat
 
 func (s *Service) FetchCoverBytes(ctx context.Context, coverURL string, subjectID int64) ([]byte, error) {
 	return s.live.FetchCoverBytes(ctx, coverURL, subjectID)
+}
+
+func (s *Service) SharedTransport(proxyURL string) (*http.Transport, error) {
+	return s.live.SharedTransport(proxyURL)
 }
 
 func (s *Service) SetCoverCacheInvalidator(invalidate func()) {

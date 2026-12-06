@@ -3,14 +3,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { readAppJSSource } = require('./ui-bundle.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
-const APP_JS_PATH = path.join(ROOT, 'internal/httpserver/static/ui/app.js');
 const APP_CSS_PATH = path.join(ROOT, 'internal/httpserver/static/ui/app.css');
 const APPLY_HOST_PATH = path.join(ROOT, 'web/reader/apply-host.py');
 const BRIDGE_TS_PATH = path.join(ROOT, 'web/reader/host/KomgaHostBridge.ts');
 
-const appSource = fs.readFileSync(APP_JS_PATH, 'utf8');
+const appSource = readAppJSSource();
 
 const coverURLSource = appSource.slice(
   appSource.indexOf('  function currentUserId()'),

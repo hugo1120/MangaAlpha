@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # Rebuild internal/httpserver/static/ui/codename-subset.woff2 from an LXGW WenKai TTF
-# containing ONLY the characters required by buildinfo.Codename (e.g. "长夜").
+# containing ONLY the characters required by buildinfo.Codename (e.g. "誓言").
 # Usage:
-#   bash scripts/build-codename-font.sh "长夜" /path/to/LXGWWenKai-Regular.ttf
+#   bash scripts/build-codename-font.sh "誓言" /path/to/LXGWWenKai-Regular.ttf
 
-TEXT="${1:-长夜}"
+TEXT="${1:-誓言}"
 TTF_PATH="${2:-}"
 OUT_DIR="internal/httpserver/static/ui"
 OUT_FILE="${OUT_DIR}/codename-subset.woff2"

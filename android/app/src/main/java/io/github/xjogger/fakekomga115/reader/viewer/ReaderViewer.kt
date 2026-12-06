@@ -97,6 +97,7 @@ internal fun readerKeyDirection(
 internal interface ReaderViewer {
     val view: View
     val position: ReaderPosition? get() = null
+    val adjacentPreloadedPages: Set<Int> get() = emptySet()
     fun move(forward: Boolean)
     fun moveSide(right: Boolean)
     fun seek(page: Int)

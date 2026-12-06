@@ -1166,6 +1166,7 @@ func (s *Service) DownloadVerifiedAsset(
 	}
 
 	client, proxyRaw := s.httpClient(ctx, 10*time.Minute)
+	defer client.CloseIdleConnections()
 	expectedHex, err := fetchExpectedSHA256(ctx, client, st.ChecksumsURL, st.AssetName)
 	if err != nil {
 		return "", fmt.Errorf("fetch SHA256SUMS: %s", bangumi.SanitizeProxyError(err, proxyRaw))

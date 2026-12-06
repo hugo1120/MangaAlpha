@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"io"
 	"path"
@@ -65,28 +66,57 @@ type comicInfoCache struct {
 	parser     ComicInfoParser
 }
 
-// zip.File retains its ReaderAt. Attach the request's reader only for the
-// local-header lookup, so cached entries never retain a closed reader.
+// zip.File retains its ReaderAt. Local header offsets are captured once from
+// the Central Directory so dataOffset reads the 30-byte local file header
+// completely lock-free, holding r.mu only while touching the r.offsets map.
 type comicInfoZIPReader struct {
 	io.ReaderAt
-	mu      sync.Mutex
-	offsets map[*zip.File]int64
+	mu           sync.Mutex
+	offsets      map[*zip.File]int64
+	localOffsets map[*zip.File]int64
+	fallbackMu   sync.Mutex
 }
 
 func (r *comicInfoZIPReader) dataOffset(file *zip.File, source io.ReaderAt) (int64, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if offset, ok := r.offsets[file]; ok {
+		r.mu.Unlock()
 		return offset, nil
 	}
-	r.ReaderAt = source
-	offset, err := file.DataOffset()
-	r.ReaderAt = nil
-	if err == nil {
+	r.mu.Unlock()
+
+	if lhOff, ok := r.localOffsets[file]; ok && lhOff >= 0 {
+		var lfh [30]byte
+		if err := readFullAt(source, lfh[:], lhOff); err != nil {
+			return 0, err
+		}
+		if binary.LittleEndian.Uint32(lfh[0:4]) != 0x04034b50 {
+			return 0, zip.ErrFormat
+		}
+		fnameLen := int64(binary.LittleEndian.Uint16(lfh[26:28]))
+		extraLen := int64(binary.LittleEndian.Uint16(lfh[28:30]))
+		offset := lhOff + 30 + fnameLen + extraLen
+		r.mu.Lock()
 		if r.offsets == nil {
 			r.offsets = make(map[*zip.File]int64)
 		}
 		r.offsets[file] = offset
+		r.mu.Unlock()
+		return offset, nil
+	}
+
+	r.fallbackMu.Lock()
+	r.ReaderAt = source
+	offset, err := file.DataOffset()
+	r.ReaderAt = nil
+	r.fallbackMu.Unlock()
+	if err == nil {
+		r.mu.Lock()
+		if r.offsets == nil {
+			r.offsets = make(map[*zip.File]int64)
+		}
+		r.offsets[file] = offset
+		r.mu.Unlock()
 	}
 	return offset, err
 }
@@ -378,8 +408,15 @@ func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint
 	if entry != nil {
 		encrypted = entry.Flags&1 != 0
 	} else {
-		reader, err := zip.NewReader(readerAt, size)
+		tracker := &trackingReaderAt{base: readerAt}
+		reader, err := zip.NewReader(tracker, size)
 		if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
+			if isTransportOrContextError(err) {
+				return nil, err
+			}
+			if tErr := tracker.transportErr(); tErr != nil {
+				return nil, tErr
+			}
 			return nil, ErrInvalidZIP
 		}
 		for _, file := range reader.File {
@@ -467,8 +504,7 @@ func (r *RARService) readComicInfo(ctx context.Context, book database.Book, hint
 		if entry.UncompressedSize > maxComicInfoSize {
 			return nil, ErrPageTooLarge
 		}
-		hint.rarFS.ctx = ctx
-		data, err := readRARFile(hint.rarFS, file, entry, maxComicInfoSize, hint.rarPassword)
+		data, err := readRARFile(ctx, hint.rarFS, file, entry, maxComicInfoSize, hint.rarPassword)
 		if !isArchivePasswordError(err) || !hint.rarPassword {
 			return data, err
 		}
@@ -505,7 +541,7 @@ func (r *RARService) readComicInfo(ctx context.Context, book database.Book, hint
 		if entry.UncompressedSize > maxComicInfoSize {
 			return nil, ErrPageTooLarge
 		}
-		data, err := readRARFileEntry(remote, files, entry, maxComicInfoSize, candidate.Password != "")
+		data, err := readRARFileEntry(ctx, remote, files, entry, maxComicInfoSize, candidate.Password != "")
 		if !isArchivePasswordError(err) {
 			return data, err
 		}

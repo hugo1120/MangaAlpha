@@ -3,12 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { readAppJSSource } = require('./ui-bundle.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
-const APP_JS_PATH = path.join(ROOT, 'internal/httpserver/static/ui/app.js');
 const APP_CSS_PATH = path.join(ROOT, 'internal/httpserver/static/ui/app.css');
 
-const appSource = fs.readFileSync(APP_JS_PATH, 'utf8');
+const appSource = readAppJSSource();
 const cssSource = fs.readFileSync(APP_CSS_PATH, 'utf8');
 
 function extractSlice(startMarker, endMarker, source = appSource) {

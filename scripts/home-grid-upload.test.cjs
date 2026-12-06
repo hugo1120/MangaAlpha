@@ -2,8 +2,9 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { test } = require('node:test');
 const vm = require('node:vm');
+const { readAppJSSource } = require('./ui-bundle.cjs');
 
-const appSource = readFileSync('internal/httpserver/static/ui/app.js', 'utf8');
+const appSource = readAppJSSource();
 const cssSource = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
 
 function extractSlice(startMarker, endMarker) {

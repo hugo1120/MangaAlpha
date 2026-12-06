@@ -15,6 +15,8 @@ import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -47,6 +49,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import io.github.xjogger.fakekomga115.reader.data.PersistedProgressEntry;
+import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.OriginWebRequests;
@@ -55,6 +59,8 @@ import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerHttp;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
 
+import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 import java.util.Collections;
 import java.util.HashSet;
@@ -106,6 +112,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService preferencesIO = Executors.newSingleThreadExecutor();
     private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> applyMode();
     private String pendingFolder;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     private final ReaderService.Observer observer = this::update;
     private final ServiceConnection connection = new ServiceConnection() {
@@ -185,6 +192,7 @@ public final class MainActivity extends Activity {
         setContentView(frame);
         applySystemBarStyle(sysDark ? COLOR_DARK_BG : COLOR_LIGHT_BG, !sysDark);
         bootstrap.listen(bootstrapListener);
+        registerNetworkRecoveryCallback();
         applyMode();
         handleSettingsShortcut(getIntent());
     }
@@ -205,6 +213,7 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 12);
         }
         refreshReaderPreference();
+        replayPendingProgress(null);
     }
 
     private boolean isLocal() {
@@ -674,9 +683,14 @@ public final class MainActivity extends Activity {
                         registerDevice(current, target, local);
                     }
                     if (ReaderLaunchInterceptor.available() && !isWebReaderPage(url)) {
-                        if (!isAuthPage(url)) refreshReaderPreference();
+                        if (!isAuthPage(url)) {
+                            refreshReaderPreference();
+                            replayPendingProgress(null);
+                        }
                         current.evaluateJavascript(ReaderLaunchInterceptor.SPA_SCRIPT, null);
-                        if (readerReturnScript != null) current.evaluateJavascript(readerReturnScript, null);
+                        if (shouldInjectLegacyReaderReturn(local, url) && readerReturnScript != null) {
+                            current.evaluateJavascript(readerReturnScript, null);
+                        }
                     }
                 }
             }
@@ -918,8 +932,75 @@ public final class MainActivity extends Activity {
                     loadedPreferenceSession = null;
                     loadedPreferenceAtMs = 0L;
                 }
+                if (state != null && state.userId != null && !state.userId.isEmpty()) {
+                    replayPendingProgress(state.userId);
+                }
             });
         });
+    }
+
+    private void registerNetworkRecoveryCallback() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) {
+                    runOnUiThread(() -> replayPendingProgress(null));
+                }
+            };
+            cm.registerDefaultNetworkCallback(callback);
+            networkCallback = callback;
+        } catch (RuntimeException ignored) {}
+    }
+
+    private void unregisterNetworkRecoveryCallback() {
+        ConnectivityManager.NetworkCallback callback = networkCallback;
+        networkCallback = null;
+        if (callback == null) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) cm.unregisterNetworkCallback(callback);
+        } catch (RuntimeException ignored) {}
+    }
+
+    private void replayPendingProgress(String explicitUserId) {
+        ServerOrigin target = origin;
+        if (target == null || bootstrap == null) return;
+        boolean local = isLocal();
+        ReaderPreferences.Session session = new ReaderPreferences.Session(target, local);
+        String userId = explicitUserId != null && !explicitUserId.isEmpty()
+                ? explicitUserId
+                : ReaderPreferences.cachedUserId(session);
+        if (userId == null || userId.isEmpty()) return;
+        if (!ReaderProgressReplayer.hasPending(this, target, local, userId)) return;
+        final WebView current = web;
+        ReaderProgressReplayer.replayIfPending(this, session, userId, bootstrap.deviceId(),
+                (syncedUserId, entries) -> runOnUiThread(() -> {
+                    if (web != current || current == null || origin == null || !origin.url.equals(target.url)) return;
+                    if (current.getUrl() == null || !target.contains(current.getUrl())) return;
+                    if (!session.current() || entries.isEmpty()) return;
+                    try {
+                        JSONArray updates = new JSONArray();
+                        for (PersistedProgressEntry entry : entries) {
+                            updates.put(entry.toReturnJson());
+                        }
+                        PersistedProgressEntry last = entries.get(entries.size() - 1);
+                        JSONObject detail = new JSONObject()
+                                .put("seriesId", last.getSeriesId())
+                                .put("bookId", last.getBookId())
+                                .put("page", last.getPage())
+                                .put("userId", syncedUserId)
+                                .put("progress", updates);
+                        current.evaluateJavascript(
+                                "window.dispatchEvent(new CustomEvent('mangaalpha:reader-return',{detail:"
+                                        + detail + "}));",
+                                null);
+                    } catch (JSONException ignored) {}
+                }));
+    }
+
+    static boolean shouldInjectLegacyReaderReturn(boolean local, String url) {
+        return !local && !isWebReaderPage(url);
     }
 
     private static boolean isEinkShelf(String address) {
@@ -1035,6 +1116,7 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (request == ReaderLaunchInterceptor.REQUEST_CODE) {
             Uri destination = reader.dispatchReturn(origin, web, isLocal(), result, data);
+            replayPendingProgress(data != null ? data.getStringExtra("userId") : null);
             if (destination != null && web != null) loadMainFrame(web, destination.toString());
             return;
         }
@@ -1067,6 +1149,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        unregisterNetworkRecoveryCallback();
         bootstrap.unlisten(bootstrapListener);
         preferencesIO.shutdownNow();
         disconnectLocal();

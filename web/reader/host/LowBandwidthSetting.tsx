@@ -16,9 +16,19 @@ export const LowBandwidthSetting = () => {
         KomgaHostBridge.subscribeLowBandwidth,
         KomgaHostBridge.getLowBandwidthPreferences,
     );
+    const temporaryEnabled = useSyncExternalStore(
+        KomgaHostBridge.subscribeLowBandwidth,
+        KomgaHostBridge.isActiveBookTemporaryLowBandwidth,
+    );
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
     const locked = preference?.lowBandwidthPolicy === 'force_on';
+    const checked = Boolean(preference?.lowBandwidthEffective || temporaryEnabled);
+    const secondaryText = locked
+        ? '管理员已全服强制开启省流模式'
+        : !preference?.lowBandwidthEffective && temporaryEnabled
+            ? '当前卷已临时开启省流模式，取消勾选将关闭并恢复原图。'
+            : '页面最大宽度 1280px，JPEG 75%。';
 
     const save = async (checked: boolean) => {
         setSaving(true);
@@ -36,10 +46,10 @@ export const LowBandwidthSetting = () => {
         <>
             <CheckboxInput
                 primaryText="省流模式"
-                secondaryText={locked ? '管理员已全服强制开启省流模式' : '页面最大宽度 1280px，JPEG 75%。'}
-                checked={Boolean(preference?.lowBandwidthEffective)}
+                secondaryText={secondaryText}
+                checked={checked}
                 disabled={locked || saving || !preference}
-                onChange={(_, checked) => { void save(checked); }}
+                onChange={(_, nextChecked) => { void save(nextChecked); }}
             />
             {error && <Alert severity="error">{error}</Alert>}
         </>

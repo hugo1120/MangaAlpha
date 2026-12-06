@@ -2,8 +2,9 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
+const { readAppJSSource } = require('./ui-bundle.cjs');
 
-const app = readFileSync('internal/httpserver/static/ui/app.js', 'utf8');
+const app = readAppJSSource();
 
 function load(start, end, bindings = {}) {
   const from = app.indexOf(start);

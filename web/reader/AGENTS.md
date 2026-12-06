@@ -1,0 +1,35 @@
+# web/reader/AGENTS.md
+
+> 修改 `/reader/*` 宿主适配层或 Playwright E2E 用例前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 第 3、6 节。
+
+## 关键文件
+
+- `apply-host.py`：面向 `Suwayomi-WebUI`（MPL-2.0）的确定性 Komga REST 宿主补丁脚本。
+- `host/KomgaHostBridge.ts` / `host/ImageSingleflight.ts`：REST 桥接与同页图像 `singleflight` 池。
+- `host/StreamingLoadStatus.tsx` / `host/LowBandwidthSetting.tsx`：`useReaderPageURL`、省流开关与串流进度轮询。
+- `*.e2e.py`：全套 5 项 Playwright Chromium 端到端回归测试。
+
+## 硬边界（6 条）
+
+1. **禁止直接手改编译产物**：
+   - `internal/httpserver/static/reader_dist/` 为 `.gitignore` 忽略产物；全部修改必须落在 `web/reader/host/` 或 `web/reader/apply-host.py`，改完运行 `bash scripts/build-reader.sh` 校验 `tsc --noEmit` 与 Vite 构建。
+2. **页图请求必须统一经 `useReaderPageURL` 构造**：
+   - 分页、条漫与移动端自动裁白边（`< 900px`）均须经 `useReaderPageURL` 解析最终 URL，确保携带 `?u=<userId>` 隔离缓存并在省流生效时显式附带 `low_bw=1`（关闭省流立即清除临时会话并切回原图）。
+3. **同页在途下载保持 `singleflight` 复用**：
+   - `RequestManager` 必须通过 `host/ImageSingleflight.ts` 复用同页并发/预取拉流，严禁裁白边或预取触发 2× 重复下载；预取取消不得中断当前展示页下载。
+4. **`/load-status` 轮询有界且后台自动暂停**：
+   - 并发轮询上限严格为 `1`（优先当前视口主页面），`document.hidden === true` 时立即暂停，恢复前台后继续。
+5. **用户作用域与无痕模式写保护**：
+   - 所有进度与客户端设置写请求必须附带 `X-FK115-User-Id` 与同源请求头，本地存储键按用户隔离；无痕阅读（`incognito`）严禁上报进度。
+6. **变更须覆盖 5 套 Playwright E2E 回归**：
+   - 涉及阅读器、详情、电纸书、手势或 Kobo 时须验证 `progress.e2e.py`、`series_detail.e2e.py`、`eink.e2e.py`、`swipe.e2e.py`、`kobo.e2e.py`。
+
+## 本地验证
+
+```bash
+bash scripts/build-reader.sh
+CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
+for s in progress.e2e.py series_detail.e2e.py eink.e2e.py swipe.e2e.py kobo.e2e.py; do
+  python3 "web/reader/$s" /tmp/mangaalpha
+done
+```

@@ -236,6 +236,143 @@
     return '/eink/series/' + seriesID + (params.length ? '?' + params.join('&') : '');
   }
 
+  var headerPending = 0;
+  var initAborted = false;
+  var coverVer = '';
+  var coverRetryDelays = [1500, 2500, 3500, 4500, 5000, 5000];
+  var coverWarmMaxConcurrency = 4;
+  var coverWarmQueue = [];
+  var coverWarmActive = 0;
+
+  function parseCoverRetryAfterMs(raw, fallbackMs) {
+    if (raw !== null && raw !== undefined) {
+      var trimmed = String(raw).replace(/^\s+|\s+$/g, '');
+      if (trimmed !== '') {
+        var secs = Number(trimmed);
+        if (isFinite(secs) && secs >= 0) {
+          return Math.max(fallbackMs, Math.min(10000, Math.round(secs * 1000)));
+        }
+      }
+    }
+    return fallbackMs;
+  }
+
+  function cancelCoverProbe(cover) {
+    if (cover.timer) {
+      window.clearTimeout(cover.timer);
+      cover.timer = null;
+    }
+    if (cover.queued) {
+      var idx = coverWarmQueue.indexOf(cover);
+      if (idx >= 0) coverWarmQueue.splice(idx, 1);
+      cover.queued = false;
+    }
+    if (cover.xhr) {
+      var activeXhr = cover.xhr;
+      cover.xhr = null;
+      coverWarmActive = Math.max(0, coverWarmActive - 1);
+      activeXhr.onload = activeXhr.onerror = activeXhr.ontimeout = null;
+      try { activeXhr.abort(); } catch (err) {}
+    }
+  }
+
+  function scheduleCoverProbe(cover, delayMs) {
+    if (cover.cancelled || !cover.defer) return;
+    if (cover.timer) window.clearTimeout(cover.timer);
+    cover.timer = window.setTimeout(function () {
+      cover.timer = null;
+      enqueueCoverWarm(cover);
+    }, delayMs);
+  }
+
+  function enqueueCoverWarm(cover) {
+    if (cover.cancelled || !cover.defer || cover.queued || cover.xhr) return;
+    cover.queued = true;
+    coverWarmQueue.push(cover);
+    drainCoverWarmQueue();
+  }
+
+  function drainCoverWarmQueue() {
+    while (coverWarmActive < coverWarmMaxConcurrency && coverWarmQueue.length > 0) {
+      var nextCover = coverWarmQueue.shift();
+      nextCover.queued = false;
+      if (nextCover.cancelled || !nextCover.defer) continue;
+      coverWarmActive++;
+      startCoverProbe(nextCover);
+    }
+  }
+
+  function startCoverProbe(cover) {
+    var xhr = new XMLHttpRequest();
+    cover.xhr = xhr;
+    xhr.open('GET', cover.deferredURL, true);
+    xhr.timeout = 15000;
+    function finishProbe() {
+      if (cover.xhr !== xhr) return false;
+      cover.xhr = null;
+      coverWarmActive = Math.max(0, coverWarmActive - 1);
+      drainCoverWarmQueue();
+      return !cover.cancelled && cover.defer;
+    }
+    xhr.onload = function () {
+      var status = xhr.status;
+      var retryAfter = null;
+      if (status === 503 && typeof xhr.getResponseHeader === 'function') {
+        try { retryAfter = xhr.getResponseHeader('Retry-After'); } catch (err) {}
+      }
+      if (!finishProbe()) return;
+      if (status === 200) {
+        cover.applied = true;
+        if (typeof cover.image.removeAttribute === 'function') {
+          cover.image.removeAttribute('src');
+        }
+        cover.image.src = cover.deferredURL;
+        return;
+      }
+      if (status === 503) {
+        if (cover.retry >= coverRetryDelays.length) {
+          cover.finish();
+          return;
+        }
+        var nextDelay = parseCoverRetryAfterMs(retryAfter, coverRetryDelays[cover.retry]);
+        cover.retry++;
+        scheduleCoverProbe(cover, nextDelay);
+        return;
+      }
+      cover.finish();
+    };
+    xhr.onerror = xhr.ontimeout = function () {
+      if (!finishProbe()) return;
+      cover.finish();
+    };
+    xhr.send(null);
+  }
+
+  function resolveCoverVersion() {
+    if (coverVer) return coverVer;
+    var key = userID ? ('fk115_cover_ver_' + userID) : 'fk115_cover_ver';
+    var saved = 0;
+    try {
+      saved = Number(window.localStorage.getItem(key)) || 0;
+    } catch (err) {
+      saved = 0;
+    }
+    if (saved > 0) {
+      coverVer = String(saved);
+      return coverVer;
+    }
+    coverVer = String(Date.now());
+    try {
+      window.localStorage.setItem(key, coverVer);
+    } catch (err) {}
+    return coverVer;
+  }
+
+  function finishHeaderStep() {
+    if (headerPending > 0) headerPending--;
+    if (headerPending === 0 && !initAborted) layout();
+  }
+
   if (section === 'libraries') {
     librarySelect.hidden = true;
     sortSelect.onchange = function () {
@@ -248,47 +385,66 @@
       } catch (err) {}
       window.location.href = libraryURL(id, sort, value);
     };
+    headerPending++;
     request('GET', '/api/v1/libraries', null, function (status, data) {
-      if (handleSession(status) || status !== 200 || !data) return;
-      var entries = [{ label: '全部书库', url: libraryURL('', sort, merge) }];
-      for (var i = 0; i < data.length; i++) {
-        var libraryID = encodeURIComponent(data[i].id);
-        if (libraryID === id) title.textContent = data[i].name;
-        entries.push({ label: data[i].name, url: libraryURL(libraryID, sort, merge) });
+      if (handleSession(status)) {
+        initAborted = true;
+        return;
       }
-      addSwitcher(byId('library-links'), librarySelect, entries, libraryURL(id, sort, merge));
-      layout();
+      if (status === 200 && data) {
+        var entries = [{ label: '全部书库', url: libraryURL('', sort, merge) }];
+        for (var i = 0; i < data.length; i++) {
+          var libraryID = encodeURIComponent(data[i].id);
+          if (libraryID === id) title.textContent = data[i].name;
+          entries.push({ label: data[i].name, url: libraryURL(libraryID, sort, merge) });
+        }
+        addSwitcher(byId('library-links'), librarySelect, entries, libraryURL(id, sort, merge));
+      }
+      finishHeaderStep();
     });
   }
   if (detail) {
+    var detailAffectsHeader = section === 'series';
+    if (detailAffectsHeader) headerPending++;
     request('GET', detail, null, function (status, item) {
-      if (handleSession(status) || status !== 200 || !item) return;
-      title.textContent = itemTitle(item);
-      if (section === 'series') {
-        var meta = byId('series-meta');
-        var summary = (item.metadata && item.metadata.summary) || (item.booksMetadata && item.booksMetadata.summary);
-        meta.textContent = item.booksCount + ' 卷 · 已读 ' + item.booksReadCount + ' 卷' + (summary ? ' · ' + summary : '');
-        meta.title = meta.textContent;
-        meta.hidden = false;
-        layout();
+      if (handleSession(status)) {
+        initAborted = true;
+        return;
       }
+      if (status === 200 && item) {
+        title.textContent = itemTitle(item);
+        if (detailAffectsHeader) {
+          var meta = byId('series-meta');
+          var summary = (item.metadata && item.metadata.summary) || (item.booksMetadata && item.booksMetadata.summary);
+          meta.textContent = item.booksCount + ' 卷 · 已读 ' + item.booksReadCount + ' 卷' + (summary ? ' · ' + summary : '');
+          meta.title = meta.textContent;
+          meta.hidden = false;
+        }
+      }
+      if (detailAffectsHeader) finishHeaderStep();
     });
   }
   if (section === 'series') {
+    headerPending++;
     request('GET', '/admin/api/bookshelf/versions/' + id, null, function (status, data) {
-      if (handleSession(status) || status !== 200 || !data || !data.versions || data.versions.length < 2) return;
-      var libraryCounts = Object.create(null);
-      data.versions.forEach(function (item) {
-        libraryCounts[item.library] = (libraryCounts[item.library] || 0) + 1;
-      });
-      var entries = data.versions.map(function (item) {
-        var label = item.library + ' · ' + item.booksCount + ' 卷';
-        if (item.name && libraryCounts[item.library] > 1) label += ' · ' + item.name;
-        return { label: label, url: seriesURL(encodeURIComponent(item.id)) };
-      });
-      addSwitcher(byId('version-links'), byId('version-select'), entries, seriesURL(id));
-      byId('versions').hidden = false;
-      layout();
+      if (handleSession(status)) {
+        initAborted = true;
+        return;
+      }
+      if (status === 200 && data && data.versions && data.versions.length >= 2) {
+        var libraryCounts = Object.create(null);
+        data.versions.forEach(function (item) {
+          libraryCounts[item.library] = (libraryCounts[item.library] || 0) + 1;
+        });
+        var entries = data.versions.map(function (item) {
+          var label = item.library + ' · ' + item.booksCount + ' 卷';
+          if (item.name && libraryCounts[item.library] > 1) label += ' · ' + item.name;
+          return { label: label, url: seriesURL(encodeURIComponent(item.id)) };
+        });
+        addSwitcher(byId('version-links'), byId('version-select'), entries, seriesURL(id));
+        byId('versions').hidden = false;
+      }
+      finishHeaderStep();
     });
   }
 
@@ -337,9 +493,12 @@
   function cancelCovers() {
     for (var i = 0; i < tiles.length; i++) {
       var cover = tiles[i].cover;
-      window.clearTimeout(cover.timer);
+      cover.cancelled = true;
+      cancelCoverProbe(cover);
       cover.image.onload = cover.image.onerror = null;
     }
+    coverWarmQueue.length = 0;
+    coverWarmActive = 0;
   }
 
   function clearTiles() {
@@ -352,7 +511,10 @@
     var resource = { series: 'series', book: 'books', collection: 'collections', readlist: 'readlists' }[kind];
     var url = '/api/v1/' + resource + '/' + itemID + '/thumbnail';
     var defer = kind === 'series' || kind === 'book';
-    var params = 'placeholder=0' + (defer && userID ? '&u=' + encodeURIComponent(userID) : '');
+    var ver = resolveCoverVersion();
+    var params = 'placeholder=0' +
+      (userID ? '&u=' + encodeURIComponent(userID) : '') +
+      (ver ? '&v=' + encodeURIComponent(ver) : '');
     var deferredURL = url + '?defer=1&' + params;
     var frame = document.createElement('div');
     frame.className = 'tile-cover cover-empty';
@@ -360,36 +522,53 @@
     image.alt = '';
     image.hidden = true;
     frame.appendChild(image);
-    var cover = { frame: frame, image: image };
-    var retry = 0;
+    var cover = {
+      frame: frame,
+      image: image,
+      defer: defer,
+      deferredURL: deferredURL,
+      retry: 0,
+      timer: null,
+      queued: false,
+      xhr: null,
+      applied: false,
+      cancelled: false
+    };
     cover.finish = function () {
-      window.clearTimeout(cover.timer);
-      cover.timer = null;
-      defer = false;
+      cancelCoverProbe(cover);
+      cover.defer = false;
+      cover.applied = false;
+      drainCoverWarmQueue();
       image.src = url + '?' + params;
     };
     image.onload = function () {
+      cancelCoverProbe(cover);
+      cover.defer = false;
       if (image.naturalWidth > 0 && image.naturalHeight > 0) {
         sizeCover(image);
         frame.className = 'tile-cover';
         image.hidden = false;
       }
       image.onload = image.onerror = null;
+      drainCoverWarmQueue();
     };
     image.onerror = function () {
-      if (!defer) {
+      if (cover.cancelled || !cover.defer) {
         image.onload = image.onerror = null;
         return;
       }
-      if (retry === 2) {
+      if (cover.applied) {
         cover.finish();
         return;
       }
-      retry++;
-      cover.timer = window.setTimeout(function () {
-        cover.timer = null;
-        image.src = deferredURL + '&_r=' + retry;
-      }, retry * 2000);
+      if (cover.timer || cover.queued || cover.xhr) return;
+      if (cover.retry >= coverRetryDelays.length) {
+        cover.finish();
+        return;
+      }
+      var delay = coverRetryDelays[cover.retry];
+      cover.retry++;
+      scheduleCoverProbe(cover, delay);
     };
     image.src = defer ? deferredURL : url + '?' + params;
     return cover;
@@ -606,7 +785,8 @@
       sizeTiles();
       if (resized) {
         for (var j = 0; j < tiles.length; j++) {
-          if (tiles[j].cover.timer) tiles[j].cover.finish();
+          var cover = tiles[j].cover;
+          if (cover.timer || cover.queued || cover.xhr) cover.finish();
         }
       }
       return;
@@ -668,6 +848,7 @@
   });
 
   function scheduleLayout() {
+    if (headerPending > 0 || initAborted) return;
     window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(function () { layout(true); }, 80);
   }
@@ -682,5 +863,5 @@
     dismissBookModal(true);
     if (event.persisted && pageSize) load();
   });
-  layout();
+  if (headerPending === 0) layout();
 }());

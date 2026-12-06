@@ -40,6 +40,26 @@ def png_page(number, width=320, height=600, compression=-1):
             + chunk(b"IDAT", zlib.compress(pixels, compression)) + chunk(b"IEND", b""))
 
 
+def bordered_png_page(number, width=1400, height=500, margin=80):
+
+    def chunk(kind, content):
+        return (struct.pack(">I", len(content)) + kind + content
+                + struct.pack(">I", zlib.crc32(kind + content)))
+
+    white_row = b"\0" + b"\xff\xff\xff" * width
+    side = b"\xff\xff\xff" * margin
+    inner_w = width - margin * 2
+    rows = [white_row] * margin
+    for y in range(margin, height - margin):
+        color = bytes(((number * 47) % 200 + 20, (40 + y // 8) % 210, 150))
+        rows.append(b"\0" + side + color * inner_w + side)
+    rows.extend([white_row] * margin)
+    pixels = b"".join(rows)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(pixels, 0)) + chunk(b"IEND", b""))
+
+
 def write_comic_epub(path, pages, direction="rtl", title="Comic EPUB"):
     container = (
         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -161,6 +181,11 @@ class ReaderFixture:
                 if number <= 2:
                     png = png_page(number, width=1600, height=400, compression=0)
                 archive.writestr(f"{number:03}.png", png)
+        bordered = comic_dir / "Bordered"
+        bordered.mkdir()
+        with ZipFile(bordered / "Volume 01.cbz", "w") as archive:
+            for number in range(1, 7):
+                archive.writestr(f"{number:03}.png", bordered_png_page(number))
         epub_comic = comic_dir / "EpubComic"
         epub_comic.mkdir()
         write_comic_epub(epub_comic / "Volume 01.epub", pages[:5], direction="rtl", title="RTL Comic EPUB")
@@ -179,7 +204,7 @@ class ReaderFixture:
         deadline = time.monotonic() + 10
         while True:
             series = self.call("GET", "/api/agent/v1/series")["items"]
-            if len(series) == 8:
+            if len(series) == 9:
                 break
             assert time.monotonic() < deadline, "scan did not index fixture series"
             time.sleep(0.05)
@@ -1050,6 +1075,299 @@ def epub_reflow_card_and_skip_next(fixture):
     print("PASS reflow EPUB shows Chinese friendly card with download/skip/exit, skips cleanly to Vol 3, and returns to refreshed detail")
 
 
+def mobile_autocrop_singleflight_and_low_bw_cache_isolation(fixture):
+    book, = fixture.books("Bordered")
+    prefs_path = "/admin/api/me/preferences"
+    image_path = re.compile(rf"/api/v1/books/{re.escape(book['id'])}/pages/(\d+)")
+    fixture.settings({
+        "webUI_readingMode": "0",
+        "webUI_readingDirection": "0",
+        "webUI_shouldUseAutoWebtoonMode": "false",
+        "webUI_shouldCropBorders": None,
+        "webUI_imagePreLoadAmount": "2",
+    })
+    try:
+        # 1. Account low-bandwidth ON + mobile (<900px) default auto-crop ON:
+        #    every page must transfer ONCE with low_bw=1 (zero 2x duplicate, zero lossless bypass).
+        fixture.call("PUT", prefs_path, {"lowBandwidthMode": True})
+        fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+        with reader_page(fixture) as page:
+            page.set_viewport_size({"width": 390, "height": 844})
+            reqs, resps = [], []
+
+            def on_req(request):
+                url = urlsplit(request.url)
+                if match := image_path.fullmatch(url.path):
+                    reqs.append((int(match[1]), parse_qs(url.query, keep_blank_values=True)))
+
+            def on_resp(response):
+                url = urlsplit(response.url)
+                if match := image_path.fullmatch(url.path):
+                    resps.append((
+                        int(match[1]),
+                        parse_qs(url.query, keep_blank_values=True),
+                        response.headers.get("x-fk115-low-bandwidth"),
+                        response.headers.get("content-type"),
+                        response.headers.get("cache-control"),
+                    ))
+
+            page.on("request", on_req)
+            page.on("response", on_resp)
+            page.goto(fixture.entry("Bordered", book))
+            expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[alt="Page #1"]');
+                    return Boolean(img && img.src.startsWith('blob:') && img.naturalWidth > 0);
+                }""",
+                timeout=10000,
+            )
+            page.keyboard.press("ArrowRight")
+            expect(page.get_by_role("img", name="Page #2", exact=True)).to_be_visible()
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[alt="Page #2"]');
+                    return Boolean(img && img.src.startsWith('blob:') && img.naturalWidth > 0);
+                }""",
+                timeout=10000,
+            )
+            assert reqs and all(q.get("low_bw") == ["1"] for _, q in reqs), (
+                f"mobile auto-crop bypassed low_bw=1: {reqs}"
+            )
+            assert all(hdr == "1" and cc == "private, max-age=3600" for _, _, hdr, _, cc in resps), resps
+            timing = page.evaluate("""() => performance.getEntriesByType('resource').map(
+                ({ name, transferSize }) => [new URL(name).pathname, transferSize])""")
+            transfers = Counter()
+            for path_str, size in timing:
+                if (match := image_path.fullmatch(path_str)) and size > 0:
+                    transfers[int(match[1])] += 1
+            assert transfers[1] == 1 and transfers[2] == 1, (
+                f"mobile auto-crop caused duplicate transfers: {transfers}, reqs={reqs}"
+            )
+
+        # 2. Toggle account low-bandwidth OFF and immediately reopen in the SAME BrowserContext:
+        #    must NOT hit the 1-hour low_bw=1 cached images; must fetch lossless PNGs without low_bw.
+        fixture.call("PUT", prefs_path, {"lowBandwidthMode": False})
+        fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+        with reader_page(fixture) as page:
+            page.set_viewport_size({"width": 390, "height": 844})
+            lossless_resps = []
+
+            def on_resp(response):
+                url = urlsplit(response.url)
+                if match := image_path.fullmatch(url.path):
+                    lossless_resps.append((
+                        int(match[1]),
+                        parse_qs(url.query, keep_blank_values=True),
+                        response.headers.get("x-fk115-low-bandwidth"),
+                        response.headers.get("content-type"),
+                    ))
+
+            page.on("response", on_resp)
+            page.goto(fixture.entry("Bordered", book))
+            expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[alt="Page #1"]');
+                    return Boolean(img && img.src.startsWith('blob:') && img.naturalWidth > 0);
+                }""",
+                timeout=10000,
+            )
+            p1_resps = [r for r in lossless_resps if r[0] == 1]
+            assert p1_resps, lossless_resps
+            assert all("low_bw" not in q and hdr is None and ct == "image/png" for _, q, hdr, ct in p1_resps), p1_resps
+    finally:
+        fixture.call("PUT", prefs_path, {"clearLowBandwidthMode": True})
+        fixture.settings({"webUI_imagePreLoadAmount": None, "webUI_shouldCropBorders": None})
+    print("PASS mobile auto-crop singleflight (1 transfer/page, zero low_bw bypass, zero 1h stale quality collision)")
+
+
+def mobile_temp_low_bw_and_settings_clear(fixture):
+    book, = fixture.books("Bandwidth")
+    prefs_path = "/admin/api/me/preferences"
+    fixture.settings({
+        "webUI_readingMode": "0",
+        "webUI_readingDirection": "0",
+        "webUI_shouldUseAutoWebtoonMode": "false",
+        "webUI_shouldCropBorders": None,
+    })
+    fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+    p1_path = f"/api/v1/books/{book['id']}/pages/1"
+    p2_path = f"/api/v1/books/{book['id']}/pages/2"
+    p1_or_p2 = re.compile(rf"/api/v1/books/{re.escape(book['id'])}/pages/[12](?:\?|$)")
+    try:
+        with reader_page(fixture) as page:
+            page.set_viewport_size({"width": 390, "height": 844})
+            held = []
+            p2_reqs = []
+
+            def hold_lossless(route):
+                url = urlsplit(route.request.url)
+                if parse_qs(url.query).get("low_bw") == ["1"]:
+                    route.continue_()
+                else:
+                    held.append(route)
+
+            page.route(p1_or_p2, hold_lossless)
+            page.on("request", lambda req: (
+                p2_reqs.append(parse_qs(urlsplit(req.url).query))
+                if urlsplit(req.url).path == p2_path else None
+            ))
+            page.goto(fixture.entry("Bandwidth", book))
+            enable = page.get_by_role("button", name="页面较大，本次临时开启省流模式")
+            expect(enable).to_be_visible(timeout=10000)
+            p2_reqs.clear()
+            with page.expect_response(lambda resp: (
+                urlsplit(resp.url).path == p1_path and parse_qs(urlsplit(resp.url).query).get("low_bw") == ["1"]
+            )):
+                enable.click()
+            for route in held:
+                try:
+                    route.abort()
+                except PlaywrightError:
+                    pass
+            held.clear()
+            page.unroute(p1_or_p2, hold_lossless)
+            expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+
+            page.keyboard.press("ArrowRight")
+            expect(page.get_by_role("img", name="Page #2", exact=True)).to_be_visible()
+            assert p2_reqs and all(q.get("low_bw") == ["1"] for q in p2_reqs), (
+                f"mobile auto-crop bypassed temporary low_bw=1 on page 2: {p2_reqs}"
+            )
+            p2_before = page.locator('img[alt="Page #2"]').get_attribute("src") or ""
+            assert "low_bw=1" in p2_before, p2_before
+
+            # Open reader settings and explicitly turn off low-bandwidth:
+            # must clear lowBandwidthSession and reload page 2 without low_bw=1.
+            page.mouse.click(195, 422)
+            settings_btn = page.get_by_role("button", name=re.compile("设置|Settings"))
+            expect(settings_btn).to_be_visible(timeout=5000)
+            settings_btn.click()
+            behaviour_tab = page.get_by_role("tab", name=re.compile("行为|Behaviour"))
+            expect(behaviour_tab).to_be_visible(timeout=5000)
+            behaviour_tab.click()
+            toggle = page.get_by_role("checkbox", name=re.compile("^省流模式"))
+            expect(toggle).to_be_checked(timeout=5000)
+            with page.expect_response(lambda resp: (
+                urlsplit(resp.url).path == prefs_path and resp.request.method == "PUT"
+            )) as pref_saved:
+                toggle.click()
+            assert pref_saved.value.ok
+            expect(toggle).not_to_be_checked()
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[alt="Page #2"]');
+                    return Boolean(img && img.src.includes('/pages/2') && !img.src.includes('low_bw=1'));
+                }""",
+                timeout=10000,
+            )
+    finally:
+        fixture.call("PUT", prefs_path, {"clearLowBandwidthMode": True})
+        fixture.settings({"webUI_shouldCropBorders": None})
+    print("PASS mobile temporary low_bw blocks auto-crop bypass and saving OFF in settings clears lowBandwidthSession")
+
+
+def load_status_polling_pause_and_concurrency_cap(fixture):
+    book, = fixture.books("Paged")
+    fixture.settings({
+        "webUI_readingMode": "4",
+        "webUI_readingDirection": "0",
+        "webUI_shouldUseAutoWebtoonMode": "false",
+    })
+    fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+    page_img_re = re.compile(rf"/api/v1/books/{re.escape(book['id'])}/pages/\d+")
+    load_status_path = f"/api/v1/books/{book['id']}/load-status"
+    try:
+        with reader_page(fixture) as page:
+            held_imgs = []
+            held_polls = []
+            polled_pages = []
+            in_flight = 0
+            max_in_flight = 0
+
+            def hold_img(route):
+                if page_img_re.fullmatch(urlsplit(route.request.url).path):
+                    held_imgs.append(route)
+                else:
+                    route.continue_()
+
+            def intercept_poll(route):
+                nonlocal in_flight, max_in_flight
+                url = urlsplit(route.request.url)
+                if url.path != load_status_path:
+                    route.continue_()
+                    return
+                q = parse_qs(url.query)
+                if "page" in q:
+                    polled_pages.append(int(q["page"][0]))
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                held_polls.append(route)
+
+            page.route(page_img_re, hold_img)
+            page.route(f"**{load_status_path}*", intercept_poll)
+            page.goto(fixture.entry("Paged", book))
+
+            # Release 3 sequential poll cycles while multiple webtoon pages are loading simultaneously.
+            deadline = time.monotonic() + 8
+            completed = 0
+            while completed < 3:
+                assert time.monotonic() < deadline, (completed, polled_pages, len(held_imgs))
+                if held_polls:
+                    page.wait_for_timeout(80)
+                    assert max_in_flight <= 1, f"concurrent /load-status pollers exceeded 1: {max_in_flight}"
+                    route = held_polls.pop(0)
+                    in_flight -= 1
+                    try:
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps({
+                            "active": True, "bookId": book["id"], "stage": "downloading",
+                            "pageNumber": 1, "bytesLoaded": 100, "bytesTotal": 1000,
+                        }))
+                    except PlaywrightError:
+                        pass
+                    completed += 1
+                else:
+                    page.wait_for_timeout(30)
+
+            assert len(held_imgs) >= 2, f"expected multiple webtoon images loading concurrently, got {len(held_imgs)}"
+            assert max_in_flight == 1, f"expected max 1 concurrent /load-status poll, got {max_in_flight}"
+            assert polled_pages and all(p == 1 for p in polled_pages), (
+                f"expected primary viewport page 1 prioritized for /load-status polling, got {polled_pages}"
+            )
+
+            # Hide document -> polling must pause immediately (0 new polls over 900ms).
+            visibility(page, True)
+            for route in held_polls:
+                in_flight -= 1
+                try:
+                    route.abort()
+                except PlaywrightError:
+                    pass
+            held_polls.clear()
+            count_before_hide = len(polled_pages)
+            page.wait_for_timeout(900)
+            assert len(polled_pages) == count_before_hide and not held_polls, (
+                f"/load-status continued polling while document.hidden=true: before={count_before_hide}, after={len(polled_pages)}"
+            )
+
+            # Restore visibility -> polling must resume.
+            visibility(page, False)
+            resume_deadline = time.monotonic() + 5
+            while len(polled_pages) == count_before_hide:
+                assert time.monotonic() < resume_deadline, "/load-status did not resume after document became visible"
+                page.wait_for_timeout(30)
+
+            for route in held_polls + held_imgs:
+                try:
+                    route.abort()
+                except PlaywrightError:
+                    pass
+    finally:
+        fixture.settings({"webUI_readingMode": "0"})
+    print("PASS /load-status polling caps concurrency at 1 (primary viewport page), pauses on hidden, and resumes on visible")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path, help="Go server binary embedding the freshly built reader")
@@ -1078,6 +1396,9 @@ def main():
             low_bandwidth_reader_settings(fixture)
             epub_rtl_comic_direction(fixture)
             epub_reflow_card_and_skip_next(fixture)
+            mobile_autocrop_singleflight_and_low_bw_cache_isolation(fixture)
+            mobile_temp_low_bw_and_settings_clear(fixture)
+            load_status_polling_pause_and_concurrency_cap(fixture)
             context.close()
             browser.close()
 

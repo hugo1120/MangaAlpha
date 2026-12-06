@@ -112,9 +112,11 @@ func NewBatchManager(
 				if err != nil {
 					return false, err
 				}
-			} else if errors.Is(err, archive.ErrArchivePasswordRequired) || errors.Is(err, archive.ErrArchivePasswordInvalid) ||
-				errors.Is(err, archive.ErrEncryptedPDF) || errors.Is(err, archive.ErrEPUBDRMUnsupported) {
-				// Skip locked encrypted/DRM archives silently during background cover generation.
+			} else if errors.Is(err, archive.ErrSolidRAR) || errors.Is(err, archive.ErrUnsupportedArchive) ||
+				errors.Is(err, archive.ErrArchivePasswordRequired) || errors.Is(err, archive.ErrArchivePasswordInvalid) ||
+				errors.Is(err, archive.ErrEncryptedPDF) || errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
+				errors.Is(err, sql.ErrNoRows) {
+				// Skip locked/unsupported/solid archives silently during background cover generation.
 				return false, nil
 			} else {
 				return false, err

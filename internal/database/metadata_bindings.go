@@ -347,15 +347,9 @@ func writeMetadataRows[T any](ctx context.Context, db *sql.DB, rows []T, write f
 	if len(rows) == 0 {
 		return nil
 	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := write(ctx, tx, rows); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return withDBTx(ctx, db, func(tx *sql.Tx) error {
+		return write(ctx, tx, rows)
+	})
 }
 
 func validateCoverCandidate(kind, ref string) error {

@@ -200,6 +200,8 @@ public class OriginWebRequestsTest {
         assertTrue(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/collections/c1/thumbnail?u=u1&v=1")));
         assertTrue(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/readlists/r1/thumbnail?u=u1&v=1")));
         assertTrue(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/b1/pages/2/thumbnail?u=u1&v=1")));
+        assertTrue(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/b1/pages/1?u=u1")));
+        assertTrue(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/b1/pages/12?u=u1&low_bw=1")));
 
         assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/")));
         assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/eink")));
@@ -208,6 +210,12 @@ public class OriginWebRequestsTest {
         assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/reader/series/s1/book/b1")));
         assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/sse/v1/events")));
         assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/b1/pages/1")));
+        assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/b1/pages/1?u=")));
+        assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/b1/pages/1?u=u1&u=u2")));
+        assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/b1/pages/1/raw?u=u1")));
+        assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/b1/pages/0?u=u1")));
+        assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/b1/pages/raw?u=u1")));
+        assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/books/a%2Fb/pages/1?u=u1")));
         assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/series/s1/thumbnail")));
         assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/series/s1/thumbnail?u=u1")));
         assertFalse(OriginWebRequests.isCacheablePath(Uri.parse(origin.url + "/api/v1/series/s1/thumbnail?u=&v=1")));
@@ -506,6 +514,319 @@ public class OriginWebRequestsTest {
         OriginWebRequests.syncRemoteCacheOwner(app, otherOrigin, false);
         assertEquals("prod-thumb-2", readAll(second.intercept(getRequest(thumbUrl, false))));
         assertEquals(2, hits.get());
+    }
+
+    @Test
+    public void subresourceHotPathAvoidsOwnerStoreSyncWithinWindowAndReconcilesOnTriggers() throws Exception {
+        AtomicInteger ownerReads = new AtomicInteger();
+        AtomicInteger ownerWrites = new AtomicInteger();
+        AtomicReference<String> storedOwner = new AtomicReference<>("");
+        OriginWebRequests.CacheOwnerStore countingStore = new OriginWebRequests.CacheOwnerStore() {
+            @Override public String get() {
+                ownerReads.incrementAndGet();
+                return storedOwner.get();
+            }
+
+            @Override public void set(String owner) {
+                ownerWrites.incrementAndGet();
+                storedOwner.set(owner);
+            }
+        };
+        java.util.concurrent.atomic.AtomicLong clockNanos = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+        long windowNanos = TimeUnit.SECONDS.toNanos(5);
+
+        handleWith(req -> {
+            if ("/api/v1/auth-expired".equals(req.path)) {
+                return new LocalTestHttpServer.Response(401, "Unauthorized").body("expired");
+            }
+            if ("/api/v1/set-cookie".equals(req.path)) {
+                return new LocalTestHttpServer.Response(200, "OK")
+                        .addHeader("Set-Cookie", "pref=1; Path=/")
+                        .body("ok");
+            }
+            return new LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "image/jpeg")
+                    .setHeader("Cache-Control", "private, max-age=300")
+                    .setHeader("Vary", "Cookie")
+                    .body("img");
+        });
+
+        setCookie("fk115_session=hotpath-user; Path=/");
+        OriginWebRequests requests = new OriginWebRequests(origin, false, "UA", "dev-1",
+                noopNav(), client, cache, countingStore, clockNanos::get, windowNanos);
+
+        // Main frame performs initial owner reconciliation.
+        WebResourceResponse mainResp = requests.intercept(getRequest(origin.url + "/", true));
+        assertEquals(200, mainResp.getStatusCode());
+        readAll(mainResp);
+        assertEquals(1, ownerReads.get());
+        assertEquals(1, ownerWrites.get());
+
+        // Burst of 20 subresources within the bounded time window must NOT touch ownerStore/lock.
+        for (int i = 0; i < 20; i++) {
+            clockNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+            String url = origin.url + "/api/v1/series/s" + i + "/thumbnail?u=u1&v=1";
+            assertEquals("img", readAll(requests.intercept(getRequest(url, false))));
+        }
+        assertEquals(1, ownerReads.get());
+        assertEquals(1, ownerWrites.get());
+
+        // Advancing beyond the bounded window reconciles once.
+        clockNanos.addAndGet(windowNanos);
+        assertEquals("img", readAll(requests.intercept(
+                getRequest(origin.url + "/api/v1/series/s0/thumbnail?u=u1&v=1", false))));
+        assertEquals(2, ownerReads.get());
+
+        // Set-Cookie and 401 responses reconcile immediately even inside the window.
+        WebResourceResponse cookieResp = requests.intercept(getRequest(origin.url + "/api/v1/set-cookie", false));
+        assertEquals(200, cookieResp.getStatusCode());
+        readAll(cookieResp);
+        assertEquals(3, ownerReads.get());
+        WebResourceResponse expiredResp = requests.intercept(getRequest(origin.url + "/api/v1/auth-expired", false));
+        assertEquals(401, expiredResp.getStatusCode());
+        readAll(expiredResp);
+        assertEquals(4, ownerReads.get());
+
+        // Another main-frame request reconciles immediately.
+        WebResourceResponse navResp = requests.intercept(getRequest(origin.url + "/libraries", true));
+        assertEquals(200, navResp.getStatusCode());
+        readAll(navResp);
+        assertEquals(5, ownerReads.get());
+    }
+
+    @Test
+    public void conditionalHeadersReturn304InLocalAndRemoteShowNsfwAndStripOnOwnerSwitch() throws Exception {
+        AtomicInteger fullBodySends = new AtomicInteger();
+        AtomicInteger notModifiedSends = new AtomicInteger();
+        handleWith(req -> {
+            String inm = req.header("If-None-Match");
+            String ims = req.header("If-Modified-Since");
+            if ("/api/v1/series/s1/thumbnail".equals(req.path) && "\"local-cover-v1\"".equals(inm)) {
+                notModifiedSends.incrementAndGet();
+                return new LocalTestHttpServer.Response(304, "Not Modified")
+                        .setHeader("ETag", "\"local-cover-v1\"")
+                        .setHeader("Cache-Control", "private, no-cache");
+            }
+            if ("/ui/app.css".equals(req.path) && "Wed, 21 Oct 2025 07:28:00 GMT".equals(ims)) {
+                notModifiedSends.incrementAndGet();
+                return new LocalTestHttpServer.Response(304, "Not Modified")
+                        .setHeader("Last-Modified", "Wed, 21 Oct 2025 07:28:00 GMT");
+            }
+            if ("/api/v1/series/s9/thumbnail".equals(req.path) && "\"nsfw-v1\"".equals(inm)) {
+                notModifiedSends.incrementAndGet();
+                return new LocalTestHttpServer.Response(304, "Not Modified")
+                        .setHeader("ETag", "\"nsfw-v1\"")
+                        .setHeader("Cache-Control", "private, no-cache");
+            }
+            int n = fullBodySends.incrementAndGet();
+            if ("/ui/app.css".equals(req.path)) {
+                return new LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "text/css")
+                        .setHeader("Last-Modified", "Wed, 21 Oct 2025 07:28:00 GMT")
+                        .body("css-body-" + n);
+            }
+            if ("/api/v1/series/s9/thumbnail".equals(req.path)) {
+                return new LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/jpeg")
+                        .setHeader("Cache-Control", "private, no-cache")
+                        .setHeader("ETag", "\"nsfw-v1\"")
+                        .body("nsfw-body-" + n);
+            }
+            if ("/api/v1/series/nostore/thumbnail".equals(req.path)) {
+                return new LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/jpeg")
+                        .setHeader("Cache-Control", "private, no-store")
+                        .setHeader("ETag", "\"no-store-v1\"")
+                        .body("nostore-body-" + n);
+            }
+            return new LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "image/jpeg")
+                    .setHeader("Cache-Control", "private, no-cache")
+                    .setHeader("ETag", "\"local-cover-v1\"")
+                    .body("local-body-" + n);
+        });
+
+        // 1. Local mode hits server 304 on ETag and Last-Modified without retransmitting full bytes or touching disk cache.
+        OriginWebRequests local = newRequests(true);
+        String localCoverUrl = origin.url + "/api/v1/series/s1/thumbnail?u=u1&v=1";
+        assertEquals("local-body-1", readAll(local.intercept(getRequest(localCoverUrl, false))));
+        WebResourceResponse localRevalidated = local.intercept(getRequest(localCoverUrl, false));
+        assertEquals(200, localRevalidated.getStatusCode());
+        assertEquals("local-body-1", readAll(localRevalidated));
+        assertEquals("\"local-cover-v1\"", seenRequests.get(seenRequests.size() - 1).header("If-None-Match"));
+        assertEquals(1, notModifiedSends.get());
+        assertFalse(cache.urls().hasNext());
+
+        String localCssUrl = origin.url + "/ui/app.css";
+        assertEquals("css-body-2", readAll(local.intercept(getRequest(localCssUrl, false))));
+        assertEquals("css-body-2", readAll(local.intercept(getRequest(localCssUrl, false))));
+        assertEquals("Wed, 21 Oct 2025 07:28:00 GMT", seenRequests.get(seenRequests.size() - 1).header("If-Modified-Since"));
+        assertEquals(2, notModifiedSends.get());
+
+        // no-store responses must NEVER be cached for revalidation.
+        String noStoreUrl = origin.url + "/api/v1/series/nostore/thumbnail";
+        assertEquals("nostore-body-3", readAll(local.intercept(getRequest(noStoreUrl, false))));
+        assertEquals("nostore-body-4", readAll(local.intercept(getRequest(noStoreUrl, false))));
+        assertNull(seenRequests.get(seenRequests.size() - 1).header("If-None-Match"));
+
+        // 2. Remote showNSFW unversioned cover (private, no-cache + ETag) hits server 304 without body retransfer.
+        setCookie("fk115_session=alice-sess; Path=/");
+        OriginWebRequests remote = newRequests(false);
+        String nsfwCoverUrl = origin.url + "/api/v1/series/s9/thumbnail";
+        assertEquals("nsfw-body-5", readAll(remote.intercept(getRequest(nsfwCoverUrl, false))));
+        assertEquals("nsfw-body-5", readAll(remote.intercept(getRequest(nsfwCoverUrl, false))));
+        assertEquals("\"nsfw-v1\"", seenRequests.get(seenRequests.size() - 1).header("If-None-Match"));
+        assertEquals(3, notModifiedSends.get());
+
+        // 3. Cross-user owner switch MUST evict revalidation state and omit If-None-Match for new user.
+        setCookie("fk115_session=bob-sess; Path=/");
+        WebResourceResponse afterSwitch = remote.intercept(getRequest(
+                nsfwCoverUrl, false, Map.of("If-None-Match", "\"nsfw-v1\"")));
+        assertEquals(200, afterSwitch.getStatusCode());
+        assertEquals("nsfw-body-6", readAll(afterSwitch));
+        assertNull(seenRequests.get(seenRequests.size() - 1).header("If-None-Match"));
+    }
+
+    @Test
+    public void userScopedComicPagesCacheOnDiskWhileRawAndUnscopedPagesAlwaysBypass() throws Exception {
+        AtomicInteger hits = new AtomicInteger();
+        handleWith(req -> {
+            int n = hits.incrementAndGet();
+            return new LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "image/webp")
+                    .setHeader("Cache-Control", "private, max-age=3600")
+                    .setHeader("Vary", "Cookie, Authorization, X-Auth-Token, X-API-Key, X-FK115-User-Id")
+                    .body("page-bytes-" + n);
+        });
+
+        setCookie("fk115_session=reader-a; Path=/");
+        OriginWebRequests remote = newRequests(false);
+
+        String scopedPageUrl = origin.url + "/api/v1/books/b1/pages/3?u=reader-a";
+        assertEquals("page-bytes-1", readAll(remote.intercept(getRequest(scopedPageUrl, false))));
+        assertEquals("page-bytes-1", readAll(remote.intercept(getRequest(scopedPageUrl, false))));
+        assertEquals(1, hits.get());
+
+        // /raw page MUST bypass cache even with u= and Cache-Control.
+        String rawPageUrl = origin.url + "/api/v1/books/b1/pages/3/raw?u=reader-a";
+        assertEquals("page-bytes-2", readAll(remote.intercept(getRequest(rawPageUrl, false))));
+        assertEquals("page-bytes-3", readAll(remote.intercept(getRequest(rawPageUrl, false))));
+        assertEquals(3, hits.get());
+
+        // Switching user evicts cached user-scoped page immediately.
+        setCookie("fk115_session=reader-b; Path=/");
+        assertEquals("page-bytes-4", readAll(remote.intercept(getRequest(scopedPageUrl, false))));
+        assertEquals(4, hits.get());
+    }
+
+    @Test
+    public void syncRemoteCacheOwnerClearsRevalidationCacheAcrossLogoutAndRelogin() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        app.getSharedPreferences("origin_http_cache_state", Context.MODE_PRIVATE).edit().clear().commit();
+        AtomicInteger fullHits = new AtomicInteger();
+        AtomicInteger notModifiedHits = new AtomicInteger();
+        handleWith(req -> {
+            String inm = req.header("If-None-Match");
+            if ("\"cover-v1\"".equals(inm)) {
+                notModifiedHits.incrementAndGet();
+                return new LocalTestHttpServer.Response(304, "Not Modified")
+                        .setHeader("ETag", "\"cover-v1\"")
+                        .setHeader("Cache-Control", "private, no-cache");
+            }
+            int n = fullHits.incrementAndGet();
+            return new LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "image/jpeg")
+                    .setHeader("Cache-Control", "private, no-cache")
+                    .setHeader("ETag", "\"cover-v1\"")
+                    .body("cover-body-" + n);
+        });
+
+        setCookie("fk115_session=user-a-token; Path=/");
+        OriginWebRequests prod = new OriginWebRequests(app, origin, false, "UA", "dev-1", noopNav());
+        String unversionedCover = origin.url + "/api/v1/series/s-reval/thumbnail";
+
+        // 1. User A populates per-instance revalidationCache and hits 304 on repeat request.
+        assertEquals("cover-body-1", readAll(prod.intercept(getRequest(unversionedCover, false))));
+        assertEquals("cover-body-1", readAll(prod.intercept(getRequest(unversionedCover, false))));
+        assertEquals(1, fullHits.get());
+        assertEquals(1, notModifiedHits.get());
+
+        // 2. MainActivity logs out via static syncRemoteCacheOwner, then logs in User B and syncs again
+        //    BEFORE prod.intercept() runs (so ownerStore already holds User B when syncCacheOwner() checks).
+        clearCookies();
+        OriginWebRequests.syncRemoteCacheOwner(app, origin, false);
+        setCookie("fk115_session=user-b-token; Path=/");
+        OriginWebRequests.syncRemoteCacheOwner(app, origin, false);
+
+        WebResourceResponse userBResp = prod.intercept(getRequest(unversionedCover, false));
+        assertEquals(200, userBResp.getStatusCode());
+        assertEquals("cover-body-2", readAll(userBResp));
+        assertNull("After syncRemoteCacheOwner switch, If-None-Match must be stripped",
+                seenRequests.get(seenRequests.size() - 1).header("If-None-Match"));
+        assertEquals(2, fullHits.get());
+        assertEquals(1, notModifiedHits.get());
+
+        // 3. Even if User B logs out and re-logs in with the same session cookie via syncRemoteCacheOwner,
+        //    sharedOwnerVersion bump must still clear revalidationCache and strip conditionals.
+        clearCookies();
+        OriginWebRequests.syncRemoteCacheOwner(app, origin, false);
+        setCookie("fk115_session=user-b-token; Path=/");
+        OriginWebRequests.syncRemoteCacheOwner(app, origin, false);
+
+        WebResourceResponse reloginResp = prod.intercept(getRequest(unversionedCover, false));
+        assertEquals(200, reloginResp.getStatusCode());
+        assertEquals("cover-body-3", readAll(reloginResp));
+        assertNull("Shared owner version change must clear revalidationCache even for same cookie",
+                seenRequests.get(seenRequests.size() - 1).header("If-None-Match"));
+        assertEquals(3, fullHits.get());
+        assertEquals(1, notModifiedHits.get());
+    }
+
+    @Test
+    public void twoHundredNoStoreOrMissingValidatorsEvictsExistingRevalidationEntry() throws Exception {
+        AtomicInteger step = new AtomicInteger();
+        handleWith(req -> {
+            int s = step.incrementAndGet();
+            if (s == 1) {
+                return new LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/jpeg")
+                        .setHeader("Cache-Control", "private, no-cache")
+                        .setHeader("ETag", "\"etag-1\"")
+                        .body("cached-v1");
+            }
+            if (s == 2 && "\"etag-1\"".equals(req.header("If-None-Match"))) {
+                return new LocalTestHttpServer.Response(304, "Not Modified")
+                        .setHeader("ETag", "\"etag-1\"")
+                        .setHeader("Cache-Control", "private, no-cache");
+            }
+            if (s == 3) {
+                // Server now returns 200 with no-store (e.g. placeholder/fallback) -> must evict cached-v1!
+                return new LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/jpeg")
+                        .setHeader("Cache-Control", "private, no-store")
+                        .setHeader("ETag", "\"etag-nostore\"")
+                        .body("nostore-v2");
+            }
+            return new LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "image/jpeg")
+                    .setHeader("Cache-Control", "private, no-cache")
+                    .setHeader("ETag", "\"etag-3\"")
+                    .body("fresh-v3");
+        });
+
+        OriginWebRequests local = newRequests(true);
+        String coverUrl = origin.url + "/api/v1/series/s-evict/thumbnail";
+
+        assertEquals("cached-v1", readAll(local.intercept(getRequest(coverUrl, false))));
+        assertEquals("cached-v1", readAll(local.intercept(getRequest(coverUrl, false))));
+        assertEquals("\"etag-1\"", seenRequests.get(seenRequests.size() - 1).header("If-None-Match"));
+
+        assertEquals("nostore-v2", readAll(local.intercept(getRequest(coverUrl, false))));
+
+        // Next request must NOT send stale If-None-Match: "etag-1" because step 3 evicted the old entry.
+        assertEquals("fresh-v3", readAll(local.intercept(getRequest(coverUrl, false))));
+        assertNull("200 no-store must have evicted old revalidationCache entry",
+                seenRequests.get(seenRequests.size() - 1).header("If-None-Match"));
     }
 
     private static WebResourceRequest headRequest(String url) {

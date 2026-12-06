@@ -1,8 +1,15 @@
 package archive
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"sync"
+
+	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
 type archiveDiagnosticError struct {
@@ -12,6 +19,88 @@ type archiveDiagnosticError struct {
 
 func (e archiveDiagnosticError) Error() string          { return e.message }
 func (e archiveDiagnosticError) DiagnosticCode() string { return e.code }
+
+// remoteIOError wraps an underlying remote/HTTP/Range I/O error so archive
+// parsers preserve transport error semantics instead of misclassifying network
+// failures as ErrInvalidZIP/ErrInvalidRAR/ErrInvalidEPUB or ErrArchivePasswordInvalid.
+type remoteIOError struct {
+	err error
+}
+
+func (e remoteIOError) Error() string { return e.err.Error() }
+func (e remoteIOError) Unwrap() error { return e.err }
+
+func wrapRemoteIOError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing remoteIOError
+	if errors.As(err, &existing) {
+		return err
+	}
+	return remoteIOError{err: err}
+}
+
+func isTransportOrContextError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrRangeNotSupported) ||
+		errors.Is(err, webdav.ErrRangeNotSupported) ||
+		errors.Is(err, webdav.ErrAuthFailed) ||
+		errors.Is(err, webdav.ErrNotFound) {
+		return true
+	}
+	var remoteErr remoteIOError
+	if errors.As(err, &remoteErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	return false
+}
+
+// trackingReaderAt captures the first transport/context ReadAt error so parsers
+// (such as archive/zip) that discard underlying ReadAt errors and return a generic
+// format error still preserve the real transport/cancel error.
+type trackingReaderAt struct {
+	base    io.ReaderAt
+	mu      sync.Mutex
+	lastErr error
+}
+
+func (t *trackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := t.base.ReadAt(p, off)
+	if err != nil && !errors.Is(err, io.EOF) && isTransportOrContextError(err) {
+		t.mu.Lock()
+		if t.lastErr == nil {
+			t.lastErr = err
+		}
+		t.mu.Unlock()
+	}
+	return n, err
+}
+
+func (t *trackingReaderAt) transportErr() error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lastErr
+}
 
 var (
 	ErrRangeNotSupported       = errors.New("the 115 download URL does not support HTTP Range")

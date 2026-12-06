@@ -252,3 +252,196 @@ VALUES('s_o1',9901,'matched','ONGOING','TestManga',0,?)`, now); err != nil {
 		t.Fatalf("expected custom client_id in authorize url, got %q err=%v", customURL, err)
 	}
 }
+
+func TestBangumiOAuthRefreshFailureCooldownAndPerUserIsolation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "oauth-cooldown.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, err := store.ClaimAdmin(ctx, "admin-a", "FixturePassword123!"); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := NewService(store, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	nowMu := sync.Mutex{}
+	currentTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	svc.setNowFunc(func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return currentTime
+	})
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		currentTime = currentTime.Add(d)
+		nowMu.Unlock()
+	}
+
+	userB, err := store.CreateUser(ctx, database.CreateUserInput{Username: "reader-b", Password: "FixturePassword123!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := currentTime.Add(-time.Hour).Format(time.RFC3339)
+	if err := store.SaveUserBangumiTrackerConfig(ctx, database.UserBangumiTracker{
+		UserID: database.PrimaryAdminUserID, AuthMode: TrackerAuthModeOAuth,
+		AccessToken: "expired-a", RefreshToken: "bad-refresh-a", ExpiresAt: expired,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveUserBangumiTrackerConfig(ctx, database.UserBangumiTracker{
+		UserID: userB.ID, AuthMode: TrackerAuthModeOAuth,
+		AccessToken: "expired-b", RefreshToken: "good-refresh-b", ExpiresAt: expired,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var callsA, callsB atomic.Int32
+	mockBgm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/access_token":
+			_ = r.ParseForm()
+			switch r.FormValue("refresh_token") {
+			case "bad-refresh-a":
+				callsA.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant", "error_description": "expired refresh token"})
+			case "good-refresh-b":
+				callsB.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "fresh-tok-b", "refresh_token": "good-refresh-b-2", "expires_in": 604800,
+				})
+			case "new-code-a":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "fresh-tok-a", "refresh_token": "fresh-refresh-a", "expires_in": 604800,
+				})
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		case "/v0/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1001, "username": "user", "nickname": "User"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockBgm.Close()
+
+	svc.SetAPITransportForTest(trackerTestTransport(t, mockBgm.URL))
+	svc.SetOAuthBaseURLForTest(mockBgm.URL)
+
+	// 1. Calling catalogToken 10 times for user A with invalid_grant triggers ONLY 1 upstream OAuth request!
+	ctxA := database.WithUserID(ctx, database.PrimaryAdminUserID)
+	for range 10 {
+		if tok := svc.tracker.catalogToken(ctxA); tok != "" {
+			t.Fatalf("expected empty token on failed refresh, got %q", tok)
+		}
+	}
+	if callsA.Load() != 1 {
+		t.Fatalf("expected 1 OAuth refresh attempt before 15m cooldown kicked in, got %d", callsA.Load())
+	}
+
+	// 2. User B is unaffected by user A's cooldown and refreshes cleanly.
+	ctxB := database.WithUserID(ctx, userB.ID)
+	if tok := svc.tracker.catalogToken(ctxB); tok != "fresh-tok-b" {
+		t.Fatalf("user B token = %q, want fresh-tok-b", tok)
+	}
+	if callsB.Load() != 1 {
+		t.Fatalf("user B refresh calls = %d, want 1", callsB.Load())
+	}
+
+	// 3. Advancing past 15m cooldown allows user A to attempt refresh again.
+	advance(16 * time.Minute)
+	_ = svc.tracker.catalogToken(ctxA)
+	if callsA.Load() != 2 {
+		t.Fatalf("expected retry after cooldown expired, got callsA=%d", callsA.Load())
+	}
+
+	// 4. Updating user A's token clears cooldown immediately.
+	newPAT := "valid-pat-a"
+	if _, err := svc.UpdateTrackerConfig(ctxA, TrackerConfigUpdate{AccessToken: &newPAT}); err != nil {
+		t.Fatalf("UpdateTrackerConfig failed: %v", err)
+	}
+	svc.tracker.cooldownMu.Lock()
+	_, stillCooling := svc.tracker.oauthCooldowns[database.PrimaryAdminUserID]
+	svc.tracker.cooldownMu.Unlock()
+	if stillCooling {
+		t.Fatal("UpdateTrackerConfig did not clear user A's OAuth refresh cooldown")
+	}
+}
+
+func TestBangumiTrackerUpdateConfigNetworkVerificationDoesNotBlockOtherUsers(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "tracker-locks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	svc, err := NewService(store, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	userB, err := store.CreateUser(ctx, database.CreateUserInput{Username: "user-b", Password: "FixturePassword123!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	userAEntered := make(chan struct{})
+	releaseUserA := make(chan struct{})
+	mockBgm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/me":
+			if r.Header.Get("Authorization") == "Bearer slow-tok-a" {
+				close(userAEntered)
+				<-releaseUserA
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 100, "username": "u", "nickname": "U"})
+		case "/oauth/token_status":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockBgm.Close()
+	defer close(releaseUserA)
+
+	svc.SetAPITransportForTest(trackerTestTransport(t, mockBgm.URL))
+	svc.SetOAuthBaseURLForTest(mockBgm.URL)
+
+	ctxA := database.WithUserID(ctx, database.PrimaryAdminUserID)
+	ctxB := database.WithUserID(ctx, userB.ID)
+
+	tokA := "slow-tok-a"
+	doneA := make(chan error, 1)
+	go func() {
+		_, err := svc.UpdateTrackerConfig(ctxA, TrackerConfigUpdate{AccessToken: &tokA})
+		doneA <- err
+	}()
+	<-userAEntered
+
+	// While User A is blocked in VerifyToken network I/O, User B's UpdateConfig must complete immediately!
+	tokB := "fast-tok-b"
+	doneB := make(chan error, 1)
+	go func() {
+		_, err := svc.UpdateTrackerConfig(ctxB, TrackerConfigUpdate{AccessToken: &tokB})
+		doneB <- err
+	}()
+	select {
+	case err := <-doneB:
+		if err != nil {
+			t.Fatalf("User B UpdateConfig failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("User B UpdateConfig was blocked by User A's VerifyToken network I/O")
+	}
+}

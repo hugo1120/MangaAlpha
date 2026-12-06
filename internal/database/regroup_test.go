@@ -333,7 +333,8 @@ VALUES(?,'backup-index',23,'[]','time','time')`, id.Book("Backup", "dir/Chapter.
 	}
 	newKey := "Work/Chapter.cbz"
 	newBook, newSeries := id.Book(union.ID, newKey), id.OneShotSeries(union.ID, newKey)
-	assertRegroupRecord(t, store, `SELECT 1 FROM zip_indexes WHERE book_id=? AND version='backup-index' AND page_count=23`, newBook)
+	newVersion := newKey + ":zip:100:sha:" + regroupTestTime
+	assertRegroupRecord(t, store, `SELECT 1 FROM zip_indexes WHERE book_id=? AND version=? AND page_count=23`, newBook, newVersion)
 	assertRegroupRecord(t, store, `SELECT 1 FROM series_metadata WHERE series_id=? AND title='Series' AND title_lock AND is_nsfw`, newSeries)
 	assertRegroupRecord(t, store, `SELECT 1 FROM collection_series WHERE series_id=? AND collection_id='collection' AND position=17`, newSeries)
 	assertRegroupRecord(t, store, `SELECT 1 FROM series_cover_candidates WHERE series_id=? AND cover_ref='series-cover'`, newSeries)

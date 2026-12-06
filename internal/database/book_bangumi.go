@@ -35,11 +35,12 @@ WHERE book_id=? AND bgm_is_nsfw=1 AND title<>'' AND title_lock=0
 // SetBookBangumiBinding commits an administrator-verified book subject. The
 // expected parent must still match after the candidate lookup and rating check.
 func (s *Store) SetBookBangumiBinding(ctx context.Context, book Book, expectedParent int64, incoming BookScrapedMetadata) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	var libraryID, seriesID string
 	var parent int64
 	var nsfw, nsfwLock bool
@@ -141,7 +142,7 @@ SELECT source_id FROM book_cover_candidates WHERE book_id=book_source_bindings.b
 	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1`); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return err
 	}
 	s.NotifyBookSearchDirty()

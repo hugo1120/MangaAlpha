@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,6 +74,7 @@ type Server struct {
 	agentAuth      *agentAuthStore
 
 	placeholder          []byte
+	opdsIndexSem         chan struct{}
 	kobo                 *kobo.Service
 	koboSettingsMu       sync.Mutex
 	koboUploadAccounts   sync.Map // user ID -> *koboUploadAccount
@@ -119,6 +121,7 @@ func New(
 		bgmOAuthStates: newBangumiOAuthStateStore(),
 		agentAuth:      newAgentAuthStore(),
 		placeholder:    makePlaceholder(),
+		opdsIndexSem:   make(chan struct{}, opdsDetachedIndexMaxConcurrent),
 		koboHints:      make(chan struct{}, 4),
 		chunkUploads:   newChunkUploadStore(),
 		clientConnSeen: make(map[string]time.Time),
@@ -502,17 +505,54 @@ func rewriteAppCSS(data []byte, fontHash string) []byte {
 	)
 }
 
+func readShelfAppJSFromFS(fsys fs.FS) ([]byte, error) {
+	if entries, err := fs.ReadDir(fsys, "static/ui/src"); err == nil {
+		var names []string
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if strings.HasSuffix(name, ".js") {
+				names = append(names, name)
+			}
+		}
+		if len(names) > 0 {
+			slices.Sort(names)
+			var buf bytes.Buffer
+			for i, name := range names {
+				chunk, err := fs.ReadFile(fsys, "static/ui/src/"+name)
+				if err != nil {
+					return nil, err
+				}
+				if i > 0 {
+					buf.WriteByte('\n')
+				}
+				buf.Write(chunk)
+			}
+			return buf.Bytes(), nil
+		}
+	}
+	return fs.ReadFile(fsys, "static/ui/app.js")
+}
+
+func readShelfAppJS() ([]byte, error) {
+	return readShelfAppJSFromFS(staticFiles)
+}
+
 func loadShelfAssetHashes() map[string]string {
 	hashes := make(map[string]string, 7)
 	for _, name := range []string{
 		"codename-subset.woff2",
 		"mangaalpha-icon.png",
 		"mangaalpha-icon-dark.png",
-		"app.js",
 	} {
 		if data, err := staticFiles.ReadFile("static/ui/" + name); err == nil {
 			hashes[name] = shortAssetHash(data)
 		}
+	}
+	if data, err := readShelfAppJS(); err == nil {
+		hashes["app.js"] = shortAssetHash(data)
 	}
 	if data, err := staticFiles.ReadFile("static/ui/app.css"); err == nil {
 		data = rewriteAppCSS(data, hashes["codename-subset.woff2"])
@@ -606,6 +646,18 @@ func loadCachedStaticAsset(cache *sync.Map, cacheKey, embedPath, contentType str
 }
 
 func loadUIAsset(name string) (uiAsset, error) {
+	if name == "app.js" {
+		if cached, ok := embeddedUIAssets.Load(name); ok {
+			return cached.(uiAsset), nil
+		}
+		data, err := readShelfAppJS()
+		if err != nil {
+			return uiAsset{}, err
+		}
+		asset := newUIAsset(data, staticContentType(name))
+		cached, _ := embeddedUIAssets.LoadOrStore(name, asset)
+		return cached.(uiAsset), nil
+	}
 	var transform func([]byte) []byte
 	if name == "app.css" {
 		fontHash := shelfAssetHashes["codename-subset.woff2"]
@@ -923,6 +975,10 @@ func (s *Server) archiveErrorForBook(w http.ResponseWriter, bookID string, err e
 		writeJSON(w, http.StatusUnprocessableEntity, payload)
 	}
 	switch {
+	case errors.Is(err, context.Canceled):
+		writeError(w, 499, "REQUEST_CANCELED", err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, "REQUEST_TIMEOUT", err.Error())
 	case errors.Is(err, archive.ErrEPUBReflowUnsupported):
 		writeEPUBError("EPUB_REFLOW_UNSUPPORTED", archive.ErrEPUBReflowUnsupported.Error())
 	case errors.Is(err, archive.ErrEPUBDRMUnsupported):
@@ -955,8 +1011,6 @@ func (s *Server) archiveErrorForBook(w http.ResponseWriter, bookID string, err e
 		writeError(w, http.StatusUnprocessableEntity, "INVALID_RAR", err.Error())
 	case errors.Is(err, archive.ErrUnsupportedArchive):
 		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_ARCHIVE", err.Error())
-	case errors.Is(err, context.Canceled):
-		writeError(w, 499, "REQUEST_CANCELED", err.Error())
 	default:
 		s.logger.Error("archive request", "error", err)
 		writeError(w, http.StatusBadGateway, "REMOTE_READ_FAILED", "Failed to read the comic archive.")

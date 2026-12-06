@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,11 +73,129 @@ func (z *ZIPService) findDirectory(key comicInfoKey) (zipDirectory, bool) {
 }
 
 func loadZIPDirectory(key comicInfoKey, source io.ReaderAt, size int64) (zipDirectory, error) {
-	wrapped := &comicInfoZIPReader{ReaderAt: source}
+	tracker := &trackingReaderAt{base: source}
+	var (
+		readerSrc  io.ReaderAt = tracker
+		cdBytes    []byte
+		cdRecords  uint64
+		baseOffset int64
+	)
+	if size >= 22 {
+		const (
+			zipInitialTailProbe int64 = 4 << 10
+			zipMaxEOCDTailProbe int64 = 65535 + 22 + 20 // max 64 KiB ZIP comment + EOCD + ZIP64 locator
+		)
+		tailLen := min(zipInitialTailProbe, size)
+		tailStart := size - tailLen
+		tailBuf := make([]byte, tailLen)
+		if err := readFullAt(tracker, tailBuf, tailStart); err != nil {
+			if isTransportOrContextError(err) {
+				return zipDirectory{}, err
+			}
+			if tErr := tracker.transportErr(); tErr != nil {
+				return zipDirectory{}, tErr
+			}
+			return zipDirectory{}, fmt.Errorf("%w: %v", ErrInvalidZIP, err)
+		}
+		eocdRel := findEOCD(tailBuf)
+		if eocdRel < 0 && tailLen < min(zipMaxEOCDTailProbe, size) {
+			expandedLen := min(zipMaxEOCDTailProbe, size)
+			missing := expandedLen - tailLen
+			expandedStart := size - expandedLen
+			combined := make([]byte, expandedLen)
+			if err := readFullAt(tracker, combined[:missing], expandedStart); err != nil {
+				if isTransportOrContextError(err) {
+					return zipDirectory{}, err
+				}
+				if tErr := tracker.transportErr(); tErr != nil {
+					return zipDirectory{}, tErr
+				}
+				return zipDirectory{}, fmt.Errorf("%w: %v", ErrInvalidZIP, err)
+			}
+			copy(combined[missing:], tailBuf)
+			tailBuf = combined
+			tailStart = expandedStart
+			eocdRel = findEOCD(tailBuf)
+		}
+		bufReader := &tailBufferedReaderAt{base: tracker, bufStart: tailStart, buf: tailBuf}
+		if eocdRel >= 0 {
+			eocdAbs := tailStart + int64(eocdRel)
+			eocd := tailBuf[eocdRel:]
+			cdRecords = uint64(binary.LittleEndian.Uint16(eocd[10:12]))
+			cdSize := uint64(binary.LittleEndian.Uint32(eocd[12:16]))
+			cdOffset := uint64(binary.LittleEndian.Uint32(eocd[16:20]))
+			if eocdRel >= 20 && binary.LittleEndian.Uint32(tailBuf[eocdRel-20:eocdRel-16]) == 0x07064b50 {
+				z64Off := int64(binary.LittleEndian.Uint64(tailBuf[eocdRel-12 : eocdRel-4]))
+				if z64Off >= 0 && z64Off+56 <= size {
+					var z64 [56]byte
+					if err := readFullAt(bufReader, z64[:], z64Off); err == nil &&
+						binary.LittleEndian.Uint32(z64[0:4]) == 0x06064b50 {
+						cdRecords = binary.LittleEndian.Uint64(z64[32:40])
+						cdSize = binary.LittleEndian.Uint64(z64[40:48])
+						cdOffset = binary.LittleEndian.Uint64(z64[48:56])
+						eocdAbs = z64Off
+					}
+				}
+			}
+			if cdSize <= uint64(epubMaxCDBytes) && int64(cdSize) <= size {
+				actualCDStart := int64(cdOffset)
+				if eocdAbs >= int64(cdSize) && eocdAbs-int64(cdSize) > actualCDStart {
+					baseOffset = (eocdAbs - int64(cdSize)) - actualCDStart
+					actualCDStart = eocdAbs - int64(cdSize)
+				}
+				if actualCDStart >= 0 && actualCDStart+int64(cdSize) <= size {
+					cdBuffered := true
+					if actualCDStart < bufReader.bufStart {
+						missing := bufReader.bufStart - actualCDStart
+						if missing <= epubMaxCDBytes {
+							combined := make([]byte, missing+int64(len(bufReader.buf)))
+							if err := readFullAt(tracker, combined[:missing], actualCDStart); err != nil {
+								if isTransportOrContextError(err) {
+									return zipDirectory{}, err
+								}
+								if tErr := tracker.transportErr(); tErr != nil {
+									return zipDirectory{}, tErr
+								}
+								return zipDirectory{}, fmt.Errorf("%w: %v", ErrInvalidZIP, err)
+							}
+							copy(combined[missing:], bufReader.buf)
+							bufReader.bufStart = actualCDStart
+							bufReader.buf = combined
+						} else {
+							cdBuffered = false
+						}
+					}
+					if cdBuffered {
+						readerSrc = bufReader
+						cdBytes = bufReader.buf[actualCDStart-bufReader.bufStart : actualCDStart-bufReader.bufStart+int64(cdSize)]
+					}
+				}
+			}
+		}
+	}
+
+	wrapped := &comicInfoZIPReader{ReaderAt: readerSrc}
 	reader, err := zip.NewReader(wrapped, size)
 	wrapped.ReaderAt = nil
 	if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
+		if isTransportOrContextError(err) {
+			return zipDirectory{}, err
+		}
+		if tErr := tracker.transportErr(); tErr != nil {
+			return zipDirectory{}, tErr
+		}
 		return zipDirectory{}, fmt.Errorf("%w: %v", ErrInvalidZIP, err)
+	}
+	if len(cdBytes) > 0 && len(reader.File) > 0 {
+		if offsets, _ := parseCDLocalOffsets(cdBytes, len(reader.File), cdRecords, baseOffset); len(offsets) == len(reader.File) {
+			localOffsets := make(map[*zip.File]int64, len(reader.File))
+			for i, f := range reader.File {
+				if offsets[i] >= 0 {
+					localOffsets[f] = offsets[i]
+				}
+			}
+			wrapped.localOffsets = localOffsets
+		}
 	}
 	return zipDirectory{key, reader, wrapped}, nil
 }
@@ -123,33 +242,41 @@ func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageE
 	started := time.Now()
 	readerAt, actualSize, err := z.open(ctx, book)
 	if err != nil {
-		diagnostics.Default().Record(diagnostics.Event{
-			Level:         diagnostics.LevelError,
-			Component:     "archive",
-			Stage:         "archive_index",
-			Action:        "open",
-			Code:          diagnostics.ClassifyError(err),
-			DurationMs:    time.Since(started).Milliseconds(),
-			CorrelationID: book.ID,
-			Detail:        err.Error(),
-			Meta:          map[string]any{"format": formatZIP},
-		})
+		if !errors.Is(err, context.Canceled) {
+			diagnostics.Default().Record(diagnostics.Event{
+				Level:         diagnostics.LevelError,
+				Component:     "archive",
+				Stage:         "archive_index",
+				Action:        "open",
+				Code:          diagnostics.ClassifyError(err),
+				DurationMs:    time.Since(started).Milliseconds(),
+				CorrelationID: book.ID,
+				Detail:        err.Error(),
+				Meta:          map[string]any{"format": formatZIP},
+			})
+		}
 		return nil, err
 	}
 	defer readerAt.Close()
+	if actualSize > 0 && actualSize != book.Size {
+		book.Size = actualSize
+		version = bookVersion(book)
+	}
 	directory, err := loadZIPDirectory(comicInfoKey{book.ID, version}, readerAt, actualSize)
 	if err != nil {
-		diagnostics.Default().Record(diagnostics.Event{
-			Level:         diagnostics.LevelError,
-			Component:     "archive",
-			Stage:         "archive_index",
-			Action:        "parse_zip",
-			Code:          "ZIP_ERROR",
-			DurationMs:    time.Since(started).Milliseconds(),
-			CorrelationID: book.ID,
-			Detail:        err.Error(),
-			Meta:          map[string]any{"format": formatZIP, "sizeBytes": actualSize},
-		})
+		if !errors.Is(err, context.Canceled) {
+			diagnostics.Default().Record(diagnostics.Event{
+				Level:         diagnostics.LevelError,
+				Component:     "archive",
+				Stage:         "archive_index",
+				Action:        "parse_zip",
+				Code:          diagnostics.ClassifyError(err),
+				DurationMs:    time.Since(started).Milliseconds(),
+				CorrelationID: book.ID,
+				Detail:        err.Error(),
+				Meta:          map[string]any{"format": formatZIP, "sizeBytes": actualSize},
+			})
+		}
 		return nil, err
 	}
 	var pages []PageEntry
@@ -389,6 +516,9 @@ func (z *ZIPService) readEntryWithPassword(
 		return nil, err
 	}
 	defer readerAt.Close()
+	if size > 0 && size != book.Size {
+		book.Size = size
+	}
 	return z.readZIPEntry(ctx, book, entry, maxPageSize, password, readerAt, size)
 }
 
@@ -422,6 +552,9 @@ func (z *ZIPService) readZIPEntry(ctx context.Context, book database.Book, entry
 		}
 		offset, err = directory.source.dataOffset(file, readerAt)
 		if err != nil {
+			if isTransportOrContextError(err) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%w: data offset for %s: %w", ErrInvalidZIP, entry.Name, err)
 		}
 	}

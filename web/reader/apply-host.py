@@ -37,6 +37,7 @@ def main() -> None:
     target_host_dir = root / "src" / "host"
     target_host_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(host_dir / "host" / "KomgaHostBridge.ts", target_host_dir / "KomgaHostBridge.ts")
+    shutil.copy2(host_dir / "host" / "ImageSingleflight.ts", target_host_dir / "ImageSingleflight.ts")
     shutil.copy2(host_dir / "host" / "ReaderSwipeGesture.ts", target_host_dir / "ReaderSwipeGesture.ts")
     shutil.copy2(host_dir / "host" / "StreamingLoadStatus.tsx", target_host_dir / "StreamingLoadStatus.tsx")
     shutil.copy2(host_dir / "host" / "LowBandwidthSetting.tsx", target_host_dir / "LowBandwidthSetting.tsx")
@@ -1876,7 +1877,15 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         request_manager,
         "import { AuthManager } from '@/features/authentication/AuthManager.ts';",
         """import { AuthManager } from '@/features/authentication/AuthManager.ts';
+import { ImageSingleflight } from '@/host/ImageSingleflight.ts';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+    )
+    replace_exact(
+        request_manager,
+        "    private readonly imageQueue: SourceAwareQueue;",
+        """    private readonly imageQueue: SourceAwareQueue;
+
+    private readonly imageSingleflight = new ImageSingleflight();""",
     )
     replace_exact(
         request_manager,
@@ -1928,11 +1937,29 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         request_manager,
         """        if (finalOptions.useFetchApi) {
             return this.fetchImageViaFetchApi(url, { ...finalOptions, shouldDecode });
-        }""",
-        """        const warmPage = KomgaHostBridge.getWarmedPage(url);
-        if (warmPage || finalOptions.useFetchApi) {
-            return this.fetchImageViaFetchApi(url, { ...finalOptions, shouldDecode }, warmPage);
-        }""",
+        }
+
+        return this.fetchImageViaTag(url, { ...finalOptions, shouldDecode });""",
+        """        return this.imageSingleflight.request(
+            url,
+            {
+                priority: options.priority,
+                shouldDecode,
+                disableCors: finalOptions.disableCors,
+                useFetchApi: Boolean(finalOptions.useFetchApi),
+            },
+            () => {
+                const warmPage = KomgaHostBridge.getWarmedPage(url);
+                if (warmPage || finalOptions.useFetchApi) {
+                    return this.fetchImageViaFetchApi(url, { ...finalOptions, shouldDecode }, warmPage);
+                }
+
+                return this.fetchImageViaTag(url, { ...finalOptions, shouldDecode });
+            },
+            shouldDecode
+                ? (resolvedUrl) => this.optionallyDecodeImage(resolvedUrl, true, finalOptions.disableCors)
+                : undefined,
+        );""",
     )
 
     replace_exact(
@@ -2021,10 +2048,594 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     reader_page = root / "src" / "features" / "reader" / "viewer" / "components" / "ReaderPage.tsx"
     replace_exact(
         reader_page,
+        "import { useReaderAutoCrop } from '@/features/reader/services/ReaderAutoCropService.ts';",
+        """import { useReaderAutoCrop } from '@/features/reader/services/ReaderAutoCropService.ts';
+import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';""",
+    )
+    replace_exact(
+        reader_page,
+        """    const { src } = props;
+    const shouldCropBorders = useReaderSettingsStore((state) => state.shouldCropBorders.value);
+    const autoCroppedSrc = useReaderAutoCrop(src, Boolean(shouldCropBorders && (shouldLoad || isLoaded)));""",
+        """    const { src } = props;
+    const resolvedSrc = useReaderPageURL(src);
+    const shouldCropBorders = useReaderSettingsStore((state) => state.shouldCropBorders.value);
+    const autoCroppedSrc = useReaderAutoCrop(
+        resolvedSrc,
+        Boolean(shouldCropBorders && (shouldLoad || isLoaded)),
+        props.priority,
+    );""",
+    )
+    replace_exact(
+        reader_page,
+        "            src={autoCroppedSrc ?? src}",
+        "            src={autoCroppedSrc ?? resolvedSrc}",
+    )
+    replace_exact(
+        reader_page,
         """            spinnerStyle={{
                 backgroundColor: 'background.paper',""",
         """            spinnerStyle={{
                 backgroundColor: 'transparent',""",
+    )
+
+    # 11b. Make auto-crop abortable, reference-counted, priority-aware, and cache-invalidated on low-bandwidth changes
+    auto_crop = root / "src" / "features" / "reader" / "services" / "ReaderAutoCropService.ts"
+    replace_exact(
+        auto_crop,
+        """import { useEffect, useState } from 'react';
+import { usePrevious } from '@mantine/hooks';
+import { requestManager } from '@/lib/requests/RequestManager.ts';
+import { ControlledPromise } from '@/lib/ControlledPromise.ts';
+import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';""",
+        """import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { usePrevious } from '@mantine/hooks';
+import type { QueuePriority } from '@/lib/Queue.ts';
+import { requestManager } from '@/lib/requests/RequestManager.ts';
+import { ControlledPromise } from '@/lib/ControlledPromise.ts';
+import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';
+import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
+    )
+    replace_exact(
+        auto_crop,
+        """const cropCache = new Map<string, string>();
+const pendingPromises = new Map<string, ControlledPromise<string>>();""",
+        """interface PendingCrop {
+    controlled: ControlledPromise<string>;
+    subscribers: number;
+    controller: AbortController;
+    aborted: boolean;
+    priority?: QueuePriority;
+    updatePriority?: (priority: QueuePriority) => void;
+}
+
+interface CropSubscription {
+    promise: Promise<string>;
+    cancel: () => void;
+    updatePriority: (priority: QueuePriority) => void;
+}
+
+const cropCache = new Map<string, string>();
+const pendingCrops = new Map<string, PendingCrop>();
+let cropCacheGeneration = 0;
+const cropCacheListeners = new Set<() => void>();
+
+const subscribeCropCache = (listener: () => void): (() => void) => {
+    cropCacheListeners.add(listener);
+    return () => {
+        cropCacheListeners.delete(listener);
+    };
+};
+
+const getCropCacheGeneration = (): number => cropCacheGeneration;""",
+    )
+    replace_exact(
+        auto_crop,
+        """const loadImage = async (imageSrc: string): Promise<LoadedImage> => {
+    const imageRequest = await requestManager.requestImage(imageSrc);
+
+    let resolvedUrl: string;
+    try {
+        resolvedUrl = await imageRequest.response;
+    } catch (error) {
+        imageRequest.cleanup();
+        throw error;
+    }
+
+    const img = new Image();
+    if (!resolvedUrl.startsWith('blob:') && !resolvedUrl.startsWith('data:')) {
+        img.crossOrigin = 'anonymous';
+    }
+
+    try {
+        await new Promise<void>((resolve, reject) => {
+            if (img.complete && img.naturalWidth > 0) {
+                resolve();
+                return;
+            }
+            img.onload = () => resolve();
+            img.onerror = () => reject(new Error('Failed to load image for cropping'));
+            img.src = resolvedUrl;
+            if (img.complete && img.naturalWidth > 0) {
+                resolve();
+            }
+        });
+    } catch (error) {
+        imageRequest.cleanup();
+        throw error;
+    }
+
+    return {
+        img,
+        cleanup: () => {
+            imageRequest.cleanup();
+            img.src = '';
+        },
+    };
+};""",
+        """const loadImage = async (
+    imageSrc: string,
+    signal: AbortSignal,
+    priority?: QueuePriority,
+    onRequestCreated?: (updatePriority: ((nextPriority: QueuePriority) => void) | undefined) => void,
+): Promise<LoadedImage> => {
+    if (signal.aborted) {
+        throw new DOMException('Reader auto crop aborted', 'AbortError');
+    }
+
+    const imageRequest = await requestManager.requestImage(imageSrc, { priority });
+    onRequestCreated?.(imageRequest.updatePriority);
+
+    const abortImageRequest = () => {
+        void imageRequest.response.catch(() => {});
+        imageRequest.cleanup();
+        imageRequest.abortRequest(new DOMException('Reader auto crop aborted', 'AbortError'));
+    };
+
+    if (signal.aborted) {
+        abortImageRequest();
+        throw new DOMException('Reader auto crop aborted', 'AbortError');
+    }
+
+    signal.addEventListener('abort', abortImageRequest, { once: true });
+
+    let resolvedUrl: string;
+    try {
+        resolvedUrl = await imageRequest.response;
+    } catch (error) {
+        signal.removeEventListener('abort', abortImageRequest);
+        imageRequest.cleanup();
+        throw error;
+    }
+
+    if (signal.aborted) {
+        signal.removeEventListener('abort', abortImageRequest);
+        imageRequest.cleanup();
+        throw new DOMException('Reader auto crop aborted', 'AbortError');
+    }
+
+    const img = new Image();
+    if (!resolvedUrl.startsWith('blob:') && !resolvedUrl.startsWith('data:')) {
+        img.crossOrigin = 'anonymous';
+    }
+
+    try {
+        await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+                img.onload = null;
+                img.onerror = null;
+                img.src = '';
+                reject(new DOMException('Reader auto crop aborted', 'AbortError'));
+            };
+            const finish = (cb: () => void) => {
+                signal.removeEventListener('abort', onAbort);
+                cb();
+            };
+            if (signal.aborted) {
+                onAbort();
+                return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+            if (img.complete && img.naturalWidth > 0) {
+                finish(resolve);
+                return;
+            }
+            img.onload = () => finish(resolve);
+            img.onerror = () => finish(() => reject(new Error('Failed to load image for cropping')));
+            img.src = resolvedUrl;
+            if (img.complete && img.naturalWidth > 0) {
+                finish(resolve);
+            }
+        });
+    } catch (error) {
+        signal.removeEventListener('abort', abortImageRequest);
+        imageRequest.cleanup();
+        throw error;
+    }
+
+    signal.removeEventListener('abort', abortImageRequest);
+
+    return {
+        img,
+        cleanup: () => {
+            imageRequest.cleanup();
+            img.src = '';
+        },
+    };
+};""",
+    )
+    replace_exact(
+        auto_crop,
+        """export const clearReaderAutoCropCache = (): void => {
+    cropCache.forEach((url, src) => {
+        const isBlobUrl = url !== src && url.startsWith('blob:');
+        if (isBlobUrl) {
+            URL.revokeObjectURL(url);
+        }
+    });
+    cropCache.clear();
+
+    pendingPromises.forEach((controlled) => {
+        controlled.reject(new Error('Reader auto crop cache cleared'));
+    });
+    pendingPromises.clear();
+};
+
+const cropPageBorders = async (imageSrc: string): Promise<string> => {
+    if (cropCache.has(imageSrc)) {
+        return cropCache.get(imageSrc)!;
+    }
+
+    if (pendingPromises.has(imageSrc)) {
+        return pendingPromises.get(imageSrc)!.promise;
+    }
+
+    const controlled = new ControlledPromise<string>();
+    pendingPromises.set(imageSrc, controlled);
+
+    (async () => {
+        let loadedImage: LoadedImage | null = null;
+        const isStillActive = () => pendingPromises.get(imageSrc) === controlled;
+        const resolveWithFallback = () => {
+            if (isStillActive()) {
+                setCropCache(imageSrc, imageSrc);
+                controlled.resolve(imageSrc);
+            }
+        };
+
+        try {
+            loadedImage = await loadImage(imageSrc);
+            const { img } = loadedImage;
+            const { naturalWidth: origWidth, naturalHeight: origHeight } = img;
+
+            const MIN_IMAGE_DIMENSION = 50;
+            const isImageTooSmall =
+                !origWidth || !origHeight || origWidth < MIN_IMAGE_DIMENSION || origHeight < MIN_IMAGE_DIMENSION;
+            if (isImageTooSmall) {
+                resolveWithFallback();
+                return;
+            }
+
+            const { width: detectWidth, height: detectHeight } = getDetectionDimensions(origWidth, origHeight);
+            const imageData = createDownscaledImageData(img, detectWidth, detectHeight);
+
+            if (!imageData) {
+                resolveWithFallback();
+                return;
+            }
+
+            const bounds = detectCropBounds(imageData, detectWidth, detectHeight);
+            if (!bounds) {
+                resolveWithFallback();
+                return;
+            }
+
+            const scaledBounds = scaleBoundsToOriginal(bounds, detectWidth, detectHeight, origWidth, origHeight);
+            if (!scaledBounds) {
+                resolveWithFallback();
+                return;
+            }
+
+            const blob = await generateCroppedBlob(img, scaledBounds);
+            if (!blob) {
+                resolveWithFallback();
+                return;
+            }
+
+            if (!isStillActive()) {
+                return;
+            }
+
+            const croppedUrl = URL.createObjectURL(blob);
+            setCropCache(imageSrc, croppedUrl);
+            controlled.resolve(croppedUrl);
+        } catch {
+            resolveWithFallback();
+        } finally {
+            loadedImage?.cleanup();
+            if (isStillActive()) {
+                pendingPromises.delete(imageSrc);
+            }
+        }
+    })().catch(defaultPromiseErrorHandler('ReaderAutoCropService::cropPageBorders'));
+
+    return controlled.promise;
+};
+
+export const useReaderAutoCrop = (src: string | undefined, enabled: boolean): string | undefined => {
+    const prevSrc = usePrevious(src);
+    const cachedUrl = src && enabled ? cropCache.get(src) : undefined;
+    const [croppedSrc, setCroppedSrc] = useState<string | undefined>(cachedUrl);
+
+    useEffect(() => {
+        if (!src || !enabled) {
+            setCroppedSrc(undefined);
+            return;
+        }
+
+        const cached = cropCache.get(src);
+        if (cached) {
+            setCroppedSrc(cached);
+            return;
+        }
+
+        let isSubscribed = true;
+        cropPageBorders(src)
+            .then((croppedUrl) => {
+                if (isSubscribed) {
+                    setCroppedSrc(croppedUrl);
+                }
+            })
+            .catch(() => {
+                // Ignore cancellations or failures
+            });
+
+        return () => {
+            isSubscribed = false;
+        };
+    }, [src, enabled]);
+
+    if (!src || !enabled) {
+        return src;
+    }
+
+    const isCurrentCrop = prevSrc === undefined || prevSrc === src;
+    return (isCurrentCrop ? croppedSrc : cachedUrl) ?? src;
+};""",
+        """export const clearReaderAutoCropCache = (): void => {
+    cropCache.forEach((url, src) => {
+        const isBlobUrl = url !== src && url.startsWith('blob:');
+        if (isBlobUrl) {
+            URL.revokeObjectURL(url);
+        }
+    });
+    cropCache.clear();
+
+    pendingCrops.forEach((pending) => {
+        pending.aborted = true;
+        pending.controller.abort();
+        pending.controlled.reject(new DOMException('Reader auto crop cache cleared', 'AbortError'));
+    });
+    pendingCrops.clear();
+
+    cropCacheGeneration += 1;
+    cropCacheListeners.forEach((listener) => listener());
+};
+
+KomgaHostBridge.subscribeLowBandwidthInvalidation(() => {
+    clearReaderAutoCropCache();
+});
+
+const subscribeCropPageBorders = (imageSrc: string, priority?: QueuePriority): CropSubscription => {
+    if (cropCache.has(imageSrc)) {
+        return {
+            promise: Promise.resolve(cropCache.get(imageSrc)!),
+            cancel: () => {},
+            updatePriority: () => {},
+        };
+    }
+
+    let pending = pendingCrops.get(imageSrc);
+    if (pending && !pending.aborted) {
+        pending.subscribers += 1;
+        if (priority !== undefined && (pending.priority === undefined || priority > pending.priority)) {
+            pending.priority = priority;
+            pending.updatePriority?.(priority);
+        }
+    } else {
+        const controlled = new ControlledPromise<string>();
+        controlled.promise.catch(() => {});
+        const controller = new AbortController();
+        const created: PendingCrop = {
+            controlled,
+            subscribers: 1,
+            controller,
+            aborted: false,
+            priority,
+        };
+        pendingCrops.set(imageSrc, created);
+        pending = created;
+
+        (async () => {
+            let loadedImage: LoadedImage | null = null;
+            const isStillActive = () =>
+                pendingCrops.get(imageSrc) === created && !created.aborted && !controller.signal.aborted;
+            const resolveWithFallback = () => {
+                if (isStillActive()) {
+                    setCropCache(imageSrc, imageSrc);
+                    controlled.resolve(imageSrc);
+                }
+            };
+
+            try {
+                loadedImage = await loadImage(
+                    imageSrc,
+                    controller.signal,
+                    created.priority,
+                    (updatePriority) => {
+                        created.updatePriority = updatePriority;
+                        if (created.priority !== undefined) {
+                            updatePriority?.(created.priority);
+                        }
+                    },
+                );
+                if (!isStillActive()) {
+                    return;
+                }
+                const { img } = loadedImage;
+                const { naturalWidth: origWidth, naturalHeight: origHeight } = img;
+
+                const MIN_IMAGE_DIMENSION = 50;
+                const isImageTooSmall =
+                    !origWidth || !origHeight || origWidth < MIN_IMAGE_DIMENSION || origHeight < MIN_IMAGE_DIMENSION;
+                if (isImageTooSmall) {
+                    resolveWithFallback();
+                    return;
+                }
+
+                const { width: detectWidth, height: detectHeight } = getDetectionDimensions(origWidth, origHeight);
+                const imageData = createDownscaledImageData(img, detectWidth, detectHeight);
+
+                if (!imageData) {
+                    resolveWithFallback();
+                    return;
+                }
+
+                const bounds = detectCropBounds(imageData, detectWidth, detectHeight);
+                if (!bounds) {
+                    resolveWithFallback();
+                    return;
+                }
+
+                const scaledBounds = scaleBoundsToOriginal(bounds, detectWidth, detectHeight, origWidth, origHeight);
+                if (!scaledBounds) {
+                    resolveWithFallback();
+                    return;
+                }
+
+                const blob = await generateCroppedBlob(img, scaledBounds);
+                if (!blob) {
+                    resolveWithFallback();
+                    return;
+                }
+
+                if (!isStillActive()) {
+                    return;
+                }
+
+                const croppedUrl = URL.createObjectURL(blob);
+                setCropCache(imageSrc, croppedUrl);
+                controlled.resolve(croppedUrl);
+            } catch (error) {
+                if (!isStillActive()) {
+                    controlled.reject(error);
+                } else {
+                    resolveWithFallback();
+                }
+            } finally {
+                loadedImage?.cleanup();
+                if (pendingCrops.get(imageSrc) === created) {
+                    pendingCrops.delete(imageSrc);
+                }
+            }
+        })().catch(defaultPromiseErrorHandler('ReaderAutoCropService::cropPageBorders'));
+    }
+
+    const target = pending;
+    let cancelled = false;
+    return {
+        promise: target.controlled.promise,
+        cancel: () => {
+            if (cancelled) return;
+            cancelled = true;
+            target.subscribers = Math.max(0, target.subscribers - 1);
+            if (target.subscribers === 0 && pendingCrops.get(imageSrc) === target && !target.aborted) {
+                target.aborted = true;
+                pendingCrops.delete(imageSrc);
+                target.controller.abort();
+                target.controlled.reject(new DOMException('Reader auto crop cancelled', 'AbortError'));
+            }
+        },
+        updatePriority: (nextPriority: QueuePriority) => {
+            if (cancelled || target.aborted) return;
+            target.priority = nextPriority;
+            target.updatePriority?.(nextPriority);
+        },
+    };
+};
+
+export const useReaderAutoCrop = (
+    src: string | undefined,
+    enabled: boolean,
+    priority?: QueuePriority,
+): string | undefined => {
+    const generation = useSyncExternalStore(subscribeCropCache, getCropCacheGeneration);
+    const prevSrc = usePrevious(src);
+    const cachedUrl = src && enabled ? cropCache.get(src) : undefined;
+    const [cropState, setCropState] = useState<{ src: string; url: string; generation: number } | undefined>(() =>
+        src && cachedUrl ? { src, url: cachedUrl, generation } : undefined,
+    );
+    const activeSubRef = useRef<CropSubscription | null>(null);
+    const latestPriorityRef = useRef(priority);
+    latestPriorityRef.current = priority;
+
+    useEffect(() => {
+        if (!src || !enabled) {
+            setCropState(undefined);
+            return () => {};
+        }
+
+        const cached = cropCache.get(src);
+        if (cached) {
+            setCropState({ src, url: cached, generation });
+            return () => {};
+        }
+
+        let isSubscribed = true;
+        const subscription = subscribeCropPageBorders(src, latestPriorityRef.current);
+        activeSubRef.current = subscription;
+        subscription.promise
+            .then((croppedUrl) => {
+                if (activeSubRef.current === subscription) {
+                    activeSubRef.current = null;
+                }
+                if (isSubscribed) {
+                    setCropState({ src, url: croppedUrl, generation });
+                }
+            })
+            .catch(() => {
+                if (activeSubRef.current === subscription) {
+                    activeSubRef.current = null;
+                }
+                // Ignore cancellations or failures
+            });
+
+        return () => {
+            isSubscribed = false;
+            if (activeSubRef.current === subscription) {
+                activeSubRef.current = null;
+            }
+            subscription.cancel();
+        };
+    }, [src, enabled, generation]);
+
+    useEffect(() => {
+        if (priority !== undefined) {
+            activeSubRef.current?.updatePriority(priority);
+        }
+    }, [priority]);
+
+    if (!src || !enabled) {
+        return src;
+    }
+
+    const isCurrentCrop =
+        cropState !== undefined &&
+        cropState.src === src &&
+        cropState.generation === generation &&
+        (prevSrc === undefined || prevSrc === src);
+    return (isCurrentCrop ? cropState.url : cachedUrl) ?? src;
+};""",
     )
 
     # 12. Reprioritize queued images when the visible page changes.

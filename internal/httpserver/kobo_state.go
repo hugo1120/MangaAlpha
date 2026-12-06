@@ -279,13 +279,10 @@ func (s *Server) updateKoboComicState(ctx context.Context, book database.Book, d
 	if page > 0 {
 		pageValue = page
 	}
-	tx, err := s.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return false, false, err
-	}
-	defer tx.Rollback()
-	// Compare RFC3339 instants in Go to retain nanosecond precision and honor resets.
-	rows, err := tx.QueryContext(ctx, `
+	var applied, becameCompleted bool
+	err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		// Compare RFC3339 instants in Go to retain nanosecond precision and honor resets.
+		rows, err := tx.QueryContext(ctx, `
 WITH targets AS (
  SELECT id,series_id FROM books WHERE id=?
  UNION
@@ -294,106 +291,106 @@ WITH targets AS (
 SELECT t.id,t.series_id,p.updated_at,COALESCE(p.completed,0),d.deleted_at
 FROM targets t LEFT JOIN book_read_progress p ON p.book_id=t.id AND p.user_id=?
 LEFT JOIN book_read_progress_tombstones d ON d.book_id=t.id AND d.user_id=?`,
-		book.ID, book.ID, database.UserIDFromContext(ctx), database.UserIDFromContext(ctx))
-	if err != nil {
-		return false, false, err
-	}
-	type target struct {
-		id, series       string
-		updated, deleted sql.NullString
-		completed        bool
-	}
-	var targets []target
-	for rows.Next() {
-		var t target
-		if err := rows.Scan(&t.id, &t.series, &t.updated, &t.completed, &t.deleted); err != nil {
-			rows.Close()
-			return false, false, err
+			book.ID, book.ID, database.UserIDFromContext(ctx), database.UserIDFromContext(ctx))
+		if err != nil {
+			return err
 		}
-		if t.id == book.ID {
-			targets = append([]target{t}, targets...)
-		} else {
-			targets = append(targets, t)
+		type target struct {
+			id, series       string
+			updated, deleted sql.NullString
+			completed        bool
 		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return false, false, err
-	}
-	if len(targets) == 0 || targets[0].id != book.ID {
-		return false, false, sql.ErrNoRows
-	}
-
-	userID := database.UserIDFromContext(ctx)
-	for index, t := range targets {
-		updated, _ := time.Parse(time.RFC3339Nano, t.updated.String)
-		deleted, _ := time.Parse(time.RFC3339Nano, t.deleted.String)
-		if !state.LastModified.After(updated) || !state.LastModified.After(deleted) {
-			if index == 0 {
-				return false, false, nil
+		var targets []target
+		for rows.Next() {
+			var t target
+			if err := rows.Scan(&t.id, &t.series, &t.updated, &t.completed, &t.deleted); err != nil {
+				rows.Close()
+				return err
 			}
-			continue
+			if t.id == book.ID {
+				targets = append([]target{t}, targets...)
+			} else {
+				targets = append(targets, t)
+			}
 		}
-		if status == "ReadyToRead" {
-			if _, err := tx.ExecContext(ctx, `
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(targets) == 0 || targets[0].id != book.ID {
+			return sql.ErrNoRows
+		}
+
+		userID := database.UserIDFromContext(ctx)
+		for index, t := range targets {
+			updated, _ := time.Parse(time.RFC3339Nano, t.updated.String)
+			deleted, _ := time.Parse(time.RFC3339Nano, t.deleted.String)
+			if !state.LastModified.After(updated) || !state.LastModified.After(deleted) {
+				if index == 0 {
+					return nil
+				}
+				continue
+			}
+			if status == "ReadyToRead" {
+				if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at) VALUES(?,?,?,?)
 ON CONFLICT(user_id,book_id) DO UPDATE SET series_id=excluded.series_id,deleted_at=excluded.deleted_at`,
-				userID, t.id, t.series, stamp); err != nil {
-				return false, false, err
+					userID, t.id, t.series, stamp); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress WHERE user_id=? AND book_id=?`, userID, t.id); err != nil {
+					return err
+				}
+				continue
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress WHERE user_id=? AND book_id=?`, userID, t.id); err != nil {
-				return false, false, err
-			}
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,read_date,completed_at,updated_at)
 VALUES(?,?,?,?,?,?,?,?)
 ON CONFLICT(user_id,book_id) DO UPDATE SET series_id=excluded.series_id,completed=excluded.completed,
  page=excluded.page,read_date=excluded.read_date,completed_at=excluded.completed_at,updated_at=excluded.updated_at`,
-			userID, t.id, t.series, completed, pageValue, stamp, completedAt, stamp); err != nil {
-			return false, false, err
+				userID, t.id, t.series, completed, pageValue, stamp, completedAt, stamp); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE user_id=? AND book_id=?`, userID, t.id); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE user_id=? AND book_id=?`, userID, t.id); err != nil {
-			return false, false, err
-		}
+		applied = true
+		becameCompleted = completed && !targets[0].completed
+		return nil
+	})
+	if err != nil {
+		return false, false, err
 	}
-	err = tx.Commit()
-	return err == nil, completed && !targets[0].completed, err
+	return applied, becameCompleted, nil
 }
 
 func (s *Server) updateKoboUploadState(ctx context.Context, deviceID, id string, state koboReadingState, percent float64) error {
-	tx, err := s.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	userID := database.UserIDFromContext(ctx)
-	var lastRead int64
-	var raw string
-	err = tx.QueryRowContext(ctx, `SELECT last_read_at,reading_state_json FROM kobo_uploads
+	return s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		userID := database.UserIDFromContext(ctx)
+		var lastRead int64
+		var raw string
+		err := tx.QueryRowContext(ctx, `SELECT last_read_at,reading_state_json FROM kobo_uploads
 WHERE user_id=? AND id=? AND deleted_at=0 AND (target_device_id='' OR target_device_id=?)`, userID, id, deviceID).Scan(&lastRead, &raw)
-	if err != nil {
-		return err
-	}
-	last := time.Unix(lastRead, 0)
-	var old koboReadingState
-	if json.Unmarshal([]byte(raw), &old) == nil && old.LastModified.Unix() == lastRead {
-		last = old.LastModified
-	}
-	if !state.LastModified.After(last) {
-		return nil
-	}
-	data, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE kobo_uploads SET progress_percent=?,completed=?,reading_state_json=?,last_read_at=?,updated_at=?
+		if err != nil {
+			return err
+		}
+		last := time.Unix(lastRead, 0)
+		var old koboReadingState
+		if json.Unmarshal([]byte(raw), &old) == nil && old.LastModified.Unix() == lastRead {
+			last = old.LastModified
+		}
+		if !state.LastModified.After(last) {
+			return nil
+		}
+		data, err := json.Marshal(state)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE kobo_uploads SET progress_percent=?,completed=?,reading_state_json=?,last_read_at=?,updated_at=?
 WHERE user_id=? AND id=?`, percent, state.StatusInfo.Status == "Finished", string(data), state.LastModified.Unix(), time.Now().Unix(), userID, id)
-	if err != nil {
 		return err
-	}
-	return tx.Commit()
+	})
 }
 
 func (s *Server) writeKoboItemError(w http.ResponseWriter, r *http.Request, err error) {

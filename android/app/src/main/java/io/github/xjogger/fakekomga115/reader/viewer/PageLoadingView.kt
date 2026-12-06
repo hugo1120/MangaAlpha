@@ -37,30 +37,24 @@ internal class PageLoadingView(
     private val events: ViewerEvents,
 ) : LinearLayout(context) {
     private val averagePageBytes = book.sizeBytes / totalPages.coerceAtLeast(1)
-    private val palette = if (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-        Configuration.UI_MODE_NIGHT_YES
-    ) ReaderMihonDarkColors else ReaderMihonLightColors
+    private val spinner = ProgressBar(context)
+    private val detailsBackground = GradientDrawable().apply {
+        cornerRadius = context.dp(8).toFloat()
+    }
     private val details = LinearLayout(context).apply {
         orientation = VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
         setPadding(context.dp(10), context.dp(6), context.dp(10), context.dp(6))
-        background = GradientDrawable().apply {
-            setColor(palette.surfaceContainerHigh.toArgb())
-            cornerRadius = context.dp(8).toFloat()
-        }
+        background = detailsBackground
         visibility = GONE
     }
     private val caption = TextView(context).apply {
         gravity = Gravity.CENTER
-        setTextColor(palette.onSurface.toArgb())
         textSize = 12f
         maxWidth = context.dp(216)
     }
     private val track = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
         max = 1000
-        progressTintList = ColorStateList.valueOf(palette.primary.toArgb())
-        progressBackgroundTintList = ColorStateList.valueOf(palette.secondaryContainer.toArgb())
-        indeterminateTintList = ColorStateList.valueOf(palette.primary.toArgb())
     }
     private var page: ReaderPage? = null
     private var polling: Job? = null
@@ -70,8 +64,6 @@ internal class PageLoadingView(
         isAllCaps = false
         textSize = 12f
         maxWidth = context.dp(216)
-        backgroundTintList = ColorStateList.valueOf(palette.secondaryContainer.toArgb())
-        setTextColor(palette.onSecondaryContainer.toArgb())
         visibility = GONE
         setOnClickListener { page?.let { events.enableLowBandwidth(book.id, it.number) } }
     }
@@ -79,7 +71,6 @@ internal class PageLoadingView(
         setText(R.string.reader_ignore_low_bandwidth)
         isAllCaps = false
         textSize = 12f
-        setTextColor(palette.primary.toArgb())
         visibility = GONE
         setOnClickListener {
             events.dismissLowBandwidth(book.id)
@@ -90,14 +81,35 @@ internal class PageLoadingView(
     init {
         orientation = VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
-        addView(ProgressBar(context).apply {
-            indeterminateTintList = ColorStateList.valueOf(palette.primary.toArgb())
-        }, LayoutParams(context.dp(40), context.dp(40)))
+        addView(spinner, LayoutParams(context.dp(40), context.dp(40)))
         details.addView(caption, LayoutParams(-2, -2))
         details.addView(track, LayoutParams(context.dp(132), context.dp(4)).apply { topMargin = context.dp(5) })
         details.addView(enableLowBandwidth, LayoutParams(-2, -2))
         details.addView(ignoreLowBandwidth, LayoutParams(-2, -2))
         addView(details, LayoutParams(-2, -2).apply { topMargin = context.dp(6) })
+        applyTheme(resources.configuration)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyTheme(newConfig)
+    }
+
+    private fun applyTheme(configuration: Configuration) {
+        val palette = if (configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        ) ReaderMihonDarkColors else ReaderMihonLightColors
+        detailsBackground.setColor(palette.surfaceContainerHigh.toArgb())
+        caption.setTextColor(palette.onSurface.toArgb())
+        val primary = ColorStateList.valueOf(palette.primary.toArgb())
+        val secondaryContainer = ColorStateList.valueOf(palette.secondaryContainer.toArgb())
+        spinner.indeterminateTintList = primary
+        track.progressTintList = primary
+        track.progressBackgroundTintList = secondaryContainer
+        track.indeterminateTintList = primary
+        enableLowBandwidth.backgroundTintList = secondaryContainer
+        enableLowBandwidth.setTextColor(palette.onSecondaryContainer.toArgb())
+        ignoreLowBandwidth.setTextColor(palette.primary.toArgb())
     }
 
     fun observe(next: ReaderPage?) {

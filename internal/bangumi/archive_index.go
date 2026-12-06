@@ -180,16 +180,35 @@ func (a *ArchiveIndex) MetaURL() string {
 }
 
 func (a *ArchiveIndex) SetProxyURL(proxyURL string) error {
-	tr, err := NewBangumiTransport(proxyURL, 30*time.Second)
+	_, normalized, err := ValidateProxyURL(proxyURL)
+	if err != nil {
+		return err
+	}
+	a.clientMu.RLock()
+	same := a.httpClient != nil && a.proxyRaw == normalized
+	a.clientMu.RUnlock()
+	if same {
+		return nil
+	}
+	tr, err := NewBangumiTransport(normalized, 30*time.Second)
 	if err != nil {
 		return err
 	}
 	a.clientMu.Lock()
+	if a.httpClient != nil && a.proxyRaw == normalized {
+		a.clientMu.Unlock()
+		tr.CloseIdleConnections()
+		return nil
+	}
+	prev := a.httpClient
 	a.httpClient = &http.Client{
 		Transport: tr,
 	}
-	a.proxyRaw = proxyURL
+	a.proxyRaw = normalized
 	a.clientMu.Unlock()
+	if prev != nil {
+		prev.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -207,6 +226,12 @@ func (a *ArchiveIndex) Close() error {
 	db := a.db
 	a.db = nil
 	a.mu.Unlock()
+	a.clientMu.RLock()
+	client := a.httpClient
+	a.clientMu.RUnlock()
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 	if db != nil {
 		return db.Close()
 	}

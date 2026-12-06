@@ -136,7 +136,6 @@ internal class ReaderPage(val number: Int, val initialSize: PageSize?, val sizeB
     // Original aspect ratio, shared by spread planning and reading-mode detection.
     @Volatile var size = initialSize
     val splitRegions = mutableMapOf<Pair<PageHalf, Boolean>, Rect>() // Guarded by inspectLock.
-    val downloadLock = Mutex()
     var cacheRevision = 0 // Guarded by the page store cache lock.
     val inspectLock = Mutex()
     val transfer = MutableStateFlow<PageTransfer?>(null)
@@ -154,10 +153,29 @@ internal class ReaderApi(
             .readTimeout(90, TimeUnit.SECONDS)
             .build()
     }
-    var userId: String? = null
+    @Volatile var userId: String? = null
         private set
-    var isAdmin: Boolean = false
+    @Volatile var isAdmin: Boolean = false
         private set
+    @Volatile var identified: Boolean = false
+        private set
+
+    fun seedUserId(knownUserId: String?) {
+        val candidate = knownUserId?.trim().orEmpty()
+        if (userId == null && candidate.isNotEmpty() && session.current()) {
+            userId = candidate
+        }
+    }
+
+    fun seedIdentity(knownUserId: String?, admin: Boolean, rolesKnown: Boolean) {
+        val candidate = knownUserId?.trim().orEmpty()
+        if (candidate.isEmpty() || !session.current()) return
+        if (userId == null) userId = candidate
+        if (rolesKnown && !identified && userId == candidate) {
+            isAdmin = admin
+            identified = true
+        }
+    }
 
     suspend fun identify() {
         val identity = getObject("/api/v1/users/me")
@@ -169,6 +187,8 @@ internal class ReaderApi(
             role.equals("ADMIN", ignoreCase = true) || role.equals("ROLE_ADMIN", ignoreCase = true)
         }
         userId = id
+        identified = true
+        ReaderPreferences.noteIdentity(session, id, isAdmin, roles != null)
     }
 
     suspend fun book(id: String): ReaderBook = request(bookPath(id)) { response ->
@@ -218,18 +238,20 @@ internal class ReaderApi(
         json("/admin/api/books/${Uri.encode(id)}/unlock", "POST", JSONObject().put("password", password))
     }
 
-    suspend fun progress(id: String, page: Int, total: Int, completed: Boolean = page >= total) {
+    suspend fun progress(
+        id: String,
+        page: Int,
+        total: Int,
+        completed: Boolean = page >= total,
+        progressOrder: String? = null,
+    ) {
         val body = JSONObject().put("page", page).put("completed", completed)
-        json(bookPath(id) + "/read-progress", "PATCH", body)
+        val headers = if (progressOrder != null) mapOf(PROGRESS_ORDER_HEADER to progressOrder) else emptyMap()
+        json(bookPath(id) + "/read-progress", "PATCH", body, extraHeaders = headers)
     }
 
-    suspend fun fetchLowBandwidthState(): LowBandwidthState? {
-        val preferences = try {
-            getObject(ACCOUNT).optJSONObject("preferences")
-        } catch (error: ReaderHttpError) {
-            if (error.status == 404) return null
-            throw error
-        } ?: return null
+    private fun parseLowBandwidthState(payload: JSONObject?): LowBandwidthState? {
+        val preferences = payload?.optJSONObject("preferences") ?: payload ?: return null
         val effective = preferences.opt("lowBandwidthEffective") as? Boolean ?: return null
         return LowBandwidthState(
             policy = preferences.optString("lowBandwidthPolicy", "off"),
@@ -238,9 +260,20 @@ internal class ReaderApi(
         )
     }
 
+    suspend fun fetchLowBandwidthState(): LowBandwidthState? {
+        val preferences = try {
+            getObject(ACCOUNT).optJSONObject("preferences")
+        } catch (error: ReaderHttpError) {
+            if (error.status == 404) return null
+            throw error
+        }
+        return parseLowBandwidthState(preferences)
+    }
+
     suspend fun updateLowBandwidthMode(enabled: Boolean): LowBandwidthState? {
-        json("$ACCOUNT/preferences", "PUT", JSONObject().put("lowBandwidthMode", enabled))
-        return fetchLowBandwidthState()
+        val raw = json("$ACCOUNT/preferences", "PUT", JSONObject().put("lowBandwidthMode", enabled))
+        val parsed = raw.takeIf { it.isNotBlank() }?.let { runCatching { JSONObject(it) }.getOrNull() }
+        return parseLowBandwidthState(parsed) ?: fetchLowBandwidthState()
     }
 
     suspend fun settings(): JSONObject = getObject("$SETTINGS/list")
@@ -309,8 +342,13 @@ internal class ReaderApi(
 
     private suspend fun getObject(path: String) = JSONObject(json(path))
 
-    private suspend fun json(path: String, method: String = "GET", body: JSONObject? = null): String =
-        request(path, method, body?.toString()?.toRequestBody(jsonType)) { response ->
+    private suspend fun json(
+        path: String,
+        method: String = "GET",
+        body: JSONObject? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): String =
+        request(path, method, body?.toString()?.toRequestBody(jsonType), extraHeaders = extraHeaders) { response ->
             if (response.code == 204) "" else readText(response, MAX_JSON_BYTES)
         }
 
@@ -322,6 +360,7 @@ internal class ReaderApi(
         background: Boolean = false,
         loadStatus: Boolean = false,
         fileDownload: Boolean = false,
+        extraHeaders: Map<String, String> = emptyMap(),
         consume: (Response) -> T,
     ): T {
         val address = origin.url + path
@@ -333,6 +372,7 @@ internal class ReaderApi(
             .header("Cookie", cookie)
             .header("X-FK115-UI", "1")
         deviceId?.let { request.header(ServerHttp.DEVICE_ID_HEADER, it) }
+        extraHeaders.forEach { (name, value) -> request.header(name, value) }
         if (body != null) {
             request.header("Origin", origin.url)
                 .header("X-FK115-User-Id", requireNotNull(userId))
@@ -399,6 +439,7 @@ internal class ReaderApi(
         fun seriesKey(id: String, einkMode: Boolean) =
             if (einkMode) "android.reader.eink.series.$id" else "android.reader.series.$id"
         const val READING_DIRECTION_HEADER = "X-FK115-Reading-Direction"
+        const val PROGRESS_ORDER_HEADER = "X-FK115-Progress-Order"
         private const val PAGE_ACCEPT = "image/*, application/octet-stream"
         private const val EPUB_ACCEPT = "application/epub+zip, application/octet-stream"
         private const val ACCOUNT = "/admin/api/me"

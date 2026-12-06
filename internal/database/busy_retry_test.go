@@ -337,3 +337,202 @@ VALUES('fixture','range','fixture.cache',1,?,?)
 ON CONFLICT(cache_key) DO UPDATE SET size=cache_entries.size+1`, nowText(), nowText())
 	return err
 }
+
+func TestWithTxRollsBackDirtyCommitOnSingleConn(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "dirty-commit.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.db.SetMaxOpenConns(1)
+	store.db.SetMaxIdleConns(1)
+
+	// Trigger a commit-time error via PRAGMA defer_foreign_keys = ON so tx.Commit() fails
+	// inside SQLite. Without explicit ROLLBACK on the pinned connection, the next WithTx
+	// on this single-connection pool would fail with "cannot start a transaction within a transaction".
+	err = store.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys = ON`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('orphan','missing-library','cid','Orphan','Orphan','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan')`)
+		return err
+	})
+	if err == nil {
+		t.Fatal("expected deferred foreign key failure at commit time")
+	}
+
+	// Next transaction on the exact same single-connection pool MUST succeed cleanly.
+	if err := store.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value,updated_at) VALUES('after_dirty_commit','ok',?)`, nowText())
+		return err
+	}); err != nil {
+		t.Fatalf("subsequent WithTx after failed Commit failed: %v", err)
+	}
+	got, err := store.GetSetting(ctx, "after_dirty_commit")
+	if err != nil || got != "ok" {
+		t.Fatalf("setting after recovery = %q, err=%v", got, err)
+	}
+}
+
+func TestRecordBookDownloadOptionalCoalescingUnderWriteLock(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "dl-coalesce.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib", Name: "Lib", RootCID: "lib", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedV33Book(t, store, "lib", "ser", "bk")
+
+	// Hold an exclusive SQLite write lock from an independent connection.
+	locker, err := sql.Open("sqlite", SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(0)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	lockTx, err := locker.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockTx.Rollback()
+
+	optCtx := WithOptionalCacheWrites(ctx, nil)
+	book := Book{ID: "bk", SeriesID: "ser"}
+	started := time.Now()
+	for range 5 {
+		if err := store.RecordBookDownload(optCtx, book, 1024, 2*time.Millisecond); err != nil {
+			t.Fatalf("optional RecordBookDownload failed under write lock: %v", err)
+		}
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("optional RecordBookDownload blocked under write lock for %s", elapsed)
+	}
+
+	// BookDownloadStats must reflect coalesced in-memory deltas immediately.
+	live, ok, err := store.BookDownloadStats(ctx, "bk")
+	if err != nil || !ok || live.Bytes != 5*1024 || live.Samples != 5 || live.Duration != 10*time.Millisecond {
+		t.Fatalf("live coalesced BookDownloadStats = %+v, ok=%v, err=%v", live, ok, err)
+	}
+
+	// Release write lock and close store so async batch worker flushes cleanly to SQLite.
+	if err := lockTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	persisted, ok, err := reopened.BookDownloadStats(ctx, "bk")
+	if err != nil || !ok || persisted.Bytes != 5*1024 || persisted.Samples != 5 || persisted.Duration != 10*time.Millisecond {
+		t.Fatalf("persisted BookDownloadStats after Close = %+v, ok=%v, err=%v", persisted, ok, err)
+	}
+}
+
+func TestRecordBookDownloadNonOptionalRequeueStartsWorkerAndPreservesQueuedOnNonBusyError(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "dl-requeue.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib", Name: "Lib", RootCID: "lib", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedV33Book(t, store, "lib", "ser", "bk-busy")
+	seedV33Book(t, store, "lib", "ser", "bk-cancel")
+
+	locker, err := sql.Open("sqlite", SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(0)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+
+	// Part 1: Non-optional RecordBookDownload hits SQLITE_BUSY when worker is idle.
+	// It must requeue via enqueueDownloadStat (starting the worker) so stats flush once lock clears.
+	lockTx, err := locker.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordBookDownload(ctx, Book{ID: "bk-busy", SeriesID: "ser"}, 2048, 3*time.Millisecond); !IsBusyError(err) {
+		_ = lockTx.Rollback()
+		t.Fatalf("expected SQLITE_BUSY on locked non-optional write, got %v", err)
+	}
+	store.downloadMu.Lock()
+	running := store.downloadWorkerRunning
+	store.downloadMu.Unlock()
+	if !running {
+		_ = lockTx.Rollback()
+		t.Fatal("requeued non-optional download stat did not start background worker")
+	}
+	if err := lockTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for the background worker to flush directly into SQLite (without calling store.Close).
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		var dbBytes, dbSamples int64
+		qErr := store.db.QueryRowContext(ctx, `SELECT bytes, samples FROM book_download_stats WHERE book_id='bk-busy'`).Scan(&dbBytes, &dbSamples)
+		if qErr == nil && dbBytes == 2048 && dbSamples == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background worker failed to flush requeued non-optional stat: bytes=%d samples=%d err=%v", dbBytes, dbSamples, qErr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Part 2: An earlier optional write queued 1024 bytes; a subsequent non-optional write fails
+	// with a non-BUSY error (context.DeadlineExceeded). Previously queued 1024 bytes MUST NOT be lost!
+	lockTx2, err := locker.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optCtx := WithOptionalCacheWrites(ctx, nil)
+	if err := store.RecordBookDownload(optCtx, Book{ID: "bk-cancel", SeriesID: "ser"}, 1024, 2*time.Millisecond); err != nil {
+		_ = lockTx2.Rollback()
+		t.Fatalf("optional enqueue failed: %v", err)
+	}
+
+	// Use a tiny deadline so connWithBoundedBusy / ExecContext fails with DeadlineExceeded (non-BUSY)
+	// after taking the previously queued delta from s.downloadPending.
+	shortCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	writeErr := store.RecordBookDownload(shortCtx, Book{ID: "bk-cancel", SeriesID: "ser"}, 4096, 4*time.Millisecond)
+	if writeErr == nil {
+		_ = lockTx2.Rollback()
+		t.Fatal("expected error when SQLite is locked and context has 10ms timeout")
+	}
+	if err := lockTx2.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for background worker to persist at least the preserved 1024-byte queued delta.
+	deadline = time.Now().Add(4 * time.Second)
+	for {
+		var dbBytes, dbSamples int64
+		qErr := store.db.QueryRowContext(ctx, `SELECT bytes, samples FROM book_download_stats WHERE book_id='bk-cancel'`).Scan(&dbBytes, &dbSamples)
+		if qErr == nil && dbBytes >= 1024 && dbSamples >= 1 {
+			if !IsBusyError(writeErr) && (dbBytes != 1024 || dbSamples != 1) {
+				t.Fatalf("non-BUSY failure expected only preserved queued delta (1024/1), got bytes=%d samples=%d (writeErr=%v)", dbBytes, dbSamples, writeErr)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("previously queued download stat was lost after non-BUSY error (%v): bytes=%d samples=%d err=%v", writeErr, dbBytes, dbSamples, qErr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}

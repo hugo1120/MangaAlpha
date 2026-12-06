@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -364,7 +365,7 @@ func (s *Store) queryGroupedShelfIDs(ctx context.Context, q SeriesQuery) ([]stri
 		}
 		ids = append(ids, id)
 	}
-	return ids, rows.Err()
+	return slices.Clip(ids), rows.Err()
 }
 
 func selectiveSeriesDriver(q SeriesQuery, userID string, useFTS bool) (string, []any, string) {
@@ -714,6 +715,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 	order := bookNumberOrder
 	sortValue := strings.ToLower(strings.TrimSpace(q.Sort))
 	var orderArgs []any
+	var bookDateGlobalIndex, bookDateLibIndex string
 	switch {
 	case strings.Contains(sortValue, "random"):
 		order = "RANDOM()"
@@ -739,11 +741,21 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 			orderArgs = append(orderArgs, userID)
 		}
 	case strings.HasPrefix(sortValue, "lastmodifieddate"):
+		dir := sortDirection(sortValue)
 		order = "COALESCE(b.file_modified_at,b.updated_at) " +
-			sortDirection(sortValue) + ",b.name COLLATE NOCASE ASC,b.id ASC"
+			dir + ",b.name COLLATE NOCASE ASC,b.id ASC"
+		if dir == "DESC" {
+			bookDateGlobalIndex = "idx_books_sort_mod"
+			bookDateLibIndex = "idx_books_lib_sort_mod"
+		}
 	case strings.HasPrefix(sortValue, "createddate"):
+		dir := sortDirection(sortValue)
 		order = "COALESCE(b.file_created_at,b.created_at) " +
-			sortDirection(sortValue) + ",b.name COLLATE NOCASE ASC,b.id ASC"
+			dir + ",b.name COLLATE NOCASE ASC,b.id ASC"
+		if dir == "DESC" {
+			bookDateGlobalIndex = "idx_books_sort_cre"
+			bookDateLibIndex = "idx_books_lib_sort_cre"
+		}
 	case strings.HasPrefix(sortValue, "metadata.title"):
 		order = "b.name COLLATE NOCASE " +
 			sortDirection(sortValue) + ",b.id " + sortDirection(sortValue)
@@ -786,7 +798,7 @@ SELECT p.id,p.series_id,p.library_id,p.file_id,p.parent_cid,p.name,p.size,p.pick
  p.file_created_at,p.file_modified_at,p.number_sort,p.created_at,p.updated_at,
  coalesce(z.page_count,0),p.epub_mode_override,p.epub_layout,p.epub_layout_version,p.reading_dir_hint,(SELECT n FROM _tot) AS _total
 FROM _page p
-LEFT JOIN zip_indexes z ON z.book_id=p.id`
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=p.id`
 		queryArgs := make([]any, 0, len(candQueryArgs)+len(orderArgs)+2)
 		queryArgs = append(queryArgs, candQueryArgs...)
 		queryArgs = append(queryArgs, orderArgs...)
@@ -821,6 +833,27 @@ LEFT JOIN zip_indexes z ON z.book_id=p.id`
 	if cacheCount {
 		// Use the same library intersection as the SQL filters, including personal visibility.
 		libraries, _ := intersectLibraryIDs(q.LibraryIDs, enabledLibs)
+		if q.OneShot == nil {
+			count = func(ctx context.Context) (int64, error) {
+				ph := Placeholders(len(libraries))
+				libArgs := make([]any, 0, len(libraries)*2)
+				for _, id := range libraries {
+					libArgs = append(libArgs, id)
+				}
+				query := `SELECT (SELECT count(*) FROM books WHERE library_id IN ` + ph + `)`
+				if excludeNSFW {
+					query += ` - (SELECT count(*) FROM books b WHERE b.series_id IN (
+SELECT sm.series_id FROM series_metadata sm JOIN series s ON s.id=sm.series_id
+WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + `))`
+					libArgs = append(libArgs, libArgs...)
+				}
+				var n int64
+				if err := s.db.QueryRowContext(ctx, query, libArgs...).Scan(&n); err != nil {
+					return 0, err
+				}
+				return max(int64(0), n), nil
+			}
+		}
 		total, err = s.cachedBookCount(ctx, libraries, excludeNSFW, q.OneShot, count)
 	} else {
 		total, err = count(ctx)
@@ -831,7 +864,19 @@ LEFT JOIN zip_indexes z ON z.book_id=p.id`
 	if total == 0 {
 		return []Book{}, 0, nil
 	}
-	query := bookPageSelect(source, where, order)
+	pageSource := source
+	if pageSource == " FROM books b" && cacheCount && q.OneShot == nil && !q.Unpaged && bookDateGlobalIndex != "" {
+		libs, _ := intersectLibraryIDs(q.LibraryIDs, enabledLibs)
+		scope, scoped := UserScopeFromContext(ctx)
+		switch {
+		case len(libs) == 1:
+			pageSource = " FROM books b INDEXED BY " + bookDateLibIndex
+		case len(libs) > 1 && len(q.LibraryIDs) == 0 &&
+			(!scoped || ((scope.IsAdmin || scope.AllLibraries) && len(scope.HiddenLibraries) == 0)):
+			pageSource = " FROM books b INDEXED BY " + bookDateGlobalIndex
+		}
+	}
+	query := bookPageSelect(pageSource, where, order)
 	queryArgs := make([]any, 0, len(sourceArgs)+len(args)+len(orderArgs)+2)
 	queryArgs = append(queryArgs, sourceArgs...)
 	queryArgs = append(queryArgs, args...)
@@ -869,7 +914,7 @@ func bookPageSelect(source, where, order string) string {
 	return `
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + source + ` LEFT JOIN zip_indexes z ON z.book_id=b.id` + where + ` ORDER BY ` + order
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + source + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + where + ` ORDER BY ` + order
 }
 
 func (s *Store) queryProgressScopedBooks(
@@ -932,7 +977,7 @@ SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM books b
-LEFT JOIN zip_indexes z ON z.book_id=b.id
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.series_id IN ` + Placeholders(len(chunk)) + `
 ORDER BY b.series_id ASC, b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC`
 		rows, err := s.db.QueryContext(ctx, query, args...)
@@ -981,7 +1026,7 @@ FROM books b`
 		query += ` JOIN libraries l ON l.id=b.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
 	}
 	query += `
-LEFT JOIN zip_indexes z ON z.book_id=b.id
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.id=?`
 	if excludeNSFW {
 		query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id=b.series_id AND sm_nsfw.is_nsfw=1)`
@@ -1005,6 +1050,49 @@ WHERE b.id=?`
 	item.CreatedAt = parseTime(created)
 	item.UpdatedAt = parseTime(updated)
 	return item, nil
+}
+
+func (s *Store) BooksByIDs(ctx context.Context, ids []string) (map[string]Book, error) {
+	out := make(map[string]Book, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	unique := cleanStringSliceCaseSensitive(ids)
+	excludeNSFW := !s.ShowNSFW(ctx)
+	scope, hasScope := UserScopeFromContext(ctx)
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, 0, len(chunk))
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		query := `
+SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+ b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
+FROM books b
+JOIN libraries l ON l.id=b.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
+WHERE b.id IN ` + Placeholders(len(args))
+		if excludeNSFW {
+			query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id=b.series_id AND sm_nsfw.is_nsfw=1)`
+		}
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		items, err := scanBookRows(rows)
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			if hasScope && !scope.AllowsLibrary(item.LibraryID) {
+				continue
+			}
+			out[item.ID] = item
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) SeriesByIDs(ctx context.Context, ids []string) (map[string]Series, error) {

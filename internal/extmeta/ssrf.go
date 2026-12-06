@@ -20,6 +20,11 @@ const (
 )
 
 var (
+	happyEyeballsFallbackDelay = 250 * time.Millisecond
+	happyEyeballsPerIPTimeout  = 4 * time.Second
+)
+
+var (
 	// ErrSSRFBlocked is returned when a URL or resolved IP points to a non-public or disallowed target.
 	ErrSSRFBlocked = errors.New("request blocked by SSRF policy")
 	// ErrInvalidURL is returned when a URL uses an unsupported scheme or lacks a valid host.
@@ -97,6 +102,8 @@ func newSafeHTTPClient(proxyURL string, timeout time.Duration, opts safeClientOp
 	}
 	base.TLSHandshakeTimeout = 15 * time.Second
 	base.ResponseHeaderTimeout = min(timeout, 30*time.Second)
+	base.MaxIdleConns = 64
+	base.MaxIdleConnsPerHost = 16
 	base.IdleConnTimeout = 90 * time.Second
 
 	if parsedProxy != nil {
@@ -339,16 +346,166 @@ func makeSafeDialContext(dialer contextDialer, resolver ipResolver, allowLoopbac
 			})
 		}
 
-		var lastErr error
-		for _, target := range validated {
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(target.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
+		return dialHappyEyeballs(ctx, dialer, network, port, validated)
 	}
+}
+
+func dialHappyEyeballs(
+	ctx context.Context,
+	dialer contextDialer,
+	network, port string,
+	addrs []netip.Addr,
+) (net.Conn, error) {
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("%w: no target addresses", ErrSSRFBlocked)
+	}
+	if len(addrs) == 1 {
+		return dialSingleWithBoundedTimeout(ctx, dialer, network, port, addrs[0])
+	}
+
+	firstIs6 := addrs[0].Is6()
+	var primaries, fallbacks []netip.Addr
+	for _, a := range addrs {
+		if a.Is6() == firstIs6 {
+			primaries = append(primaries, a)
+		} else {
+			fallbacks = append(fallbacks, a)
+		}
+	}
+	if len(fallbacks) == 0 {
+		return dialSerial(ctx, dialer, network, port, primaries)
+	}
+
+	type dialResult struct {
+		conn    net.Conn
+		err     error
+		primary bool
+	}
+
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
+
+	results := make(chan dialResult, 2)
+	runGroup := func(group []netip.Addr, isPrimary bool) {
+		conn, err := dialSerial(raceCtx, dialer, network, port, group)
+		if err == nil && raceCtx.Err() != nil {
+			_ = conn.Close()
+			results <- dialResult{err: raceCtx.Err(), primary: isPrimary}
+			return
+		}
+		results <- dialResult{conn: conn, err: err, primary: isPrimary}
+	}
+
+	drainRemaining := func(remaining int) {
+		if remaining <= 0 {
+			return
+		}
+		go func() {
+			for range remaining {
+				other := <-results
+				if other.conn != nil {
+					_ = other.conn.Close()
+				}
+			}
+		}()
+	}
+
+	go runGroup(primaries, true)
+
+	delay := happyEyeballsFallbackDelay
+	if delay <= 0 {
+		delay = 250 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	var primaryErr, fallbackErr error
+	pending := 1
+	fallbackStarted := false
+	startFallback := func() {
+		if fallbackStarted {
+			return
+		}
+		fallbackStarted = true
+		pending++
+		go runGroup(fallbacks, false)
+	}
+
+	for pending > 0 {
+		var timerCh <-chan time.Time
+		if !fallbackStarted {
+			timerCh = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			cancelRace()
+			drainRemaining(pending)
+			return nil, ctx.Err()
+		case <-timerCh:
+			startFallback()
+		case res := <-results:
+			pending--
+			if res.err == nil {
+				cancelRace()
+				// Drain any concurrent winner from the other goroutine and close it to prevent FD leaks.
+				drainRemaining(pending)
+				return res.conn, nil
+			}
+			if res.primary {
+				primaryErr = res.err
+				if !fallbackStarted {
+					timer.Stop()
+					startFallback()
+				}
+			} else {
+				fallbackErr = res.err
+			}
+		}
+	}
+	if primaryErr != nil {
+		return nil, primaryErr
+	}
+	return nil, fallbackErr
+}
+
+func dialSerial(
+	ctx context.Context,
+	dialer contextDialer,
+	network, port string,
+	addrs []netip.Addr,
+) (net.Conn, error) {
+	var lastErr error
+	for _, target := range addrs {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		conn, err := dialSingleWithBoundedTimeout(ctx, dialer, network, port, target)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func dialSingleWithBoundedTimeout(
+	ctx context.Context,
+	dialer contextDialer,
+	network, port string,
+	target netip.Addr,
+) (net.Conn, error) {
+	attemptCtx := ctx
+	var cancel context.CancelFunc
+	if perIP := happyEyeballsPerIPTimeout; perIP > 0 {
+		if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > perIP {
+			attemptCtx, cancel = context.WithTimeout(ctx, perIP)
+			defer cancel()
+		}
+	}
+	return dialer.DialContext(attemptCtx, network, net.JoinHostPort(target.String(), port))
 }
 
 func isPublicAddr(addr netip.Addr, allowLoopback bool) bool {

@@ -10,11 +10,12 @@ import (
 
 // CommitLibraryScan publishes a complete staged directory listing atomically.
 func (s *Store) CommitLibraryScan(ctx context.Context, libraryID, runID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var launched, oneShot bool
 	var oneshotsDirectory string
@@ -128,7 +129,7 @@ FROM rollups r WHERE s.id=r.series_id AND (
 UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+? WHERE id=1`, boolInt(reassigned)); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return err
 	}
 	s.invalidateArchiveIndexStats()

@@ -6,23 +6,30 @@ import (
 )
 
 // Version is overridden by release builds with -ldflags -X.
-var Version = "v3.9.0"
+var Version = "v4.0.0"
 
-// Major-version codename metadata (displayed on 3.x footer & v3.0.0 release).
+// Major-version codename metadata (displayed on 4.x footer & v4.0.0 release).
 const (
-	Codename      = "长夜"
-	CodenameEN    = "Long Night"
-	CodenameQuote = "愿人类的夜晚，会是个平静祥和的时代。—— 初濑野阿尔法，《横滨购物纪行》"
+	Codename      = "誓言"
+	CodenameEN    = "Vow"
+	CodenameQuote = "我要你在戴着这副眼镜时当一个听话的克拉耶丝，这不是能改写的命令，而是以血交换的誓言。—— 拉巴罗，《神枪少女》"
+
+	legacyV3Codename      = "长夜"
+	legacyV3CodenameQuote = "愿人类的夜晚，会是个平静祥和的时代。—— 初濑野阿尔法，《横滨购物纪行》"
 )
 
-// CodenameForVersion returns the active major-version codename and quote only for 3.x builds.
+// CodenameForVersion returns the major-version codename and quote for 4.x and historical 3.x builds.
 func CodenameForVersion(ver string) (string, string) {
 	v := strings.TrimSpace(ver)
 	v = strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
-	if strings.HasPrefix(v, "3.") {
+	switch {
+	case strings.HasPrefix(v, "4."):
 		return Codename, CodenameQuote
+	case strings.HasPrefix(v, "3."):
+		return legacyV3Codename, legacyV3CodenameQuote
+	default:
+		return "", ""
 	}
-	return "", ""
 }
 
 // IsOfficialReleaseVersion reports whether ver is a clean stable release tag (vMAJOR.MINOR.PATCH)

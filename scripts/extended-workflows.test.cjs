@@ -61,12 +61,13 @@ function parseGithubOutput(text) {
   return result;
 }
 
-function assertReleaseMinorTagAndDispatchTriggers(relPath, yaml) {
+function assertReleaseTagAndDispatchTriggers(relPath, yaml, tagPattern) {
   const onSection = extractTopLevelSection(yaml, 'on');
+  const escapedTag = tagPattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   assert.match(
     onSection,
-    /^\s+push:\r?\n\s+tags:\r?\n\s+-\s+["']v\*\.\*\.0["']/m,
-    `${relPath} must trigger on push tags ["v*.*.0"]`
+    new RegExp(`^\\s+push:\\r?\\n\\s+tags:\\r?\\n\\s+-\\s+["']${escapedTag}["']`, 'm'),
+    `${relPath} must trigger on push tags ["${tagPattern}"]`
   );
   assert.match(onSection, /^\s+workflow_dispatch:/m, `${relPath} must keep workflow_dispatch`);
   assert.equal(
@@ -79,6 +80,10 @@ function assertReleaseMinorTagAndDispatchTriggers(relPath, yaml) {
     false,
     `${relPath} must not trigger on pull_request`
   );
+}
+
+function assertReleaseMinorTagAndDispatchTriggers(relPath, yaml) {
+  assertReleaseTagAndDispatchTriggers(relPath, yaml, 'v*.*.0');
 }
 
 test('perf-bench.yml triggers on v*.*.0 tags and workflow_dispatch, uses resolved params, and auto-derives baseline_ref', () => {
@@ -273,16 +278,21 @@ test('perf-bench.yml Resolve benchmark parameters script resolves push tags, ski
   }
 });
 
-test('extended-verify.yml runs parallel G1 reader Playwright E2E and G2 Android unit/Roborazzi tests with zero secrets', () => {
+test('extended-verify.yml runs parallel G1 reader Playwright E2E (all 5 suites) and G2 Android unit/Roborazzi tests on v*.*.* tags with zero secrets', () => {
   const verifyYml = readRepoFile('.github/workflows/extended-verify.yml');
   const androidPkgYml = readRepoFile('.github/workflows/android-package.yml');
 
   assertBasicYamlStructure('.github/workflows/extended-verify.yml', verifyYml);
-  assertReleaseMinorTagAndDispatchTriggers('.github/workflows/extended-verify.yml', verifyYml);
+  assertReleaseTagAndDispatchTriggers('.github/workflows/extended-verify.yml', verifyYml, 'v*.*.*');
 
   assert.match(verifyYml, /^name:\s*Extended Verification$/m);
   assert.match(verifyYml, /^permissions:\r?\n\s+contents:\s*read$/m);
   assert.equal(/secrets\./.test(verifyYml), false, 'extended-verify.yml must not reference any secrets');
+  assert.equal(
+    (verifyYml.match(/\^v\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\$/g) || []).length >= 2,
+    true,
+    'extended-verify.yml gate checks must accept all stable v*.*.* release tags'
+  );
 
   const onSection = extractTopLevelSection(verifyYml, 'on');
   assert.match(onSection, /^\s+run_reader_e2e:/m);
@@ -294,12 +304,20 @@ test('extended-verify.yml runs parallel G1 reader Playwright E2E and G2 Android 
   assert.match(jobsSection, /^  android-unit:/m);
   assert.equal(/^\s+needs:/m.test(jobsSection), false, 'reader-e2e and android-unit must run in parallel without needs');
 
-  // G1: reader-e2e requirements
+  // G1: reader-e2e requirements (all 5 Playwright E2E suites)
   assert.match(verifyYml, /timeout-minutes:\s*25/);
   assert.match(verifyYml, /bash scripts\/build-reader\.sh/);
   assert.match(verifyYml, /CGO_ENABLED=0 go build -o \/tmp\/mangaalpha \.\/cmd\/server/);
   assert.match(verifyYml, /python3 -m playwright install --with-deps chromium/);
-  assert.match(verifyYml, /python3 web\/reader\/progress\.e2e\.py \/tmp\/mangaalpha/);
+  for (const suite of [
+    'web/reader/progress.e2e.py',
+    'web/reader/series_detail.e2e.py',
+    'web/reader/eink.e2e.py',
+    'web/reader/swipe.e2e.py',
+    'web/reader/kobo.e2e.py',
+  ]) {
+    assert.ok(verifyYml.includes(suite), `extended-verify.yml must run ${suite}`);
+  }
   assert.match(verifyYml, /\/tmp\/reader-e2e\.log/);
 
   // G2: android-unit requirements aligned with android-package.yml

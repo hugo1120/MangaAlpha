@@ -387,17 +387,19 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 		}
 	}
 	if err != nil {
-		diagnostics.Default().Record(diagnostics.Event{
-			Level:         diagnostics.LevelError,
-			Component:     "archive",
-			Stage:         "page_read",
-			Action:        "read",
-			Code:          diagnostics.ClassifyError(err),
-			DurationMs:    time.Since(started).Milliseconds(),
-			CorrelationID: book.ID,
-			Detail:        err.Error(),
-			Meta:          map[string]any{"format": archiveFormat(book.Name), "pageNumber": pageNumber},
-		})
+		if !errors.Is(err, context.Canceled) {
+			diagnostics.Default().Record(diagnostics.Event{
+				Level:         diagnostics.LevelError,
+				Component:     "archive",
+				Stage:         "page_read",
+				Action:        "read",
+				Code:          diagnostics.ClassifyError(err),
+				DurationMs:    time.Since(started).Milliseconds(),
+				CorrelationID: book.ID,
+				Detail:        err.Error(),
+				Meta:          map[string]any{"format": archiveFormat(book.Name), "pageNumber": pageNumber},
+			})
+		}
 		return PageData{}, err
 	}
 	diagnostics.Default().RecordVerbose(diagnostics.Event{

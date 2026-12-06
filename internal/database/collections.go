@@ -242,11 +242,12 @@ func (s *Store) CreateCollection(ctx context.Context, name string, ordered bool,
 	}
 	id := newOrganizationID("c_")
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return Collection{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO collections(id,user_id,name,ordered,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
 		id, userID, name, boolInt(ordered), now, now); err != nil {
@@ -255,7 +256,7 @@ func (s *Store) CreateCollection(ctx context.Context, name string, ordered bool,
 	if err := s.replaceCollectionSeriesTx(ctx, tx, id, seriesIDs); err != nil {
 		return Collection{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return Collection{}, err
 	}
 	return s.CollectionByID(ctx, id)
@@ -295,11 +296,12 @@ func (s *Store) UpdateCollection(
 	if ordered != nil {
 		nextOrdered = *ordered
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return Collection{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE collections SET name=?,ordered=?,kobo_sync=COALESCE(?,kobo_sync),updated_at=? WHERE user_id=? AND id=?`,
 		nextName, boolInt(nextOrdered), koboSyncOption(koboSync), nowText(), userID, id); err != nil {
@@ -310,7 +312,7 @@ func (s *Store) UpdateCollection(
 			return Collection{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return Collection{}, err
 	}
 	return s.CollectionByID(ctx, id)
@@ -698,11 +700,12 @@ func (s *Store) CreateReadList(ctx context.Context, name, summary string, ordere
 	}
 	id := newOrganizationID("r_")
 	now := nowText()
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return ReadList{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO readlists(id,user_id,name,summary,ordered,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`,
 		id, userID, name, strings.TrimSpace(summary), boolInt(ordered), now, now); err != nil {
@@ -711,7 +714,7 @@ func (s *Store) CreateReadList(ctx context.Context, name, summary string, ordere
 	if err := s.replaceReadListBooksTx(ctx, tx, id, bookIDs); err != nil {
 		return ReadList{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return ReadList{}, err
 	}
 	return s.ReadListByID(ctx, id)
@@ -756,11 +759,12 @@ func (s *Store) UpdateReadList(
 	if ordered != nil {
 		nextOrdered = *ordered
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return ReadList{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE readlists SET name=?,summary=?,ordered=?,kobo_sync=COALESCE(?,kobo_sync),updated_at=? WHERE user_id=? AND id=?`,
 		nextName, nextSummary, boolInt(nextOrdered), koboSyncOption(koboSync), nowText(), userID, id); err != nil {
@@ -771,7 +775,7 @@ func (s *Store) UpdateReadList(
 			return ReadList{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return ReadList{}, err
 	}
 	return s.ReadListByID(ctx, id)
@@ -823,11 +827,12 @@ func (s *Store) AppendBooksToReadLists(ctx context.Context, readlistIDs, bookIDs
 	userID := UserIDFromContext(ctx)
 	scope, scoped := UserScopeFromContext(ctx)
 	showNSFW := s.ShowNSFW(ctx)
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	updated := make([]ReadListAppendResult, len(readlistIDs))
 	for i, id := range readlistIDs {
@@ -921,7 +926,7 @@ GROUP BY requested.key,b.library_id`, string(readlistJSON), showNSFW)
 	if err := totals.Err(); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return nil, err
 	}
 	return updated, nil

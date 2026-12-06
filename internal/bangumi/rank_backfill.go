@@ -324,17 +324,14 @@ func (s *Service) applyOfflineMetadataBatch(
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	tx, err := s.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
+	applied := 0
+	if err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		applied = 0
+		if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
+			return err
+		}
 
-	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
-		return 0, err
-	}
-
-	stmt, err := tx.PrepareContext(ctx, `
+		stmt, err := tx.PrepareContext(ctx, `
 UPDATE series_metadata SET
  bgm_score=?,bgm_rank=?,
  status=?,title=?,title_sort=?,summary=?,publisher=?,
@@ -352,100 +349,100 @@ WHERE series_id=? AND updated_at=? AND bgm_subject_id=?
  AND EXISTS (SELECT 1 FROM series s JOIN libraries l ON l.id=s.library_id
  WHERE s.id=series_metadata.series_id AND l.enabled=1
  AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id))`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-
-	delGenres, err := tx.PrepareContext(ctx, `DELETE FROM series_genres WHERE series_id=?`)
-	if err != nil {
-		return 0, err
-	}
-	defer delGenres.Close()
-	insGenres, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO series_genres(series_id,genre) VALUES(?,?)`)
-	if err != nil {
-		return 0, err
-	}
-	defer insGenres.Close()
-
-	delTags, err := tx.PrepareContext(ctx, `DELETE FROM series_tags WHERE series_id=?`)
-	if err != nil {
-		return 0, err
-	}
-	defer delTags.Close()
-	insTags, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO series_tags(series_id,tag) VALUES(?,?)`)
-	if err != nil {
-		return 0, err
-	}
-	defer insTags.Close()
-
-	delAuthors, err := tx.PrepareContext(ctx, `DELETE FROM series_authors WHERE series_id=?`)
-	if err != nil {
-		return 0, err
-	}
-	defer delAuthors.Close()
-	insAuthors, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO series_authors(series_id,name,role) VALUES(?,?,?)`)
-	if err != nil {
-		return 0, err
-	}
-	defer insAuthors.Close()
-
-	applied := 0
-	for _, u := range updates {
-		result, err := stmt.ExecContext(ctx,
-			u.bgmScore, u.bgmRank,
-			u.status, u.title, u.titleSort, u.summary, u.publisher,
-			u.readingDirection, u.readingDirection,
-			u.totalBookCount, u.totalEpisodeCount, u.releaseDate,
-			u.genresJSON, u.tagsJSON, u.authorsJSON, u.alternateTitlesJSON, u.linksJSON,
-			u.isNSFW, now, u.seriesID, u.expectedUpdatedAt, u.subjectID,
-		)
 		if err != nil {
-			return 0, err
+			return err
 		}
-		count, err := result.RowsAffected()
+		defer stmt.Close()
+
+		delGenres, err := tx.PrepareContext(ctx, `DELETE FROM series_genres WHERE series_id=?`)
 		if err != nil {
-			return 0, err
+			return err
 		}
-		if count == 0 {
-			continue
+		defer delGenres.Close()
+		insGenres, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO series_genres(series_id,genre) VALUES(?,?)`)
+		if err != nil {
+			return err
 		}
-		applied++
-		if u.genresChanged {
-			if _, err := delGenres.ExecContext(ctx, u.seriesID); err != nil {
-				return 0, err
+		defer insGenres.Close()
+
+		delTags, err := tx.PrepareContext(ctx, `DELETE FROM series_tags WHERE series_id=?`)
+		if err != nil {
+			return err
+		}
+		defer delTags.Close()
+		insTags, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO series_tags(series_id,tag) VALUES(?,?)`)
+		if err != nil {
+			return err
+		}
+		defer insTags.Close()
+
+		delAuthors, err := tx.PrepareContext(ctx, `DELETE FROM series_authors WHERE series_id=?`)
+		if err != nil {
+			return err
+		}
+		defer delAuthors.Close()
+		insAuthors, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO series_authors(series_id,name,role) VALUES(?,?,?)`)
+		if err != nil {
+			return err
+		}
+		defer insAuthors.Close()
+
+		for _, u := range updates {
+			result, err := stmt.ExecContext(ctx,
+				u.bgmScore, u.bgmRank,
+				u.status, u.title, u.titleSort, u.summary, u.publisher,
+				u.readingDirection, u.readingDirection,
+				u.totalBookCount, u.totalEpisodeCount, u.releaseDate,
+				u.genresJSON, u.tagsJSON, u.authorsJSON, u.alternateTitlesJSON, u.linksJSON,
+				u.isNSFW, now, u.seriesID, u.expectedUpdatedAt, u.subjectID,
+			)
+			if err != nil {
+				return err
 			}
-			for _, g := range u.genres {
-				if _, err := insGenres.ExecContext(ctx, u.seriesID, g); err != nil {
-					return 0, err
+			count, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				continue
+			}
+			applied++
+			if u.genresChanged {
+				if _, err := delGenres.ExecContext(ctx, u.seriesID); err != nil {
+					return err
+				}
+				for _, g := range u.genres {
+					if _, err := insGenres.ExecContext(ctx, u.seriesID, g); err != nil {
+						return err
+					}
+				}
+			}
+			if u.tagsChanged {
+				if _, err := delTags.ExecContext(ctx, u.seriesID); err != nil {
+					return err
+				}
+				for _, tg := range u.tags {
+					if _, err := insTags.ExecContext(ctx, u.seriesID, tg); err != nil {
+						return err
+					}
+				}
+			}
+			if u.authorsChanged {
+				if _, err := delAuthors.ExecContext(ctx, u.seriesID); err != nil {
+					return err
+				}
+				for _, au := range u.authors {
+					if _, err := insAuthors.ExecContext(ctx, u.seriesID, au.Name, au.Role); err != nil {
+						return err
+					}
 				}
 			}
 		}
-		if u.tagsChanged {
-			if _, err := delTags.ExecContext(ctx, u.seriesID); err != nil {
-				return 0, err
-			}
-			for _, tg := range u.tags {
-				if _, err := insTags.ExecContext(ctx, u.seriesID, tg); err != nil {
-					return 0, err
-				}
-			}
+		if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1 WHERE id=1`); err != nil {
+			return err
 		}
-		if u.authorsChanged {
-			if _, err := delAuthors.ExecContext(ctx, u.seriesID); err != nil {
-				return 0, err
-			}
-			for _, au := range u.authors {
-				if _, err := insAuthors.ExecContext(ctx, u.seriesID, au.Name, au.Role); err != nil {
-					return 0, err
-				}
-			}
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1 WHERE id=1`); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
+		return nil
+	}); err != nil {
 		return 0, err
 	}
 	return applied, nil

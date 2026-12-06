@@ -4756,3 +4756,32 @@ html:has(.jobs-subnav) {
 [id="acc-low-bandwidth-reset"][hidden] {
   display: none;
 }
+
+/* Cover warming skeleton pulse (dual-theme via CSS variables, zero hardcoded colors) */
+.cover-warming-frame,
+.poster-thumb:has(img.cover-warming),
+.continue-thumb:has(img.cover-warming),
+.detail-cover:has(img.cover-warming),
+.history-cover:has(img.cover-warming),
+.org-header-cover:has(img.cover-warming) {
+  background: linear-gradient(
+    100deg,
+    var(--bg-hover) 25%,
+    color-mix(in srgb, var(--bg-card) 55%, var(--bg-hover)) 50%,
+    var(--bg-hover) 75%
+  );
+  background-size: 220% 100%;
+  animation: shelf-skeleton-shimmer 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cover-warming-frame,
+  .poster-thumb:has(img.cover-warming),
+  .continue-thumb:has(img.cover-warming),
+  .detail-cover:has(img.cover-warming),
+  .history-cover:has(img.cover-warming),
+  .org-header-cover:has(img.cover-warming) {
+    background: var(--bg-hover);
+    animation: none;
+  }
+}

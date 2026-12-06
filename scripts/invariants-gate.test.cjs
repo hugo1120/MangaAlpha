@@ -1,0 +1,124 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { UI_SRC_DIR, listAppJSModules } = require('./ui-bundle.cjs');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const EINK_JS = path.join(REPO_ROOT, 'internal/httpserver/static/eink/eink.js');
+const READER_RETURN_JS = path.join(REPO_ROOT, 'android/app/src/main/assets/reader-return.js');
+
+function readUIModules() {
+  const names = listAppJSModules(UI_SRC_DIR);
+  assert.ok(names.length > 0, 'static/ui/src must contain modular JS files');
+  return names.map((name) => ({
+    name,
+    content: fs.readFileSync(path.join(UI_SRC_DIR, name), 'utf8'),
+  }));
+}
+
+function stripFunctionBody(source, fnName) {
+  const sigRe = new RegExp(`function\\s+${fnName}\\s*\\([^)]*\\)\\s*\\{`);
+  const match = sigRe.exec(source);
+  if (!match) return { found: false, stripped: source };
+  let depth = 0;
+  let end = match.index + match[0].length;
+  for (let i = match.index + match[0].length - 1; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1;
+    else if (source[i] === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  return {
+    found: true,
+    stripped: source.slice(0, match.index) + source.slice(end),
+  };
+}
+
+test('invariant: no raw /api/v1/(series|books|collections|readlists)/.../thumbnail URL assembly outside coverThumbURL / coverFrame', () => {
+  const modules = readUIModules();
+  let coverThumbDefCount = 0;
+
+  // Match string or template literals building thumbnail URLs (excludes regex path matchers like /^\/api\/v1\/.../).
+  const rawThumbURLPatterns = [
+    /['"`]\/api\/v1\/(?:series|books|collections|readlists)\/[^'"`\n]*\/thumbnail\b/g,
+    /['"`]\/api\/v1\/['"`]\s*\+\s*[^;\n]+\+\s*['"`]\/thumbnail\b/g,
+  ];
+
+  for (const mod of modules) {
+    const { found, stripped } = stripFunctionBody(mod.content, 'coverThumbURL');
+    if (found) coverThumbDefCount += 1;
+    for (const pattern of rawThumbURLPatterns) {
+      const hits = stripped.match(pattern) || [];
+      assert.deepEqual(
+        hits,
+        [],
+        `${mod.name} must route all thumbnail URLs through coverThumbURL(), found: ${hits.join(', ')}`
+      );
+    }
+  }
+  assert.equal(coverThumbDefCount, 1, 'coverThumbURL must be defined exactly once across static/ui/src/*.js');
+
+  // Verify eink.js also has no raw /api/v1/(series|books)/.../thumbnail outside coverFrame().
+  const einkContent = fs.readFileSync(EINK_JS, 'utf8');
+  const einkStripped = stripFunctionBody(einkContent, 'coverFrame');
+  assert.equal(einkStripped.found, true, 'eink.js must define coverFrame()');
+  for (const pattern of rawThumbURLPatterns) {
+    const hits = einkStripped.stripped.match(pattern) || [];
+    assert.deepEqual(
+      hits,
+      [],
+      `eink.js must only construct thumbnail URLs inside coverFrame(), found: ${hits.join(', ')}`
+    );
+  }
+});
+
+test('invariant: cover retry logic never pollutes cache keys with _r query parameter', () => {
+  const modules = readUIModules();
+  const forbiddenRetryPatterns = [
+    /searchParams\.(?:set|append)\(\s*['"`]_r['"`]/,
+    /[?&]_r=/,
+  ];
+
+  for (const mod of modules) {
+    for (const re of forbiddenRetryPatterns) {
+      assert.equal(
+        re.test(mod.content),
+        false,
+        `${mod.name} must not pollute cover cache keys with _r query parameter (${re})`
+      );
+    }
+  }
+
+  const einkContent = fs.readFileSync(EINK_JS, 'utf8');
+  for (const re of forbiddenRetryPatterns) {
+    assert.equal(
+      re.test(einkContent),
+      false,
+      `eink.js must not pollute cover cache keys with _r query parameter (${re})`
+    );
+  }
+});
+
+test('invariant: SPA exposes window.__mangaalphaOnReaderReturn and Android reader-return.js yields to it', () => {
+  const modules = readUIModules();
+  const combined = modules.map((m) => m.content).join('\n');
+  assert.match(
+    combined,
+    /window\.__mangaalphaOnReaderReturn\s*=/,
+    'static/ui/src must register window.__mangaalphaOnReaderReturn to coordinate Android reader return'
+  );
+
+  const readerReturn = fs.readFileSync(READER_RETURN_JS, 'utf8');
+  assert.match(
+    readerReturn,
+    /typeof\s+window\.__mangaalphaOnReaderReturn\s*===\s*['"]function['"]/,
+    'android reader-return.js must detect window.__mangaalphaOnReaderReturn and yield'
+  );
+});

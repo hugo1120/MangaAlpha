@@ -159,11 +159,11 @@ def verify(context, origin, sid, bid):
     assert page.evaluate("(key) => localStorage.getItem(key)", f"fk115_cover_ver_{cover_query['u'][0]}") == cover_query["v"][0]
     reader_url = f"/reader/series/{sid}/book/{bid}"
     entry = context.request.get(reader_url)
-    assert entry.ok and entry.headers["cache-control"] == "no-cache"
+    assert entry.ok and entry.headers["cache-control"] == "private, no-cache", entry.headers
     cached_entry = context.request.get(reader_url, headers={"If-None-Match": entry.headers["etag"]})
     assert cached_entry.status == 304 and not cached_entry.body()
     assert not errors, errors
-    print("Verified hashed immutable shelf assets, zero repeat-navigation transfers, persisted cover URL, and reader HTML HTTP 304")
+    print("PASS Verified hashed immutable shelf assets, zero repeat-navigation transfers, persisted cover URL, and reader HTML HTTP 304")
 
     taxonomies = {"/api/v1/genres", "/api/v1/tags", "/api/v1/publishers"}
     held = []
@@ -176,35 +176,54 @@ def verify(context, origin, sid, bid):
         assert time.monotonic() < deadline, "series list request did not start"
         page.wait_for_timeout(20)
     assert taxonomies.isdisjoint(urlsplit(url).path for url in requests)
+    held.pop().continue_()
+    expect(page.locator(f'#library-cards a[href="/series/{sid}"]')).to_be_visible()
+    page.wait_for_timeout(150)
+    assert taxonomies.isdisjoint(urlsplit(url).path for url in requests), (
+        f"taxonomies must stay deferred while advanced filter panel is collapsed: {requests}"
+    )
     with page.expect_response(lambda response: urlsplit(response.url).path == "/api/v1/publishers"):
-        held.pop().continue_()
-        expect(page.locator(f'#library-cards a[href="/series/{sid}"]')).to_be_visible()
+        page.locator("#f-adv-toggle").click()
     assert taxonomies <= {urlsplit(url).path for url in requests}
     page.unroute(series_route)
-    print("Library taxonomy queries started after the initial series response")
+    print("PASS Library taxonomy queries stay deferred until advanced filter panel expands")
 
     headers = {"Origin": origin, "X-FK115-UI": "1"}
     credentials = {"username": "unassigned-fixture", "password": secrets.token_urlsafe(24)}
     created = context.request.post("/admin/api/users", headers=headers, data=credentials)
     assert created.ok, created.status
+
+    # Out-of-band session switch verified in a new tab of the same BrowserContext (shared HTTP disk
+    # cache) and via fetch() in the original tab: Vary: Cookie must prevent reusing the first
+    # account's cached cover and return HTTP 404.
     logged_out = context.request.post("/admin/api/auth/logout", headers=headers)
     assert logged_out.ok, logged_out.status
     logged_in = context.request.post("/admin/api/auth/login", headers=headers, data=credentials)
     assert logged_in.ok, logged_in.status
+
+    second_tab = context.new_page()
+    try:
+        second_tab.goto(origin)
+        expect(second_tab.locator(".user-pill")).to_have_text(credentials["username"])
+        with second_tab.expect_response(lambda res: res.url == previous_cover) as denied_tab:
+            loaded_tab = second_tab.evaluate(
+                """(url) => new Promise(resolve => {
+                    const img = new Image();
+                    img.onload = () => resolve(true);
+                    img.onerror = () => resolve(false);
+                    img.src = url;
+                })""", previous_cover,
+            )
+        assert not loaded_tab and denied_tab.value.status == 404, (loaded_tab, denied_tab.value.status)
+    finally:
+        second_tab.close()
+
     page.goto(origin)
     expect(page.locator(".user-pill")).to_have_text(credentials["username"])
-    with page.expect_response(lambda res: res.url == previous_cover) as denied:
-        loaded = page.evaluate(
-            """(url) => new Promise(resolve => {
-                const img = new Image();
-                img.onload = () => resolve(true);
-                img.onerror = () => resolve(false);
-                img.src = url;
-            })""", previous_cover,
-        )
-        assert not loaded, "the newly logged-in account could load the previous cover"
-    assert not loaded and denied.value.status == 404
-    print("A second account in the same browser could not reuse the first account's fresh cover")
+    with page.expect_response(lambda res: res.url == previous_cover) as denied_fetch:
+        fetch_status = page.evaluate("""async (url) => (await fetch(url)).status""", previous_cover)
+    assert fetch_status == 404 and denied_fetch.value.status == 404, (fetch_status, denied_fetch.value.status)
+    print("PASS A second account in the same browser could not reuse the first account's fresh cover")
 
 
 def main():

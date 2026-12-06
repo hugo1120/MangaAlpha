@@ -117,6 +117,11 @@ internal class PagerViewer(
     private var focusHalf = startHalf.takeIf { spec.dualPageSplit } ?: PageHalf.FULL
     override val position: ReaderPosition
         get() = ReaderPosition(focus, focusHalf)
+    override val adjacentPreloadedPages: Set<Int>
+        get() {
+            val nextSpread = spreads.getOrNull(pager.currentItem) ?: return emptySet()
+            return (nextSpread.start..nextSpread.end).toSet()
+        }
     private var neighborProbe: Job? = null
     private var probedPage: Int? = null
     private var skippedTransition: Int? = null
@@ -196,14 +201,17 @@ internal class PagerViewer(
         override fun onPageSelected(position: Int) {
             if (!closed && !repaging) updateSelection(position)
             refreshLoading()
+            refreshActivePages()
             pager.post {
                 refreshLoading()
+                refreshActivePages()
                 publishPosition()
             }
         }
 
         override fun onPageScrollStateChanged(state: Int) {
             if (state == ViewPager2.SCROLL_STATE_IDLE) {
+                refreshActivePages()
                 if (regroup) requestRepage() else publishPosition()
             }
         }
@@ -289,6 +297,17 @@ internal class PagerViewer(
         }
     }
 
+    private fun refreshActivePages() {
+        val idle = pager.scrollState == ViewPager2.SCROLL_STATE_IDLE
+        for (index in 0 until recycler.childCount) {
+            val holder = recycler.getChildViewHolder(recycler.getChildAt(index)) as? PageHolder ?: continue
+            val active = !closed && holder.bindingAdapterPosition == pager.currentItem
+            if (active || idle) {
+                holder.setActiveForBase(active)
+            }
+        }
+    }
+
     override fun updateDownsampleFilter(filter: DownsampleFilter) {
         downsampleFilter = filter
         for (index in 0 until recycler.childCount) {
@@ -332,6 +351,7 @@ internal class PagerViewer(
             for (index in 0 until recycler.childCount) {
                 (recycler.getChildViewHolder(recycler.getChildAt(index)) as? PageHolder)?.load()
             }
+            refreshActivePages()
             recycler.post(::publishPosition)
             return
         }
@@ -356,6 +376,7 @@ internal class PagerViewer(
         }
         repaging = false
         updateSelection(pager.currentItem)
+        refreshActivePages()
         recycler.post(::publishPosition)
     }
 
@@ -549,6 +570,7 @@ internal class PagerViewer(
 
                     physicalPages.forEachIndexed { index, page ->
                         val image = TiledPage(container.context, page)
+                        image.setActiveForBase(!closed && bindingAdapterPosition == pager.currentItem)
                         images.add(image)
                         row.addView(image, LinearLayout.LayoutParams(0, -1, 1f))
                         sizeSpread()
@@ -605,6 +627,8 @@ internal class PagerViewer(
             val active = !closed && failure == null && bindingAdapterPosition == pager.currentItem
             loading.observe(if (active) pendingPages.firstOrNull() else null)
         }
+
+        fun setActiveForBase(active: Boolean) = images.forEach { it.setActiveForBase(active) }
 
         fun refreshResampling() = images.forEach { it.scheduleBase(resetFallback = true) }
 
@@ -689,6 +713,7 @@ internal class PagerViewer(
         private var baseRequest: BaseRequest? = null
         private var abandonedRequest: BaseRequest? = null
         private var base: Bitmap? = null
+        private var activeForBase = true
         private val presentation = if (spec.einkMode) EinkPagePresentation() else null
         private val baseTimeout = Runnable { showNative() }
         private val showNativeAction = Runnable { showNative() }
@@ -777,9 +802,14 @@ internal class PagerViewer(
                         task.run()
                     } catch (oom: OutOfMemoryError) {
                         post { if (stream === input) onError(oom) }
+                    } catch (_: LinkageError) {
+                        // Allow host-side viewer tests without the native decoder.
                     } catch (error: RuntimeException) {
-                        val oom = error.cause as? OutOfMemoryError ?: throw error
-                        post { if (stream === input) onError(oom) }
+                        when (val cause = error.cause) {
+                            is OutOfMemoryError -> post { if (stream === input) onError(cause) }
+                            is LinkageError -> Unit
+                            else -> throw error
+                        }
                     }
                 }
             }
@@ -929,6 +959,17 @@ internal class PagerViewer(
             base = null
         }
 
+        fun setActiveForBase(active: Boolean) {
+            if (activeForBase == active) return
+            activeForBase = active
+            if (active) {
+                scheduleBase()
+            } else if (presentation == null || !presentation.waiting) {
+                clearBase()
+                image.invalidate()
+            }
+        }
+
         fun scheduleBase(resetFallback: Boolean = false) {
             if (resetFallback) {
                 abandonedRequest = null
@@ -942,6 +983,13 @@ internal class PagerViewer(
             }
             if (pendingNativeFallback) {
                 showNative()
+                return
+            }
+            if (!activeForBase && presentation == null) {
+                if (base != null || baseJob != null || baseRequest != null) {
+                    clearBase()
+                    image.invalidate()
+                }
                 return
             }
             val target = currentTarget() ?: return

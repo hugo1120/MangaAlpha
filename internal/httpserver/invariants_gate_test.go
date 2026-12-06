@@ -1,0 +1,294 @@
+package httpserver
+
+import (
+	"bytes"
+	"context"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+
+func TestInvariantReadOnlyEndpointsNeverBumpShelfCatalog(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	ctx := t.Context()
+	const owner = "fixture-owner"
+
+	ownerUser, _, err := f.store.UserByUsername(ctx, owner)
+	if err != nil {
+		t.Fatalf("UserByUsername(%q): %v", owner, err)
+	}
+
+	cbzBytes := makeCBZBytes(t, map[string][]byte{
+		"001.png": makeTestPNGBytes(t, 30, 80, 150),
+		"002.png": makeTestPNGBytes(t, 90, 140, 200),
+	})
+	var archiveReads atomic.Int32
+	dav := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		archiveReads.Add(1)
+		http.ServeContent(w, r, "remote.cbz", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), bytes.NewReader(cbzBytes))
+	}))
+	t.Cleanup(dav.Close)
+
+	acct, err := f.store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{
+			Name:          "InvariantWD",
+			BaseURL:       dav.URL,
+			RatePerSecond: 100,
+		},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lib := range []database.Library{
+		{
+			ID: "phys-standalone", Name: "Standalone WebDAV", ProviderType: database.ProviderWebDAV,
+			WebDAVAccountID: acct.ID, RootCID: "webdav:phys-standalone", RootPath: "/standalone", Enabled: true,
+		},
+		{
+			ID: "phys-member", Name: "Union Member WebDAV", ProviderType: database.ProviderWebDAV,
+			WebDAVAccountID: acct.ID, RootCID: "webdav:phys-member", RootPath: "/member", Enabled: true,
+		},
+	} {
+		if err := f.store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	f.sql(`INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s-phys','phys-standalone','s-phys','Physical Series','Physical Series',1,?,?,'scan'),
+      ('s-member','phys-member','s-member','Union Series','Union Series',1,?,?,'scan')`,
+		now, now, now, now)
+	f.sql(`INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b-phys','s-phys','phys-standalone','/Physical Series/01.cbz','s-phys','','01.cbz',?,1,?,?,'scan'),
+      ('b-member','s-member','phys-member','/Union Series/01.cbz','s-member','','01.cbz',?,1,?,?,'scan')`,
+		len(cbzBytes), now, now, len(cbzBytes), now, now)
+
+	// Cold Bangumi series covers (bgm_cover_path is empty so first request triggers download & cache).
+	f.sql(`INSERT INTO series_metadata(series_id,bgm_subject_id,bgm_cover_url,bgm_cover_path,is_nsfw,updated_at)
+VALUES('s-phys',100001,'https://lain.bgm.tv/pic/cover/l/00/10/100001.jpg','',0,?),
+      ('s-member',100002,'https://lain.bgm.tv/pic/cover/l/00/10/100002.jpg','',0,?)`,
+		now, now)
+
+	if _, err := f.store.UpsertMetadataSource(ctx, database.MetadataSource{
+		ID: "ext-gate", Kind: "offline_sqlite", Name: "Gate Catalog", Enabled: true, Ready: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpsertBookCoverCandidates(ctx, []database.BookCoverCandidate{
+		{
+			BookID: "b-phys", SourceID: "ext-gate", EntryID: "phys-vol-1", RankOrder: 1,
+			CoverKind: database.CoverKindHTTPURL, CoverRef: "https://covers.example.invalid/phys-vol-1.png",
+			NSFWKnown: true,
+		},
+		{
+			BookID: "b-member", SourceID: "ext-gate", EntryID: "union-vol-1", RankOrder: 1,
+			CoverKind: database.CoverKindHTTPURL, CoverRef: "https://covers.example.invalid/union-vol-1.png",
+			NSFWKnown: true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var bgmCoverFetches atomic.Int32
+	var bookCoverFetches atomic.Int32
+	seriesCoverPNG := makeTestPNGBytes(t, 40, 100, 190)
+	bookCoverPNG := makeTestPNGBytes(t, 160, 90, 50)
+	f.server.thumbs.SetPublicBangumiCoverFetcher(func(_ context.Context, _ string, _ int64) ([]byte, error) {
+		bgmCoverFetches.Add(1)
+		return seriesCoverPNG, nil
+	})
+	f.server.thumbs.SetBookExternalCoverFetcher(func(_ context.Context, _, _, _, _ string) ([]byte, string, error) {
+		bookCoverFetches.Add(1)
+		return bookCoverPNG, "image/png", nil
+	})
+
+	unionLib, _, err := f.store.CreateUnionLibrary(ctx, "Union Gate Library", true, []string{"phys-member"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unionSeriesID, unionBookID string
+	if err := f.store.DB().QueryRowContext(ctx,
+		`SELECT id FROM series WHERE library_id=? LIMIT 1`, unionLib.ID,
+	).Scan(&unionSeriesID); err != nil {
+		t.Fatalf("find union series: %v", err)
+	}
+	if err := f.store.DB().QueryRowContext(ctx,
+		`SELECT id FROM books WHERE series_id=? LIMIT 1`, unionSeriesID,
+	).Scan(&unionBookID); err != nil {
+		t.Fatalf("find union book: %v", err)
+	}
+
+	col := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/api/v1/collections", owner,
+		map[string]any{"name": "Gate Kobo Sync", "seriesIds": []string{"s-phys", unionSeriesID}}, 200))
+	f.jsonRequest("PATCH", "/api/v1/collections/"+col["id"].(string), owner, map[string]any{"koboSync": true}, 204)
+	devicePath, _ := f.createDevice(owner, map[string]any{"name": "Gate Kobo"})
+
+	readCatalogRev := func() int64 {
+		t.Helper()
+		var catalog int64
+		if err := f.store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&catalog); err != nil {
+			t.Fatalf("query shelf_revision.catalog: %v", err)
+		}
+		return catalog
+	}
+
+	initialCatalog := readCatalogRev()
+	if n := archiveReads.Load(); n != 0 {
+		t.Fatalf("setup unexpectedly read archive %d times", n)
+	}
+
+	type checkCase struct {
+		name   string
+		method string
+		path   string
+		auth   string
+	}
+	scopedQuery := "?u=" + ownerUser.ID + "&v=1&defer=1"
+	cases := []checkCase{
+		{"physical series cold bgm thumbnail", http.MethodGet, "/api/v1/series/s-phys/thumbnail" + scopedQuery, owner},
+		{"union series cold bgm thumbnail", http.MethodGet, "/api/v1/series/" + unionSeriesID + "/thumbnail" + scopedQuery, owner},
+		{"physical book cold candidate thumbnail", http.MethodGet, "/api/v1/books/b-phys/thumbnail" + scopedQuery, owner},
+		{"union book cold candidate thumbnail", http.MethodGet, "/api/v1/books/" + unionBookID + "/thumbnail" + scopedQuery, owner},
+		{"bookshelf series list", http.MethodGet, "/admin/api/bookshelf/series", owner},
+		{"physical series detail", http.MethodGet, "/admin/api/series/s-phys/detail", owner},
+		{"union series detail", http.MethodGet, "/admin/api/series/" + unionSeriesID + "/detail", owner},
+		{"kobo library sync", http.MethodGet, devicePath + "/v1/library/sync", ""},
+		{"kobo head physical book download", http.MethodHead, devicePath + "/v1/books/comic:b-phys/download", ""},
+		{"kobo head union book download", http.MethodHead, devicePath + "/v1/books/comic:" + unionBookID + "/download", ""},
+	}
+
+	for _, tc := range cases {
+		rec := f.request(tc.method, tc.path, tc.auth, nil, nil, http.StatusOK)
+		if tc.method == http.MethodGet && rec.Body.Len() == 0 {
+			t.Fatalf("%s returned empty body", tc.name)
+		}
+		if got := readCatalogRev(); got != initialCatalog {
+			t.Fatalf("%s (%s %s) bumped shelf_revision.catalog from %d to %d",
+				tc.name, tc.method, tc.path, initialCatalog, got)
+		}
+		if reads := archiveReads.Load(); reads != 0 {
+			t.Fatalf("%s (%s %s) implicitly read archive bytes (%d reads), want 0",
+				tc.name, tc.method, tc.path, reads)
+		}
+	}
+
+	if bgmCoverFetches.Load() < 2 {
+		t.Fatalf("expected cold Bangumi cover fetcher to execute for both physical and union series, got %d", bgmCoverFetches.Load())
+	}
+	if bookCoverFetches.Load() < 2 {
+		t.Fatalf("expected cold book cover candidate fetcher to execute for both physical and union books, got %d", bookCoverFetches.Load())
+	}
+	qStatus := f.server.kobo.Queue.Status()
+	if len(qStatus.QueuedJobs) != 0 || qStatus.ActiveJob != nil || qStatus.CompletedCount != 0 || qStatus.FailedCount != 0 {
+		t.Fatalf("read-only Kobo sync/HEAD unexpectedly triggered conversion queue: %+v", qStatus)
+	}
+}
+
+func TestInvariantSourceChokePoints(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	countFileLines := func(path string) int {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		if text == "" {
+			return 0
+		}
+		text = strings.TrimSuffix(text, "\n")
+		return strings.Count(text, "\n") + 1
+	}
+
+	// 1. Root AGENTS.md must stay compact (<= 150 lines).
+	agentsPath := filepath.Join(repoRoot, "AGENTS.md")
+	if lines := countFileLines(agentsPath); lines > 150 {
+		t.Fatalf("root AGENTS.md has %d lines, limit is 150", lines)
+	}
+
+	// 2. Monolithic static/ui/app.js must not exist; static/ui/src/*.js must be non-empty and each <= 3500 lines.
+	legacyAppJS := filepath.Join(repoRoot, "internal", "httpserver", "static", "ui", "app.js")
+	if _, err := os.Stat(legacyAppJS); err == nil {
+		t.Fatalf("legacy monolithic %s must not exist", legacyAppJS)
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("stat %s: %v", legacyAppJS, err)
+	}
+
+	uiSrcDir := filepath.Join(repoRoot, "internal", "httpserver", "static", "ui", "src")
+	entries, err := os.ReadDir(uiSrcDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", uiSrcDir, err)
+	}
+	jsCount := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".js") {
+			continue
+		}
+		jsCount++
+		p := filepath.Join(uiSrcDir, entry.Name())
+		if lines := countFileLines(p); lines > 3500 {
+			t.Fatalf("UI module %s has %d lines, limit is 3500", entry.Name(), lines)
+		}
+	}
+	if jsCount == 0 {
+		t.Fatalf("expected non-empty modular JS files in %s", uiSrcDir)
+	}
+
+	// 3. kobo_sync.go must never invoke EnqueueComics (no implicit unpacking during library/sync).
+	koboSyncPath := filepath.Join(repoRoot, "internal", "httpserver", "kobo_sync.go")
+	koboSyncRaw, err := os.ReadFile(koboSyncPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", koboSyncPath, err)
+	}
+	if strings.Contains(string(koboSyncRaw), "EnqueueComics") {
+		t.Fatalf("kobo_sync.go must not call EnqueueComics during library/sync")
+	}
+
+	// 4. Non-test production Go files under internal/ (except internal/database/tx.go)
+	// must route main-DB write transactions through Store.WithTx instead of calling .DB().BeginTx(.
+	internalDir := filepath.Join(repoRoot, "internal")
+	var directBeginTxHits []string
+	if err := filepath.WalkDir(internalDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(repoRoot, path)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == "internal/database/tx.go" {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(raw), ".DB().BeginTx(") {
+			directBeginTxHits = append(directBeginTxHits, relSlash)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %s: %v", internalDir, err)
+	}
+	if len(directBeginTxHits) > 0 {
+		t.Fatalf("production files must use Store.WithTx instead of .DB().BeginTx(: %s", strings.Join(directBeginTxHits, ", "))
+	}
+}

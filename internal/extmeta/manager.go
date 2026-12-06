@@ -155,6 +155,9 @@ func (m *Manager) Close() {
 			_ = sidecar.Close()
 			delete(m.sidecars, id)
 		}
+		if m.covers != nil {
+			m.covers.CloseIdleConnections()
+		}
 	})
 }
 

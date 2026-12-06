@@ -231,16 +231,17 @@ FROM metadata_repos WHERE id=?`, strings.TrimSpace(id))
 
 // UpsertMetadataRepo creates or updates a metadata repository record.
 func (s *Store) UpsertMetadataRepo(ctx context.Context, repo MetadataRepo) (MetadataRepo, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return MetadataRepo{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	saved, err := upsertMetadataRepo(ctx, tx, repo)
 	if err != nil {
 		return MetadataRepo{}, err
 	}
-	return saved, tx.Commit()
+	return saved, mtx.Commit()
 }
 
 func upsertMetadataRepo(ctx context.Context, tx *sql.Tx, repo MetadataRepo) (MetadataRepo, error) {
@@ -318,11 +319,12 @@ type MetadataRepoSourceUpdate struct {
 
 // UpsertMetadataRepoWithSources commits a repository refresh as one transaction.
 func (s *Store) UpsertMetadataRepoWithSources(ctx context.Context, repo MetadataRepo, sources []MetadataRepoSourceUpdate) (MetadataRepo, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return MetadataRepo{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	repo, err = upsertMetadataRepo(ctx, tx, repo)
 	if err != nil {
 		return MetadataRepo{}, err
@@ -342,7 +344,7 @@ SELECT id FROM metadata_sources WHERE repo_id=? AND source_key=? AND kind='tag_d
 			return MetadataRepo{}, err
 		}
 	}
-	return repo, tx.Commit()
+	return repo, mtx.Commit()
 }
 
 const DefaultGalleryDictionarySourceKey = "tag-dict-zh-cn"
@@ -381,11 +383,12 @@ func (s *Store) DeleteMetadataRepoSources(ctx context.Context, id string) ([]str
 	if id == "" {
 		return nil, sql.ErrNoRows
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	// Detach dictionaries used by sources that will survive this deletion.
 	if _, err := tx.ExecContext(ctx, `
@@ -432,7 +435,7 @@ WHERE source_id IN (SELECT id FROM metadata_sources WHERE repo_id=?)`, id); err 
 	if affected, _ := res.RowsAffected(); affected == 0 {
 		return nil, sql.ErrNoRows
 	}
-	return append(removed, orphans...), tx.Commit()
+	return append(removed, orphans...), mtx.Commit()
 }
 
 func queryMetadataSourceIDs(ctx context.Context, q interface {
@@ -496,11 +499,12 @@ func (s *Store) CreateMetadataSource(ctx context.Context, src MetadataSource) (M
 
 // UpdateMetadataSource saves the complete source configuration under its existing ID.
 func (s *Store) UpdateMetadataSource(ctx context.Context, src MetadataSource) (MetadataSource, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	src.ID = strings.TrimSpace(src.ID)
 	var id string
 	if err := tx.QueryRowContext(ctx, "SELECT id FROM metadata_sources WHERE id=?", src.ID).Scan(&id); err != nil {
@@ -510,21 +514,22 @@ func (s *Store) UpdateMetadataSource(ctx context.Context, src MetadataSource) (M
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	return saved, tx.Commit()
+	return saved, mtx.Commit()
 }
 
 // UpsertMetadataSource creates or updates a metadata source record.
 func (s *Store) UpsertMetadataSource(ctx context.Context, src MetadataSource) (MetadataSource, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	saved, err := upsertMetadataSource(ctx, tx, src)
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	return saved, tx.Commit()
+	return saved, mtx.Commit()
 }
 
 func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (MetadataSource, error) {
@@ -695,11 +700,12 @@ func (s *Store) UpdateMetadataSourceConfig(
 		normAuto = defaultAutoUpdate
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	previous, err := metadataSourceChainVersion(ctx, tx, id)
 	if err != nil {
 		return MetadataSource{}, err
@@ -740,7 +746,7 @@ WHERE id=?`,
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	return src, tx.Commit()
+	return src, mtx.Commit()
 }
 
 // UpdateMetadataSourceSyncState patches synchronization/index status fields on an existing metadata source.
@@ -812,11 +818,12 @@ func (s *Store) UpdateMetadataSourceSyncState(
 	sets = append(sets, "updated_at=?")
 	args = append(args, nowText(), id)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	previous, err := metadataSourceChainVersion(ctx, tx, id)
 	if err != nil {
 		return MetadataSource{}, err
@@ -836,7 +843,7 @@ func (s *Store) UpdateMetadataSourceSyncState(
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	return src, tx.Commit()
+	return src, mtx.Commit()
 }
 
 // DeleteMetadataSource removes a metadata source and cleans up library_metadata_sources references atomically.
@@ -851,11 +858,12 @@ func (s *Store) DeleteMetadataSourceWithDictionary(ctx context.Context, id, dict
 	if id == "" {
 		return false, sql.ErrNoRows
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	if err := markLibrariesUsingSourceChainChanged(ctx, tx, "= ?", id, "delete"); err != nil {
 		return false, err
@@ -890,7 +898,7 @@ DELETE FROM metadata_sources AS d WHERE d.id=?1 AND d.kind='tag_dictionary' AND 
 	if affected, _ := res.RowsAffected(); affected == 0 {
 		return false, sql.ErrNoRows
 	}
-	return removedDictionary, tx.Commit()
+	return removedDictionary, mtx.Commit()
 }
 
 // ListLibraryMetadataSources returns the ordered metadata fallback chain configured for a library.
@@ -928,11 +936,12 @@ func (s *Store) SetLibraryMetadataSources(ctx context.Context, libraryID string,
 	cleanIDs := cleanStringSliceCaseSensitive(sourceIDs)
 	cleanIDsJSON, _ := json.Marshal(cleanIDs)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var unchanged bool
 	if err := tx.QueryRowContext(ctx, `
@@ -973,7 +982,7 @@ VALUES(?,?,?,1)`)
 	if err := markLibraryMetadataChainChanged(ctx, tx, libraryID, version); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 // ListAllLibraryMetadataChains loads all per-library metadata fallback chains in a single query.

@@ -130,11 +130,12 @@ func (s *Store) DeleteUserDevice(ctx context.Context, userID, deviceID string) e
 	if deviceID == "" {
 		return ErrInvalidDeviceID
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	result, err := tx.ExecContext(ctx, `DELETE FROM user_devices WHERE user_id=? AND device_id=?`, userID, deviceID)
 	if err != nil {
@@ -150,5 +151,5 @@ func (s *Store) DeleteUserDevice(ctx context.Context, userID, deviceID string) e
 	if _, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET device_id='' WHERE user_id=? AND device_id=?`, userID, deviceID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }

@@ -1,0 +1,286 @@
+package io.github.xjogger.fakekomga115
+
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.os.Bundle
+import android.os.Looper
+import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.reader.data.ProgressUpdate
+import io.github.xjogger.fakekomga115.reader.data.ReaderBook
+import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
+import io.github.xjogger.fakekomga115.reader.viewer.ViewerSpec
+import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
+import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.shell.ServerOrigin
+import org.json.JSONArray
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "zh-rCN-w393dp-h820dp-notnight-mdpi")
+class NativeReaderLifecycleTest {
+    private lateinit var server: LocalTestHttpServer
+    private lateinit var origin: ServerOrigin
+    private val usersMeCalls = AtomicInteger(0)
+    private val parallelOpenLatch = CountDownLatch(4)
+    private var enforceParallelOpen = false
+
+    @Before
+    fun setUp() {
+        CookieManager.getInstance().removeAllCookies(null)
+        shadowOf(Looper.getMainLooper()).idle()
+        RuntimeEnvironment.getApplication()
+            .getSharedPreferences("reader_progress_queue", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        usersMeCalls.set(0)
+        enforceParallelOpen = false
+
+        val samplePng = pngBytes(400, 800)
+        server = LocalTestHttpServer { req ->
+            if (enforceParallelOpen && req.path in setOf(
+                    "/api/v1/books/b1",
+                    "/api/v1/books/b1/pages",
+                    "/api/v1/series/s1",
+                    "/api/v1/client-settings/user/list",
+                )
+            ) {
+                parallelOpenLatch.countDown()
+                check(parallelOpenLatch.await(5, TimeUnit.SECONDS)) {
+                    "Expected book/pages/series/settings to be fetched in parallel, stuck on ${req.path}"
+                }
+            }
+            when {
+                req.path == "/api/v1/users/me" -> {
+                    usersMeCalls.incrementAndGet()
+                    json(200, """{"id":"reader-life","roles":["USER"]}""")
+                }
+                req.path == "/api/v1/series/s1" -> json(
+                    200,
+                    """{"id":"s1","name":"测试系列","metadata":{"title":"测试系列","readingDirection":"LEFT_TO_RIGHT"}}""",
+                ).setHeader("X-FK115-Reading-Direction-Explicit", "1")
+                req.path == "/api/v1/client-settings/user/list" -> json(200, """{}""")
+                req.path == "/admin/api/me" -> json(404, """{"error":"NOT_FOUND"}""")
+                req.path == "/api/v1/books/b1" -> json(
+                    200,
+                    """{"id":"b1","seriesId":"s1","name":"Vol01.cbz","metadata":{"title":"第一卷","number":"1"}}""",
+                )
+                req.path == "/api/v1/books/b1/pages" -> json(
+                    200,
+                    """[
+                        {"number":1,"width":400,"height":800,"sizeBytes":${samplePng.size}},
+                        {"number":2,"width":400,"height":800,"sizeBytes":${samplePng.size}}
+                    ]""",
+                )
+                req.path == "/api/v1/books/b1/next" -> json(
+                    200,
+                    """{"id":"b2","seriesId":"s1","name":"Vol02.cbz","metadata":{"title":"第二卷","number":"2"}}""",
+                )
+                req.path == "/api/v1/books/b2" -> json(
+                    200,
+                    """{"id":"b2","seriesId":"s1","name":"Vol02.cbz","metadata":{"title":"第二卷","number":"2"}}""",
+                )
+                req.path == "/api/v1/books/b2/pages" -> json(
+                    200,
+                    """[{"number":1,"width":400,"height":800,"sizeBytes":${samplePng.size}}]""",
+                )
+                req.path.startsWith("/api/v1/books/") && req.path.contains("/pages/") ->
+                    LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/png")
+                        .body(samplePng)
+                req.path.endsWith("/read-progress") && req.method == "PATCH" ->
+                    LocalTestHttpServer.Response(204, "No Content")
+                else -> json(404, """{"error":"NOT_FOUND"}""")
+            }
+        }
+        origin = ServerOrigin.parse(server.url())
+        CookieManager.getInstance().setCookie(origin.url, "fk115_session=life-${UUID.randomUUID()}; Path=/")
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @After
+    fun tearDown() {
+        server.close()
+        CookieManager.getInstance().removeAllCookies(null)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun manifestDeclaresUiModeAndSmallestScreenSizeConfigChangesForNativeReader() {
+        val app = RuntimeEnvironment.getApplication()
+        val info = app.packageManager.getActivityInfo(
+            ComponentName(app, NativeReaderActivity::class.java),
+            0,
+        )
+        assertTrue(
+            "NativeReaderActivity must handle uiMode configChanges",
+            (info.configChanges and ActivityInfo.CONFIG_UI_MODE) != 0,
+        )
+        assertTrue(
+            "NativeReaderActivity must handle smallestScreenSize configChanges",
+            (info.configChanges and ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE) != 0,
+        )
+    }
+
+    @Test
+    fun openBookFetchesMetadataInParallelAndReusesIdentityAcrossNextVolume() {
+        enforceParallelOpen = true
+        Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
+            val activity = controller.setup().get()
+            waitUntil { viewerSpecOf(activity) != null }
+            assertEquals("Expected parallel barrier to open", 0L, parallelOpenLatch.count)
+            assertEquals(1, usersMeCalls.get())
+
+            // Advancing to the next volume must reuse api.userId without another /users/me RTT.
+            activity.transition(forward = true)
+            waitUntil { currentBookIdOf(activity) == "b2" && viewerSpecOf(activity) != null }
+            assertEquals("Second volume must reuse known identity", 1, usersMeCalls.get())
+        }
+    }
+
+    @Test
+    fun darkModeAndFoldableConfigChangesPreservePageStoreCacheAndCurrentPage() {
+        Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
+            val activity = controller.setup().get()
+            waitUntil { viewerSpecOf(activity) != null }
+
+            val storeBefore = fieldOf<ReaderPageStore>(activity, "store")
+            val storeDir = fieldOf<File>(storeBefore, "directory")
+            assertTrue(storeDir.isDirectory)
+            assertFalse(viewerSpecOf(activity)!!.doublePages)
+
+            // Toggle system night mode + unfold foldable (smallestScreenWidthDp >= 600).
+            val nextConfig = Configuration(activity.resources.configuration).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_YES
+                smallestScreenWidthDp = 640
+            }
+            controller.configurationChange(nextConfig)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(activity.isDestroyed)
+            assertSame(storeBefore, fieldOf<ReaderPageStore>(activity, "store"))
+            assertTrue("Page store temp directory must remain intact", storeDir.isDirectory)
+            assertTrue("Unfolding to >=600dp should enable doublePages under AUTO spread", viewerSpecOf(activity)!!.doublePages)
+        }
+    }
+
+    @Test
+    fun onSaveInstanceStatePersistsAndRestoresChangedBooksList() {
+        val savedBundle = Bundle()
+        Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
+            val activity = controller.setup().get()
+            waitUntil { viewerSpecOf(activity) != null }
+
+            val progress = checkNotNull(fieldOf<ReaderProgress?>(activity, "progress"))
+            progress.restoreSaved(
+                listOf(
+                    ProgressUpdate(ReaderBook("b0", "s1", "Vol 0", "0", 12), page = 12, total = 24, completed = false),
+                ),
+            )
+            controller.saveInstanceState(savedBundle)
+        }
+
+        assertNotNull(savedBundle.getString("changedProgress"))
+        assertEquals("reader-life", savedBundle.getString("userId"))
+
+        // Recreate activity from savedInstanceState and verify changed list survives into RESULT_OK.
+        Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { recreated ->
+            val activity = recreated.create(savedBundle).start().resume().visible().get()
+            waitUntil { viewerSpecOf(activity) != null }
+            activity.finish()
+            waitUntil { activity.isFinishing }
+
+            val shadow = shadowOf(activity)
+            assertEquals(Activity.RESULT_OK, shadow.resultCode)
+            val result = checkNotNull(shadow.resultIntent)
+            val progressJson = checkNotNull(result.getStringExtra("progress"))
+            val entries = JSONArray(progressJson)
+            assertTrue(entries.length() >= 1)
+            val restoredIds = (0 until entries.length()).map { entries.getJSONObject(it).getString("bookId") }
+            assertTrue("Restored changed list must include b0: $restoredIds", restoredIds.contains("b0"))
+            assertEquals("reader-life", result.getStringExtra("userId"))
+        }
+    }
+
+    private fun launchIntent(bookId: String): Intent {
+        val session = ReaderPreferences.Session(origin, false)
+        return Intent(RuntimeEnvironment.getApplication(), NativeReaderActivity::class.java)
+            .putExtra("origin", origin.url)
+            .putExtra("local", false)
+            .putExtra("sessionKey", session.key)
+            .putExtra("seriesId", "s1")
+            .putExtra("bookId", bookId)
+            .putExtra("page", 1)
+            .putExtra("incognito", false)
+            .putExtra("einkMode", false)
+    }
+
+    private fun viewerSpecOf(activity: NativeReaderActivity): ViewerSpec? {
+        val method = NativeReaderActivity::class.java.getDeclaredMethod("getViewerSpec")
+        method.isAccessible = true
+        return method.invoke(activity) as? ViewerSpec
+    }
+
+    private fun currentBookIdOf(activity: NativeReaderActivity): String? {
+        val method = NativeReaderActivity::class.java.getDeclaredMethod("getBook")
+        method.isAccessible = true
+        return (method.invoke(activity) as? ReaderBook)?.id
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> fieldOf(target: Any, name: String): T {
+        val field = target.javaClass.getDeclaredField(name)
+        field.isAccessible = true
+        return field.get(target) as T
+    }
+
+    private fun waitUntil(timeoutSeconds: Long = 8, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+        val looper = shadowOf(Looper.getMainLooper())
+        while (System.nanoTime() < deadline) {
+            looper.idleFor(25, TimeUnit.MILLISECONDS)
+            if (condition()) return
+            Thread.sleep(20)
+        }
+        assertTrue("Condition was not satisfied within ${timeoutSeconds}s", condition())
+    }
+
+    private fun json(status: Int, body: String): LocalTestHttpServer.Response =
+        LocalTestHttpServer.Response(status, if (status == 200) "OK" else "Error")
+            .setHeader("Content-Type", "application/json; charset=utf-8")
+            .body(body)
+
+    private fun pngBytes(width: Int, height: Int): ByteArray {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        return try {
+            val out = ByteArrayOutputStream()
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
+            out.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
+    }
+}

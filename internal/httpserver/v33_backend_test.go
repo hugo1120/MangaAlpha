@@ -400,7 +400,7 @@ func TestV33PersonalHiddenLibrariesAcrossClients(t *testing.T) {
 		"/opds/v1.2/books/read-hidden/thumbnail", "/opds/v1.2/books/read-hidden/pages/1", suwayomiBook + "/page/1", suwayomiSeries + "/thumbnail",
 	} {
 		wantCache := "private, no-store"
-		if strings.HasPrefix(path, "/api/v1/") && strings.HasSuffix(path, "/thumbnail") {
+		if strings.HasSuffix(path, "/thumbnail") {
 			wantCache = "private, no-cache"
 		}
 		if cacheControl := get(path).Header().Get("Cache-Control"); cacheControl != wantCache {

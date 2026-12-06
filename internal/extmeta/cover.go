@@ -93,9 +93,11 @@ type CoverService struct {
 
 	flight singleflight.Group
 
-	mu       sync.Mutex
-	circuits map[string]*circuitState
-	negCache map[string]negativeEntry
+	mu             sync.Mutex
+	proxyClient    *http.Client
+	proxyClientURL string
+	circuits       map[string]*circuitState
+	negCache       map[string]negativeEntry
 }
 
 // NewCoverService creates a CoverService storing thumbnails under
@@ -254,7 +256,9 @@ func (c *CoverService) GetOrFetch(ctx context.Context, sourceID, entryID, coverU
 	}
 
 	flightKey := sourceID + "\x00" + entryID + "\x00" + coverURL
-	val, err, _ := c.flight.Do(flightKey, func() (any, error) {
+	resCh := c.flight.DoChan(flightKey, func() (any, error) {
+		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+		defer cancel()
 		if data, ok := c.readCachedFromDisk(sourceID, entryID, coverURL); ok {
 			return data, nil
 		}
@@ -269,20 +273,62 @@ func (c *CoverService) GetOrFetch(ctx context.Context, sourceID, entryID, coverU
 		select {
 		case c.sem <- struct{}{}:
 			defer func() { <-c.sem }()
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-dlCtx.Done():
+			return nil, dlCtx.Err()
 		}
 
-		if err := c.limiter.Wait(ctx); err != nil {
+		if err := c.limiter.Wait(dlCtx); err != nil {
 			return nil, err
 		}
 
-		return c.fetchValidateAndCache(ctx, sourceID, entryID, coverURL, circuitKey, negKey)
+		return c.fetchValidateAndCache(dlCtx, sourceID, entryID, coverURL, circuitKey, negKey)
 	})
-	if err != nil {
-		return CoverData{}, err
+	select {
+	case <-ctx.Done():
+		return CoverData{}, ctx.Err()
+	case res := <-resCh:
+		if res.Err != nil {
+			return CoverData{}, res.Err
+		}
+		return res.Val.(CoverData), nil
 	}
-	return val.(CoverData), nil
+}
+
+func (c *CoverService) httpClientForProxy(proxy string) *http.Client {
+	proxy = strings.TrimSpace(proxy)
+	c.mu.Lock()
+	if c.proxyClient != nil && c.proxyClientURL == proxy {
+		client := c.proxyClient
+		c.mu.Unlock()
+		return client
+	}
+	client := NewSafeHTTPClient(proxy, 20*time.Second)
+	prev := c.proxyClient
+	c.proxyClient = client
+	c.proxyClientURL = proxy
+	c.mu.Unlock()
+	if prev != nil {
+		prev.CloseIdleConnections()
+	}
+	return client
+}
+
+// CloseIdleConnections releases idle outbound HTTP connections held by CoverService.
+func (c *CoverService) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	proxyClient := c.proxyClient
+	c.proxyClient = nil
+	c.proxyClientURL = ""
+	c.mu.Unlock()
+	if proxyClient != nil {
+		proxyClient.CloseIdleConnections()
+	}
+	if c.client != nil {
+		c.client.CloseIdleConnections()
+	}
 }
 
 func (c *CoverService) fetchValidateAndCache(
@@ -301,8 +347,7 @@ func (c *CoverService) fetchValidateAndCache(
 	var proxy string
 	if c.proxyURLProvider != nil {
 		proxy = c.proxyURLProvider(ctx)
-		client = NewSafeHTTPClient(proxy, 20*time.Second)
-		defer client.CloseIdleConnections()
+		client = c.httpClientForProxy(proxy)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

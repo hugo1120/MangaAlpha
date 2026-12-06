@@ -363,34 +363,42 @@ func (e *epubService) probeAndPersist(
 
 	readerAt, actualSize, err := e.open(ctx, book)
 	if err != nil {
-		diagnostics.Default().Record(diagnostics.Event{
-			Level:         diagnostics.LevelError,
-			Component:     "archive",
-			Stage:         "archive_index",
-			Action:        "open",
-			Code:          diagnostics.ClassifyError(err),
-			DurationMs:    time.Since(started).Milliseconds(),
-			CorrelationID: book.ID,
-			Detail:        err.Error(),
-			Meta:          map[string]any{"format": formatEPUB},
-		})
+		if !errors.Is(err, context.Canceled) {
+			diagnostics.Default().Record(diagnostics.Event{
+				Level:         diagnostics.LevelError,
+				Component:     "archive",
+				Stage:         "archive_index",
+				Action:        "open",
+				Code:          diagnostics.ClassifyError(err),
+				DurationMs:    time.Since(started).Milliseconds(),
+				CorrelationID: book.ID,
+				Detail:        err.Error(),
+				Meta:          map[string]any{"format": formatEPUB},
+			})
+		}
 		return epubIndexRecord{}, nil, err
 	}
 	defer readerAt.Close()
+	if actualSize > 0 && actualSize != book.Size {
+		book.Size = actualSize
+		version = bookVersion(book)
+	}
 
 	dir, err := loadEPUBDirectory(comicInfoKey{book.ID, version}, readerAt, actualSize)
 	if err != nil {
-		diagnostics.Default().Record(diagnostics.Event{
-			Level:         diagnostics.LevelError,
-			Component:     "archive",
-			Stage:         "archive_index",
-			Action:        "parse_epub",
-			Code:          diagnostics.ClassifyError(err),
-			DurationMs:    time.Since(started).Milliseconds(),
-			CorrelationID: book.ID,
-			Detail:        err.Error(),
-			Meta:          map[string]any{"format": formatEPUB, "sizeBytes": actualSize},
-		})
+		if !errors.Is(err, context.Canceled) {
+			diagnostics.Default().Record(diagnostics.Event{
+				Level:         diagnostics.LevelError,
+				Component:     "archive",
+				Stage:         "archive_index",
+				Action:        "parse_epub",
+				Code:          diagnostics.ClassifyError(err),
+				DurationMs:    time.Since(started).Milliseconds(),
+				CorrelationID: book.ID,
+				Detail:        err.Error(),
+				Meta:          map[string]any{"format": formatEPUB, "sizeBytes": actualSize},
+			})
+		}
 		return epubIndexRecord{}, nil, err
 	}
 
@@ -755,6 +763,9 @@ func (e *epubService) readMetadata(ctx context.Context, book database.Book) (epu
 		return epubMetadata{}, err
 	}
 	defer readerAt.Close()
+	if actualSize > 0 && actualSize != book.Size {
+		book.Size = actualSize
+	}
 
 	key := comicInfoKey{book.ID, bookVersion(book)}
 	dir, ok := e.findDirectory(key)
@@ -779,6 +790,9 @@ func (e *epubService) readCoverImage(ctx context.Context, book database.Book) ([
 		return nil, err
 	}
 	defer readerAt.Close()
+	if actualSize > 0 && actualSize != book.Size {
+		book.Size = actualSize
+	}
 
 	key := comicInfoKey{book.ID, bookVersion(book)}
 	dir, ok := e.findDirectory(key)
@@ -835,9 +849,12 @@ func (e *epubService) readIndexedPage(
 	entry PageEntry,
 	pageNumber, total int,
 ) (PageData, error) {
-	maxPageSize := int64(50 << 20)
+	maxPageSize := int64(100 << 20)
 	if e.store != nil {
-		maxPageSize = e.store.Int64Setting(ctx, "max_page_size_bytes", 50<<20)
+		maxPageSize = e.store.Int64Setting(ctx, "max_page_size", 100<<20)
+	}
+	if maxPageSize <= 0 {
+		maxPageSize = 100 << 20
 	}
 	loader := func(loadCtx context.Context) ([]byte, error) {
 		if entry.CompressedSize > uint64(maxPageSize) || entry.UncompressedSize > uint64(maxPageSize) ||
@@ -849,6 +866,9 @@ func (e *epubService) readIndexedPage(
 			return nil, err
 		}
 		defer readerAt.Close()
+		if size > 0 && size != book.Size {
+			book.Size = size
+		}
 
 		key := comicInfoKey{book.ID, bookVersion(book)}
 		dir, ok := e.findDirectory(key)
@@ -890,6 +910,9 @@ func (e *epubService) readIndexedPage(
 		} else {
 			offset, err = dir.source.dataOffset(file, readerAt)
 			if err != nil {
+				if isTransportOrContextError(err) {
+					return nil, err
+				}
 				return nil, fmt.Errorf("%w: data offset for %s: %v", ErrInvalidEPUB, entry.Name, err)
 			}
 		}
@@ -957,14 +980,21 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 	if size < 22 {
 		return epubDirectory{}, ErrInvalidEPUB
 	}
+	tracker := &trackingReaderAt{base: source}
 	tailLen := min(epubTailReadBytes, size)
 	tailStart := size - tailLen
 	tailBuf := make([]byte, tailLen)
-	if err := readFullAt(source, tailBuf, tailStart); err != nil {
+	if err := readFullAt(tracker, tailBuf, tailStart); err != nil {
+		if isTransportOrContextError(err) {
+			return epubDirectory{}, err
+		}
+		if tErr := tracker.transportErr(); tErr != nil {
+			return epubDirectory{}, tErr
+		}
 		return epubDirectory{}, fmt.Errorf("%w: read tail: %v", ErrInvalidEPUB, err)
 	}
 
-	bufReader := &tailBufferedReaderAt{base: source, bufStart: tailStart, buf: tailBuf}
+	bufReader := &tailBufferedReaderAt{base: tracker, bufStart: tailStart, buf: tailBuf}
 
 	eocdRel := findEOCD(tailBuf)
 	if eocdRel < 0 {
@@ -1014,7 +1044,13 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 			return epubDirectory{}, fmt.Errorf("%w: central directory span too large", ErrInvalidEPUB)
 		}
 		combined := make([]byte, missing+int64(len(bufReader.buf)))
-		if err := readFullAt(source, combined[:missing], actualCDStart); err != nil {
+		if err := readFullAt(tracker, combined[:missing], actualCDStart); err != nil {
+			if isTransportOrContextError(err) {
+				return epubDirectory{}, err
+			}
+			if tErr := tracker.transportErr(); tErr != nil {
+				return epubDirectory{}, tErr
+			}
 			return epubDirectory{}, fmt.Errorf("%w: read central directory: %v", ErrInvalidEPUB, err)
 		}
 		copy(combined[missing:], bufReader.buf)
@@ -1026,11 +1062,26 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 	reader, err := zip.NewReader(wrapped, size)
 	wrapped.ReaderAt = nil
 	if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
+		if isTransportOrContextError(err) {
+			return epubDirectory{}, err
+		}
+		if tErr := tracker.transportErr(); tErr != nil {
+			return epubDirectory{}, tErr
+		}
 		return epubDirectory{}, fmt.Errorf("%w: %v", ErrInvalidEPUB, err)
 	}
 
 	cdBytes := bufReader.buf[actualCDStart-bufReader.bufStart : actualCDStart-bufReader.bufStart+int64(cdSize)]
 	offsets, extraLens := parseCDLocalOffsets(cdBytes, len(reader.File), cdRecords, baseOffset)
+	if len(offsets) == len(reader.File) {
+		localOffsets := make(map[*zip.File]int64, len(reader.File))
+		for i, f := range reader.File {
+			if offsets[i] >= 0 {
+				localOffsets[f] = offsets[i]
+			}
+		}
+		wrapped.localOffsets = localOffsets
+	}
 
 	byPath := make(map[string]int, len(reader.File))
 	byLower := make(map[string]int, len(reader.File))
@@ -1246,7 +1297,10 @@ func readEntriesCoalescedOptional(
 		for _, r := range reqs {
 			off, err := dir.source.dataOffset(r.file, readerAt)
 			if err != nil {
-				dErr := fmt.Errorf("%w: data offset: %v", ErrInvalidEPUB, err)
+				dErr := err
+				if !isTransportOrContextError(err) {
+					dErr = fmt.Errorf("%w: data offset: %v", ErrInvalidEPUB, err)
+				}
 				if r.optional {
 					optErrs[r.idx] = dErr
 					continue

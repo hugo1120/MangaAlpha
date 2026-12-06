@@ -27,7 +27,7 @@ MangaAlpha 内置了管理员强鉴权、登录限流、Argon2id 防 OOM 并发�
 4. **反代转发、缓存隔离与 Kobo 必配项**
    - 透传 `Host`、`X-Real-IP`、`X-Forwarded-For`、`X-Forwarded-Proto`。Nginx 使用 `$http_host` 保留客户端请求中的公网端口，供同源写请求校验。
    - 对实时同步事件流 **`/api/v1/sse/`** 关闭代理缓冲并调大读超时（例如 `3600s`），避免 Mihon / Koharia 或多标签页实时推送频繁断连（MangaAlpha 已自带 `X-Accel-Buffering: no`，但 Nginx / NPM 仍建议显式放宽超时）。
-   - **静态哈希资产与受保护资源缓存区分**：内容哈希前端资产（`/ui/app.js?v=<hash>`、`/ui/app.css?v=<hash>` 与 `/reader/assets/*`）响应 `Cache-Control: public, max-age=31536000, immutable`；受权限保护的封面、正文页图与 Kobo 下载由应用按用户和 NSFW 权限动态返回 `private, max-age=300, must-revalidate` + `ETag`、`private, no-cache` + `ETag` 或 `private, no-store`，**切勿在反代或 CDN 启用通用静态资源缓存覆盖应用响应头**。
+   - **静态哈希资产与受保护资源缓存区分**：内容哈希前端资产（`/ui/app.js?v=<hash>`、`/ui/app.css?v=<hash>` 与 `/reader/assets/*`）响应 `Cache-Control: public, max-age=31536000, immutable`；受权限保护的封面、正文页图与 Kobo 下载由应用按用户和 NSFW 权限动态返回 `private, max-age=86400, must-revalidate` + `ETag`、`private, no-cache` + `ETag` 或 `private, no-store`，**切勿在反代或 CDN 启用通用静态资源缓存覆盖应用响应头**。
    - **Kobo 无线同步与 `/kobo-send` 上传注意事项**：
      - 反代必须正确透传 `Host` 与 `X-Forwarded-Proto`（或在「管理后台 → 系统设置」显式填写外部 HTTPS 地址 `kobo_base_url`），确保生成 `https://...` 的 Kobo 下载与封面链接；
      - `/kobo/{token}/...` 首次下载漫画会按需触发 KePub 转换，大卷耗时较长，建议将反代读/写超时设至 `300s`（或先在网页收藏夹/阅读列表点击「预先转换」预热缓存）；
@@ -159,7 +159,7 @@ server {
    - **Forward Hostname / IP**：宿主机 IP 或同网络容器名 `fake-komga-115`
    - **Forward Port**：`25600`
    - 勾选 **Block Common Exploits**（可开启）
-   - **不要**开启 Cache Assets（MangaAlpha 已对内容哈希静态资产返回 `public, max-age=31536000, immutable`，并对受权限保护的封面、正文页图与 `/kobo/` 精细下发 `private, max-age=300, must-revalidate`、`private, no-cache` 或 `private, no-store`，强制开启 CDN/反代资源缓存可能引发跨账号串图或权限变更不生效）
+   - **不要**开启 Cache Assets（MangaAlpha 已对内容哈希静态资产返回 `public, max-age=31536000, immutable`，并对受权限保护的封面、正文页图与 `/kobo/` 精细下发 `private, max-age=86400, must-revalidate`、`private, no-cache` 或 `private, no-store`，强制开启 CDN/反代资源缓存可能引发跨账号串图或权限变更不生效）
 2. **SSL 标签页**
    - 申请 Let's Encrypt 证书，勾选 **Force SSL**、**HTTP/2 Support**（稳定后可按需勾选 HSTS）。
 3. **Advanced 标签页 → Custom Nginx Configuration**（补充 SSE 长超时、`/kobo-send` 上传上限与 `/kobo/` 超时/日志脱敏）：

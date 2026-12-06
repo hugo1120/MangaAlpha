@@ -56,9 +56,12 @@ type App struct {
 	store      *database.Store
 	scanner    *scanner.Manager
 	pipelines  *pipeline.Manager
+	thumbs     *thumbnail.Service
 	covers     *thumbnail.BatchManager
 	tasks      *maintenance.Manager
+	cache      *cache.Manager
 	archive    *archive.Service
+	webdavMgr  *webdav.Manager
 	Kobo       *kobo.Service
 	bangumi    *bangumi.Service
 	metadata   *extmeta.Manager
@@ -136,6 +139,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	bangumiService, err := bangumi.NewService(store, filepath.Join(dataDir, "bangumi"), options.Logger)
 	if err != nil {
 		archiveService.Close()
+		_ = cacheManager.Close()
 		scanManager.Close()
 		store.Close()
 		return nil, err
@@ -147,6 +151,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if err != nil {
 		_ = bangumiService.Close()
 		archiveService.Close()
+		_ = cacheManager.Close()
 		scanManager.Close()
 		store.Close()
 		return nil, err
@@ -204,8 +209,10 @@ func New(ctx context.Context, options Options) (*App, error) {
 		})
 	}
 	if err != nil {
+		thumbnailService.Close()
 		_ = bangumiService.Close()
 		archiveService.Close()
+		_ = cacheManager.Close()
 		scanManager.Close()
 		store.Close()
 		return nil, err
@@ -213,8 +220,10 @@ func New(ctx context.Context, options Options) (*App, error) {
 	koboService, err := kobo.NewService(ctx, dataDir, store, archiveService)
 	if err != nil {
 		metadataManager.Close()
+		thumbnailService.Close()
 		_ = bangumiService.Close()
 		archiveService.Close()
+		_ = cacheManager.Close()
 		scanManager.Close()
 		store.Close()
 		return nil, fmt.Errorf("init Kobo service: %w", err)
@@ -222,7 +231,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	store.SetImportedCoverCleanup(metadataManager.RemoveUnusedImportedCovers)
 	thumbnailService.SetExternalCoverFetcher(metadataManager.FetchCover)
 	publicCovers := rate.NewLimiter(12, 8)
-	publicCoverFetcher := newPublicBangumiCoverFetcher()
+	publicCoverFetcher := newPublicBangumiCoverFetcherWithTransport(bangumiService.SharedTransport)
 	thumbnailService.SetPublicBangumiCoverFetcher(func(ctx context.Context, coverURL string, subjectID int64) ([]byte, error) {
 		if err := publicCovers.Wait(ctx); err != nil {
 			return nil, err
@@ -278,7 +287,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	bangumiService.StartLegacyArchiveAutoUpgrade(5 * time.Second)
 	return &App{
 		server: server, httpSrv: handler, rawHandler: rawHandler, store: store, scanner: scanManager, pipelines: pipelineManager,
-		covers: coverManager, tasks: maintenanceManager, archive: archiveService, bangumi: bangumiService,
+		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, bangumi: bangumiService,
 		updater: updaterService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
 		publicCov: publicCoverFetcher, Kobo: koboService,
 	}, nil
@@ -595,11 +604,18 @@ func (a *App) closeResources() error {
 	}
 	a.tasks.Close()
 	a.covers.Close()
+	if a.thumbs != nil {
+		a.thumbs.Close()
+	}
 	a.scanner.Close()
 	if a.Kobo != nil {
 		a.Kobo.Close()
 	}
 	a.archive.Close()
+	var cacheErr error
+	if a.cache != nil {
+		cacheErr = a.cache.Close()
+	}
 	if a.updater != nil {
 		a.updater.Close()
 	}
@@ -610,21 +626,41 @@ func (a *App) closeResources() error {
 	if a.publicCov != nil {
 		a.publicCov.closeIdleConnections()
 	}
-	return errors.Join(bgmErr, a.store.Close())
+	if a.webdavMgr != nil {
+		a.webdavMgr.Close()
+	}
+	return errors.Join(bgmErr, cacheErr, a.store.Close())
 }
 
 type publicBangumiCoverFetcher struct {
-	mu         sync.Mutex
-	proxy      string
-	client     *http.Client
-	newClient  func(proxy string) *http.Client
-	retryWaits []time.Duration
-	wait       func(context.Context, time.Duration) error
+	mu              sync.Mutex
+	proxy           string
+	client          *http.Client
+	newClient       func(proxy string) *http.Client
+	sharedTransport func(proxy string) (*http.Transport, error)
+	retryWaits      []time.Duration
+	wait            func(context.Context, time.Duration) error
 }
 
+type errorRoundTripper struct{ err error }
+
+func (e errorRoundTripper) RoundTrip(*http.Request) (*http.Response, error) { return nil, e.err }
+
 func newPublicBangumiCoverFetcher() *publicBangumiCoverFetcher {
+	return newPublicBangumiCoverFetcherWithTransport(nil)
+}
+
+func newPublicBangumiCoverFetcherWithTransport(sharedTransport func(proxy string) (*http.Transport, error)) *publicBangumiCoverFetcher {
 	return &publicBangumiCoverFetcher{
+		sharedTransport: sharedTransport,
 		newClient: func(proxy string) *http.Client {
+			if sharedTransport != nil {
+				tr, err := sharedTransport(proxy)
+				if err != nil {
+					return &http.Client{Timeout: 20 * time.Second, Transport: errorRoundTripper{err: err}}
+				}
+				return &http.Client{Timeout: 20 * time.Second, Transport: tr}
+			}
 			return extmeta.NewSafeHTTPClient(proxy, 20*time.Second)
 		},
 		retryWaits: []time.Duration{250 * time.Millisecond, 600 * time.Millisecond},
@@ -675,7 +711,7 @@ func (f *publicBangumiCoverFetcher) httpClient(proxy string) *http.Client {
 	f.proxy = proxy
 	f.client = client
 	f.mu.Unlock()
-	if prev != nil {
+	if prev != nil && prev.Transport != client.Transport {
 		prev.CloseIdleConnections()
 	}
 	return client
@@ -725,7 +761,7 @@ func (f *publicBangumiCoverFetcher) fetch(ctx context.Context, proxy, coverURL s
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if errors.Is(err, extmeta.ErrInvalidProxyURL) || errors.Is(err, extmeta.ErrInvalidURL) {
+			if errors.Is(err, extmeta.ErrInvalidProxyURL) || errors.Is(err, extmeta.ErrInvalidURL) || errors.Is(err, bangumi.ErrInvalidProxyURL) {
 				return nil, err
 			}
 			lastErr = err

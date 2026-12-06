@@ -50,11 +50,12 @@ func (s *Store) SaveArchivePasswordBinding(ctx context.Context, book Book, passw
 		return errors.New("book ID and password are required")
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var passwordID string
 	err = tx.QueryRowContext(ctx, `SELECT id FROM archive_passwords WHERE password=?`, password).Scan(&passwordID)
@@ -109,7 +110,7 @@ WHERE NOT EXISTS (
 )`); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 // ArchivePasswordCandidatesForBook returns deduplicated remembered passwords ordered by:
@@ -395,11 +396,12 @@ func (s *Store) DeleteArchivePassword(ctx context.Context, passwordID string) ([
 	if strings.TrimSpace(passwordID) == "" {
 		return nil, sql.ErrNoRows
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	rows, err := tx.QueryContext(ctx, `SELECT book_id FROM archive_password_bindings WHERE password_id=?`, passwordID)
 	if err != nil {
@@ -436,7 +438,7 @@ func (s *Store) DeleteArchivePassword(ctx context.Context, passwordID string) ([
 	if err := deleteZipIndexesTx(ctx, tx, allBookIDs); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return nil, err
 	}
 	if len(allBookIDs) > 0 {
@@ -451,11 +453,12 @@ func (s *Store) DeleteArchivePasswordBinding(ctx context.Context, bookID string)
 	if strings.TrimSpace(bookID) == "" {
 		return nil, sql.ErrNoRows
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	allBookIDs, err := s.expandUnionRelatedBookIDsTx(ctx, tx, []string{bookID})
 	if err != nil {
@@ -487,7 +490,7 @@ WHERE NOT EXISTS (
 	if err := deleteZipIndexesTx(ctx, tx, allBookIDs); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return nil, err
 	}
 	if len(allBookIDs) > 0 {
@@ -499,11 +502,12 @@ WHERE NOT EXISTS (
 // ClearAllArchivePasswords clears all remembered passwords and bindings and invalidates
 // zip_indexes for all previously bound books.
 func (s *Store) ClearAllArchivePasswords(ctx context.Context) ([]string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	rows, err := tx.QueryContext(ctx, `SELECT book_id FROM archive_password_bindings`)
 	if err != nil {
@@ -537,7 +541,7 @@ func (s *Store) ClearAllArchivePasswords(ctx context.Context) ([]string, error) 
 	if err := deleteZipIndexesTx(ctx, tx, allBookIDs); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return nil, err
 	}
 	if len(allBookIDs) > 0 {

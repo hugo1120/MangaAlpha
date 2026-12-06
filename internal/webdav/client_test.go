@@ -1,6 +1,8 @@
 package webdav
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 )
 
 func TestWebDAVPropfindAndRange(t *testing.T) {
@@ -186,5 +189,86 @@ func TestWebDAVRetryStatAndRedirect(t *testing.T) {
 	}
 	if string(got) != "fghij" || rangeCalls != 2 {
 		t.Fatalf("got=%q rangeCalls=%d, want fghij and 2", string(got), rangeCalls)
+	}
+}
+
+func TestManagerEphemeralTestConnectionDoesNotLeakClientsAndUsesExpandedPool(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response></d:multistatus>`))
+	}))
+	defer srv.Close()
+
+	mgr := NewManager()
+	defer mgr.Close()
+
+	// 1. Ephemeral account (ID == "") must NOT be retained in m.clients.
+	ephemeral := database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{BaseURL: srv.URL, RatePerSecond: 100},
+	}
+	if err := mgr.TestConnection(t.Context(), ephemeral); err != nil {
+		t.Fatalf("TestConnection failed: %v", err)
+	}
+	mgr.mu.Lock()
+	count := len(mgr.clients)
+	mgr.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("ephemeral TestConnection leaked %d entries in m.clients", count)
+	}
+
+	// 2. Saved account (ID != "") is pooled with MaxIdleConnsPerHost=16 and cleaned up on RemoveAccount.
+	saved := database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{ID: "wd_saved", BaseURL: srv.URL, RatePerSecond: 100, UpdatedAt: "v1"},
+	}
+	if err := mgr.TestConnection(t.Context(), saved); err != nil {
+		t.Fatalf("saved TestConnection failed: %v", err)
+	}
+	mgr.mu.Lock()
+	rt := mgr.clients["wd_saved"]
+	mgr.mu.Unlock()
+	if rt == nil {
+		t.Fatal("saved account runtime was not cached")
+	}
+	tr, ok := rt.http.Transport.(*http.Transport)
+	if !ok || tr.MaxIdleConns < 64 || tr.MaxIdleConnsPerHost != 16 {
+		t.Fatalf("unexpected WebDAV transport pool: ok=%v MaxIdleConns=%d MaxIdleConnsPerHost=%d", ok, tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	}
+	mgr.RemoveAccount("wd_saved")
+	mgr.mu.Lock()
+	remaining := len(mgr.clients)
+	mgr.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("RemoveAccount left %d clients", remaining)
+	}
+}
+
+func TestWebDAVCanceledContextSuppressesErrorDiagnostic(t *testing.T) {
+	prev := diagnostics.Default()
+	rec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostics.SetDefault(rec)
+	t.Cleanup(func() { diagnostics.SetDefault(prev) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusPartialContent)
+	}))
+	defer srv.Close()
+
+	mgr := NewManager()
+	defer mgr.Close()
+	account := database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{ID: "wd_cancel", BaseURL: srv.URL, RatePerSecond: 100},
+	}
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := mgr.FetchRange(canceledCtx, account, "/", "vol.cbz", 0, 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	for _, ev := range rec.Recent(100) {
+		if ev.Level == diagnostics.LevelError && ev.Component == "webdav" {
+			t.Fatalf("context.Canceled must NOT emit webdav LevelError diagnostic: %+v", ev)
+		}
 	}
 }

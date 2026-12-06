@@ -10,15 +10,6 @@ import (
 
 const createSeriesMetadataExtIndex = `CREATE INDEX IF NOT EXISTS idx_series_metadata_ext ON series_metadata(ext_source_id, ext_entry_id) WHERE ext_source_id <> ''`
 
-const userShowNSFWShelfRevisionTrigger = `
-CREATE TRIGGER IF NOT EXISTS fk115_shelf_users_show_nsfw_update
-AFTER UPDATE OF show_nsfw ON users
-WHEN OLD.show_nsfw IS NOT NEW.show_nsfw AND (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0
-BEGIN
-  UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1;
-END;
-`
-
 const userHiddenLibrariesSchema = `
 CREATE TABLE IF NOT EXISTS user_hidden_libraries (
   user_id TEXT NOT NULL,
@@ -32,15 +23,16 @@ CREATE INDEX IF NOT EXISTS idx_user_hidden_libraries_lib ON user_hidden_librarie
 `
 
 func ensureLowBandwidthPreference(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if err := addColumnIfMissingTx(tx, "users", "low_bandwidth_mode", "INTEGER CHECK(low_bandwidth_mode IN (0, 1))"); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func ensureUserDevices(db *sql.DB) error {
@@ -60,23 +52,25 @@ CREATE TABLE IF NOT EXISTS user_devices (
 }
 
 func ensureUserHiddenLibraries(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if _, err := tx.Exec(userHiddenLibrariesSchema); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func ensureBookProgressWriteOrder(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if _, err := tx.Exec(`
 CREATE TABLE IF NOT EXISTS book_progress_write_order (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -91,15 +85,16 @@ CREATE INDEX IF NOT EXISTS idx_book_progress_order_updated ON book_progress_writ
 `); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func ensureBookMetadataSchema(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if err := addColumnIfMissingTx(tx, "libraries", "oneshots_directory", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
@@ -109,7 +104,7 @@ func ensureBookMetadataSchema(db *sql.DB) error {
 	if _, err := tx.Exec(bookMetadataSchema); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func applyMigrations(db *sql.DB) error {
@@ -238,11 +233,12 @@ func applyMigrations(db *sql.DB) error {
 const readingDirectionMigrationKey = "migration_v362_reading_direction_default_done"
 
 func migrateReadingDirectionDefaults(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	var done bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM settings WHERE key=?)`, readingDirectionMigrationKey).Scan(&done); err != nil || done {
 		return err
@@ -317,17 +313,18 @@ ORDER BY series_id LIMIT ?`, lastID, batchSize)
 	if _, err := tx.Exec(`INSERT INTO settings(key,value,updated_at) VALUES(?,'1',?)`, readingDirectionMigrationKey, nowText()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 const clearBangumiBookTitlesMigrationKey = "migration_v35_clear_bgm_book_titles_done"
 
 func clearLegacyBangumiBookTitles(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	var version string
 	if err := tx.QueryRow(`SELECT coalesce((SELECT value FROM settings WHERE key=?),'')`, clearBangumiBookTitlesMigrationKey).Scan(&version); err != nil || version == "2" {
 		return err
@@ -351,7 +348,7 @@ INSERT INTO settings(key,value,updated_at) VALUES(?,'2',?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, clearBangumiBookTitlesMigrationKey, nowText()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func ensureAuthTables(db *sql.DB) error {
@@ -448,7 +445,21 @@ func ensurePerformanceIndexes(db *sql.DB) error {
 	if exists, err := tableExists(db, "books"); err != nil {
 		return err
 	} else if exists {
-		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_books_library_size ON books(library_id, size)`); err != nil {
+		if _, err := db.Exec(booksPerformanceIndexes); err != nil {
+			return err
+		}
+	}
+	if exists, err := tableExists(db, "zip_indexes"); err != nil {
+		return err
+	} else if exists {
+		if _, err := db.Exec(zipIndexesSummaryIndex); err != nil {
+			return err
+		}
+	}
+	if exists, err := tableExists(db, "book_metadata"); err != nil {
+		return err
+	} else if exists {
+		if _, err := db.Exec(bookMetadataNSFWIndex); err != nil {
 			return err
 		}
 	}
@@ -480,6 +491,7 @@ func ensurePerformanceIndexes(db *sql.DB) error {
 			`CREATE INDEX IF NOT EXISTS idx_series_metadata_bgm_rank ON series_metadata(bgm_rank ASC, series_id, is_nsfw) WHERE bgm_rank > 0`,
 			`CREATE INDEX IF NOT EXISTS idx_series_metadata_bgm_sub ON series_metadata(bgm_subject_id, series_id, bgm_rank, bgm_score) WHERE bgm_subject_id > 0`,
 			`CREATE INDEX IF NOT EXISTS idx_series_metadata_pub_series ON series_metadata(publisher COLLATE NOCASE, series_id)`,
+			seriesMetadataPublisherNSFWIndex,
 			createSeriesMetadataExtIndex,
 		} {
 			if _, err := db.Exec(stmt); err != nil {
@@ -671,11 +683,12 @@ CREATE INDEX IF NOT EXISTS idx_apb_folder ON archive_password_bindings(library_i
 }
 
 func ensureExternalMetadataTables(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	if _, err := tx.Exec(`
 CREATE TABLE IF NOT EXISTS metadata_repos (
@@ -744,15 +757,16 @@ CREATE INDEX IF NOT EXISTS idx_lib_meta_sources_source ON library_metadata_sourc
 `); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func ensureSeriesMetadataExtColumns(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	cols := []struct {
 		column     string
@@ -785,7 +799,7 @@ func ensureSeriesMetadataExtColumns(db *sql.DB) error {
 	if _, err := tx.Exec(createSeriesMetadataExtIndex); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func backfillLegacyMatchOrigin(db *sql.DB) error {
@@ -966,11 +980,12 @@ END`,
 	if err == nil && done == "1" {
 		return nil
 	}
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	for _, stmt := range []string{
 		`DROP TABLE IF EXISTS temp._fk115_series_agg`,
 		`CREATE TEMP TABLE _fk115_series_agg (
@@ -1008,7 +1023,7 @@ INSERT INTO settings(key,value,updated_at) VALUES('series_rollups_v1','1',?)
 ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at`, nowText()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func ensureMetadataAndScrapeTables(db *sql.DB) error {
@@ -1604,11 +1619,12 @@ SELECT 'admin',bgm_subject_id,series_id,series_title,status,remote_type,remote_v
 		}
 		defer conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
 
-		tx, err := conn.BeginTx(ctx, nil)
+		mtx, err := beginConnTx(ctx, conn)
 		if err != nil {
 			return err
 		}
-		defer tx.Rollback()
+		defer mtx.Rollback()
+		tx := mtx.tx
 
 		for _, rb := range pending {
 			for _, stmt := range rb.sql {
@@ -1617,7 +1633,7 @@ SELECT 'admin',bgm_subject_id,series_id,series_title,status,remote_type,remote_v
 				}
 			}
 		}
-		if err := tx.Commit(); err != nil {
+		if err := mtx.Commit(); err != nil {
 			return err
 		}
 	}
@@ -1646,11 +1662,12 @@ SELECT 'admin',bgm_subject_id,series_id,series_title,status,remote_type,remote_v
 }
 
 func ensureSeriesProgressIndex(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	for _, idx := range []struct {
 		name    string
@@ -1681,15 +1698,16 @@ func ensureSeriesProgressIndex(db *sql.DB) error {
 			}
 		}
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func ensureMetadataUnionSchema(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	beforeOverride, err := columnExistsTx(tx, "books", "number_sort_override")
 	if err != nil {
@@ -1742,7 +1760,7 @@ END;`, op.name, op.record)); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 const (
@@ -1752,11 +1770,12 @@ const (
 
 func ensureSeriesBooksMetadata(db *sql.DB) error {
 	ctx := context.Background()
-	tx, err := db.BeginTx(ctx, nil)
+	mtx, err := beginDBTx(ctx, db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	for _, ddl := range []string{seriesBooksMetadataSchema, seriesBooksMetadataProjectionTrigger} {
 		if _, err := tx.ExecContext(ctx, ddl); err != nil {
@@ -1831,15 +1850,16 @@ ON CONFLICT(kind, row_id) DO UPDATE SET gen = gen + 1`); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func ensureKoboSchema(db *sql.DB) error {
-	tx, err := db.Begin()
+	mtx, err := beginDBTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	for _, table := range []string{"collections", "readlists"} {
 		if err := addColumnIfMissingTx(tx, table, "kobo_sync", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 			return err
@@ -1915,5 +1935,5 @@ CREATE INDEX IF NOT EXISTS idx_kobo_comic_page_maps_book ON kobo_comic_page_maps
 `); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }

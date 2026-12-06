@@ -25,7 +25,18 @@ const (
 	TypePDFPage = "pdf-pages"
 )
 
-const rangeWriteGrace = 1500 * time.Millisecond
+const (
+	rangeWriteGrace       = 1500 * time.Millisecond
+	accessTouchThrottle   = 5 * time.Minute
+	accessTouchFlushDelay = 1 * time.Second
+	accessTouchMaxPending = 4096
+	accessTouchMaxTracked = 16384
+	accessTouchBusyGrace  = 250 * time.Millisecond
+)
+
+type accessTouchKey struct {
+	cacheType, key string
+}
 
 type Manager struct {
 	store *database.Store
@@ -36,6 +47,16 @@ type Manager struct {
 	mu           sync.Mutex
 	inflight     map[flightKey]*flight
 	statsCleanup atomic.Uint64
+
+	touchMu            sync.Mutex
+	touchLast          map[accessTouchKey]time.Time
+	touchPending       map[accessTouchKey]string
+	touchThrottle      time.Duration
+	touchFlushDelay    time.Duration
+	touchStop          chan struct{}
+	touchClosed        bool
+	touchWorkerRunning bool
+	touchWG            sync.WaitGroup
 }
 
 type flightKey struct {
@@ -56,7 +77,34 @@ func New(store *database.Store, root string) (*Manager, error) {
 			return nil, err
 		}
 	}
-	return &Manager{store: store, root: root, rangeWrites: semaphore.NewWeighted(1), inflight: make(map[flightKey]*flight)}, nil
+	return &Manager{
+		store:           store,
+		root:            root,
+		rangeWrites:     semaphore.NewWeighted(1),
+		inflight:        make(map[flightKey]*flight),
+		touchLast:       make(map[accessTouchKey]time.Time),
+		touchPending:    make(map[accessTouchKey]string),
+		touchThrottle:   accessTouchThrottle,
+		touchFlushDelay: accessTouchFlushDelay,
+		touchStop:       make(chan struct{}),
+	}, nil
+}
+
+// Close stops background access-time batching and flushes pending updates cleanly.
+func (m *Manager) Close() error {
+	if m == nil {
+		return nil
+	}
+	m.touchMu.Lock()
+	if !m.touchClosed {
+		m.touchClosed = true
+		if m.touchStop != nil {
+			close(m.touchStop)
+		}
+	}
+	m.touchMu.Unlock()
+	m.touchWG.Wait()
+	return nil
 }
 
 func (m *Manager) GetOrLoad(
@@ -169,11 +217,162 @@ func (m *Manager) GetFresh(ctx context.Context, cacheType, key string, maxAge ti
 	if err != nil {
 		return nil, false, err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, _ = m.store.DB().ExecContext(ctx, `
-UPDATE cache_entries SET last_access_at=? WHERE cache_key=? AND cache_type=?`,
-		now, key, cacheType)
-	return data, true, ctx.Err()
+	m.recordAccessTouch(cacheType, key)
+	return data, true, nil
+}
+
+func (m *Manager) recordAccessTouch(cacheType, key string) {
+	now := time.Now().UTC()
+	tk := accessTouchKey{cacheType: cacheType, key: key}
+	m.touchMu.Lock()
+	if m.touchClosed {
+		m.touchMu.Unlock()
+		return
+	}
+	throttle := m.touchThrottle
+	if throttle <= 0 {
+		throttle = accessTouchThrottle
+	}
+	if last, ok := m.touchLast[tk]; ok && now.Sub(last) < throttle {
+		m.touchMu.Unlock()
+		return
+	}
+	if m.touchLast == nil {
+		m.touchLast = make(map[accessTouchKey]time.Time)
+	}
+	if m.touchPending == nil {
+		m.touchPending = make(map[accessTouchKey]string)
+	}
+	if m.touchStop == nil {
+		m.touchStop = make(chan struct{})
+	}
+	if len(m.touchLast) >= accessTouchMaxTracked {
+		for k, ts := range m.touchLast {
+			if now.Sub(ts) >= throttle {
+				delete(m.touchLast, k)
+			}
+		}
+		if len(m.touchLast) >= accessTouchMaxTracked {
+			clear(m.touchLast)
+		}
+	}
+	m.touchLast[tk] = now
+	if len(m.touchPending) < accessTouchMaxPending {
+		m.touchPending[tk] = now.Format(time.RFC3339Nano)
+	} else if _, exists := m.touchPending[tk]; exists {
+		m.touchPending[tk] = now.Format(time.RFC3339Nano)
+	}
+	if !m.touchWorkerRunning {
+		m.touchWorkerRunning = true
+		m.touchWG.Add(1)
+		go m.runAccessTouchWorker()
+	}
+	m.touchMu.Unlock()
+}
+
+func (m *Manager) markAccessTouched(cacheType, key string, at time.Time) {
+	tk := accessTouchKey{cacheType: cacheType, key: key}
+	m.touchMu.Lock()
+	if m.touchLast != nil {
+		m.touchLast[tk] = at
+	}
+	delete(m.touchPending, tk)
+	m.touchMu.Unlock()
+}
+
+func (m *Manager) clearAccessTouchesForTypes(types []string) {
+	m.touchMu.Lock()
+	for _, ct := range types {
+		for k := range m.touchPending {
+			if k.cacheType == ct {
+				delete(m.touchPending, k)
+			}
+		}
+		for k := range m.touchLast {
+			if k.cacheType == ct {
+				delete(m.touchLast, k)
+			}
+		}
+	}
+	m.touchMu.Unlock()
+}
+
+func (m *Manager) runAccessTouchWorker() {
+	defer m.touchWG.Done()
+	for {
+		delay := m.touchFlushDelay
+		if delay <= 0 {
+			delay = accessTouchFlushDelay
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-m.touchStop:
+			timer.Stop()
+		case <-timer.C:
+		}
+		m.flushAccessTouches()
+		m.touchMu.Lock()
+		if m.touchClosed || len(m.touchPending) == 0 {
+			m.touchWorkerRunning = false
+			m.touchMu.Unlock()
+			return
+		}
+		m.touchMu.Unlock()
+	}
+}
+
+func (m *Manager) flushAccessTouches() {
+	m.touchMu.Lock()
+	if len(m.touchPending) == 0 {
+		m.touchMu.Unlock()
+		return
+	}
+	batch := m.touchPending
+	m.touchPending = make(map[accessTouchKey]string)
+	m.touchMu.Unlock()
+
+	if m.store == nil || m.store.DB() == nil {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.Background(), accessTouchBusyGrace)
+	defer cancel()
+	conn, release, err := rangeWriteConnection(writeCtx, m.store.DB())
+	if err != nil {
+		return
+	}
+	defer release()
+
+	tx, err := conn.BeginTx(writeCtx, nil)
+	if err != nil {
+		return
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if rbErr := tx.Rollback(); rbErr != nil {
+				rbCtx, rbCancel := context.WithTimeout(context.Background(), time.Second)
+				defer rbCancel()
+				if _, execErr := conn.ExecContext(rbCtx, "ROLLBACK"); execErr != nil {
+					_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+				}
+			}
+		}
+	}()
+	stmt, err := tx.PrepareContext(writeCtx, `
+UPDATE cache_entries SET last_access_at=? WHERE cache_key=? AND cache_type=?`)
+	if err != nil {
+		return
+	}
+	defer stmt.Close()
+	for tk, ts := range batch {
+		if _, err := stmt.ExecContext(writeCtx, ts, tk.key, tk.cacheType); err != nil {
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return
+	}
+	committed = true
 }
 
 func (m *Manager) Put(ctx context.Context, cacheType, key string, data []byte, maxBytes int64) error {
@@ -227,10 +426,14 @@ func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, m
 		}
 	}
 	var db cacheQueries = m.store.DB()
-	if fromLoad && cacheType == TypeRange {
+	_, hasDeadline := ctx.Deadline()
+	if (fromLoad && cacheType == TypeRange) || (hasDeadline && database.OptionalCacheWrites(ctx)) {
 		conn, release, err := rangeWriteConnection(ctx, m.store.DB())
 		if err != nil {
-			return database.OptionalCacheWriteError(ctx, "prepare range cache write", err)
+			if fromLoad {
+				return database.OptionalCacheWriteError(ctx, "prepare "+cacheType+" cache write", err)
+			}
+			return err
 		}
 		defer release()
 		db = conn
@@ -238,7 +441,8 @@ func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, m
 	if err := os.Rename(tempName, path); err != nil {
 		return err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339Nano)
 	_, err = db.ExecContext(ctx, `
 INSERT INTO cache_entries(cache_key,cache_type,path,size,last_access_at,created_at)
 VALUES(?,?,?,?,?,?)
@@ -252,6 +456,7 @@ ON CONFLICT(cache_key) DO UPDATE SET
 		}
 		return err
 	}
+	m.markAccessTouched(cacheType, key, nowTime)
 	err = m.enforceLimit(ctx, db, cacheType, maxBytes)
 	if fromLoad {
 		return database.OptionalCacheWriteError(ctx, "enforce "+cacheType+" cache limit", err)
@@ -292,6 +497,7 @@ func (m *Manager) Clear(ctx context.Context, cacheType string) error {
 			return err
 		}
 	}
+	m.clearAccessTouchesForTypes(types)
 	return nil
 }
 

@@ -1017,3 +1017,354 @@ FROM books b LEFT JOIN book_metadata bm ON bm.book_id=b.id WHERE b.library_id=? 
 		t.Fatalf("chunked refresh diverged from the single-transaction path: stats %+v vs %+v", gotStats, wantStats)
 	}
 }
+
+func TestUpdateUnionLibraryRenameOnlySkipsRefresh(t *testing.T) {
+	ctx := t.Context()
+	store := openR1AStore(t)
+	for _, member := range []string{"m1", "m2"} {
+		if err := store.UpsertLibrary(ctx, Library{ID: member, Name: member, RootCID: member, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := nowText()
+	r1aExec(t, store, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('s1','m1','w1','Work 1','m1/Work 1',?,?,'scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b1','s1','m1','f1','w1','01.cbz',100,'',1,?,?,'scan');`, now, now, now, now)
+
+	union, _, err := store.CreateUnionLibrary(ctx, "Union Old", true, []string{"m1", "m2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a new physical series after union creation without refreshing; a rename-only update must NOT trigger refresh.
+	r1aExec(t, store, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('s2','m2','w2','Work 2','m2/Work 2',?,?,'scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b2','s2','m2','f2','w2','01.cbz',100,'',1,?,?,'scan');`, now, now, now, now)
+
+	newName := "Union Renamed"
+	updated, stats, _, err := store.UpdateUnionLibraryWithOneShot(ctx, union.ID, &newName, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != newName || stats.SeriesCount != 0 || stats.BooksCount != 0 {
+		t.Fatalf("rename-only unexpectedly ran refresh: lib=%+v stats=%+v", updated, stats)
+	}
+	var unionSeriesCount int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM series WHERE library_id=?`, union.ID).Scan(&unionSeriesCount); err != nil || unionSeriesCount != 1 {
+		t.Fatalf("rename-only swept unrefreshed physical series: count=%d err=%v", unionSeriesCount, err)
+	}
+
+	// Passing identical member order + identical one_shot with another rename must ALSO skip refresh.
+	newName2 := "Union Renamed Again"
+	oneShot := false
+	updated2, stats2, _, err := store.UpdateUnionLibraryWithOneShot(ctx, union.ID, &newName2, nil, []string{"m1", "m2"}, &oneShot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated2.Name != newName2 || stats2.SeriesCount != 0 {
+		t.Fatalf("no-op layer/one-shot rename ran refresh: lib=%+v stats=%+v", updated2, stats2)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM series WHERE library_id=?`, union.ID).Scan(&unionSeriesCount); err != nil || unionSeriesCount != 1 {
+		t.Fatalf("no-op layer rename swept unrefreshed physical series: count=%d err=%v", unionSeriesCount, err)
+	}
+
+	// Reordering layers MUST run refresh and pick up Work 2.
+	_, stats3, _, err := store.UpdateUnionLibraryWithOneShot(ctx, union.ID, nil, nil, []string{"m2", "m1"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats3.SeriesCount != 2 || stats3.BooksCount != 2 {
+		t.Fatalf("layer reorder did not refresh union: stats=%+v", stats3)
+	}
+}
+
+func TestUnionInheritsBindingsCoversZipVersionProgressTombstonesAndVolumeNSFW(t *testing.T) {
+	ctx := t.Context()
+	store := openR1AStore(t)
+	for _, member := range []string{"top", "bot"} {
+		if err := store.UpsertLibrary(ctx, Library{ID: member, Name: member, RootCID: member, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const modTime = "2026-01-02T03:04:05Z"
+	now := nowText()
+
+	// Seed 3 series:
+	// - WorkA: both top & bot have books; tests sparse bindings/covers, zip version + payload,
+	//   progress newer-wins & tombstones, and volume-level NSFW over non-NSFW series_metadata.
+	// - WorkB: no physical series_metadata row at all, only a volume with bgm_is_nsfw=1.
+	// - WorkC: union nsfw_lock=1 protects is_nsfw=0 against physical volume bgm_is_nsfw=1.
+	r1aExec(t, store, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id) VALUES
+('s_top_a','top','wa','WorkA','top/WorkA',?,?,'scan'),
+('s_bot_a','bot','wa','WorkA','bot/WorkA',?,?,'scan'),
+('s_top_b','top','wb','WorkB','top/WorkB',?,?,'scan'),
+('s_top_c','top','wc','WorkC','top/WorkC',?,?,'scan')`,
+		now, now, now, now, now, now, now, now)
+	r1aExec(t, store, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('b_top_a1','s_top_a','top','phys-top-a1','wa','01.cbz',100,'','sha-a1',?,1,?,?,'scan'),
+('b_bot_a1','s_bot_a','bot','phys-bot-a1','wa','01.cbz',100,'','sha-a1',?,1,?,?,'scan'),
+('b_top_a2','s_top_a','top','phys-top-a2','wa','02.cbz',200,'','sha-a2',?,2,?,?,'scan'),
+('b_top_a3','s_top_a','top','phys-top-a3','wa','03.cbz',300,'','sha-a3',?,3,?,?,'scan'),
+('b_top_a4','s_top_a','top','phys-top-a4','wa','04.cbz',400,'','sha-a4',?,4,?,?,'scan'),
+('b_top_b1','s_top_b','top','phys-top-b1','wb','01.cbz',100,'','sha-b1',?,1,?,?,'scan'),
+('b_top_c1','s_top_c','top','phys-top-c1','wc','01.cbz',100,'','sha-c1',?,1,?,?,'scan')`,
+		modTime, now, now, modTime, now, now, modTime, now, now, modTime, now, now, modTime, now, now, modTime, now, now, modTime, now, now)
+
+	// 1. Sparse source bindings & cover candidates across top (prio 0) and bot (prio 1).
+	r1aExec(t, store, `
+INSERT INTO series_source_bindings(series_id,source_id,entry_id,match_origin,confidence,source_generation,updated_at) VALUES
+('s_top_a','shared_src','top-entry','manual',1.0,'g1',?),
+('s_bot_a','shared_src','bot-entry','auto',0.8,'g1',?),
+('s_bot_a','bot_only_src','bot-only','auto',0.9,'g1',?)`, now, now, now)
+	r1aExec(t, store, `
+INSERT INTO series_cover_candidates(series_id,source_id,entry_id,cover_kind,cover_ref,is_nsfw,nsfw_known,rank_order,source_generation,updated_at) VALUES
+('s_top_a','shared_src','top-entry','imported_file','/covers/top.jpg',0,1,1,'g1',?),
+('s_bot_a','shared_src','bot-entry','imported_file','/covers/bot.jpg',0,1,1,'g1',?),
+('s_bot_a','bot_only_src','bot-only','imported_file','/covers/bot-only.jpg',0,1,2,'g1',?)`, now, now, now)
+	r1aExec(t, store, `
+INSERT INTO book_source_bindings(book_id,source_id,series_entry_id,entry_id,match_origin,confidence,source_generation,updated_at) VALUES
+('b_top_a1','shared_src','s1','top-vol1','manual',1.0,'g1',?),
+('b_bot_a1','shared_src','s1','bot-vol1','auto',0.8,'g1',?),
+('b_bot_a1','bot_only_src','s2','bot-only-vol1','auto',0.9,'g1',?)`, now, now, now)
+	r1aExec(t, store, `
+INSERT INTO book_cover_candidates(book_id,source_id,series_entry_id,entry_id,cover_kind,cover_ref,is_nsfw,nsfw_known,rank_order,source_generation,updated_at) VALUES
+('b_top_a1','shared_src','s1','top-vol1','imported_file','/covers/vol-top.jpg',0,1,1,'g1',?),
+('b_bot_a1','shared_src','s1','bot-vol1','imported_file','/covers/vol-bot.jpg',0,1,1,'g1',?),
+('b_bot_a1','bot_only_src','s2','bot-only-vol1','imported_file','/covers/vol-bot-only.jpg',0,1,2,'g1',?)`, now, now, now)
+
+	// 2. Physical zip_indexes with physical version & real page JSON.
+	const realIndexJSON = `[{"name":"001.jpg","size":123}]`
+	r1aExec(t, store, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
+VALUES('b_top_a1','phys-top-a1:zip:100:sha-a1:2026-01-02T03:04:05Z',1,?,4200,?,?)`, realIndexJSON, now, now)
+
+	// 3. Volume-level NSFW metadata.
+	r1aExec(t, store, `INSERT INTO series_metadata(series_id,title,is_nsfw,updated_at) VALUES('s_top_a','WorkA',0,?)`, now)
+	r1aExec(t, store, `INSERT INTO book_metadata(book_id,bgm_is_nsfw,updated_at) VALUES ('b_top_a1',1,?),('b_top_b1',1,?),('b_top_c1',1,?)`, now, now, now)
+
+	union, _, err := store.CreateUnionLibrary(ctx, "UnionFull", true, []string{"top", "bot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uSeriesA := id.Series(union.ID, "WorkA")
+	uSeriesB := id.Series(union.ID, "WorkB")
+	uSeriesC := id.Series(union.ID, "WorkC")
+	uBookA1 := id.Book(union.ID, "WorkA\x0001.cbz")
+	uBookA2 := id.Book(union.ID, "WorkA\x0002.cbz")
+	uBookA3 := id.Book(union.ID, "WorkA\x0003.cbz")
+	uBookA4 := id.Book(union.ID, "WorkA\x0004.cbz")
+
+	// Verify sparse bindings & cover candidates inherited by priority without losing lower-layer distinct sources.
+	var sTopRef, sBotRef, bTopRef, bBotRef string
+	if err := store.DB().QueryRowContext(ctx, `SELECT cover_ref FROM series_cover_candidates WHERE series_id=? AND source_id='shared_src'`, uSeriesA).Scan(&sTopRef); err != nil || sTopRef != "/covers/top.jpg" {
+		t.Fatalf("union shared series cover candidate = %q, err=%v", sTopRef, err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT cover_ref FROM series_cover_candidates WHERE series_id=? AND source_id='bot_only_src'`, uSeriesA).Scan(&sBotRef); err != nil || sBotRef != "/covers/bot-only.jpg" {
+		t.Fatalf("union bot_only series cover candidate = %q, err=%v", sBotRef, err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT cover_ref FROM book_cover_candidates WHERE book_id=? AND source_id='shared_src'`, uBookA1).Scan(&bTopRef); err != nil || bTopRef != "/covers/vol-top.jpg" {
+		t.Fatalf("union shared book cover candidate = %q, err=%v", bTopRef, err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT cover_ref FROM book_cover_candidates WHERE book_id=? AND source_id='bot_only_src'`, uBookA1).Scan(&bBotRef); err != nil || bBotRef != "/covers/vol-bot-only.jpg" {
+		t.Fatalf("union bot_only book cover candidate = %q, err=%v", bBotRef, err)
+	}
+	var sBindingEntry, bBindingEntry string
+	if err := store.DB().QueryRowContext(ctx, `SELECT entry_id FROM series_source_bindings WHERE series_id=? AND source_id='shared_src'`, uSeriesA).Scan(&sBindingEntry); err != nil || sBindingEntry != "top-entry" {
+		t.Fatalf("union shared series binding = %q, err=%v", sBindingEntry, err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT entry_id FROM book_source_bindings WHERE book_id=? AND source_id='bot_only_src'`, uBookA1).Scan(&bBindingEntry); err != nil || bBindingEntry != "bot-only-vol1" {
+		t.Fatalf("union bot_only book binding = %q, err=%v", bBindingEntry, err)
+	}
+
+	// Verify zip_indexes uses union book's own archive.BookVersion and real index_json.
+	uBook, err := store.BookByIDAny(ctx, uBookA1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantUnionVersion := "WorkA\x0001.cbz:zip:100:sha-a1:2026-01-02T03:04:05Z"
+	var gotVersion, gotJSON string
+	var gotPages int
+	if err := store.DB().QueryRowContext(ctx, `SELECT version, page_count, index_json FROM zip_indexes WHERE book_id=?`, uBook.ID).Scan(&gotVersion, &gotPages, &gotJSON); err != nil {
+		t.Fatal(err)
+	}
+	if gotVersion != wantUnionVersion || gotPages != 1 || gotJSON != realIndexJSON {
+		t.Fatalf("union zip_indexes = (ver=%q, pages=%d, json=%q), want (%q, 1, %q)", gotVersion, gotPages, gotJSON, wantUnionVersion, realIndexJSON)
+	}
+	if raw, ok, err := store.ArchiveIndexRawForVersion(ctx, uBook.ID, wantUnionVersion); err != nil || !ok || raw != realIndexJSON {
+		t.Fatalf("ArchiveIndexRawForVersion = (%q, %v, %v)", raw, ok, err)
+	}
+	// Defensive guard: a stub "[]" row with page_count > 0 must be treated as a cache miss.
+	r1aExec(t, store, `UPDATE zip_indexes SET index_json='[]' WHERE book_id=?`, uBook.ID)
+	if _, ok, err := store.ArchiveIndexRawForVersion(ctx, uBook.ID, wantUnionVersion); err != nil || ok {
+		t.Fatalf("expected stub [] zip_indexes with page_count>0 to return miss, got ok=%v err=%v", ok, err)
+	}
+
+	// Verify volume-level NSFW propagated to both WorkA (existing non-NSFW series_metadata)
+	// and WorkB (no physical series_metadata row at all).
+	for _, sid := range []string{uSeriesA, uSeriesB} {
+		var isNSFW int
+		if err := store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, sid).Scan(&isNSFW); err != nil || isNSFW != 1 {
+			t.Fatalf("union series %s is_nsfw = %d, err=%v, want 1", sid, isNSFW, err)
+		}
+	}
+	// Lock WorkC as SFW (nsfw_lock=1, is_nsfw=0) and refresh -> lock MUST be respected.
+	r1aExec(t, store, `UPDATE series_metadata SET is_nsfw=0, nsfw_lock=1 WHERE series_id=?`, uSeriesC)
+
+	// 4. Progress newer-wins + tombstone filtering on BOTH book_read_progress and book_page_progress.
+	// uBookA1: older union (page 2 @ Jan 01), newer physical (page 5 @ Jan 02) -> union updates to page 5.
+	r1aExec(t, store, `INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at) VALUES
+('admin',?,?,0,2,'2026-01-01T00:00:00Z'),
+('admin','b_top_a1','s_top_a',0,5,'2026-01-02T00:00:00Z'),
+('admin',?,?,0,9,'2026-01-05T00:00:00Z'),
+('admin','b_top_a2','s_top_a',0,4,'2026-01-03T00:00:00Z'),
+('admin','b_top_a3','s_top_a',1,10,'2026-01-09T00:00:00Z'),
+('admin','b_top_a4','s_top_a',0,7,'2026-01-11T00:00:00Z')`,
+		uBookA1, uSeriesA, uBookA2, uSeriesA)
+	// uBookA3: union tombstone (Jan 10) blocks older physical read+page progress (Jan 09).
+	// uBookA4: union tombstone (Jan 10), strictly newer physical progress (Jan 11) -> inherits & clears tombstone.
+	r1aExec(t, store, `INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at) VALUES
+('admin',?,?,'2026-01-10T00:00:00Z'),
+('admin',?,?,'2026-01-10T00:00:00Z')`, uBookA3, uSeriesA, uBookA4, uSeriesA)
+	r1aExec(t, store, `INSERT INTO book_page_progress(user_id,book_id,series_id,last_loaded_page,max_loaded_page,page_count,updated_at) VALUES
+('admin','b_top_a3','s_top_a',6,6,10,'2026-01-09T00:00:00Z'),
+('admin','b_top_a4','s_top_a',7,7,12,'2026-01-11T00:00:00Z')`)
+
+	if _, err := store.RefreshUnionLibrary(ctx, union.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Check WorkC nsfw_lock respected.
+	var cNSFW int
+	if err := store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, uSeriesC).Scan(&cNSFW); err != nil || cNSFW != 0 {
+		t.Fatalf("locked WorkC is_nsfw = %d, err=%v, want 0", cNSFW, err)
+	}
+	// Check uBookA1 updated to page 5.
+	p1, ok1, err := store.BookReadProgress(ctx, uBookA1)
+	if err != nil || !ok1 || p1.Page == nil || *p1.Page != 5 {
+		t.Fatalf("uBookA1 progress = %+v (ok=%v err=%v), want page 5", p1, ok1, err)
+	}
+	// Check uBookA2 stayed at page 9.
+	p2, ok2, err := store.BookReadProgress(ctx, uBookA2)
+	if err != nil || !ok2 || p2.Page == nil || *p2.Page != 9 {
+		t.Fatalf("uBookA2 progress = %+v (ok=%v err=%v), want page 9", p2, ok2, err)
+	}
+	// Check uBookA3 neither book_read_progress nor book_page_progress resurrected past tombstone.
+	if _, ok3, err := store.BookReadProgress(ctx, uBookA3); err != nil || ok3 {
+		t.Fatalf("uBookA3 read progress resurrected past tombstone: ok=%v err=%v", ok3, err)
+	}
+	if _, ok3p, err := store.BookPageProgress(ctx, uBookA3); err != nil || ok3p {
+		t.Fatalf("uBookA3 page progress resurrected past tombstone: ok=%v err=%v", ok3p, err)
+	}
+	// Check uBookA4 inherited newer progress AND cleared stale tombstone.
+	p4, ok4, err := store.BookReadProgress(ctx, uBookA4)
+	if err != nil || !ok4 || p4.Page == nil || *p4.Page != 7 {
+		t.Fatalf("uBookA4 read progress = %+v (ok=%v err=%v), want page 7", p4, ok4, err)
+	}
+	pp4, ok4p, err := store.BookPageProgress(ctx, uBookA4)
+	if err != nil || !ok4p || pp4.LastLoadedPage != 7 {
+		t.Fatalf("uBookA4 page progress = %+v (ok=%v err=%v), want page 7", pp4, ok4p, err)
+	}
+	var tomb4 int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress_tombstones WHERE user_id='admin' AND book_id=?`, uBookA4).Scan(&tomb4); err != nil || tomb4 != 0 {
+		t.Fatalf("superseded tombstone for uBookA4 was not cleared: count=%d err=%v", tomb4, err)
+	}
+}
+
+func TestUnionChunkedProgressInheritAtomicTombstoneGuard(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(filepath.Join(t.TempDir(), "union-tombstone-guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, lib := range []Library{
+		{ID: "phys", Name: "Physical", ProviderType: ProviderLocal, RootCID: "local:/phys", RootPath: "/phys", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r1aExec(t, store, `INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s_phys','phys','s_phys','GuardWork','phys/GuardWork',3,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan')`)
+	r1aExec(t, store, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('b_old','s_phys','phys','GuardWork/01.cbz','s_phys','','01.cbz',100,1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan'),
+('b_eq','s_phys','phys','GuardWork/02.cbz','s_phys','','02.cbz',100,2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan'),
+('b_new','s_phys','phys','GuardWork/03.cbz','s_phys','','03.cbz',100,3,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan')`)
+
+	union, _, err := store.CreateUnionLibrary(ctx, "GuardUnion", true, []string{"phys"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uSeries := id.Series(union.ID, "GuardWork")
+	uBookOld := id.Book(union.ID, "GuardWork\x0001.cbz")
+	uBookEq := id.Book(union.ID, "GuardWork\x0002.cbz")
+	uBookNew := id.Book(union.ID, "GuardWork\x0003.cbz")
+
+	// Physical source has read + page progress for all 3 books.
+	r1aExec(t, store, `INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at) VALUES
+('admin','b_old','s_phys',0,4,'2026-01-09T00:00:00Z'),
+('admin','b_eq','s_phys',0,5,'2026-01-10T00:00:00Z'),
+('admin','b_new','s_phys',0,6,'2026-01-11T00:00:00Z')`)
+	r1aExec(t, store, `INSERT INTO book_page_progress(user_id,book_id,series_id,last_loaded_page,max_loaded_page,page_count,updated_at) VALUES
+('admin','b_old','s_phys',4,4,20,'2026-01-09T00:00:00Z'),
+('admin','b_eq','s_phys',5,5,20,'2026-01-10T00:00:00Z'),
+('admin','b_new','s_phys',6,6,20,'2026-01-11T00:00:00Z')`)
+
+	// Simulate the exact chunked-refresh race:
+	// inheritUnionProgressChunked reads candidate snapshots first (seeing NO tombstones yet),
+	// and BEFORE the chunk write transaction executes, the user concurrently resets progress
+	// (writing tombstones at 2026-01-10T00:00:00Z for all 3 union books).
+	tombstonesInjected := false
+	_, err = inheritUnionProgressChunked(ctx, store.DB(), union.ID, func(fn func(*sql.Tx, func() error) (bool, bool, error)) error {
+		if !tombstonesInjected {
+			tombstonesInjected = true
+			r1aExec(t, store, `INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at) VALUES
+('admin',?,?,'2026-01-10T00:00:00Z'),
+('admin',?,?,'2026-01-10T00:00:00Z'),
+('admin',?,?,'2026-01-10T00:00:00Z')`, uBookOld, uSeries, uBookEq, uSeries, uBookNew, uSeries)
+		}
+		return store.WithTx(ctx, func(tx *sql.Tx) error {
+			_, _, txErr := fn(tx, func() error { return nil })
+			return txErr
+		})
+	})
+	if err != nil {
+		t.Fatalf("inheritUnionProgressChunked: %v", err)
+	}
+
+	// Candidate older than tombstone (Jan 09 < Jan 10) and equal to tombstone (Jan 10 == Jan 10)
+	// MUST be blocked in both book_read_progress and book_page_progress, keeping tombstones intact.
+	for _, bid := range []string{uBookOld, uBookEq} {
+		if p, ok, err := store.BookReadProgress(ctx, bid); err != nil || ok {
+			t.Fatalf("book %s read progress resurrected past concurrent tombstone: ok=%v p=%+v err=%v", bid, ok, p, err)
+		}
+		if pp, ok, err := store.BookPageProgress(ctx, bid); err != nil || ok {
+			t.Fatalf("book %s page progress resurrected past concurrent tombstone: ok=%v pp=%+v err=%v", bid, ok, pp, err)
+		}
+		var tombCount int
+		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress_tombstones WHERE user_id='admin' AND book_id=?`, bid).Scan(&tombCount); err != nil || tombCount != 1 {
+			t.Fatalf("book %s tombstone was erroneously deleted: count=%d err=%v", bid, tombCount, err)
+		}
+	}
+
+	// Candidate strictly newer than tombstone (Jan 11 > Jan 10) MUST be written and clear stale tombstone.
+	pNew, okNew, err := store.BookReadProgress(ctx, uBookNew)
+	if err != nil || !okNew || pNew.Page == nil || *pNew.Page != 6 {
+		t.Fatalf("uBookNew read progress = %+v (ok=%v err=%v), want page 6", pNew, okNew, err)
+	}
+	ppNew, okNewP, err := store.BookPageProgress(ctx, uBookNew)
+	if err != nil || !okNewP || ppNew.LastLoadedPage != 6 {
+		t.Fatalf("uBookNew page progress = %+v (ok=%v err=%v), want page 6", ppNew, okNewP, err)
+	}
+	var newTomb int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress_tombstones WHERE user_id='admin' AND book_id=?`, uBookNew).Scan(&newTomb); err != nil || newTomb != 0 {
+		t.Fatalf("uBookNew stale tombstone was not cleared: count=%d err=%v", newTomb, err)
+	}
+}

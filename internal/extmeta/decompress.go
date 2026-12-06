@@ -93,6 +93,7 @@ func CheckRemoteUpdate(
 ) (RemoteUpdateInfo, error) {
 	if client == nil {
 		client = NewSafeHTTPClient("", 30*time.Second)
+		defer client.CloseIdleConnections()
 	}
 
 	releaseAPIURL = strings.TrimSpace(releaseAPIURL)
@@ -403,6 +404,7 @@ func downloadAndDecompressToFileWithLimit(
 	}
 	if client == nil {
 		client = NewSafeHTTPClient("", 60*time.Second)
+		defer client.CloseIdleConnections()
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(downloadURL), nil)

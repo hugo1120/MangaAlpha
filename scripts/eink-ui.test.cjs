@@ -2,9 +2,10 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
+const { readAppJSSource } = require('./ui-bundle.cjs');
 
 const staticRoot = 'internal/httpserver/static';
-const app = readFileSync(staticRoot + '/ui/app.js', 'utf8');
+const app = readAppJSSource();
 const eink = readFileSync(staticRoot + '/eink/eink.js', 'utf8');
 const css = readFileSync(staticRoot + '/eink/eink.css', 'utf8');
 const html = readFileSync(staticRoot + '/eink/eink.html', 'utf8');
@@ -36,7 +37,7 @@ test('e-ink uses legacy syntax, XHR, and black-and-white styling', () => {
   assert.doesNotMatch(css, /grayscale\(|object-fit|-webkit-line-clamp/);
 });
 
-function shell(url, { width = 1192, height = 681, viewportHeight = height + 119, bridge, agent = '', savedMerge = '0' } = {}) {
+function shell(url, { width = 1192, height = 681, viewportHeight = height + 119, bridge, agent = '', savedMerge = '0', coverVer = '1700000000000' } = {}) {
   class Element {
     constructor(tagName = 'div') {
       this.tagName = tagName.toUpperCase();
@@ -78,6 +79,10 @@ function shell(url, { width = 1192, height = 681, viewportHeight = height + 119,
   const requests = [];
   const timers = new Map();
   const stored = [];
+  const localMap = new Map([['fk115_merge_bangumi', savedMerge]]);
+  if (coverVer !== null && coverVer !== undefined) {
+    localMap.set('fk115_cover_ver_reader/1', String(coverVer));
+  }
   const events = {};
   const history = [];
   let nextTimer = 0;
@@ -91,8 +96,11 @@ function shell(url, { width = 1192, height = 681, viewportHeight = height + 119,
   const window = {
     location, MangaAlphaAndroid: bridge, innerWidth: width + 8, innerHeight: viewportHeight,
     localStorage: {
-      getItem: () => savedMerge,
-      setItem: (...args) => stored.push(args),
+      getItem: (key) => (localMap.has(key) ? localMap.get(key) : null),
+      setItem: (key, val) => {
+        localMap.set(key, String(val));
+        stored.push([key, val]);
+      },
     },
     setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
@@ -108,15 +116,31 @@ function shell(url, { width = 1192, height = 681, viewportHeight = height + 119,
     },
     sessionStorage: { setItem: (...args) => stored.push(args) },
     XMLHttpRequest: class {
-      open(method, url) { this.url = new URL(url, locationURL); }
+      open(method, url) { this.method = method; this.rawUrl = url; this.url = new URL(url, locationURL); this.responseHeaders = {}; }
       setRequestHeader() {}
+      getResponseHeader(name) { return this.responseHeaders[String(name).toLowerCase()] ?? null; }
       send() { requests.push(this); }
       abort() { this.aborted = true; }
-      respond(data) { this.status = 200; this.responseText = JSON.stringify(data); this.onload(); }
+      respond(data, status = 200, headers = {}) {
+        this.status = status;
+        this.responseHeaders = Object.fromEntries(
+          Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]),
+        );
+        this.responseText = data === undefined ? '' : JSON.stringify(data);
+        if (this.onload) this.onload();
+      }
     },
   });
+  function settleHeaders({ libraries = [{ id: 'local', name: '本地' }], seriesDetail = series, versions = { versions: [] } } = {}) {
+    for (const req of requests.slice()) {
+      if (req.status !== undefined) continue;
+      if (req.url.pathname === '/api/v1/libraries') req.respond(libraries);
+      else if (/^\/api\/v1\/series\/[^/]+$/.test(req.url.pathname)) req.respond(seriesDetail);
+      else if (req.url.pathname.startsWith('/admin/api/bookshelf/versions/')) req.respond(versions);
+    }
+  }
   return {
-    elements, requests, timers, stored, events, history, window,
+    elements, requests, timers, stored, localMap, events, history, window, settleHeaders,
     get list() { return requests.at(-1); },
     get card() { return elements.grid.childNodes[0]; },
     tick(delay) {
@@ -149,7 +173,7 @@ test('primary navigation follows the pager and preserves the five destinations',
   assert.equal(shell('/eink?view=continue').elements.continuing.getAttribute('aria-current'), 'true');
 });
 
-function thumbnail(view, item, resource, deferred) {
+function thumbnail(view, item, resource, deferred, expectedVer = '1700000000000') {
   view.list.respond({ totalElements: 90, content: [item] });
   const frame = view.card.childNodes[0];
   assert.equal(frame.className, 'tile-cover cover-empty');
@@ -158,8 +182,9 @@ function thumbnail(view, item, resource, deferred) {
   assert.equal(image.alt, '');
   assert.equal(image.hidden, true);
   const base = '/api/v1/' + resource + '/' + encodeURIComponent(item.id) + '/thumbnail';
-  assert.equal(image.src, base + (deferred ? '?defer=1&placeholder=0&u=reader%2F1' : '?placeholder=0'));
-  return { image, base, frame };
+  const scope = 'placeholder=0&u=reader%2F1&v=' + expectedVer;
+  assert.equal(image.src, base + (deferred ? '?defer=1&' + scope : '?' + scope));
+  return { image, base, frame, scope };
 }
 
 test('only the official app gets the native settings link with default navigation', () => {
@@ -190,6 +215,7 @@ test('all listing surfaces render thumbnails with the matching resource and cach
     ['/eink/series/s1', book, 'books', true],
   ]) {
     const view = shell(path);
+    view.settleHeaders();
     const { image, frame } = thumbnail(view, item, resource, deferred);
     image.naturalWidth = 120;
     image.naturalHeight = 200;
@@ -200,17 +226,34 @@ test('all listing surfaces render thumbnails with the matching resource and cach
   }
 });
 
-test('cold covers stay hidden through two delayed retries and a single fallback', () => {
+test('e-ink initializes and persists fk115_cover_ver_<uid> when missing and reuses saved version', () => {
+  const cold = shell('/eink', { coverVer: null });
+  cold.list.respond({ totalElements: 1, content: [series] });
+  const savedVer = cold.localMap.get('fk115_cover_ver_reader/1');
+  assert.match(String(savedVer || ''), /^\d+$/);
+  const coldImg = cold.card.childNodes[0].childNodes[0];
+  assert.equal(coldImg.src, '/api/v1/series/s%2F1/thumbnail?defer=1&placeholder=0&u=reader%2F1&v=' + savedVer);
+  assert.deepEqual(cold.stored, [['fk115_cover_ver_reader/1', savedVer]]);
+});
+
+test('cold covers probe clean deferred URL via XHR through six 503 retries without _r= and fall back once', () => {
   const view = shell('/eink');
-  const { image, base, frame } = thumbnail(view, series, 'series', true);
-  for (const retry of [1, 2]) {
-    image.onerror();
-    assert.equal(image.hidden, true);
-    view.tick(retry * 2000);
-    assert.equal(image.src, base + '?defer=1&placeholder=0&u=reader%2F1&_r=' + retry);
-  }
+  const { image, base, frame, scope } = thumbnail(view, series, 'series', true);
+  const cleanDeferred = base + '?defer=1&' + scope;
+  const delays = [1500, 2500, 3500, 4500, 5000, 5000];
   image.onerror();
-  assert.equal(image.src, base + '?placeholder=0&u=reader%2F1');
+  for (const delay of delays) {
+    assert.equal(image.hidden, true);
+    const beforeReqs = view.requests.length;
+    view.tick(delay);
+    assert.equal(view.requests.length, beforeReqs + 1);
+    const probe = view.requests.at(-1);
+    assert.equal(probe.rawUrl, cleanDeferred);
+    assert.equal(probe.rawUrl.includes('_r='), false);
+    assert.equal(image.src, cleanDeferred);
+    probe.respond(undefined, 503);
+  }
+  assert.equal(image.src, base + '?' + scope);
   image.onerror();
   assert.equal(image.onerror, null);
   assert.equal(image.hidden, true);
@@ -218,9 +261,46 @@ test('cold covers stay hidden through two delayed retries and a single fallback'
   assert.equal(view.timers.size, 0);
 });
 
+test('cold cover XHR probe enforces 4-way concurrency, honors Retry-After, warms cleanly on 200, and aborts on navigation', () => {
+  const view = shell('/eink');
+  const items = Array.from({ length: 6 }, (_, i) => ({ id: 's-' + i, name: '作品 ' + i, booksCount: 1 }));
+  view.list.respond({ totalElements: 6, content: items });
+  const imgs = view.elements.grid.childNodes.map((card) => card.childNodes[0].childNodes[0]);
+  for (const img of imgs) img.onerror();
+  assert.equal(view.timers.size, 6);
+
+  const reqsBefore = view.requests.length;
+  for (let i = 0; i < 6; i++) view.tick(1500);
+  const probes = view.requests.slice(reqsBefore);
+  assert.equal(probes.length, 4, 'e-ink cover warmer must cap concurrent XHR probes at 4');
+  for (const probe of probes) {
+    assert.equal(probe.rawUrl.includes('_r='), false);
+  }
+
+  // First probe gets 503 with Retry-After: 6 -> frees slot for 5th cover and schedules 6000ms backoff
+  probes[0].respond(undefined, 503, { 'Retry-After': '6' });
+  assert.equal(view.requests.length, reqsBefore + 5, '5th queued cover must start once a slot frees');
+  assert.ok([...view.timers.values()].some((t) => t.delay === 6000), 'Retry-After: 6 must schedule 6000ms delay');
+
+  // Second probe gets 200 -> reassigns exact clean deferredURL to image.src and frees slot for 6th cover
+  const secondClean = imgs[1].src;
+  probes[1].respond(undefined, 200);
+  assert.equal(imgs[1].src, secondClean);
+  assert.equal(imgs[1].src.includes('_r='), false);
+  assert.equal(view.requests.length, reqsBefore + 6, '6th queued cover must start once second slot frees');
+
+  // Leaving via pagehide aborts all remaining in-flight cover XHR probes and clears timers
+  view.events.pagehide();
+  assert.equal(view.timers.size, 0);
+  assert.equal(probes[2].aborted, true);
+  assert.equal(probes[3].aborted, true);
+  assert.equal(view.requests[reqsBefore + 4].aborted, true);
+  assert.equal(view.requests[reqsBefore + 5].aborted, true);
+});
+
 test('resize at the same capacity cancels the retry and settles the cover in place', () => {
   const view = shell('/eink');
-  const { image, base } = thumbnail(view, series, 'series', true);
+  const { image, base, scope } = thumbnail(view, series, 'series', true);
   image.onerror();
   const originalCard = view.card;
   view.elements.grid.clientWidth -= 8;
@@ -228,7 +308,7 @@ test('resize at the same capacity cancels the retry and settles the cover in pla
   view.tick(80);
   assert.equal(view.timers.size, 0);
   assert.equal(view.card, originalCard);
-  assert.equal(image.src, base + '?placeholder=0&u=reader%2F1');
+  assert.equal(image.src, base + '?' + scope);
 });
 
 test('changing pages, resizing to a new capacity, and leaving cancel scheduled covers', () => {
@@ -251,9 +331,13 @@ test('changing pages, resizing to a new capacity, and leaving cancel scheduled c
   }
 });
 
-test('library controls drive the series API and preserve filters through search and paging', () => {
+test('library controls drive the series API and wait for library switcher before first grid load', () => {
   const view = shell('/eink/libraries?page=3&sort=bgmRank,asc&merge=0&search=Fixture', { savedMerge: '1' });
   const { elements, window } = view;
+  assert.equal(view.requests.length, 1, 'libraries page must not fire premature list load before header switcher resolves');
+  assert.equal(view.requests[0].url.pathname, '/api/v1/libraries');
+  view.requests[0].respond([{ id: 'local', name: '本地' }]);
+  assert.equal(view.requests.length, 2, 'single list load fires once library switcher is mounted');
   assert.equal(view.list.url.pathname, '/admin/api/bookshelf/series');
   assert.deepEqual(Object.fromEntries(view.list.url.searchParams), { sort: 'bgmRank,asc', page: '2', size: '24', search: 'Fixture' });
   assert.equal(elements['search-sort'].value, 'bgmRank,asc');
@@ -261,8 +345,6 @@ test('library controls drive the series API and preserve filters through search 
   assert.equal(elements.search.action, '/eink/libraries');
   assert.equal(elements['search-input'].value, 'Fixture');
   assert.equal(elements.merge.checked, false);
-  assert.equal(view.requests[0].url.pathname, '/api/v1/libraries');
-  view.requests[0].respond([{ id: 'local', name: '本地' }]);
   assert.equal(elements['library-links'].hidden, false);
   assert.equal(elements['library-select'].hidden, true);
   const [all, local] = elements['library-links'].childNodes;
@@ -281,8 +363,9 @@ test('library controls drive the series API and preserve filters through search 
   assert.deepEqual(Object.fromEntries(window.location.searchParams), { sort: 'bgmRank,asc', merge: '1', search: 'Fixture' });
 
   const scoped = shell('/eink/libraries/local?page=2', { width: 352, height: 647, viewportHeight: 800, savedMerge: '1' });
-  assert.deepEqual(Object.fromEntries(scoped.list.url.searchParams), { sort: 'lastModifiedDate,desc', library_id: 'local', merge_bangumi: '1', page: '1', size: '12' });
+  assert.equal(scoped.requests.length, 1);
   scoped.requests[0].respond([{ id: 'local', name: '本地' }]);
+  assert.deepEqual(Object.fromEntries(scoped.list.url.searchParams), { sort: 'lastModifiedDate,desc', library_id: 'local', merge_bangumi: '1', page: '1', size: '12' });
   assert.equal(scoped.elements['view-title'].textContent, '本地');
   assert.equal(scoped.elements['library-links'].hidden, true);
   assert.equal(scoped.elements['library-select'].hidden, false);
@@ -297,22 +380,29 @@ test('library controls drive the series API and preserve filters through search 
   assert.equal(many.elements['library-select'].options.length, 8);
 });
 
-test('the version bar resizes covers without changing the page at the same capacity', () => {
+test('series page settles detail and versions in parallel before executing a single grid load without flash reloads', () => {
   const view = shell('/eink/series/s1?sort=bgmRank,asc&merge=1', { height: 650, viewportHeight: 800 });
-  assert.equal(view.list.url.searchParams.get('size'), '24');
-  assert.equal(view.requests[1].url.pathname, '/admin/api/bookshelf/versions/s1');
-  const firstRequest = view.list;
-  const { frame } = thumbnail(view, book, 'books', true);
-  const firstHeight = parseInt(frame.style.height);
+  assert.deepEqual(
+    view.requests.map((req) => req.url.pathname),
+    ['/api/v1/series/s1', '/admin/api/bookshelf/versions/s1'],
+    'series detail and versions must fire in parallel before any books list load',
+  );
+  // Simulate header expanding as #series-meta unhides -> grid shrinks, still no premature load
   view.elements.grid.clientHeight = 620;
+  view.requests[0].respond({ id: 's1', name: '作品 A', booksCount: 3, booksReadCount: 1 });
+  assert.equal(view.elements['series-meta'].hidden, false);
+  assert.equal(view.requests.length, 2, 'must wait for versions before loading grid');
+
+  // Simulate #versions unhiding -> grid shrinks again; only now should a single books load fire
+  view.elements.grid.clientHeight = 580;
   view.requests[1].respond({ versions: [
     { id: 's1', library: '本地', booksCount: 3 },
     { id: 's2', library: 'WebDAV', booksCount: 2 },
   ] });
   assert.equal(view.elements.versions.hidden, false);
-  assert.equal(firstRequest.aborted, undefined);
-  assert.equal(view.list, firstRequest);
-  assert.ok(parseInt(frame.style.height) < firstHeight);
+  assert.equal(view.requests.length, 3, 'exactly one books load fires after header height settles');
+  assert.equal(view.list.url.pathname, '/api/v1/series/s1/books');
+  assert.equal(view.requests.filter((r) => r.aborted).length, 0, 'zero aborted flash reloads');
   const [current, other] = view.elements['version-links'].childNodes;
   assert.equal(current.getAttribute('aria-current'), 'page');
   assert.equal(other.href, '/eink/series/s2?sort=bgmRank%2Casc&merge=1');
@@ -329,6 +419,7 @@ test('integer cover slots fit each measured grid with exact gaps and centered ro
     for (const [path, extra] of [['/eink', 0], ['/eink/libraries', 34], ['/eink/series/s1', 52]]) {
       const height = viewportHeight - chrome - extra;
       const view = shell(path, { width, height, viewportHeight });
+      view.settleHeaders();
       const size = cols * rows;
       assert.equal(Number(view.list.url.searchParams.get('size')), size, `${path} ${width}x${height}`);
       view.list.respond({ totalElements: size, content: Array(size).fill(path.startsWith('/eink/series') ? book : series) });
@@ -389,6 +480,7 @@ test('single-line metadata retains full accessible progress and dates across res
     ['/eink/readlists', { id: 'r1', name: '阅读列表' }, 'readlists', undefined],
   ]) {
     const view = shell(path);
+    view.settleHeaders();
     thumbnail(view, item, resource, Boolean(note));
     const meta = label(view);
     assert.equal(meta.className, 'tile-meta');
@@ -488,6 +580,7 @@ test('account re-registers the browser without overwriting its saved profile', a
 
 test('e-ink labels reflow and DRM EPUBs for direct download while keeping comic and unknown EPUBs in the reader', () => {
   const view = shell('/eink/series/s1');
+  view.settleHeaders();
   view.list.respond({
     totalElements: 4,
     content: [

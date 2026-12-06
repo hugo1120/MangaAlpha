@@ -818,6 +818,9 @@ func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item 
 	default:
 		if item.Enabled && !updated.Enabled {
 			s.cancelLibraryJobs(ctx, updated.ID)
+			if isUnion {
+				s.cancelUnionMemberPipelines(ctx, item.UnionLayers, updated.UnionLayers)
+			}
 		} else if !item.Enabled && updated.Enabled && s.metadata != nil {
 			s.metadata.RefreshGalleryTitlesAsync()
 		}
@@ -827,7 +830,29 @@ func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item 
 	}
 }
 
+func (s *Server) cancelUnionMemberPipelines(ctx context.Context, layerGroups ...[]database.UnionLayer) {
+	if s.pipelines == nil {
+		return
+	}
+	seen := make(map[string]struct{})
+	for _, layers := range layerGroups {
+		for _, layer := range layers {
+			if layer.MemberLibraryID == "" {
+				continue
+			}
+			if _, ok := seen[layer.MemberLibraryID]; ok {
+				continue
+			}
+			seen[layer.MemberLibraryID] = struct{}{}
+			s.pipelines.CancelLibrary(ctx, layer.MemberLibraryID)
+		}
+	}
+}
+
 func (s *Server) cancelLibraryJobs(ctx context.Context, libraryID string) {
+	if s.pipelines != nil {
+		s.pipelines.CancelLibrary(ctx, libraryID)
+	}
 	if s.metadata != nil {
 		s.metadata.CancelLibrary(libraryID)
 	}
@@ -843,9 +868,6 @@ func (s *Server) cancelLibraryJobs(ctx context.Context, libraryID string) {
 	if s.tasks != nil {
 		s.tasks.CancelLibrary(ctx, libraryID)
 	}
-	if s.pipelines != nil {
-		s.pipelines.CancelLibrary(ctx, libraryID)
-	}
 }
 
 func (s *Server) deleteLibrary(w http.ResponseWriter, r *http.Request) {
@@ -860,6 +882,25 @@ SELECT count(*) FROM scan_runs WHERE library_id=? AND status IN ('queued','runni
 	if active > 0 {
 		writeError(w, 409, "SCAN_ACTIVE", "Cancel the active or queued scan before deleting this Library.")
 		return
+	}
+	var inUnion int
+	if err := s.store.DB().QueryRowContext(r.Context(), `
+SELECT count(*) FROM union_layers WHERE member_library_id=?`,
+		libraryID).Scan(&inUnion); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	if inUnion > 0 {
+		writeError(w, 409, "LIBRARY_IN_UNION", database.ErrLibraryInUnion.Error())
+		return
+	}
+	var unionLayers []database.UnionLayer
+	if lib, err := s.store.LibraryBasic(r.Context(), libraryID); err == nil && lib.EffectiveProvider() == database.ProviderUnion {
+		unionLayers = lib.UnionLayers
+	}
+	s.cancelLibraryJobs(r.Context(), libraryID)
+	if len(unionLayers) > 0 {
+		s.cancelUnionMemberPipelines(r.Context(), unionLayers)
 	}
 	if err := s.store.DeleteLibrary(r.Context(), libraryID); err != nil {
 		if errors.Is(err, database.ErrLibraryInUnion) {
@@ -2296,7 +2337,13 @@ func (s *Server) bangumiSubjectCover(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.thumbs.GetOrFetchBangumiCover(r.Context(), subjectID, coverURL)
 	if err != nil {
+		if writeThumbnailCanceled(w, r, err) {
+			return
+		}
 		s.writeUncachedPlaceholder(w)
+		return
+	}
+	if writeThumbnailCanceled(w, r, nil) {
 		return
 	}
 	w.Header().Set("Content-Type", data.MediaType)

@@ -38,16 +38,17 @@ func matchesOneshotsDirectory(relDir, configuredDir string) bool {
 	return false
 }
 
-// UpdatePhysicalLibrary saves the administrator's edits and publishes any regrouping
-// in a single transaction. A queued or running scan still owns the existing shape.
+// UpdatePhysicalLibrary saves the administrator's edits in a short transaction and
+// refreshes any owning union library outside the config write lock when needed.
 func (s *Store) UpdatePhysicalLibrary(ctx context.Context, libraryID string, name *string, enabled, oneShot *bool, oneshotsDirectory *string) (Library, RegroupResult, error) {
 	s.unionMu.Lock()
 	defer s.unionMu.Unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return Library{}, RegroupResult{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	lib, err := s.libraryBasic(ctx, tx, libraryID)
 	if err != nil {
 		return Library{}, RegroupResult{}, err
@@ -86,13 +87,13 @@ UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,updated_at
 			return Library{}, RegroupResult{}, err
 		}
 	}
-	if visibilityChanged && lib.UnionParentID != "" {
-		_, err = s.refreshUnionLibrary(ctx, lib.UnionParentID, tx)
-	} else {
-		err = tx.Commit()
-	}
-	if err != nil {
+	if err := mtx.Commit(); err != nil {
 		return Library{}, RegroupResult{}, err
+	}
+	if visibilityChanged && lib.UnionParentID != "" {
+		if _, err := s.refreshUnionLibrary(ctx, lib.UnionParentID, nil); err != nil {
+			return Library{}, RegroupResult{}, err
+		}
 	}
 	if result.Regrouped {
 		s.invalidateArchiveIndexStats()
@@ -152,11 +153,12 @@ SELECT EXISTS(SELECT 1 FROM books WHERE parent_cid='' AND library_id IN `+
 func (s *Store) RegroupLibraryOneShot(ctx context.Context, libraryID string) (RegroupResult, error) {
 	s.unionMu.Lock()
 	defer s.unionMu.Unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return RegroupResult{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	lib, err := s.libraryBasic(ctx, tx, libraryID)
 	if err != nil {
 		return RegroupResult{}, err
@@ -171,7 +173,7 @@ func (s *Store) RegroupLibraryOneShot(ctx context.Context, libraryID string) (Re
 	if err != nil {
 		return RegroupResult{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return RegroupResult{}, err
 	}
 	if result.Regrouped {

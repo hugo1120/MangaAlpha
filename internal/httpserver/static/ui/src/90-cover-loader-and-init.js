@@ -1,0 +1,1775 @@
+  const coverRetryDelays = [1200, 2000, 3000, 4000, 5000, 5000];
+  const COVER_WARM_MAX_CONCURRENCY = 4;
+  const coverRetries = new WeakMap();
+  const coverActiveRetries = new Set();
+  const coverWarmQueue = [];
+  const coverWarmActive = new Set();
+
+  function findCoverWarmFrame(img) {
+    if (!img) return null;
+    if (typeof img.closest === 'function') {
+      return img.closest('.poster-thumb, .continue-thumb, .detail-cover, .history-cover, .org-header-cover') || img.parentElement || null;
+    }
+    return img.parentElement || null;
+  }
+
+  function setCoverWarmingClass(img, active) {
+    if (!img) return;
+    if (img.classList) {
+      if (active) img.classList.add('cover-warming');
+      else img.classList.remove('cover-warming');
+    }
+    const frame = findCoverWarmFrame(img);
+    if (frame && frame.classList) {
+      if (active) frame.classList.add('cover-warming-frame');
+      else frame.classList.remove('cover-warming-frame');
+    }
+  }
+
+  function parseCoverRetryAfterMs(resp, fallbackMs) {
+    const raw = resp && resp.headers && typeof resp.headers.get === 'function'
+      ? resp.headers.get('Retry-After')
+      : null;
+    if (raw != null && String(raw).trim() !== '') {
+      const secs = Number(String(raw).trim());
+      if (Number.isFinite(secs) && secs >= 0) {
+        return Math.max(fallbackMs, Math.min(10000, Math.round(secs * 1000)));
+      }
+    }
+    return fallbackMs;
+  }
+
+  function isCoverRetryValid(retry) {
+    if (!retry || retry.cancelled) return false;
+    const img = retry.img;
+    if (!img || !img.isConnected || img.src !== retry.src) return false;
+    if (retry.owner !== null && retry.owner !== currentUserId()) return false;
+    return coverRetries.get(img) === retry;
+  }
+
+  function clearCoverRetry(img, retry) {
+    if (!retry) return;
+    retry.cancelled = true;
+    if (retry.timer != null) {
+      clearTimeout(retry.timer);
+      retry.timer = null;
+    }
+    if (retry.controller) {
+      try { retry.controller.abort(); } catch (_) {}
+      retry.controller = null;
+    }
+    if (retry.queued) {
+      const idx = coverWarmQueue.indexOf(retry);
+      if (idx >= 0) coverWarmQueue.splice(idx, 1);
+      retry.queued = false;
+    }
+    if (retry.inFlight) {
+      retry.inFlight = false;
+      coverWarmActive.delete(retry);
+    }
+    if (retry.objectUrl) {
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        try { URL.revokeObjectURL(retry.objectUrl); } catch (_) {}
+      }
+      retry.objectUrl = '';
+    }
+    coverActiveRetries.delete(retry);
+    if (img && coverRetries.get(img) === retry) {
+      coverRetries.delete(img);
+    }
+    setCoverWarmingClass(img, false);
+  }
+
+  function abortCoverWarmers() {
+    for (const retry of Array.from(coverActiveRetries)) {
+      clearCoverRetry(retry.img, retry);
+    }
+    coverWarmQueue.length = 0;
+    coverWarmActive.clear();
+    coverActiveRetries.clear();
+  }
+
+  function applyCoverFallback(img, retry) {
+    if (!img || !retry) return;
+    if (retry.timer != null) {
+      clearTimeout(retry.timer);
+      retry.timer = null;
+    }
+    retry.controller = null;
+    retry.fallback = true;
+    retry.applied = false;
+    coverActiveRetries.delete(retry);
+    setCoverWarmingClass(img, false);
+    const fallbackUrl = new URL(retry.cleanUrl);
+    fallbackUrl.searchParams.delete('defer');
+    img.src = fallbackUrl.href;
+    retry.src = img.src;
+  }
+
+  function scheduleCoverWarm(retry, delayMs) {
+    if (!isCoverRetryValid(retry)) {
+      clearCoverRetry(retry.img, retry);
+      return;
+    }
+    retry.timer = setTimeout(() => {
+      retry.timer = null;
+      if (!isCoverRetryValid(retry)) {
+        clearCoverRetry(retry.img, retry);
+        return;
+      }
+      enqueueCoverWarm(retry);
+    }, delayMs);
+  }
+
+  function enqueueCoverWarm(retry) {
+    if (!isCoverRetryValid(retry) || retry.queued || retry.inFlight) return;
+    retry.queued = true;
+    coverWarmQueue.push(retry);
+    drainCoverWarmQueue();
+  }
+
+  function drainCoverWarmQueue() {
+    while (coverWarmActive.size < COVER_WARM_MAX_CONCURRENCY && coverWarmQueue.length > 0) {
+      const retry = coverWarmQueue.shift();
+      retry.queued = false;
+      if (!isCoverRetryValid(retry)) {
+        clearCoverRetry(retry.img, retry);
+        continue;
+      }
+      retry.inFlight = true;
+      coverWarmActive.add(retry);
+      void probeCover(retry);
+    }
+  }
+
+  async function probeCover(retry) {
+    const releaseSlot = () => {
+      retry.controller = null;
+      if (retry.inFlight) {
+        retry.inFlight = false;
+        coverWarmActive.delete(retry);
+      }
+      drainCoverWarmQueue();
+    };
+    if (!isCoverRetryValid(retry)) {
+      clearCoverRetry(retry.img, retry);
+      releaseSlot();
+      return;
+    }
+    if (typeof fetch !== 'function') {
+      releaseSlot();
+      applyCoverFallback(retry.img, retry);
+      return;
+    }
+    retry.attempt += 1;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    retry.controller = controller;
+    let resp;
+    try {
+      resp = await fetch(
+        retry.cleanUrl,
+        controller ? { credentials: 'same-origin', signal: controller.signal } : { credentials: 'same-origin' },
+      );
+    } catch (_) {
+      const aborted = Boolean(retry.cancelled || controller?.signal?.aborted || !isCoverRetryValid(retry));
+      releaseSlot();
+      if (aborted) clearCoverRetry(retry.img, retry);
+      else applyCoverFallback(retry.img, retry);
+      return;
+    }
+    if (retry.cancelled || controller?.signal?.aborted || !isCoverRetryValid(retry)) {
+      releaseSlot();
+      clearCoverRetry(retry.img, retry);
+      return;
+    }
+    if (resp && resp.status === 200) {
+      if (typeof resp.blob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        let blob;
+        try {
+          blob = await resp.blob();
+        } catch (_) {
+          releaseSlot();
+          if (isCoverRetryValid(retry)) applyCoverFallback(retry.img, retry);
+          else clearCoverRetry(retry.img, retry);
+          return;
+        }
+        releaseSlot();
+        if (!isCoverRetryValid(retry)) {
+          clearCoverRetry(retry.img, retry);
+          return;
+        }
+        const objUrl = URL.createObjectURL(blob);
+        retry.objectUrl = objUrl;
+        retry.applied = true;
+        retry.img.src = objUrl;
+        retry.src = retry.img.src;
+        return;
+      }
+      releaseSlot();
+      if (!isCoverRetryValid(retry)) {
+        clearCoverRetry(retry.img, retry);
+        return;
+      }
+      if (typeof retry.img.removeAttribute === 'function') retry.img.removeAttribute('src');
+      retry.applied = true;
+      retry.img.src = retry.cleanUrl;
+      retry.src = retry.img.src;
+      return;
+    }
+    if (resp && resp.status === 503) {
+      releaseSlot();
+      if (!isCoverRetryValid(retry)) {
+        clearCoverRetry(retry.img, retry);
+        return;
+      }
+      if (retry.attempt >= coverRetryDelays.length) {
+        applyCoverFallback(retry.img, retry);
+        return;
+      }
+      const nextDelay = parseCoverRetryAfterMs(resp, coverRetryDelays[retry.attempt]);
+      scheduleCoverWarm(retry, nextDelay);
+      return;
+    }
+    releaseSlot();
+    if (isCoverRetryValid(retry)) applyCoverFallback(retry.img, retry);
+    else clearCoverRetry(retry.img, retry);
+  }
+
+  function handleCoverEvent({ target: img, type }) {
+    if (!img || img.tagName !== 'IMG') return;
+    let retry = coverRetries.get(img);
+    if (retry && (type === 'load' || retry.src !== img.src || retry.fallback)) {
+      clearCoverRetry(img, retry);
+      retry = undefined;
+    }
+    if (type !== 'error' || !img.isConnected || !img.src) return;
+
+    if (retry && retry.applied) {
+      applyCoverFallback(img, retry);
+      return;
+    }
+
+    let url;
+    try {
+      url = new URL(img.src);
+    } catch (_) {
+      if (retry) clearCoverRetry(img, retry);
+      return;
+    }
+    const owner = url.searchParams.get('u');
+    if (owner !== null && owner !== currentUserId()) {
+      if (retry) clearCoverRetry(img, retry);
+      return;
+    }
+    if (retry && (retry.timer != null || retry.queued || retry.inFlight)) return;
+    if (url.origin !== location.origin || !/^\/api\/v1\/(series|books|collections|readlists)\/[^/]+\/thumbnail$/.test(url.pathname) ||
+        url.searchParams.get('defer') !== '1') return;
+
+    if (!retry) {
+      retry = {
+        img,
+        cleanUrl: url.href,
+        src: img.src,
+        owner,
+        attempt: 0,
+        timer: null,
+        controller: null,
+        queued: false,
+        inFlight: false,
+        fallback: false,
+        applied: false,
+        cancelled: false,
+        objectUrl: '',
+      };
+      coverRetries.set(img, retry);
+      coverActiveRetries.add(retry);
+      setCoverWarmingClass(img, true);
+    }
+    scheduleCoverWarm(retry, coverRetryDelays[0]);
+  }
+
+  document.addEventListener('error', handleCoverEvent, true);
+  document.addEventListener('load', handleCoverEvent, true);
+
+  // --- Reader Return Silent Refresh ---
+
+  let readerReturnSeq = 0;
+  let readerReturnRecheckTimer = null;
+
+  function isAccessRevokedError(err) {
+    return Boolean(err && (err.status === 403 || err.status === 404 ||
+      err.code === 'FORBIDDEN' || err.code === 'NOT_FOUND'));
+  }
+
+  function libraryIdSetChanged(previous, next) {
+    const prev = Array.isArray(previous)
+      ? previous.map((lib) => String(lib && lib.id)).sort() : [];
+    const curr = Array.isArray(next)
+      ? next.map((lib) => String(lib && lib.id)).sort() : [];
+    if (prev.length !== curr.length) return true;
+    return curr.some((id, index) => id !== prev[index]);
+  }
+
+  const PENDING_PROGRESS_PREFIX = 'fk115_reader_pending_progress_v1:';
+  const PENDING_WRITER_PREFIX = 'fk115_reader_progress_writer_v1:';
+  const PENDING_MAX = 50;
+  const PENDING_GRACE_MS = 500;
+  const pendingInFlight = new Map();
+  let pendingGraceTimer = null;
+
+  function pendingProgressStorageKey(uid) {
+    return uid ? `${PENDING_PROGRESS_PREFIX}${encodeURIComponent(String(uid))}` : '';
+  }
+
+  function isValidPendingRecord(r, bid) {
+    return Boolean(
+      r && typeof r === 'object' && !Array.isArray(r) &&
+      typeof r.bookId === 'string' && r.bookId && (bid === undefined || r.bookId === bid) &&
+      typeof r.seriesId === 'string' && typeof r.writerId === 'string' && /^[a-f0-9]{32}$/i.test(r.writerId) &&
+      Number.isSafeInteger(r.sequence) && r.sequence > 0 && typeof r.completed === 'boolean' &&
+      (r.deleted ? r.page === 0 : (Number.isSafeInteger(r.page) && r.page > 0)),
+    );
+  }
+
+  function writePendingProgressMap(uid, map) {
+    const key = pendingProgressStorageKey(uid);
+    if (!key || typeof localStorage === 'undefined') return;
+    const entries = Object.entries(map || {}).filter(([bid, r]) => isValidPendingRecord(r, bid));
+    try {
+      if (!entries.length) {
+        if (typeof localStorage.removeItem === 'function') localStorage.removeItem(key);
+        else localStorage.setItem?.(key, '{}');
+        return;
+      }
+      if (entries.length > PENDING_MAX) {
+        entries.sort(([, a], [, b]) => (Number(b.updatedAt || 0) - Number(a.updatedAt || 0)) || (b.sequence - a.sequence));
+        entries.length = PENDING_MAX;
+      }
+      localStorage.setItem?.(key, JSON.stringify(Object.fromEntries(entries)));
+    } catch (_) {}
+  }
+
+  function readPendingProgressMap(uid = currentUserId()) {
+    const key = pendingProgressStorageKey(uid);
+    if (!key) return {};
+    const out = {};
+    try {
+      const parsed = typeof localStorage !== 'undefined' ? JSON.parse(localStorage.getItem?.(key) || 'null') : null;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [bid, r] of Object.entries(parsed)) {
+          if (isValidPendingRecord(r, bid)) out[bid] = { ...r, writerId: r.writerId.toLowerCase() };
+        }
+      }
+    } catch (_) {}
+    if (typeof sessionStorage !== 'undefined') {
+      const pfx = `${key}:`;
+      try {
+        const keys = typeof sessionStorage.key === 'function'
+          ? Array.from({ length: sessionStorage.length || 0 }, (_, i) => sessionStorage.key(i))
+          : Object.keys(sessionStorage);
+        let migrated = false;
+        let writer = '';
+        for (const k of keys) {
+          if (!k || !k.startsWith(pfx)) continue;
+          try {
+            const leg = JSON.parse(sessionStorage.getItem(k) || 'null');
+            const bookId = decodeURIComponent(k.slice(pfx.length));
+            const p = leg?.payload;
+            if (bookId && Number.isSafeInteger(leg?.sequence) && leg.sequence > 0 &&
+              (p === null || (p && Number.isSafeInteger(p.page) && p.page > 0 && typeof p.completed === 'boolean'))) {
+              if (!writer) {
+                const swRaw = sessionStorage.getItem?.(`${PENDING_WRITER_PREFIX}${encodeURIComponent(String(uid))}`) || '';
+                let parsedWriter = '';
+                if (/^[a-f0-9]{32}$/i.test(swRaw)) {
+                  parsedWriter = swRaw;
+                } else if (swRaw) {
+                  try {
+                    const swObj = JSON.parse(swRaw);
+                    if (typeof swObj?.id === 'string' && /^[a-f0-9]{32}$/i.test(swObj.id)) parsedWriter = swObj.id;
+                  } catch (_) {}
+                }
+                writer = (parsedWriter || Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')).toLowerCase();
+              }
+              if (!out[bookId] || out[bookId].sequence < leg.sequence) {
+                out[bookId] = {
+                  bookId,
+                  seriesId: '',
+                  page: p ? p.page : 0,
+                  totalPages: 0,
+                  completed: Boolean(p?.completed),
+                  writerId: writer,
+                  sequence: leg.sequence,
+                  updatedAt: Number(leg.updatedAt) || Date.now(),
+                  ...(p === null ? { deleted: true } : {}),
+                };
+                migrated = true;
+              }
+            }
+          } catch (_) {}
+          sessionStorage.removeItem?.(k);
+        }
+        if (migrated) writePendingProgressMap(uid, out);
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  function serverProgressMatchesPending(rp, p) {
+    if (!p) return true;
+    if (p.deleted) return !rp || (!rp.completed && !(Number(rp.page) > 0));
+    return Boolean(rp && Number(rp.page || 0) === p.page && Boolean(rp.completed) === p.completed);
+  }
+
+  function mergePendingBookProgress(book, uid = currentUserId()) {
+    if (!book?.id) return book;
+    const p = readPendingProgressMap(uid)[String(book.id)];
+    if (!p || serverProgressMatchesPending(book.readProgress, p)) return book;
+    if (p.deleted) return { ...book, readProgress: null, _pendingSync: true };
+    const totalPages = Number(book.media?.pagesCount || p.totalPages || 0);
+    return {
+      ...book,
+      ...(totalPages > 0 && !book.media?.pagesCount ? { media: { ...(book.media || {}), pagesCount: totalPages } } : {}),
+      readProgress: {
+        ...(book.readProgress || {}),
+        page: p.page,
+        completed: p.completed,
+        readDate: new Date(Number(p.updatedAt) || Date.now()).toISOString(),
+      },
+      _pendingSync: true,
+    };
+  }
+
+  function pendingSeriesCardOverlay(s, uid = currentUserId()) {
+    if (!s?.id) return null;
+    const list = Object.values(readPendingProgressMap(uid)).filter((r) => r?.seriesId === String(s.id));
+    if (!list.length) return null;
+    const total = Number(s.booksCount || 0);
+    let read = Number(s.booksReadCount || 0);
+    let unread = Number(s.booksUnreadCount || 0);
+    if (total === 1) {
+      list.sort((a, b) => (Number(b.updatedAt || 0) - Number(a.updatedAt || 0)) || (b.sequence - a.sequence));
+      read = (!list[0].deleted && list[0].completed) ? 1 : 0;
+      unread = 1 - read;
+    } else if (total > 1) {
+      const done = list.filter((r) => !r.deleted && r.completed).length;
+      if (done > 0 && read < done) {
+        read = Math.min(total, done);
+        unread = Math.max(0, total - read);
+      }
+    }
+    return { unread, read, hasPending: true };
+  }
+
+  function mergePendingSeriesDetailTarget(seriesID, books, rawBooks, startTarget, readBooksCount, booksTotal, hasMoreBooks) {
+    if (!Array.isArray(books) || !books.some((b) => b?._pendingSync)) return { startTarget, readBooksCount };
+    const pMap = readPendingProgressMap(currentUserId());
+    let delta = 0;
+    for (let i = 0; i < books.length; i += 1) {
+      if (Boolean(books[i]?.readProgress?.completed) !== Boolean(rawBooks[i]?.readProgress?.completed)) {
+        delta += books[i]?.readProgress?.completed ? 1 : -1;
+      }
+    }
+    const nextRead = !hasMoreBooks
+      ? books.filter((b) => b?.readProgress?.completed).length
+      : Math.max(0, Math.min(Number(booksTotal || books.length), Number(readBooksCount || 0) + delta));
+    const pendingBooks = books.filter((b) => b?._pendingSync && pMap[String(b.id)])
+      .sort((a, b) => (Number(pMap[String(b.id)].updatedAt || 0) - Number(pMap[String(a.id)].updatedAt || 0)) || (pMap[String(b.id)].sequence - pMap[String(a.id)].sequence));
+    if (!pendingBooks.length) return { startTarget, readBooksCount: nextRead };
+    const latest = pendingBooks[0];
+    const rec = pMap[String(latest.id)];
+    const label = (b) => b.metadata?.title || b.name || '';
+    const inProg = (!rec.deleted && latest.readProgress && !latest.readProgress.completed && Number(latest.readProgress.page) > 0)
+      ? latest
+      : books.find((b) => b?.readProgress && !b.readProgress.completed && Number(b.readProgress.page) > 0);
+    let nextTarget = startTarget;
+    if (inProg) {
+      nextTarget = { bookId: inProg.id, bookName: label(inProg), page: Number(inProg.readProgress.page), completed: false, inProgress: true };
+    } else {
+      const nextUnread = books.slice(Math.max(0, books.indexOf(latest))).find((b) => b && !b.readProgress?.completed)
+        || books.find((b) => b && !b.readProgress?.completed);
+      if (nextUnread) {
+        nextTarget = { bookId: nextUnread.id, bookName: label(nextUnread), page: 1, completed: false, inProgress: false };
+      } else if (books.length && !hasMoreBooks) {
+        nextTarget = { bookId: books[0].id, bookName: label(books[0]), page: 1, completed: true, inProgress: false };
+      }
+    }
+    return { startTarget: nextTarget, readBooksCount: nextRead };
+  }
+
+  function syncPendingProgressBadgesInDom(uid = currentUserId()) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const pMap = uid ? readPendingProgressMap(uid) : {};
+    const pSeries = new Set(Object.values(pMap).map((r) => r?.seriesId).filter(Boolean));
+    const drop = (el) => (el.parentNode?.removeChild ? el.parentNode.removeChild(el) : el.remove?.());
+    document.querySelectorAll('[data-pending-sync-book]').forEach((el) => {
+      const bid = el.getAttribute?.('data-pending-sync-book');
+      if (!bid || !pMap[bid]) drop(el);
+    });
+    document.querySelectorAll('[data-pending-sync-series]').forEach((el) => {
+      const sid = el.getAttribute?.('data-pending-sync-series');
+      if (!sid || !pSeries.has(sid)) drop(el);
+    });
+  }
+
+  function clearPendingProgress(uid, { bookIds = [], seriesId = '' } = {}) {
+    const id = uid ? String(uid) : currentUserId();
+    if (!id) return;
+    const bSet = new Set(bookIds.map((x) => String(x || '')).filter(Boolean));
+    const map = readPendingProgressMap(id);
+    let changed = false;
+    for (const [bid, rec] of Object.entries(map)) {
+      if (bSet.has(bid) || (seriesId && rec?.seriesId === String(seriesId))) {
+        delete map[bid];
+        changed = true;
+      }
+    }
+    if (changed) writePendingProgressMap(id, map);
+    if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.removeItem === 'function') {
+      const pfx = `${pendingProgressStorageKey(id)}:`;
+      bSet.forEach((bid) => {
+        try { sessionStorage.removeItem(pfx + encodeURIComponent(bid)); } catch (_) {}
+      });
+    }
+    syncPendingProgressBadgesInDom(id);
+  }
+
+  function clearPendingProgressForBook(uid, bookId) { clearPendingProgress(uid, { bookIds: [bookId] }); }
+  function clearPendingProgressForBooks(uid, bookIds) { clearPendingProgress(uid, { bookIds }); }
+  function clearPendingProgressForSeries(uid, seriesId, bookIds = []) { clearPendingProgress(uid, { bookIds, seriesId }); }
+
+  function removePendingIfUnchanged(uid, bookId, writerId, sequence) {
+    const map = readPendingProgressMap(uid);
+    const cur = map[bookId];
+    if (!cur || cur.writerId !== String(writerId || '').toLowerCase() || cur.sequence > Number(sequence || 0)) return false;
+    delete map[bookId];
+    writePendingProgressMap(uid, map);
+    syncPendingProgressBadgesInDom(uid);
+    return true;
+  }
+
+  async function replayPendingProgressQueue({ immediate = false } = {}) {
+    const uid = currentUserId();
+    if (!uid || !state?.auth?.authenticated) return 0;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return 0;
+    const recs = Object.values(readPendingProgressMap(uid))
+      .filter((r) => r?.bookId)
+      .sort((a, b) => (Number(a.updatedAt || 0) - Number(b.updatedAt || 0)) || (a.sequence - b.sequence));
+    if (!recs.length) return 0;
+    const now = Date.now();
+    let minDelay = 0;
+    const ready = recs.filter((r) => {
+      const age = Number(r.updatedAt) > 0 ? now - Number(r.updatedAt) : PENDING_GRACE_MS;
+      if (!immediate && age >= 0 && age < PENDING_GRACE_MS) {
+        const w = PENDING_GRACE_MS - age;
+        if (!minDelay || w < minDelay) minDelay = w;
+        return false;
+      }
+      return true;
+    });
+    if (minDelay > 0 && typeof setTimeout === 'function') {
+      if (pendingGraceTimer !== null && typeof clearTimeout === 'function') clearTimeout(pendingGraceTimer);
+      pendingGraceTimer = setTimeout(() => {
+        pendingGraceTimer = null;
+        if (currentUserId() === uid) void replayPendingProgressQueue({ immediate: true });
+      }, minDelay);
+    }
+    let synced = 0;
+    let lastRec = null;
+    for (const r of ready) {
+      if (currentUserId() !== uid || !state.auth?.authenticated) break;
+      const key = `${uid}:${r.bookId}`;
+      if (pendingInFlight.get(key)) {
+        await pendingInFlight.get(key);
+        continue;
+      }
+      const job = (async () => {
+        const headers = { 'X-FK115-User-Id': uid, 'X-FK115-Progress-Order': `${r.writerId}:${r.sequence}` };
+        try {
+          await api(`/api/v1/books/${encodeURIComponent(r.bookId)}/read-progress`, r.deleted
+            ? { method: 'DELETE', headers }
+            : { method: 'PATCH', body: { page: r.page, completed: Boolean(r.completed) }, headers });
+          if (currentUserId() === uid) {
+            removePendingIfUnchanged(uid, r.bookId, r.writerId, r.sequence);
+            synced += 1;
+            lastRec = r;
+          }
+        } catch (err) {
+          if (err?.status === 404 || err?.status === 400) removePendingIfUnchanged(uid, r.bookId, r.writerId, r.sequence);
+          else if (err?.status === 401 || err?.status === 403 || err?.recovered) throw err;
+        }
+      })();
+      const settled = job.finally(() => {
+        if (pendingInFlight.get(key) === settled) pendingInFlight.delete(key);
+      });
+      pendingInFlight.set(key, settled);
+      try {
+        await settled;
+      } catch (_) {
+        break;
+      }
+    }
+    if (synced > 0 && currentUserId() === uid && typeof handleReaderReturn === 'function') {
+      syncPendingProgressBadgesInDom(uid);
+      if (lastRec) void handleReaderReturn({ userId: uid, seriesId: lastRec.seriesId || '', bookId: lastRec.bookId || '' }, { skipReplay: true });
+    }
+    return synced;
+  }
+
+  function patchSeriesCardProgress(cardEl, seriesObj) {
+    if (!cardEl || !seriesObj) return;
+    const thumb = cardEl.querySelector('.poster-thumb');
+    if (!thumb) return;
+    const removeEl = (el) => {
+      if (!el) return;
+      if (el.parentNode && typeof el.parentNode.removeChild === 'function') {
+        el.parentNode.removeChild(el);
+      } else if (typeof el.remove === 'function') {
+        el.remove();
+      }
+    };
+    const pendingOverlay = pendingSeriesCardOverlay(seriesObj);
+    const unread = pendingOverlay ? pendingOverlay.unread : Number(seriesObj.booksUnreadCount || 0);
+    const total = Number(seriesObj.booksCount || 0);
+    const read = pendingOverlay ? pendingOverlay.read : Number(seriesObj.booksReadCount || 0);
+    const hasPendingSync = Boolean(pendingOverlay && pendingOverlay.hasPending);
+    const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
+
+    let unreadBadge = thumb.querySelector('.poster-badge-top-right');
+    if (unread > 0) {
+      if (!unreadBadge) {
+        unreadBadge = document.createElement('span');
+        unreadBadge.className = 'poster-badge-top-right';
+        thumb.appendChild(unreadBadge);
+      }
+      unreadBadge.textContent = String(unread);
+      unreadBadge.setAttribute('title', `${unread} 册未读`);
+    } else if (unreadBadge) {
+      removeEl(unreadBadge);
+    }
+
+    let pendingBadge = thumb.querySelector('.poster-badge-bottom-right');
+    if (hasPendingSync && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      if (!pendingBadge) {
+        pendingBadge = document.createElement('span');
+        pendingBadge.className = 'poster-badge-bottom-right';
+        pendingBadge.setAttribute('data-pending-sync-series', String(seriesObj.id || ''));
+        pendingBadge.textContent = '待同步';
+        thumb.appendChild(pendingBadge);
+      }
+    } else if (pendingBadge) {
+      removeEl(pendingBadge);
+    }
+
+    let progressBar = thumb.querySelector('.poster-progress-bar');
+    if (read > 0) {
+      if (!progressBar) {
+        progressBar = document.createElement('div');
+        progressBar.className = 'poster-progress-bar';
+        const fill = document.createElement('span');
+        progressBar.appendChild(fill);
+        thumb.appendChild(progressBar);
+      }
+      progressBar.setAttribute('title', `已读 ${read} / ${total} 册`);
+      let fill = progressBar.querySelector('span');
+      if (!fill) {
+        fill = document.createElement('span');
+        progressBar.appendChild(fill);
+      }
+      fill.style.width = `${pct}%`;
+    } else if (progressBar) {
+      removeEl(progressBar);
+    }
+  }
+
+  function applyOptimisticOneShotProgress(detail) {
+    const hero = document.querySelector('.detail-hero[data-oneshot-detail="1"]');
+    if (!hero) return;
+    const bookId = hero.getAttribute('data-oneshot-book-id') || '';
+    const entries = Array.isArray(detail?.progress) ? detail.progress : [];
+    const entry = entries.find((p) => p && String(p.bookId) === bookId)
+      || (detail && String(detail.bookId || '') === bookId ? { bookId, page: Number(detail.page || 0), total: Number(detail.total || 0) } : null);
+    if (!entry || !(Number(entry.page) > 0)) return;
+    const page = Number(entry.page);
+    const total = Number(entry.total || 0);
+    const completed = entry.completed ?? (total > 0 && page >= total);
+    const link = hero.querySelector('[data-oneshot-read-link]');
+    if (link) {
+      const label = completed ? '重新阅读' : `继续阅读（第 ${page} 页）`;
+      link.setAttribute('title', label);
+      link.innerHTML = `<span class="btn-part-fixed">▶\u00a0${esc(label)}</span>`;
+      const href = link.getAttribute('href') || '';
+      if (href) {
+        link.setAttribute('href', href.replace(/([?&])page=\d+/, `$1page=${completed ? 1 : page}`));
+      }
+    }
+    const badge = hero.querySelector('[data-oneshot-read-badge]');
+    if (badge) {
+      badge.className = completed ? 'badge badge-success' : 'badge badge-accent';
+      badge.textContent = completed ? '已读完' : `阅读中 · 第 ${page}${total > 0 ? ` / ${total}` : ''} 页`;
+    }
+  }
+
+  async function handleReaderReturn(detail, { failOnAccessError = false, timeoutMs = 0, skipReplay = false } = {}) {
+    const uid = currentUserId();
+    if (!uid) return;
+    const payload = detail && typeof detail === 'object' ? detail : {};
+    if (payload.userId && String(payload.userId) !== uid) return;
+    if (!skipReplay && typeof replayPendingProgressQueue === 'function') {
+      void replayPendingProgressQueue();
+    }
+
+    const rrSeq = ++readerReturnSeq;
+    const seq = routeSeq;
+    const pathname = location.pathname;
+    const isStillCurrent = () => rrSeq === readerReturnSeq && seq === routeSeq && currentUserId() === uid && location.pathname === pathname;
+    const explicitTimeoutMs = Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : (failOnAccessError && typeof AbortController === 'function'
+        ? (typeof resolveAuthTimeoutMs === 'function' ? resolveAuthTimeoutMs() : 8000)
+        : 0);
+    const timeoutController = explicitTimeoutMs > 0 && typeof AbortController === 'function' ? new AbortController() : null;
+    const opts = timeoutController
+      ? { headers: { 'X-FK115-User-Id': uid }, signal: timeoutController.signal }
+      : { headers: { 'X-FK115-User-Id': uid } };
+    const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
+    const restoreScroll = () => {
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(prevScrollX, prevScrollY);
+      }
+    };
+    const findSeriesCards = (sid) => {
+      if (!sid) return [];
+      return Array.from(document.querySelectorAll('[data-series-id]'))
+        .filter((el) => el.getAttribute('data-series-id') === sid);
+    };
+    const resolveTargetSeriesId = async () => {
+      if (payload.seriesId) return String(payload.seriesId);
+      const bookId = payload.bookId || (Array.isArray(payload.progress) && payload.progress[0]?.bookId) || '';
+      if (!bookId) return '';
+      try {
+        const book = await api(`/api/v1/books/${encodeURIComponent(bookId)}`, opts);
+        return book && book.seriesId ? String(book.seriesId) : '';
+      } catch (err) {
+        if (failOnAccessError || isAccessRevokedError(err)) throw err;
+        return '';
+      }
+    };
+    const silentOpts = failOnAccessError
+      ? { silent: true, ...(timeoutController ? { signal: timeoutController.signal } : {}), throwOnAccessError: true, throwOnError: true }
+      : { silent: true, throwOnAccessError: true };
+    let failedClosed = false;
+    const scheduleSyncRecheck = () => {
+      if (payload.syncPending !== true) return;
+      if (readerReturnRecheckTimer !== null) clearTimeout(readerReturnRecheckTimer);
+      const expectedSeq = routeSeq;
+      const expectedPath = location.pathname;
+      const expectedSearch = location.search;
+      const expectedUid = currentUserId();
+      readerReturnRecheckTimer = setTimeout(() => {
+        readerReturnRecheckTimer = null;
+        if (routeSeq !== expectedSeq || currentUserId() !== expectedUid) return;
+        if (location.pathname !== expectedPath || location.search !== expectedSearch) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        void handleReaderReturn({ ...payload, syncPending: false }, { failOnAccessError });
+      }, 450);
+    };
+
+    const runReaderReturnTasks = async () => {
+      // 1. Home (/): silently refresh Continue Reading + matching poster cards without resetting scroll
+      if (pathname === '/' || pathname === '') {
+        if (failOnAccessError) {
+          const libs = await api('/api/v1/libraries', opts);
+          if (!isStillCurrent()) return;
+          if (libraryIdSetChanged(state.libraries, libs)) {
+            await renderHome();
+            return;
+          }
+          state.libraries = Array.isArray(libs) ? libs : [];
+        }
+        const tasks = [];
+        const continueSize = displayPref('homeContinueSize');
+        const contEl = document.getElementById('home-continue');
+        if (continueSize > 0 && contEl) {
+          const fetchSize = typeof homeContinueFetchSize === 'function' ? homeContinueFetchSize(continueSize) : continueSize;
+          tasks.push(
+            api(`/admin/api/bookshelf/continue-reading?size=${fetchSize}&merge_bangumi=${mergedWorks() ? '1' : '0'}`, opts)
+              .then((res) => {
+                if (!isStillCurrent()) return;
+                const slot = document.getElementById('home-continue');
+                if (slot) {
+                  slot.innerHTML = renderHomeContinueHTML(res, continueSize);
+                  if (typeof syncHomeSlotGrid === 'function') syncHomeSlotGrid(slot, seq);
+                }
+              })
+              .catch((err) => {
+                if (failOnAccessError) throw err;
+              }),
+          );
+        }
+        tasks.push(
+          resolveTargetSeriesId().then(async (targetSid) => {
+            if (!targetSid || !isStillCurrent()) return;
+            const cards = findSeriesCards(targetSid);
+            if (cards.length === 0) return;
+            const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
+            if (!isStillCurrent() || !updatedSeries) return;
+            findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
+          }).catch((err) => {
+            if (failOnAccessError || isAccessRevokedError(err)) throw err;
+          }),
+        );
+        await Promise.all(tasks);
+        if (isStillCurrent()) restoreScroll();
+        return;
+      }
+
+      // 2. Series / One-Shot Detail (/series/:id): silent in-place refresh keeping scroll & list state
+      const seriesMatch = pathname.match(/^\/series\/([^/]+)$/);
+      if (seriesMatch) {
+        const currentSeriesID = decodeURIComponent(seriesMatch[1]);
+        const expectedReqSeq = (state.seriesDetailReqSeq || 0) + 1;
+        const refreshed = await renderSeriesDetail(currentSeriesID, silentOpts);
+        if (!refreshed && isStillCurrent() && state.seriesDetailReqSeq === expectedReqSeq && !failOnAccessError) {
+          applyOptimisticOneShotProgress(payload);
+          restoreScroll();
+        }
+        return;
+      }
+
+      // 3. Book Detail (/book/:id or /books/:id): silent in-place refresh keeping scroll
+      const bookMatch = pathname.match(/^\/books?\/([^/]+)$/);
+      if (bookMatch) {
+        const currentBookID = decodeURIComponent(bookMatch[1]);
+        await renderBookDetail(currentBookID, silentOpts);
+        return;
+      }
+
+      // 4. Libraries Browse (/libraries or /libraries/:id): patch matching card(s) or silently refresh filtered grid
+      if (pathname === '/libraries' || pathname.startsWith('/libraries/')) {
+        const libraryID = pathname.startsWith('/libraries/') ? decodeURIComponent(pathname.slice('/libraries/'.length)) : '';
+        const sp = new URLSearchParams(location.search);
+        const hasReadStatusFilter = Boolean((sp.get('read_status') || '').trim());
+        const targetSid = await resolveTargetSeriesId();
+        if (!isStillCurrent()) return;
+        if (failOnAccessError) {
+          const libs = await api('/api/v1/libraries', opts);
+          if (!isStillCurrent()) return;
+          const nextLibraries = Array.isArray(libs) ? libs : [];
+          if (libraryID && !nextLibraries.some((lib) => String(lib && lib.id) === libraryID)) {
+            failedClosed = true;
+            clearProtectedDom();
+            await route();
+            return;
+          }
+          const changed = libraryIdSetChanged(state.libraries, nextLibraries);
+          state.libraries = nextLibraries;
+          if (changed || (!targetSid && (pathname === '/libraries' || libraryID))) {
+            await renderLibraries(libraryID, silentOpts);
+            return;
+          }
+        }
+        const matchedCards = targetSid ? findSeriesCards(targetSid) : [];
+        if (!hasReadStatusFilter && matchedCards.length > 0) {
+          const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
+          if (!isStillCurrent() || !updatedSeries) return;
+          findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
+          restoreScroll();
+          return;
+        }
+        const grid = document.getElementById('library-cards');
+        const hasShelfView = Boolean(grid || (typeof document.querySelector === 'function' && document.querySelector('.shelf-empty-box')));
+        if (!hasShelfView || (!hasReadStatusFilter && !mergedWorks())) return;
+        const sort = sp.get('sort') || 'lastModifiedDate,desc';
+        const isRandomSort = sort.trim().toLowerCase().includes('random');
+        const infinite = Boolean(displayPref('shelfInfiniteScroll')) && !isRandomSort;
+        if (typeof renderLibraries === 'function') {
+          await renderLibraries(libraryID, silentOpts);
+          return;
+        }
+        const rawPage = Math.max(0, parseInt(sp.get('page') || '0', 10) || 0);
+        const page = infinite ? 0 : rawPage;
+        const size = state.shelfView?.size || displayPref('shelfPageSize');
+        const apiParams = new URLSearchParams();
+        apiParams.set('page', String(page));
+        apiParams.set('size', String(size));
+        apiParams.set('sort', sort);
+        if (libraryID) apiParams.set('library_id', libraryID);
+        if (sp.get('q')) apiParams.set('search', sp.get('q'));
+        if (sp.get('read_status')) apiParams.set('read_status', sp.get('read_status'));
+        if (sp.get('scrape_status')) apiParams.set('scrape_status', sp.get('scrape_status'));
+        if (sp.get('oneshot') !== null && sp.get('oneshot') !== '') apiParams.set('oneshot', sp.get('oneshot'));
+        if (sp.get('status')) apiParams.set('status', sp.get('status'));
+        if (sp.get('genre')) apiParams.set('genre', sp.get('genre'));
+        if (sp.get('tag')) apiParams.set('tag', sp.get('tag'));
+        if (sp.get('publisher')) apiParams.set('publisher', sp.get('publisher'));
+        if (sp.get('author')) apiParams.set('author', sp.get('author'));
+        const seriesPath = mergedWorks() ? '/admin/api/bookshelf/series' : '/api/v1/series';
+        if (mergedWorks()) apiParams.set('merge_bangumi', '1');
+        const res = await api(`${seriesPath}?${apiParams.toString()}`, opts);
+        if (!isStillCurrent()) return;
+        const items = (res && res.content) || [];
+        const liveGrid = document.getElementById('library-cards');
+        if (liveGrid) {
+          liveGrid.innerHTML = items.map((item) => seriesCardHTML(item, libraryID)).join('');
+        }
+        const countChip = document.getElementById('shelf-count');
+        if (countChip && res && typeof res.totalElements === 'number') {
+          countChip.innerHTML = `共 <strong>${res.totalElements.toLocaleString()}</strong> 部作品`;
+        }
+        restoreScroll();
+        return;
+      }
+
+      // 5. Collection Detail (/collections/:id): patch matching series cards in-place
+      if (pathname.startsWith('/collections/')) {
+        const cid = decodeURIComponent(pathname.slice('/collections/'.length));
+        if (failOnAccessError) {
+          const seriesPage = await api(`/api/v1/collections/${encodeURIComponent(cid)}/series?unpaged=true`, opts);
+          if (!isStillCurrent()) return;
+          const visibleIds = new Set(
+            ((seriesPage && seriesPage.content) || [])
+              .map((item) => (item && item.id != null ? String(item.id) : ''))
+              .filter(Boolean),
+          );
+          const renderedCards = typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
+            ? Array.from(document.querySelectorAll('[data-series-id]'))
+            : [];
+          const hasStaleCard = renderedCards.some((card) => {
+            const sid = card && typeof card.getAttribute === 'function' ? card.getAttribute('data-series-id') : '';
+            return Boolean(sid) && !visibleIds.has(sid);
+          });
+          if (hasStaleCard && typeof renderCollectionDetail === 'function') {
+            await renderCollectionDetail(cid, {
+              ...(timeoutController ? { signal: timeoutController.signal } : {}),
+              throwOnAccessError: true,
+              throwOnError: true,
+            });
+            restoreScroll();
+            return;
+          }
+        }
+        const targetSid = await resolveTargetSeriesId();
+        if (!targetSid || !isStillCurrent()) return;
+        if (findSeriesCards(targetSid).length === 0) return;
+        const updatedSeries = await api(`/api/v1/series/${encodeURIComponent(targetSid)}`, opts);
+        if (!isStillCurrent() || !updatedSeries) return;
+        findSeriesCards(targetSid).forEach((card) => patchSeriesCardProgress(card, updatedSeries));
+        restoreScroll();
+        return;
+      }
+
+      // 6. ReadList Detail (/readlists/:id): silently refresh progress and keep scroll
+      const readListMatch = pathname.match(/^\/readlists\/([^/]+)$/);
+      if (readListMatch) {
+        await renderReadListDetail(decodeURIComponent(readListMatch[1]), silentOpts);
+        return;
+      }
+
+      // 7. Reading History (/history): silently refresh the timeline and keep scroll
+      if (pathname === '/history') {
+        await renderHistory(silentOpts);
+        return;
+      }
+    };
+
+    try {
+      if (explicitTimeoutMs > 0 && typeof withRequestTimeout === 'function') {
+        await withRequestTimeout(runReaderReturnTasks, {
+          timeoutMs: explicitTimeoutMs,
+          controller: timeoutController,
+          code: 'BFCACHE_REFRESH_TIMEOUT',
+          message: '连接超时，无法刷新页面内容',
+        });
+      } else {
+        await runReaderReturnTasks();
+      }
+    } catch (err) {
+      if (!isStillCurrent()) return;
+      const isSessionRecovery = Boolean(
+        err && (
+          err.status === 401 ||
+          err.recovered ||
+          (err.status === 409 && err.code === 'USER_CONTEXT_MISMATCH')
+        ),
+      );
+      if (isSessionRecovery) return;
+      if (isAccessRevokedError(err)) {
+        failedClosed = true;
+        clearProtectedDom();
+        await route();
+        return;
+      }
+      if (failOnAccessError) {
+        failedClosed = true;
+        clearProtectedDom();
+        renderBfcacheVisibilityRetry(err, explicitTimeoutMs);
+        return;
+      }
+      // Silent refresh must never disrupt reading flow with error toasts.
+    } finally {
+      if (!failedClosed && isStillCurrent()) scheduleSyncRecheck();
+    }
+  }
+
+  function consumeWebReaderReturnHint(expectedUserId) {
+    try {
+      const raw = sessionStorage.getItem('fk115_web_reader_return_v1');
+      if (!raw) return null;
+      sessionStorage.removeItem('fk115_web_reader_return_v1');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const ts = Number(parsed.ts);
+      if (!Number.isFinite(ts) || Date.now() - ts > 10 * 60 * 1000) return null;
+      if (String(parsed.userId || '') !== String(expectedUserId || '')) return null;
+      if (parsed.entryPathname !== undefined &&
+          (typeof parsed.entryPathname !== 'string' || (parsed.entryPathname && !parsed.entryPathname.startsWith('/')))) {
+        return null;
+      }
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function maskApp() {
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (!appEl) return;
+    if (appEl.style) appEl.style.visibility = 'hidden';
+    if (typeof appEl.setAttribute === 'function') appEl.setAttribute('inert', '');
+  }
+
+  function unmaskApp() {
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (!appEl) return;
+    if (appEl.style) appEl.style.visibility = '';
+    if (typeof appEl.removeAttribute === 'function') appEl.removeAttribute('inert');
+  }
+
+  function clearProtectedDom() {
+    try {
+      const modalRoot = typeof document !== 'undefined' ? document.getElementById('modal-root') : null;
+      if (modalRoot && modalRoot.firstElementChild && typeof closeModal === 'function') closeModal();
+    } catch (_) { /* modal teardown must never block the fail-closed path */ }
+    if (typeof closeConfirmModal === 'function') {
+      try { closeConfirmModal(false); } catch (_) { /* ignore */ }
+    }
+    if (typeof stopPolling === 'function') {
+      try { stopPolling(); } catch (_) { /* ignore */ }
+    }
+    if (typeof teardownShelfObserver === 'function') {
+      try { teardownShelfObserver(); } catch (_) { /* ignore */ }
+    }
+    if (typeof teardownHomeGridObserver === 'function') {
+      try { teardownHomeGridObserver(); } catch (_) { /* ignore */ }
+    }
+    state.seriesBooks = null;
+    state.libraries = [];
+    state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
+    state.historyView = null;
+    state.shelfView = null;
+    if (typeof resetDisplayPrefs === 'function') {
+      try { resetDisplayPrefs(); } catch (_) { /* ignore */ }
+    }
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (appEl) {
+      appEl.innerHTML = '';
+      if (appEl.style) appEl.style.visibility = '';
+      if (typeof appEl.removeAttribute === 'function') appEl.removeAttribute('inert');
+    }
+    if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+  }
+
+  let bfcacheMaskSeq = 0;
+
+  function resolveAuthTimeoutMs(overrideMs) {
+    if (Number(overrideMs) > 0) return Number(overrideMs);
+    if (typeof state !== 'undefined' && state && Number(state.authTimeoutMs) > 0) {
+      return Number(state.authTimeoutMs);
+    }
+    return 8000;
+  }
+
+  function createTimeoutError(code = 'REQUEST_TIMEOUT', message = '连接超时，请稍后重试') {
+    const err = new Error(message || '连接超时，请稍后重试');
+    err.code = code || 'REQUEST_TIMEOUT';
+    err.isTimeout = true;
+    return err;
+  }
+
+  async function withRequestTimeout(taskOrFn, {
+    timeoutMs = 8000,
+    controller = null,
+    code = 'REQUEST_TIMEOUT',
+    message = '连接超时，请稍后重试',
+  } = {}) {
+    const ms = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+    const activeController = controller || (ms > 0 && typeof AbortController === 'function' ? new AbortController() : null);
+    const signal = activeController ? activeController.signal : undefined;
+    const runTask = () => {
+      try {
+        return Promise.resolve(typeof taskOrFn === 'function' ? taskOrFn(signal) : taskOrFn);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    if (ms <= 0 || typeof setTimeout !== 'function') {
+      return runTask();
+    }
+    let timer = null;
+    let timedOut = false;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        const timeoutErr = createTimeoutError(code, message);
+        if (activeController && typeof activeController.abort === 'function') {
+          try { activeController.abort(); } catch (_) { /* ignore */ }
+        }
+        reject(timeoutErr);
+      }, ms);
+    });
+    const taskPromise = runTask().catch((err) => {
+      if (timedOut) {
+        throw createTimeoutError(code, message);
+      }
+      throw err;
+    });
+    try {
+      return await Promise.race([taskPromise, timeoutPromise]);
+    } finally {
+      if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+    }
+  }
+
+  function unauthAuthState(claimed, recovered) {
+    return {
+      claimed: Boolean(claimed),
+      authenticated: false,
+      userId: '',
+      username: '',
+      isAdmin: false,
+      allowNsfw: false,
+      showNsfw: false,
+      ...(recovered ? { recoveredUnauthorized: true } : {}),
+    };
+  }
+
+  function isAdminAuth(auth) {
+    return Boolean(auth && (auth.isAdmin === true || auth.role === 'admin'));
+  }
+
+  function isReaderReturnCoveredPath(pathname) {
+    const p = String(pathname || '/');
+    return p === '/' || p === '' || p === '/libraries' || p.startsWith('/libraries/') ||
+      /^\/(series|collections|readlists)\/[^/]+$/.test(p) || /^\/books?\/[^/]+$/.test(p) || p === '/history';
+  }
+
+  function renderRetryActionsLock(retryBtn, run) {
+    if (!retryBtn) return;
+    let busy = false;
+    retryBtn.disabled = false;
+    retryBtn.textContent = '重试';
+    retryBtn.onclick = () => {
+      if (busy || retryBtn.disabled) return;
+      busy = true;
+      retryBtn.disabled = true;
+      retryBtn.textContent = '重试中…';
+      return Promise.resolve(run()).finally(() => {
+        busy = false;
+        if (retryBtn.isConnected !== false) {
+          retryBtn.disabled = false;
+          retryBtn.textContent = '重试';
+        }
+      });
+    };
+  }
+
+  async function fetchBfcacheAuthStatus(authTimeoutMs) {
+    const hasExplicit = Number(authTimeoutMs) > 0 || (typeof state !== 'undefined' && Number(state?.authTimeoutMs) > 0);
+    const ms = hasExplicit ? resolveAuthTimeoutMs(authTimeoutMs) : (typeof AbortController === 'function' ? resolveAuthTimeoutMs() : 0);
+    if (ms <= 0) return api('/admin/api/auth/status', { allow401: true });
+    return withRequestTimeout(
+      (signal) => api('/admin/api/auth/status', signal ? { allow401: true, signal } : { allow401: true }),
+      { timeoutMs: ms, code: 'AUTH_STATUS_TIMEOUT', message: '登录状态复核超时，请稍后重试。' },
+    );
+  }
+
+  function renderBfcacheVisibilityRetry(err, authTimeoutMs) {
+    const isTimeout = Boolean(err && (err.isTimeout || err.code === 'BFCACHE_REFRESH_TIMEOUT' || err.code === 'REQUEST_TIMEOUT'));
+    const rawMsg = isTimeout ? '连接超时，请稍后重试' : (err?.message ? String(err.message) : '网络异常');
+    const safeMsg = typeof esc === 'function' ? esc(rawMsg) : rawMsg;
+    const body = `
+      <section class="section">
+        <div class="empty-box">
+          <p style="margin:0 0 12px">暂时无法验证当前页面的最新内容与访问权限：${safeMsg}</p>
+          <div style="display:flex;justify-content:center;flex-wrap:wrap;gap:8px">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-bfcache-retry">重试</button>
+            <a href="/" data-nav class="btn btn-sm">返回书架首页</a>
+          </div>
+        </div>
+      </section>`;
+    if (typeof renderShell === 'function' && state.auth?.authenticated) {
+      renderShell('', body);
+    } else {
+      const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+      if (appEl) {
+        appEl.innerHTML = `<div class="auth-screen"><div class="auth-card">${body}</div></div>`;
+      }
+      unmaskApp();
+    }
+    if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+    renderRetryActionsLock(
+      typeof document !== 'undefined' ? document.getElementById('btn-bfcache-retry') : null,
+      () => (Number(authTimeoutMs) > 0 ? route({ reuseAuth: false, authTimeoutMs }) : route()),
+    );
+  }
+
+  function redirectUnauthLocation(claimed) {
+    if (typeof navigate === 'function' && typeof location !== 'undefined' && location) {
+      const target = claimed
+        ? (location.pathname !== '/login' ? `/login?redirect=${encodeURIComponent((location.pathname || '/') + (location.search || ''))}` : '/login')
+        : '/setup';
+      navigate(target, true);
+    } else {
+      return route();
+    }
+  }
+
+  function renderBfcacheAuthRetry(err, authTimeoutMs, expectedSeq) {
+    const isTimeout = Boolean(err && (err.isTimeout || err.code === 'AUTH_STATUS_TIMEOUT' || err.code === 'REQUEST_TIMEOUT'));
+    const msg = isTimeout
+      ? '登录状态复核超时，请稍后重试。'
+      : '暂时无法验证登录状态，请检查网络或稍后重试。';
+    const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (appEl) {
+      appEl.innerHTML = `
+        <div class="auth-screen">
+          <div class="auth-card">
+            <h2 style="margin:0 0 8px">登录状态复核失败</h2>
+            <p style="margin:0 0 16px;color:var(--text-secondary)">${msg}</p>
+            <div style="display:flex;flex-wrap:wrap;gap:8px">
+              <button type="button" class="btn btn-primary" id="btn-bfcache-retry">重试</button>
+              <a href="/" data-nav class="btn">返回首页</a>
+              <a href="/login" data-nav class="btn">前往登录</a>
+            </div>
+          </div>
+        </div>`;
+    }
+    unmaskApp();
+    if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+    const retryBtn = typeof document !== 'undefined' ? document.getElementById('btn-bfcache-retry') : null;
+    if (retryBtn) {
+      let busy = false;
+      retryBtn.disabled = false;
+      retryBtn.textContent = '重试';
+      retryBtn.onclick = async () => {
+        if (busy || retryBtn.disabled) return;
+        busy = true;
+        retryBtn.disabled = true;
+        retryBtn.textContent = '复核中…';
+        try {
+          const st = await fetchBfcacheAuthStatus(authTimeoutMs);
+          if (expectedSeq !== routeSeq) return;
+          if (st && typeof st === 'object') {
+            state.auth = st;
+            state.authCheckedAt = Date.now();
+            if (st.authenticated && typeof bumpCoverVersion === 'function') bumpCoverVersion();
+          }
+          clearProtectedDom();
+          await route({ reuseAuth: true, ...(Number(authTimeoutMs) > 0 ? { authTimeoutMs } : {}) });
+        } catch (retryErr) {
+          if (expectedSeq !== routeSeq) return;
+          state.authCheckedAt = 0;
+          const isAuthDenied = Boolean(retryErr && (retryErr.status === 401 || retryErr.status === 403));
+          state.auth = unauthAuthState(state.auth?.claimed, isAuthDenied);
+          clearProtectedDom();
+          if (isAuthDenied) return redirectUnauthLocation(state.auth.claimed);
+          renderBfcacheAuthRetry(retryErr, authTimeoutMs, expectedSeq);
+        } finally {
+          busy = false;
+        }
+      };
+    }
+  }
+
+  async function handleBfcacheReturn({ authTimeoutMs } = {}) {
+    const effectiveTimeoutMs = Number(authTimeoutMs) > 0 || (typeof state !== 'undefined' && Number(state?.authTimeoutMs) > 0)
+      ? resolveAuthTimeoutMs(authTimeoutMs)
+      : (typeof AbortController === 'function' ? resolveAuthTimeoutMs() : 0);
+    const seq = routeSeq;
+    const prevUid = currentUserId();
+    const prevAuthObj = state?.auth || {};
+    const prevIsAdmin = isAdminAuth(prevAuthObj);
+    const prevAllowNsfw = Boolean(prevAuthObj.allowNsfw);
+    const prevShowNsfw = Boolean(prevAuthObj.showNsfw);
+    const returnHint = prevUid ? consumeWebReaderReturnHint(prevUid) : null;
+    state.authCheckedAt = 0;
+    if (!prevAuthObj.authenticated) {
+      clearProtectedDom();
+      await route();
+      return;
+    }
+    const maskToken = ++bfcacheMaskSeq;
+    // Synchronously hide the old bfcache DOM until the account and permissions are re-verified.
+    maskApp();
+    let st;
+    try {
+      st = await fetchBfcacheAuthStatus(effectiveTimeoutMs);
+    } catch (err) {
+      if (seq !== routeSeq || maskToken !== bfcacheMaskSeq) {
+        if (maskToken === bfcacheMaskSeq) unmaskApp();
+        return;
+      }
+      clearProtectedDom();
+      state.authCheckedAt = 0;
+      if (err?.status === 401 || err?.status === 403) {
+        state.auth = unauthAuthState(prevAuthObj.claimed, true);
+        await redirectUnauthLocation(state.auth.claimed);
+        return;
+      }
+      state.auth = unauthAuthState(prevAuthObj.claimed);
+      renderBfcacheAuthRetry(err, effectiveTimeoutMs, seq);
+      return;
+    }
+    if (seq !== routeSeq || maskToken !== bfcacheMaskSeq) {
+      if (maskToken === bfcacheMaskSeq) unmaskApp();
+      return;
+    }
+    if (!st?.claimed || !st?.authenticated || String(st.userId || '') !== prevUid) {
+      state.auth = (st && typeof st === 'object') ? st : unauthAuthState(false);
+      if (st?.authenticated && typeof bumpCoverVersion === 'function') bumpCoverVersion();
+      clearProtectedDom();
+      await route();
+      return;
+    }
+    const permChanged = isAdminAuth(st) !== prevIsAdmin || Boolean(st.allowNsfw) !== prevAllowNsfw || Boolean(st.showNsfw) !== prevShowNsfw;
+    const routeUncovered = typeof location !== 'undefined' && typeof location?.pathname === 'string' && !isReaderReturnCoveredPath(location.pathname);
+    state.auth = st;
+    state.authCheckedAt = Date.now();
+    if (permChanged || routeUncovered) {
+      if (permChanged && typeof bumpCoverVersion === 'function') bumpCoverVersion();
+      clearProtectedDom();
+      if (typeof replayPendingProgressQueue === 'function') void replayPendingProgressQueue();
+      await route({ reuseAuth: true });
+      return;
+    }
+    try {
+      await handleReaderReturn(returnHint || {}, effectiveTimeoutMs > 0 ? { failOnAccessError: true, timeoutMs: effectiveTimeoutMs } : { failOnAccessError: true });
+    } finally {
+      if (maskToken === bfcacheMaskSeq) unmaskApp();
+    }
+  }
+
+  let lastVisibilityAuthCheckAt = 0;
+  let visibilityAuthCheckInFlight = null;
+
+  async function handleVisibilityAuthCheck({ authTimeoutMs, minIntervalMs = 5000 } = {}) {
+    if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') return;
+    const prevAuthObj = state?.auth || {};
+    const prevUid = currentUserId();
+    if (!prevAuthObj.authenticated || !prevUid) return;
+    if (typeof location !== 'undefined' && /^\/(login|setup)\/?$/.test(location?.pathname || '')) return;
+    if (visibilityAuthCheckInFlight) return visibilityAuthCheckInFlight;
+    const now = Date.now();
+    const gap = Number(minIntervalMs) >= 0 ? Number(minIntervalMs) : 5000;
+    if (gap > 0 && lastVisibilityAuthCheckAt > 0 && (now - lastVisibilityAuthCheckAt) < gap) return;
+    lastVisibilityAuthCheckAt = now;
+    const seq = routeSeq;
+    const prevIsAdmin = isAdminAuth(prevAuthObj);
+    const prevAllowNsfw = Boolean(prevAuthObj.allowNsfw);
+    const prevShowNsfw = Boolean(prevAuthObj.showNsfw);
+    const runCheck = (async () => {
+      let st;
+      try {
+        st = await fetchBfcacheAuthStatus(authTimeoutMs);
+      } catch (err) {
+        if (seq !== routeSeq || !err || err.status !== 401) return;
+        clearProtectedDom();
+        if (err.recovered) return;
+        if (typeof recoverUnauthorized === 'function') {
+          recoverUnauthorized({ error: err.code || 'UNAUTHORIZED' });
+          return;
+        }
+        state.auth = unauthAuthState(prevAuthObj.claimed);
+        await route();
+        return;
+      }
+      if (seq !== routeSeq) return;
+      const unauthOrSwitched = !st?.claimed || !st?.authenticated || String(st.userId || '') !== prevUid;
+      const downgraded = isAdminAuth(st) !== prevIsAdmin || Boolean(st.allowNsfw) !== prevAllowNsfw || Boolean(st.showNsfw) !== prevShowNsfw;
+      if (unauthOrSwitched || downgraded) {
+        state.authCheckedAt = unauthOrSwitched ? 0 : Date.now();
+        state.auth = (!st?.claimed || !st?.authenticated) ? unauthAuthState(st?.claimed, true) : st;
+        if (st?.authenticated && typeof bumpCoverVersion === 'function') bumpCoverVersion();
+        clearProtectedDom();
+        await route({ reuseAuth: Boolean(st?.authenticated) });
+        return;
+      }
+      state.auth = st;
+      state.authCheckedAt = Date.now();
+    })();
+    visibilityAuthCheckInFlight = runCheck;
+    try {
+      await runCheck;
+    } finally {
+      if (visibilityAuthCheckInFlight === runCheck) visibilityAuthCheckInFlight = null;
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('mangaalpha:reader-return', (event) => {
+        handleReaderReturn(event && event.detail ? event.detail : {});
+      });
+      window.addEventListener('pageshow', (event) => {
+        if (event && event.persisted) {
+          void handleBfcacheReturn();
+        } else if (typeof replayPendingProgressQueue === 'function') {
+          void replayPendingProgressQueue();
+        }
+      });
+    }
+    window.__mangaalphaOnReaderReturn = (detail) => handleReaderReturn(detail || {});
+  }
+
+  // --- Router ---
+
+  function updateFooterVersion(auth) {
+    const el = document.getElementById('site-footer-version');
+    const sep = document.getElementById('site-footer-sep');
+    if (!el) return;
+    const raw = (auth && auth.authenticated && typeof auth.version === 'string') ? auth.version.trim() : '';
+    if (!raw) {
+      el.hidden = true;
+      if (sep) sep.hidden = true;
+      el.innerHTML = '';
+      el.removeAttribute('href');
+      el.removeAttribute('title');
+      return;
+    }
+    const stableMatch = /^v\d+\.\d+\.\d+$/.test(raw);
+    const previewMatch = raw.match(/^(v\d+\.\d+\.\d+)-(?:local-)?preview\b/i);
+    const verLabel = previewMatch ? `${previewMatch[1]}-preview` : raw;
+    const codename = (typeof auth.codename === 'string') ? auth.codename.trim() : '';
+    const quote = (typeof auth.codenameQuote === 'string') ? auth.codenameQuote.trim() : '';
+    el.innerHTML = `<span class="site-footer-ver-num">${esc(verLabel)}</span>${codename ? `<span class="site-footer-codename">${esc(codename)}</span>` : ''}`;
+    let tip = raw;
+    if (codename) tip += ` · ${codename}`;
+    if (quote) tip += `\n${quote}`;
+    el.title = tip;
+    el.href = stableMatch
+      ? `https://github.com/xJogger/MangaAlpha/releases/tag/${encodeURIComponent(raw)}`
+      : 'https://github.com/xJogger/MangaAlpha/releases';
+    el.hidden = false;
+    if (sep) sep.hidden = false;
+  }
+
+  let routeSeq = 0;
+  async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = undefined, authTimeoutMs = undefined } = {}) {
+    if (shelfAnchor === undefined) {
+      try {
+        shelfAnchor = (typeof history !== 'undefined' && history.state) ? (history.state.shelfAnchor ?? null) : null;
+      } catch (_) {
+        shelfAnchor = null;
+      }
+    }
+    const seq = ++routeSeq;
+    if (typeof state === 'object' && state) state.routeSeq = seq;
+    if (typeof abortCoverWarmers === 'function') abortCoverWarmers();
+    const maskedApp = typeof document !== 'undefined' ? document.getElementById('app') : null;
+    if (maskedApp && ((maskedApp.style && maskedApp.style.visibility === 'hidden') ||
+        (typeof maskedApp.hasAttribute === 'function' && maskedApp.hasAttribute('inert')))) {
+      if (typeof clearProtectedDom === 'function') {
+        clearProtectedDom();
+      } else {
+        maskedApp.innerHTML = '';
+        if (maskedApp.style) maskedApp.style.visibility = '';
+        if (typeof maskedApp.removeAttribute === 'function') maskedApp.removeAttribute('inert');
+        if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+      }
+    }
+    closeActionMenu();
+    if (state.pollFn) stopPolling();
+    teardownShelfObserver();
+    if (typeof teardownHomeGridObserver === 'function') teardownHomeGridObserver();
+    closeConfirmModal(false);
+    const prevUserId = (state.auth && state.auth.userId) || '';
+    const prevAuthenticated = Boolean(state.auth && state.auth.authenticated);
+    const prevShowNsfw = Boolean(state.auth?.showNsfw);
+    const p = location.pathname;
+    const needsAuth = !reuseAuth || !prevAuthenticated || !state.authCheckedAt ||
+      Date.now() - state.authCheckedAt >= 60000 || /^\/(login|setup|account|admin)\/?$/.test(p);
+    if (needsAuth) {
+      let authErr = null;
+      const wasUnauthRecovery = Boolean(state.auth?.recoveredUnauthorized);
+      if (state.auth?.recoveredUnauthorized) delete state.auth.recoveredUnauthorized;
+      const ms = Number(authTimeoutMs) > 0
+        ? Number(authTimeoutMs)
+        : (Number(state?.authTimeoutMs) > 0 ? Number(state.authTimeoutMs) : (typeof AbortController === 'function' ? 8000 : 0));
+      try {
+        let st;
+        if (typeof fetchBfcacheAuthStatus === 'function' && ms > 0) {
+          st = await fetchBfcacheAuthStatus(ms);
+        } else if (ms > 0 && typeof setTimeout === 'function') {
+          const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+          let timer = null;
+          let timedOut = false;
+          const mkTimeout = () => Object.assign(new Error('登录状态复核超时，请稍后重试。'), { code: 'AUTH_STATUS_TIMEOUT', isTimeout: true });
+          const tp = new Promise((_, rej) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              ctrl?.abort?.();
+              rej(mkTimeout());
+            }, ms);
+          });
+          const rp = Promise.resolve(api('/admin/api/auth/status', ctrl ? { allow401: true, signal: ctrl.signal } : { allow401: true }))
+            .catch((e) => {
+              if (timedOut) throw mkTimeout();
+              throw e;
+            });
+          try {
+            st = await Promise.race([rp, tp]);
+          } finally {
+            if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+          }
+        } else {
+          st = await api('/admin/api/auth/status', { allow401: true });
+        }
+        if (seq !== routeSeq) return;
+        state.auth = st || { claimed: false, authenticated: false, username: '' };
+        state.authCheckedAt = Date.now();
+      } catch (err) {
+        if (seq !== routeSeq) return;
+        state.authCheckedAt = 0;
+        if (err?.status === 401 || err?.status === 403) {
+          state.auth = typeof unauthAuthState === 'function'
+            ? unauthAuthState(state.auth?.claimed)
+            : { claimed: Boolean(state.auth?.claimed), authenticated: false, userId: '', username: '' };
+        } else if (!(p === '/login' && state.auth?.claimed === true && !state.auth.authenticated && wasUnauthRecovery)) {
+          authErr = err;
+        }
+      }
+      if (seq !== routeSeq) return;
+      if (authErr) {
+        if (typeof clearProtectedDom === 'function') clearProtectedDom();
+        state.auth = typeof unauthAuthState === 'function'
+          ? unauthAuthState(state.auth?.claimed)
+          : { claimed: Boolean(state.auth?.claimed), authenticated: false, userId: '', username: '' };
+        if (typeof renderBfcacheAuthRetry === 'function') {
+          renderBfcacheAuthRetry(authErr, ms || 8000, seq);
+        } else {
+          const msg = (authErr.isTimeout || authErr.code === 'AUTH_STATUS_TIMEOUT' || authErr.code === 'REQUEST_TIMEOUT')
+            ? '连接超时，请稍后重试。'
+            : '暂时无法验证登录状态，请检查网络或稍后重试。';
+          const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+          if (appEl) {
+            appEl.innerHTML = `<div class="auth-screen"><div class="auth-card"><h2>登录状态复核失败</h2><p>${msg}</p><button type="button" class="btn btn-primary" id="btn-bfcache-retry">重试</button><a href="/" data-nav class="btn">返回首页</a></div></div>`;
+            if (appEl.style) appEl.style.visibility = '';
+            appEl.removeAttribute?.('inert');
+          }
+          if (typeof document !== 'undefined') document.title = 'MangaAlpha';
+          const btn = typeof document !== 'undefined' ? document.getElementById('btn-bfcache-retry') : null;
+          if (btn) {
+            let busy = false;
+            btn.disabled = false;
+            btn.onclick = () => {
+              if (!busy && !btn.disabled) {
+                busy = true;
+                btn.disabled = true;
+                btn.textContent = '复核中…';
+                return Promise.resolve(route({ reuseAuth: false, scrollTop, shelfAnchor, authTimeoutMs })).finally(() => {
+                  busy = false;
+                });
+              }
+            };
+          }
+        }
+        return;
+      }
+    }
+
+    if (seq !== routeSeq) return;
+    closeConfirmModal(false);
+    const nextUserId = (state.auth && state.auth.userId) || '';
+    if (nextUserId) {
+      const savedRating = localStorage.getItem(`fk115_cover_nsfw_${nextUserId}`);
+      const showNsfw = Boolean(state.auth.showNsfw);
+      const previousCoverUserId = prevUserId || localStorage.getItem('fk115_cover_user_id');
+      if ((previousCoverUserId && nextUserId !== previousCoverUserId) ||
+          (prevUserId === nextUserId && prevShowNsfw !== showNsfw) ||
+          (savedRating !== null && savedRating !== String(showNsfw))) {
+        bumpCoverVersion();
+      } else {
+        loadCoverVersion();
+      }
+    }
+    if (nextUserId !== prevUserId || prevAuthenticated !== Boolean(state.auth.authenticated)) {
+      if (document.getElementById('modal-root')?.firstElementChild) closeModal();
+      state.seriesBooks = null;
+      state.libraries = [];
+      state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
+      resetDisplayPrefs();
+      const appEl = document.getElementById('app');
+      if (appEl && appEl.innerHTML) {
+        appEl.innerHTML = '';
+      }
+    }
+    updateFooterVersion(state.auth);
+    if (state.auth.authenticated && nextUserId && typeof consumeWebReaderReturnHint === 'function') {
+      let pendingReturnHint = null;
+      try {
+        pendingReturnHint = consumeWebReaderReturnHint(nextUserId);
+      } catch (_) {
+        pendingReturnHint = null;
+      }
+      if (pendingReturnHint && pendingReturnHint.syncPending === true &&
+          typeof handleReaderReturn === 'function' && typeof setTimeout === 'function') {
+        const hint = { ...pendingReturnHint, syncPending: false };
+        const hintSeq = seq;
+        setTimeout(() => {
+          if (hintSeq !== routeSeq) return;
+          if (String((state.auth && state.auth.userId) || '') !== nextUserId) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          void handleReaderReturn(hint);
+        }, 450);
+      }
+    }
+    if (state.auth && state.auth.authenticated && nextUserId && typeof replayPendingProgressQueue === 'function') {
+      void replayPendingProgressQueue();
+    }
+    if (state.seriesBooks && !isSeriesPath(state.seriesBooks.seriesId)) state.seriesBooks = null;
+    if (!state.auth.claimed) {
+      state.seriesBooksViewOverride = { seriesId: '', mode: '' };
+      if (p !== '/setup') {
+        history.replaceState(null, '', '/setup');
+      }
+      renderSetup();
+      return;
+    }
+
+    if (p === '/setup') {
+      state.seriesBooksViewOverride = { seriesId: '', mode: '' };
+      navigate(state.auth.authenticated ? '/' : '/login', true);
+      return;
+    }
+
+    if (p === '/login') {
+      state.seriesBooksViewOverride = { seriesId: '', mode: '' };
+      if (state.auth.authenticated) {
+        const redir = new URLSearchParams(location.search).get('redirect') || '/';
+        navigate(safeRedirectTarget(redir), true);
+        return;
+      }
+      renderLogin();
+      return;
+    }
+
+    if (!state.auth.authenticated) {
+      state.seriesBooksViewOverride = { seriesId: '', mode: '' };
+      const redir = encodeURIComponent(p + location.search);
+      history.replaceState(null, '', `/login?redirect=${redir}`);
+      renderLogin();
+      return;
+    }
+
+    void ensureDisplayPrefs();
+
+    if (p.startsWith('/series/')) {
+      const targetSid = decodeURIComponent(p.slice('/series/'.length));
+      if (!state.seriesBooksViewOverride || state.seriesBooksViewOverride.seriesId !== targetSid) {
+        state.seriesBooksViewOverride = { seriesId: '', mode: '' };
+      }
+    } else if (!p.startsWith('/book/') && !p.startsWith('/books/') && !p.startsWith('/reader/')) {
+      state.seriesBooksViewOverride = { seriesId: '', mode: '' };
+    }
+
+    if (p === '/' || p === '') {
+      if (state.auth.einkDevice && new URLSearchParams(location.search).get('standard') !== '1') {
+        let standard = false;
+        try { standard = sessionStorage.getItem('fk115_standard:' + state.auth.userId) === '1'; } catch (_) {}
+        if (!standard) {
+          location.replace('/eink');
+          return;
+        }
+      }
+      await renderHome();
+      return;
+    }
+    if (p === '/libraries') {
+      await renderLibraries('', { scrollTop, shelfAnchor });
+      return;
+    }
+    if (p.startsWith('/libraries/')) {
+      const libID = decodeURIComponent(p.slice('/libraries/'.length));
+      await renderLibraries(libID, { scrollTop, shelfAnchor });
+      return;
+    }
+    if (p === '/collections') {
+      await renderCollections();
+      return;
+    }
+    if (p.startsWith('/collections/')) {
+      const cid = decodeURIComponent(p.slice('/collections/'.length));
+      await renderCollectionDetail(cid);
+      return;
+    }
+    if (p === '/readlists') {
+      await renderReadLists();
+      return;
+    }
+    if (p.startsWith('/readlists/')) {
+      const rid = decodeURIComponent(p.slice('/readlists/'.length));
+      await renderReadListDetail(rid);
+      return;
+    }
+    if (p === '/history') {
+      await renderHistory();
+      return;
+    }
+    if (p.startsWith('/series/')) {
+      const sid = decodeURIComponent(p.slice('/series/'.length));
+      await renderSeriesDetail(sid);
+      if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
+      return;
+    }
+    if (p.startsWith('/book/')) {
+      const bid = decodeURIComponent(p.slice('/book/'.length));
+      await renderBookDetail(bid);
+      if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
+      return;
+    }
+    if (p.startsWith('/books/')) {
+      const bid = decodeURIComponent(p.slice('/books/'.length));
+      await renderBookDetail(bid);
+      if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
+      return;
+    }
+    if (p.startsWith('/agent-auth/')) {
+      const rid = decodeURIComponent(p.slice('/agent-auth/'.length));
+      await renderAgentAuthPage(rid);
+      return;
+    }
+    if (p === '/kobo-send') {
+      await renderKoboSend();
+      return;
+    }
+    if (p === '/account' || p === '/account/') {
+      await renderAccountPage();
+      return;
+    }
+    if (p === '/admin' || p === '/admin/') {
+      await renderAdmin();
+      return;
+    }
+
+    renderShell('', `<div class="empty-box">页面不存在（404） · <a href="/" data-nav style="color:var(--accent)">返回书架首页</a></div>`);
+  }
+
+  route();
+})();
+
+window.addEventListener('fk115-folder', (event) => {
+  const input = document.getElementById('nl-local-path');
+  if (input && typeof event.detail === 'string') input.value = event.detail;
+});
+

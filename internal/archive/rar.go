@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,11 +30,64 @@ import (
 const remoteRARName = "archive.rar"
 
 type RARService struct {
-	store  *database.Store
-	client *oneonefive.Client
-	webdav *webdav.Manager
-	cache  *cache.Manager
-	logger *slog.Logger
+	store         *database.Store
+	client        *oneonefive.Client
+	webdav        *webdav.Manager
+	cache         *cache.Manager
+	logger        *slog.Logger
+	directoriesMu sync.Mutex
+	directories   []rarDirectory
+}
+
+type rarDirectoryKey struct {
+	bookID       string
+	version      string
+	passwordHash [32]byte
+}
+
+type rarDirectory struct {
+	key      rarDirectoryKey
+	files    []*rardecode.File
+	remoteFS *remoteArchiveFS
+}
+
+func makeRARDirectoryKey(book database.Book, password string) rarDirectoryKey {
+	return rarDirectoryKey{
+		bookID:       book.ID,
+		version:      bookVersion(book),
+		passwordHash: sha256.Sum256([]byte(password)),
+	}
+}
+
+func (r *RARService) rememberDirectory(directory rarDirectory) {
+	r.directoriesMu.Lock()
+	defer r.directoriesMu.Unlock()
+	for i, existing := range r.directories {
+		if existing.key == directory.key {
+			r.directories = slices.Delete(r.directories, i, i+1)
+			break
+		}
+	}
+	const maxDirectories = 8
+	if len(r.directories) == maxDirectories {
+		r.directories = slices.Delete(r.directories, 0, 1)
+	}
+	r.directories = append(r.directories, directory)
+}
+
+func (r *RARService) findDirectory(key rarDirectoryKey) (rarDirectory, bool) {
+	r.directoriesMu.Lock()
+	defer r.directoriesMu.Unlock()
+	for i, directory := range r.directories {
+		if directory.key == key {
+			if i < len(r.directories)-1 {
+				r.directories = slices.Delete(r.directories, i, i+1)
+				r.directories = append(r.directories, directory)
+			}
+			return directory, true
+		}
+	}
+	return rarDirectory{}, false
 }
 
 func NewRARService(
@@ -99,6 +154,9 @@ func (r *RARService) ListPages(ctx context.Context, book database.Book) ([]PageE
 			}
 			return nil, err
 		}
+		if actualSize := remote.calibratedSize.Load(); actualSize > 0 && actualSize != book.Size {
+			book.Size = actualSize
+		}
 		pages, err = rarPageEntriesWithContext(ctx, files)
 		if err != nil {
 			r.recordRARError(book, started, "validate_rar", err)
@@ -111,6 +169,7 @@ func (r *RARService) ListPages(ctx context.Context, book database.Book) ([]PageE
 			}
 			return nil, ErrArchivePasswordRequired
 		}
+		r.rememberDirectory(rarDirectory{key: makeRARDirectoryKey(book, ""), files: files, remoteFS: remote})
 	} else {
 		maxPageSize := r.maxPageSize(ctx)
 		hasDirect := false
@@ -127,6 +186,9 @@ func (r *RARService) ListPages(ctx context.Context, book database.Book) ([]PageE
 				parseErr = lErr
 				break
 			}
+			if actualSize := remoteFS.calibratedSize.Load(); actualSize > 0 && actualSize != book.Size {
+				book.Size = actualSize
+			}
 			candPages, vErr := rarPageEntriesWithContext(ctx, files)
 			if vErr != nil {
 				parseErr = vErr
@@ -135,6 +197,7 @@ func (r *RARService) ListPages(ctx context.Context, book database.Book) ([]PageE
 			sample, hasEnc := firstEncryptedPageEntry(candPages)
 			if !hasEnc {
 				attachRARComicInfoReader(ctx, remoteFS, true)
+				r.rememberDirectory(rarDirectory{key: makeRARDirectoryKey(book, cand.Password), files: files, remoteFS: remoteFS})
 				pages = candPages
 				unlocked = true
 				break
@@ -143,7 +206,7 @@ func (r *RARService) ListPages(ctx context.Context, book database.Book) ([]PageE
 				parseErr = ErrPageTooLarge
 				break
 			}
-			if _, rErr := readRARFileEntry(remoteFS, files, sample, maxPageSize, true); rErr != nil {
+			if _, rErr := readRARFileEntry(ctx, remoteFS, files, sample, maxPageSize, true); rErr != nil {
 				if isArchivePasswordError(rErr) {
 					continue
 				}
@@ -152,6 +215,7 @@ func (r *RARService) ListPages(ctx context.Context, book database.Book) ([]PageE
 			}
 			maybeAutoBindArchivePassword(ctx, r.store, book, cand)
 			attachRARComicInfoReader(ctx, remoteFS, true)
+			r.rememberDirectory(rarDirectory{key: makeRARDirectoryKey(book, cand.Password), files: files, remoteFS: remoteFS})
 			pages = candPages
 			unlocked = true
 			break
@@ -187,6 +251,9 @@ func (r *RARService) ListPages(ctx context.Context, book database.Book) ([]PageE
 }
 
 func (r *RARService) recordRARError(book database.Book, started time.Time, action string, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	diagnostics.Default().Record(diagnostics.Event{
 		Level:         diagnostics.LevelError,
 		Component:     "archive",
@@ -406,8 +473,14 @@ func (r *RARService) listFilesWithPassword(
 	}
 	files, err := rardecode.List(remoteRARName, opts...)
 	if err != nil {
-		if remoteFS.lastOpenErr != nil {
-			return nil, remoteFS, remoteFS.lastOpenErr
+		if tErr := remoteFS.listTracker.transportErr(); tErr != nil {
+			return nil, remoteFS, tErr
+		}
+		if isTransportOrContextError(err) {
+			return nil, remoteFS, err
+		}
+		if oErr := remoteFS.listTracker.openError(); oErr != nil {
+			return nil, remoteFS, oErr
 		}
 		return nil, remoteFS, mapRARErrorWithPassword(err, password != "")
 	}
@@ -430,14 +503,24 @@ func (r *RARService) readEntryWithPassword(
 	maxPageSize int64,
 	password string,
 ) ([]byte, error) {
+	key := makeRARDirectoryKey(book, password)
+	if dir, ok := r.findDirectory(key); ok {
+		return readRARFileEntry(ctx, dir.remoteFS, dir.files, entry, maxPageSize, password != "")
+	}
 	files, remoteFS, err := r.listFilesWithPassword(ctx, book, password)
 	if err != nil {
 		return nil, err
 	}
-	return readRARFileEntry(remoteFS, files, entry, maxPageSize, password != "")
+	if actualSize := remoteFS.calibratedSize.Load(); actualSize > 0 && actualSize != book.Size {
+		book.Size = actualSize
+		key = makeRARDirectoryKey(book, password)
+	}
+	r.rememberDirectory(rarDirectory{key: key, files: files, remoteFS: remoteFS})
+	return readRARFileEntry(ctx, remoteFS, files, entry, maxPageSize, password != "")
 }
 
 func readRARFileEntry(
+	ctx context.Context,
 	remoteFS *remoteArchiveFS,
 	files []*rardecode.File,
 	entry PageEntry,
@@ -447,10 +530,26 @@ func readRARFileEntry(
 	if entry.ArchiveIndex < 0 || entry.ArchiveIndex >= len(files) {
 		return nil, fmt.Errorf("%w: page entry no longer exists", ErrInvalidRAR)
 	}
-	return readRARFile(remoteFS, files[entry.ArchiveIndex], entry, maxPageSize, hasPassword)
+	return readRARFile(ctx, remoteFS, files[entry.ArchiveIndex], entry, maxPageSize, hasPassword)
 }
 
-func readRARFile(remoteFS *remoteArchiveFS, file *rardecode.File, entry PageEntry, maxPageSize int64, hasPassword bool) ([]byte, error) {
+func resolveRARReadError(err error, tracker *rarReadTracker, hasPassword bool) error {
+	if err == nil {
+		return nil
+	}
+	if isTransportOrContextError(err) {
+		return err
+	}
+	if tErr := tracker.transportErr(); tErr != nil {
+		return tErr
+	}
+	if oErr := tracker.openError(); oErr != nil {
+		return oErr
+	}
+	return mapRARErrorWithPassword(err, hasPassword)
+}
+
+func readRARFile(ctx context.Context, remoteFS *remoteArchiveFS, file *rardecode.File, entry PageEntry, maxPageSize int64, hasPassword bool) ([]byte, error) {
 	remoteFS.UseDataBlocks()
 	if err := validateRARFile(file); err != nil {
 		return nil, err
@@ -459,22 +558,26 @@ func readRARFile(remoteFS *remoteArchiveFS, file *rardecode.File, entry PageEntr
 		return nil, fmt.Errorf("%w: page entry changed", ErrInvalidRAR)
 	}
 	isEnc := file.Encrypted || file.HeaderEncrypted || entry.Encrypted
-	reader, err := file.Open()
+	tracker := &rarReadTracker{}
+	reader, err := remoteFS.openFile(ctx, tracker, file)
 	if err != nil {
-		return nil, mapRARErrorWithPassword(err, hasPassword && isEnc)
+		return nil, resolveRARReadError(err, tracker, hasPassword && isEnc)
 	}
 	data, readErr := io.ReadAll(io.LimitReader(reader, maxPageSize+1))
 	closeErr := reader.Close()
 	if readErr != nil {
-		return nil, mapRARErrorWithPassword(readErr, hasPassword && isEnc)
+		return nil, resolveRARReadError(readErr, tracker, hasPassword && isEnc)
 	}
 	if closeErr != nil {
-		return nil, mapRARErrorWithPassword(closeErr, hasPassword && isEnc)
+		return nil, resolveRARReadError(closeErr, tracker, hasPassword && isEnc)
 	}
 	if int64(len(data)) > maxPageSize {
 		return nil, ErrPageTooLarge
 	}
 	if uint64(len(data)) != entry.UncompressedSize {
+		if tErr := tracker.transportErr(); tErr != nil {
+			return nil, tErr
+		}
 		if hasPassword && isEnc {
 			return nil, ErrArchivePasswordInvalid
 		}
@@ -519,6 +622,9 @@ func mapRARErrorWithPassword(err error, hasPassword bool) error {
 	if err == nil {
 		return nil
 	}
+	if isTransportOrContextError(err) {
+		return err
+	}
 	switch {
 	case errors.Is(err, ErrSolidRAR),
 		errors.Is(err, ErrEncryptedRAR),
@@ -560,18 +666,74 @@ func mapRARErrorWithPassword(err error, hasPassword bool) error {
 	}
 }
 
+type rarReadTracker struct {
+	mu      sync.Mutex
+	openErr error
+	ioErr   error
+}
+
+func (t *rarReadTracker) recordOpenErr(err error) {
+	if t == nil || err == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.openErr == nil {
+		t.openErr = err
+	}
+	if t.ioErr == nil && isTransportOrContextError(err) {
+		t.ioErr = err
+	}
+	t.mu.Unlock()
+}
+
+func (t *rarReadTracker) recordReadErr(err error) {
+	if t == nil || err == nil || errors.Is(err, io.EOF) {
+		return
+	}
+	if isTransportOrContextError(err) {
+		t.mu.Lock()
+		if t.ioErr == nil {
+			t.ioErr = err
+		}
+		t.mu.Unlock()
+	}
+}
+
+func (t *rarReadTracker) openError() error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.openErr
+}
+
+func (t *rarReadTracker) transportErr() error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ioErr
+}
+
 type remoteArchiveFS struct {
-	ctx         context.Context
-	book        database.Book
-	store       *database.Store
-	client      *oneonefive.Client
-	webdav      *webdav.Manager
-	cache       *cache.Manager
-	logger      *slog.Logger
-	indexSize   int64
-	dataSize    int64
-	dataMode    atomic.Bool
-	lastOpenErr error
+	ctx            context.Context
+	book           database.Book
+	store          *database.Store
+	client         *oneonefive.Client
+	webdav         *webdav.Manager
+	cache          *cache.Manager
+	logger         *slog.Logger
+	indexSize      int64
+	dataSize       int64
+	dataMode       atomic.Bool
+	calibratedSize atomic.Int64
+	listTracker    *rarReadTracker
+
+	openMu      sync.Mutex
+	openCtx     context.Context
+	openTracker *rarReadTracker
 }
 
 func newRemoteArchiveFS(
@@ -593,11 +755,23 @@ func newRemoteArchiveFS(
 	return &remoteArchiveFS{
 		ctx: ctx, book: book, store: store, client: client, webdav: webdavManager,
 		cache: cacheManager, logger: logger, indexSize: indexSize, dataSize: dataSize,
+		listTracker: &rarReadTracker{},
 	}
 }
 
 func (r *remoteArchiveFS) UseDataBlocks() {
 	r.dataMode.Store(true)
+}
+
+func (r *remoteArchiveFS) openFile(ctx context.Context, tracker *rarReadTracker, file *rardecode.File) (io.ReadCloser, error) {
+	r.openMu.Lock()
+	r.openCtx = ctx
+	r.openTracker = tracker
+	reader, err := file.Open()
+	r.openCtx = nil
+	r.openTracker = nil
+	r.openMu.Unlock()
+	return reader, err
 }
 
 func (r *remoteArchiveFS) Open(name string) (fs.File, error) {
@@ -609,26 +783,45 @@ func (r *remoteArchiveFS) Open(name string) (fs.File, error) {
 	if r.dataMode.Load() {
 		blockSize = r.dataSize
 	}
+	ctx := r.openCtx
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	tracker := r.openTracker
+	if tracker == nil {
+		tracker = r.listTracker
+	}
+	book := r.book
+	if sz := r.calibratedSize.Load(); sz > 0 {
+		book.Size = sz
+	}
 	reader, actualSize, err := openBookReaderAtWithSize(
-		r.ctx, r.book, r.store, r.client, r.webdav, r.cache, r.logger, blockSize,
+		ctx, book, r.store, r.client, r.webdav, r.cache, r.logger, blockSize,
 	)
 	if err != nil {
-		r.lastOpenErr = err
+		tracker.recordOpenErr(err)
 		return nil, err
 	}
-	return &remoteArchiveFile{reader: reader, size: actualSize, name: remoteRARName}, nil
+	if actualSize > 0 {
+		r.calibratedSize.Store(actualSize)
+	}
+	return &remoteArchiveFile{reader: reader, size: actualSize, name: remoteRARName, tracker: tracker}, nil
 }
 
 type remoteArchiveFile struct {
-	reader ReaderAtCloser
-	size   int64
-	offset int64
-	name   string
+	reader  ReaderAtCloser
+	size    int64
+	offset  int64
+	name    string
+	tracker *rarReadTracker
 }
 
 func (r *remoteArchiveFile) Read(p []byte) (int, error) {
 	n, err := r.reader.ReadAt(p, r.offset)
 	r.offset += int64(n)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.tracker.recordReadErr(err)
+	}
 	return n, err
 }
 

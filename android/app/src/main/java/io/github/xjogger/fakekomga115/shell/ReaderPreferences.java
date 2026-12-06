@@ -35,14 +35,26 @@ public final class ReaderPreferences {
             return size() > MAX_CACHED_SESSIONS;
         }
     };
-    private static final Map<String, String> sessionUserIds = new LinkedHashMap<>(32, 0.75f, true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+    private static final Map<String, CachedIdentity> sessionIdentities = new LinkedHashMap<>(32, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, CachedIdentity> eldest) {
             return size() > MAX_CACHED_SESSIONS;
         }
     };
     private static volatile OkHttpClient testClient;
 
     private record CachedPreference(boolean value, boolean fallback) {}
+
+    public static final class CachedIdentity {
+        public final String userId;
+        public final boolean isAdmin;
+        public final boolean rolesKnown;
+
+        CachedIdentity(String userId, boolean isAdmin, boolean rolesKnown) {
+            this.userId = userId;
+            this.isAdmin = isAdmin;
+            this.rolesKnown = rolesKnown;
+        }
+    }
 
     public static final class Session {
         public final ServerOrigin origin;
@@ -95,8 +107,8 @@ public final class ReaderPreferences {
         synchronized (sessionValues) {
             sessionValues.clear();
         }
-        synchronized (sessionUserIds) {
-            sessionUserIds.clear();
+        synchronized (sessionIdentities) {
+            sessionIdentities.clear();
         }
     }
 
@@ -153,6 +165,25 @@ public final class ReaderPreferences {
         if (session.current()) remember(session, value, fallback);
     }
 
+    public static String cachedUserId(Session session) {
+        CachedIdentity identity = cachedIdentity(session);
+        return identity != null ? identity.userId : null;
+    }
+
+    public static CachedIdentity cachedIdentity(Session session) {
+        if (session == null || !session.current()) return null;
+        synchronized (sessionIdentities) {
+            return sessionIdentities.get(session.key);
+        }
+    }
+
+    public static void noteIdentity(Session session, String userId, boolean isAdmin, boolean rolesKnown) {
+        if (session == null || userId == null || userId.isEmpty() || !session.current()) return;
+        synchronized (sessionIdentities) {
+            sessionIdentities.put(session.key, new CachedIdentity(userId, isAdmin, rolesKnown));
+        }
+    }
+
     private static CachedPreference remembered(Session session) {
         synchronized (sessionValues) {
             return sessionValues.get(session.key);
@@ -181,24 +212,37 @@ public final class ReaderPreferences {
         if (session.origin == null) throw new IOException("服务器尚未连接");
         String cookie = session.cookie("/api/v1/users/me");
         if (cookie.isEmpty() || !session.current()) throw new IOException("登录会话已更改");
-        String cached;
-        synchronized (sessionUserIds) {
-            cached = sessionUserIds.get(session.key);
+        CachedIdentity cached;
+        synchronized (sessionIdentities) {
+            cached = sessionIdentities.get(session.key);
         }
-        if (cached != null && !cached.isEmpty()) return cached;
-        String id = new JSONObject(request(session, "GET", "/api/v1/users/me", null, null)).getString("id");
+        if (cached != null && !cached.userId.isEmpty()) return cached.userId;
+        JSONObject me = new JSONObject(request(session, "GET", "/api/v1/users/me", null, null));
+        String id = me.getString("id");
         if (id.isEmpty()) throw new IOException("请先登录");
+        org.json.JSONArray roles = me.optJSONArray("roles");
+        boolean rolesKnown = roles != null;
+        boolean admin = false;
+        if (roles != null) {
+            for (int i = 0; i < roles.length(); i++) {
+                String role = roles.optString(i);
+                if ("ADMIN".equalsIgnoreCase(role) || "ROLE_ADMIN".equalsIgnoreCase(role)) {
+                    admin = true;
+                    break;
+                }
+            }
+        }
         if (session.current()) {
-            synchronized (sessionUserIds) {
-                sessionUserIds.put(session.key, id);
+            synchronized (sessionIdentities) {
+                sessionIdentities.put(session.key, new CachedIdentity(id, admin, rolesKnown));
             }
         }
         return id;
     }
 
     private static void evictUserId(String sessionKey) {
-        synchronized (sessionUserIds) {
-            sessionUserIds.remove(sessionKey);
+        synchronized (sessionIdentities) {
+            sessionIdentities.remove(sessionKey);
         }
     }
 

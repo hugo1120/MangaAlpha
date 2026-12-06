@@ -611,15 +611,19 @@ func TestV30MultiUserRBACIsolationAndCodename(t *testing.T) {
 		t.Fatalf("public agent guide must not leak build version %q: %s", buildinfo.Version, string(guideBytes))
 	}
 
-	// 11h. Non-3.x build version must NOT emit codename
+	// 11h. Major-version codename mapping: v2.x -> "", v3.x -> "长夜", v4.x -> "誓言"
 	prevVer := buildinfo.Version
 	buildinfo.Version = "v2.9.0"
-	if cn, _ := buildinfo.CodenameForVersion(buildinfo.Version); cn != "" {
-		t.Fatalf("v2.9.0 must not emit codename, got %q", cn)
+	if cn, q := buildinfo.CodenameForVersion(buildinfo.Version); cn != "" || q != "" {
+		t.Fatalf("v2.9.0 must not emit codename, got (%q, %q)", cn, q)
 	}
 	buildinfo.Version = "v3.0.0"
-	if cn, _ := buildinfo.CodenameForVersion(buildinfo.Version); cn != buildinfo.Codename {
-		t.Fatalf("v3.0.0 must emit codename %q, got %q", buildinfo.Codename, cn)
+	if cn, q := buildinfo.CodenameForVersion(buildinfo.Version); cn != "长夜" || q == "" {
+		t.Fatalf("v3.0.0 must emit historical codename %q with quote, got (%q, %q)", "长夜", cn, q)
+	}
+	buildinfo.Version = "v4.0.0"
+	if cn, q := buildinfo.CodenameForVersion(buildinfo.Version); cn != buildinfo.Codename || q != buildinfo.CodenameQuote {
+		t.Fatalf("v4.0.0 must emit codename (%q, %q), got (%q, %q)", buildinfo.Codename, buildinfo.CodenameQuote, cn, q)
 	}
 	buildinfo.Version = prevVer
 }

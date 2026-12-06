@@ -2,8 +2,9 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { test } = require('node:test');
 const vm = require('node:vm');
+const { readAppJSSource } = require('./ui-bundle.cjs');
 
-const source = readFileSync('internal/httpserver/static/ui/app.js', 'utf8');
+const source = readAppJSSource();
 
 function extractSlice(startMarker, endMarker) {
   const start = source.indexOf(startMarker);
@@ -933,13 +934,20 @@ test('mobile shelf pagination fits two equal buttons above a centered jump form'
   assert.match(mobile, /\.shelf-pager-top \.shelf-pager-position \{\s*display: inline;/);
 });
 
-function createCoverRetryHarness() {
+function createCoverRetryHarness({ fetchHandler } = {}) {
   const origin = 'https://fixture.example';
   const listeners = new Map();
   const timers = new Set();
+  const fetchCalls = [];
+  const revokedUrls = [];
+  let objSeq = 0;
   let userId = 'reader';
+  const MockURL = class extends URL {};
+  MockURL.createObjectURL = () => `blob:${origin}/${++objSeq}`;
+  MockURL.revokeObjectURL = (u) => { revokedUrls.push(u); };
   const context = vm.createContext({
-    URL,
+    URL: MockURL,
+    AbortController,
     location: { origin },
     state: { coverVer: 17 },
     currentUserId: () => userId,
@@ -947,6 +955,11 @@ function createCoverRetryHarness() {
       assert.equal(capture, true);
       listeners.set(type, listener);
     } },
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      if (fetchHandler) return fetchHandler(url, opts);
+      return { status: 503, headers: { get: () => null } };
+    },
     setTimeout(run, delay) {
       const timer = { run, delay };
       timers.add(timer);
@@ -958,59 +971,93 @@ function createCoverRetryHarness() {
     extractSlice('  function coverThumbURL(', '  function isSeriesPath('),
     extractSlice('  const coverRetryDelays', '  // --- Reader Return Silent Refresh ---'),
     'globalThis.retries = coverRetries;',
+    'globalThis.abortCoverWarmers = abortCoverWarmers;',
   ].join('\n'), context);
   return {
     timers,
+    fetchCalls,
+    revokedUrls,
     retries: context.retries,
+    abortAll: () => context.abortCoverWarmers(),
     setUser(id) { userId = id; },
-    image(type = 'series') {
+    image(type = 'series', id = 'volume') {
       const classes = new Set();
+      const frameClasses = new Set();
+      const frame = {
+        classes: frameClasses,
+        classList: { add: (name) => frameClasses.add(name), remove: (name) => frameClasses.delete(name) },
+      };
       return {
         tagName: 'IMG',
-        src: origin + context.coverThumbURL(type, 'volume'),
+        src: origin + context.coverThumbURL(type, id),
         isConnected: true,
         classes,
+        frame,
+        parentElement: frame,
+        closest: () => frame,
+        removeAttribute() {},
         classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name) },
       };
     },
     dispatch(type, target) { listeners.get(type)({ type, target }); },
-    fireTimer(delay) {
+    async fireTimer(delay) {
       assert.equal(timers.size, 1);
       const [timer] = timers;
       assert.equal(timer.delay, delay);
       timers.delete(timer);
       timer.run();
+      await new Promise((resolve) => setImmediate(resolve));
     },
   };
 }
 
-test('SPA cover errors retry with distinct URLs and fall back once', () => {
-  const h = createCoverRetryHarness();
+test('SPA cover errors retry via clean fetch URLs without _r and fall back once', async () => {
+  const h = createCoverRetryHarness({
+    fetchHandler: async () => ({ status: 503, headers: { get: () => '2' } }),
+  });
   const img = h.image();
-  assert.match(img.src, /\/api\/v1\/series\/volume\/thumbnail\?u=reader&v=17&defer=1$/);
-  for (const [i, delay] of [1500, 2500, 4000].entries()) {
-    h.dispatch('error', img);
-    h.dispatch('error', img);
-    assert.equal(img.classes.has('cover-warming'), true);
-    h.fireTimer(delay);
-    assert.ok(img.src.endsWith(`&defer=1&_r=${i + 1}`));
-  }
+  const cleanUrl = `${'https://fixture.example'}/api/v1/series/volume/thumbnail?u=reader&v=17&defer=1`;
+  assert.equal(img.src, cleanUrl);
   h.dispatch('error', img);
-  assert.ok(img.src.endsWith('?u=reader&v=17&_r=3'));
+  h.dispatch('error', img);
+  assert.equal(img.classes.has('cover-warming'), true);
+  assert.equal(img.frame.classes.has('cover-warming-frame'), true);
+
+  for (const delay of [1200, 2000, 3000, 4000, 5000, 5000]) {
+    await h.fireTimer(delay);
+  }
+  assert.equal(h.fetchCalls.length, 6);
+  for (const call of h.fetchCalls) {
+    assert.equal(call.url, cleanUrl, 'fetch must always probe the clean URL without _r=');
+    assert.equal(call.opts.credentials, 'same-origin');
+    assert.equal(call.url.includes('_r='), false);
+  }
+  assert.equal(img.src, 'https://fixture.example/api/v1/series/volume/thumbnail?u=reader&v=17');
+  assert.equal(img.classes.has('cover-warming'), false);
+  assert.equal(img.frame.classes.has('cover-warming-frame'), false);
   assert.equal(h.timers.size, 0);
   h.dispatch('error', img);
   assert.equal(h.timers.size, 0);
   assert.equal(h.retries.has(img), false);
 });
 
-test('SPA cover retry clears on load, disconnect or source replacement', () => {
-  const h = createCoverRetryHarness();
+test('SPA cover retry renders 200 blob via ObjectURL and clears on load, disconnect or source replacement', async () => {
+  const h = createCoverRetryHarness({
+    fetchHandler: async () => ({
+      status: 200,
+      headers: { get: () => null },
+      blob: async () => ({ size: 128 }),
+    }),
+  });
   const img = h.image('books');
   h.dispatch('error', img);
-  h.fireTimer(1500);
+  await h.fireTimer(1200);
+  assert.match(img.src, /^blob:https:\/\/fixture\.example\/1$/);
   h.dispatch('load', img);
   assert.equal(h.retries.has(img), false);
   assert.equal(img.classes.has('cover-warming'), false);
+  assert.equal(img.frame.classes.has('cover-warming-frame'), false);
+  assert.deepEqual(h.revokedUrls, ['blob:https://fixture.example/1']);
 
   for (const change of [
     (image) => { image.isConnected = false; },
@@ -1020,7 +1067,7 @@ test('SPA cover retry clears on load, disconnect or source replacement', () => {
     h.dispatch('error', image);
     change(image);
     const src = image.src;
-    h.fireTimer(1500);
+    await h.fireTimer(1200);
     assert.equal(image.src, src);
     assert.equal(h.retries.has(image), false);
     assert.equal(image.classes.has('cover-warming'), false);
@@ -1028,7 +1075,7 @@ test('SPA cover retry clears on load, disconnect or source replacement', () => {
 
   for (const src of [
     'https://other.example/api/v1/books/volume/thumbnail?defer=1',
-    'https://fixture.example/api/v1/collections/volume/thumbnail?defer=1',
+    'https://fixture.example/api/v1/libraries/lib1/thumbnail?defer=1',
     'https://fixture.example/api/v1/books/volume/thumbnail',
   ]) {
     img.src = src;
@@ -1037,7 +1084,7 @@ test('SPA cover retry clears on load, disconnect or source replacement', () => {
   }
 });
 
-test('SPA cover retry ignores malformed URLs and cancels requests scoped to the previous account', () => {
+test('SPA cover retry ignores malformed URLs and cancels requests scoped to the previous account', async () => {
   const malformed = createCoverRetryHarness();
   const invalid = malformed.image();
   invalid.src = 'http://[';
@@ -1046,8 +1093,8 @@ test('SPA cover retry ignores malformed URLs and cancels requests scoped to the 
   assert.equal(malformed.retries.has(invalid), false);
 
   for (const onAccountChange of [
-    (h, img) => h.dispatch('error', img),
-    (h) => h.fireTimer(1500),
+    async (h, img) => h.dispatch('error', img),
+    async (h) => h.fireTimer(1200),
   ]) {
     const h = createCoverRetryHarness();
     const img = h.image();
@@ -1055,9 +1102,10 @@ test('SPA cover retry ignores malformed URLs and cancels requests scoped to the 
     h.dispatch('error', img);
     assert.equal(h.timers.size, 1);
     h.setUser('another-reader');
-    onAccountChange(h, img);
+    await onAccountChange(h, img);
     assert.equal(img.src, src);
     assert.equal(h.timers.size, 0);
+    assert.equal(h.fetchCalls.length, 0);
     assert.equal(h.retries.has(img), false);
     assert.equal(img.classes.has('cover-warming'), false);
     h.dispatch('error', img);

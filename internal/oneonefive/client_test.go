@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	sdk "github.com/OpenListTeam/115-sdk-go"
 )
@@ -90,5 +91,14 @@ func TestCollectDirectoryPagesEmptyDirectoryOK(t *testing.T) {
 	}
 	if len(files) != 0 {
 		t.Fatalf("expected 0 files, got %d", len(files))
+	}
+}
+
+func TestOneOneFiveTransportPoolDefaults(t *testing.T) {
+	tr := newOneOneFiveTransport()
+	defer tr.CloseIdleConnections()
+	if tr.MaxIdleConns < 64 || tr.MaxIdleConnsPerHost != 16 || tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("unexpected 115 transport pool: MaxIdleConns=%d MaxIdleConnsPerHost=%d IdleConnTimeout=%v",
+			tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.IdleConnTimeout)
 	}
 }

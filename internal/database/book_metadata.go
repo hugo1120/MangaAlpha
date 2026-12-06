@@ -406,16 +406,17 @@ func (s *Store) SetBookComicInfoSentinel(ctx context.Context, bookID, version, s
 }
 
 func (s *Store) updateBookMetadata(ctx context.Context, bookID string, update func(*BookMetadata) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	changed, err := updateBookMetadataTx(ctx, tx, bookID, update)
 	if err != nil || !changed {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return err
 	}
 	s.NotifyBookSearchDirty()

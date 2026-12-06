@@ -1,0 +1,560 @@
+package thumbnail
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/archive"
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/importedcover"
+)
+
+func TestLegacyBangumiCoverMigrationAndReadFallback(t *testing.T) {
+	store, _, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	root := filepath.Join(dataDir, "thumbnails", "series")
+	newBgmDir := filepath.Join(dataDir, "thumbnails", "bangumi")
+	legacyDir := filepath.Join(dataDir, "bangumi")
+	if err := os.MkdirAll(newBgmDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(path string, content []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pre-populate legacy directory with migratable covers AND protected files.
+	write(filepath.Join(legacyDir, "bgm_101.jpg"), []byte("legacy-101-public"))
+	write(filepath.Join(legacyDir, "bgm_101.jpg.public"), nil)
+	write(filepath.Join(legacyDir, "bgm_102.jpg"), []byte("legacy-102-private"))
+	write(filepath.Join(legacyDir, "bgm_103.jpg"), []byte("legacy-103-dup"))
+	write(filepath.Join(legacyDir, "bgm_103.jpg.public"), nil)
+	write(filepath.Join(legacyDir, "bgm_104.jpg.public"), nil) // orphan marker
+	write(filepath.Join(legacyDir, "bangumi-archive.db"), []byte("sqlite-db-bytes"))
+	write(filepath.Join(legacyDir, "bangumi-archive.db-wal"), []byte("wal-bytes"))
+	write(filepath.Join(legacyDir, "bangumi-archive.db-shm"), []byte("shm-bytes"))
+	write(filepath.Join(legacyDir, "bgm_42_unverified.jpg"), []byte("unverified-bytes"))
+	write(filepath.Join(legacyDir, "notes.txt"), []byte("keep-me"))
+
+	// Target already has bgm_103.jpg (without .public): must stay intact and NOT gain .public.
+	write(filepath.Join(newBgmDir, "bgm_103.jpg"), []byte("target-103-private"))
+
+	svc, err := NewWithDataDir(store, root, dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if svc.bookBgmDir != svc.bgmDir || svc.bgmDir != newBgmDir {
+		t.Fatalf("expected unified bgmDir=%q, got bgmDir=%q bookBgmDir=%q", newBgmDir, svc.bgmDir, svc.bookBgmDir)
+	}
+	if err := svc.WaitLegacyMigration(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify 101 moved with .public pair.
+	if got, err := os.ReadFile(filepath.Join(newBgmDir, "bgm_101.jpg")); err != nil || string(got) != "legacy-101-public" {
+		t.Fatalf("bgm_101.jpg not migrated: %q %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(newBgmDir, "bgm_101.jpg.public")); err != nil {
+		t.Fatalf("bgm_101.jpg.public missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(legacyDir, "bgm_101.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("legacy bgm_101.jpg remained: %v", err)
+	}
+
+	// Verify 102 moved without .public.
+	if got, err := os.ReadFile(filepath.Join(newBgmDir, "bgm_102.jpg")); err != nil || string(got) != "legacy-102-private" {
+		t.Fatalf("bgm_102.jpg not migrated: %q %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(newBgmDir, "bgm_102.jpg.public")); !os.IsNotExist(err) {
+		t.Fatalf("private bgm_102 gained .public: %v", err)
+	}
+
+	// Verify 103 kept target bytes & private status, and removed legacy duplicates.
+	if got, err := os.ReadFile(filepath.Join(newBgmDir, "bgm_103.jpg")); err != nil || string(got) != "target-103-private" {
+		t.Fatalf("target bgm_103.jpg overwritten: %q %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(newBgmDir, "bgm_103.jpg.public")); !os.IsNotExist(err) {
+		t.Fatalf("target bgm_103 unexpectedly gained .public from legacy")
+	}
+	for _, old := range []string{"bgm_103.jpg", "bgm_103.jpg.public", "bgm_104.jpg.public"} {
+		if _, err := os.Stat(filepath.Join(legacyDir, old)); !os.IsNotExist(err) {
+			t.Fatalf("legacy duplicate/orphan %s was not removed", old)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(newBgmDir, "bgm_104.jpg.public")); !os.IsNotExist(err) {
+		t.Fatalf("orphan .public was moved into target")
+	}
+
+	// Verify protected non-cover files in legacyDir are completely untouched.
+	for name, want := range map[string]string{
+		"bangumi-archive.db":     "sqlite-db-bytes",
+		"bangumi-archive.db-wal": "wal-bytes",
+		"bangumi-archive.db-shm": "shm-bytes",
+		"bgm_42_unverified.jpg":  "unverified-bytes",
+		"notes.txt":              "keep-me",
+	} {
+		got, err := os.ReadFile(filepath.Join(legacyDir, name))
+		if err != nil || string(got) != want {
+			t.Fatalf("protected file %s altered: got=%q err=%v", name, got, err)
+		}
+	}
+
+	// Verify read-only legacy fallback when file exists only in legacyDir (e.g. before migration finishes).
+	write(filepath.Join(legacyDir, "bgm_205.jpg"), []byte("legacy-205-public"))
+	write(filepath.Join(legacyDir, "bgm_205.jpg.public"), nil)
+	if got := svc.readBangumiCover(filepath.Join(newBgmDir, "bgm_205.jpg"), true); string(got) != "legacy-205-public" {
+		t.Fatalf("read-only legacy fallback failed: got=%q", got)
+	}
+
+	// Verify private file in newBgmDir blocks fallback to legacy .public.
+	write(filepath.Join(newBgmDir, "bgm_206.jpg"), []byte("new-private-206"))
+	write(filepath.Join(legacyDir, "bgm_206.jpg"), []byte("legacy-public-206"))
+	write(filepath.Join(legacyDir, "bgm_206.jpg.public"), nil)
+	if got := svc.readBangumiCover(filepath.Join(newBgmDir, "bgm_206.jpg"), true); len(got) != 0 {
+		t.Fatalf("private file in newBgmDir leaked legacy .public fallback: got=%q", got)
+	}
+}
+
+func TestPublicBangumiCoverSkipsDBWriteSharesFlightAndUsesPublicFetcher(t *testing.T) {
+	store, first, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	ctx := t.Context()
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,is_nsfw,nsfw_lock,cover_source,updated_at)
+VALUES(?,777,0,0,'bangumi','')`, first.SeriesID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,cover_source,updated_at)
+VALUES(?,777,0,'bangumi','')`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := testPNG(t, 36, 48)
+	var publicCalls, authCalls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	svc.SetPublicBangumiCoverFetcher(func(ctx context.Context, _ string, subjectID int64) ([]byte, error) {
+		if publicCalls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return raw, nil
+	})
+	svc.SetBangumiCoverFetcher(func(ctx context.Context, _ string, subjectID int64) ([]byte, error) {
+		authCalls.Add(1)
+		return raw, nil
+	})
+
+	// Concurrent requests from two different users (one with ShowNSFW=true, one false) and a book cover
+	// for the same public subject must coalesce into ONE publicBgmFetcher download and ZERO authCalls.
+	ctxA := database.WithUserScope(ctx, database.UserScope{UserID: "user-a", AllowNSFW: true, ShowNSFW: true, AllowedLibraryIDs: []string{first.LibraryID}})
+	ctxB := database.WithUserScope(ctx, database.UserScope{UserID: "user-b", AllowNSFW: false, ShowNSFW: false, AllowedLibraryIDs: []string{first.LibraryID}})
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	wg.Go(func() {
+		if d, ok, err := svc.Get(ctxA, first.SeriesID); err != nil || !ok || len(d.Bytes) == 0 {
+			errs <- fmt.Errorf("user-a series cover: ok=%v err=%v", ok, err)
+		}
+	})
+	<-started
+	wg.Go(func() {
+		if d, ok, err := svc.Get(ctxB, first.SeriesID); err != nil || !ok || len(d.Bytes) == 0 {
+			errs <- fmt.Errorf("user-b series cover: ok=%v err=%v", ok, err)
+		}
+	})
+	wg.Go(func() {
+		if d, ok, err := svc.GetBookCover(ctxB, first.ID); err != nil || !ok || len(d.Bytes) == 0 {
+			errs <- fmt.Errorf("user-b book cover: ok=%v err=%v", ok, err)
+		}
+	})
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if publicCalls.Load() != 1 || authCalls.Load() != 0 {
+		t.Fatalf("expected 1 coalesced public fetch and 0 auth fetches, got public=%d auth=%d", publicCalls.Load(), authCalls.Load())
+	}
+
+	// Read path must NOT write bgm_cover_path back to series_metadata.
+	var bgmCoverPath string
+	if err := store.DB().QueryRowContext(ctx, `SELECT bgm_cover_path FROM series_metadata WHERE series_id=?`, first.SeriesID).Scan(&bgmCoverPath); err != nil {
+		t.Fatal(err)
+	}
+	if bgmCoverPath != "" {
+		t.Fatalf("read path unexpectedly wrote bgm_cover_path=%q", bgmCoverPath)
+	}
+
+	// When nsfw_lock=1 overrides is_nsfw=0, knownPublic must stay false so verified bgmFetcher is used.
+	if err := svc.ClearBangumiCovers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET nsfw_lock=1 WHERE series_id=?`, first.SeriesID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := svc.Get(ctxA, first.SeriesID); err != nil || !ok {
+		t.Fatalf("nsfw_lock series cover failed: ok=%v err=%v", ok, err)
+	}
+	if authCalls.Load() != 1 {
+		t.Fatalf("nsfw_lock=1 bypassed verified fetcher: authCalls=%d", authCalls.Load())
+	}
+}
+
+func TestUnionSeriesCoverCandidateFallbackRespectsScopeAndNSFW(t *testing.T) {
+	store, memberBook, _ := thumbnailTestStore(t)
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO libraries(id,name,root_cid,enabled,created_at,updated_at,provider_type)
+VALUES ('union','Union','union-root',1,'','','union');
+INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at) VALUES ('union','lib',1,'');
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES ('union-series','union','union-cid','Series','Series','','','scan');
+INSERT INTO union_series_sources(union_series_id,priority,source_series_id,source_library_id)
+VALUES ('union-series',1,'series','lib');
+`); err != nil {
+		t.Fatal(err)
+	}
+
+	importedPNG := testPNG(t, 44, 66)
+	ref := fmt.Sprintf("%x.png", sha256.Sum256(importedPNG))
+	origPath, _ := importedcover.Path(svc.importedCoversDir, ref)
+	if err := os.MkdirAll(filepath.Dir(origPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(origPath, importedPNG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	memberCand := database.SeriesCoverCandidate{
+		SeriesID: memberBook.SeriesID, SourceID: "komga", EntryID: "imp-1",
+		CoverKind: database.CoverKindImportedFile, CoverRef: ref, RankOrder: 0, NSFWKnown: true,
+	}
+	if err := store.UpsertSeriesCoverCandidates(ctx, []database.SeriesCoverCandidate{memberCand}); err != nil {
+		t.Fatal(err)
+	}
+
+	allowedCtx := database.WithUserScope(ctx, database.UserScope{
+		UserID: "reader-allowed", AllowedLibraryIDs: []string{"union", memberBook.LibraryID},
+	})
+	unionOnlyCtx := database.WithUserScope(ctx, database.UserScope{
+		UserID: "reader-union-only", AllowedLibraryIDs: []string{"union"},
+	})
+
+	wantDerived, _, _, err := compressWithMaxEdge(importedPNG, 420)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Authorized caller gets member's imported cover even when union series has no own metadata/candidates.
+	got, ok, err := svc.Get(allowedCtx, "union-series")
+	if err != nil || !ok || !bytes.Equal(got.Bytes, wantDerived) {
+		t.Fatalf("authorized union series fallback failed: ok=%v matched=%v err=%v", ok, bytes.Equal(got.Bytes, wantDerived), err)
+	}
+
+	// Unauthorized union-only caller must NOT receive physical member's cover candidate.
+	if _, ok, err := svc.Get(unionOnlyCtx, "union-series"); err != nil || ok {
+		t.Fatalf("unauthorized union-only caller leaked member cover: ok=%v err=%v", ok, err)
+	}
+
+	// Marking member candidate as NSFW hides it from non-NSFW authorized caller.
+	memberCand.IsNSFW = true
+	if err := store.UpsertSeriesCoverCandidates(ctx, []database.SeriesCoverCandidate{memberCand}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := svc.Get(allowedCtx, "union-series"); err != nil || ok {
+		t.Fatalf("NSFW member cover leaked to non-NSFW reader: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestSmallImportedJPEGCachesOriginalInThumbsDir(t *testing.T) {
+	svc := newImportedCoverTestService(t)
+	defer svc.Close()
+
+	// Create a tiny already-compressed JPEG <= 420px where re-encoding at Q=75 is >= original size.
+	img := image.NewRGBA(image.Rect(0, 0, 120, 180))
+	for y := 0; y < 180; y++ {
+		for x := 0; x < 120; x++ {
+			img.Set(x, y, color.RGBA{R: 128, G: 128, B: 128, A: 255})
+		}
+	}
+	var raw bytes.Buffer
+	if err := jpeg.Encode(&raw, img, &jpeg.Options{Quality: 25}); err != nil {
+		t.Fatal(err)
+	}
+	ref := fmt.Sprintf("%x.jpg", sha256.Sum256(raw.Bytes()))
+	origPath, _ := importedcover.Path(svc.importedCoversDir, ref)
+	if err := os.MkdirAll(filepath.Dir(origPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(origPath, raw.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := svc.importedCover(t.Context(), ref)
+	if got.MediaType != "image/jpeg" || !bytes.Equal(got.Bytes, raw.Bytes()) {
+		t.Fatalf("expected original small JPEG bytes, media=%q len=%d want=%d", got.MediaType, len(got.Bytes), raw.Len())
+	}
+	thumbPath, _ := importedcover.ThumbnailPath(svc.importedCoversDir, ref)
+	cached, err := os.ReadFile(thumbPath)
+	if err != nil || !bytes.Equal(cached, raw.Bytes()) {
+		t.Fatalf("small imported cover was not cached in .thumbs/: err=%v len=%d", err, len(cached))
+	}
+	// Verify second read hits .thumbs/ without needing the original.
+	if err := os.Remove(origPath); err != nil {
+		t.Fatal(err)
+	}
+	got2 := svc.importedCover(t.Context(), ref)
+	if got2.MediaType != "image/jpeg" || !bytes.Equal(got2.Bytes, raw.Bytes()) {
+		t.Fatalf("second read did not hit .thumbs/ cache: media=%q len=%d", got2.MediaType, len(got2.Bytes))
+	}
+}
+
+func TestBatchSkipsSolidRARAndUnsupportedArchive(t *testing.T) {
+	store, lib := batchTestStore(t)
+	ctx := t.Context()
+	localRoot := t.TempDir()
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: lib, Name: "Local", ProviderType: database.ProviderLocal, RootCID: "local:" + localRoot, RootPath: localRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localRoot, "note.txt"), []byte("not an archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('unsupported',?,'cid-u','Unsupported','Unsupported',?,?,'scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('book-u','unsupported',?,'note.txt','cid-u','note.txt',14,'','',?,?,1,?,?,'scan')`,
+		lib, now, now, lib, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := New(store, filepath.Join(t.TempDir(), "thumbnails", "series"), batchTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	archSvc := archive.NewService(store, nil, nil, batchTestLogger())
+	defer archSvc.Close()
+
+	mgr := NewBatchManager(store, archSvc, svc, batchTestLogger())
+	defer mgr.Close()
+
+	started, err := mgr.Start(ctx, lib, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := waitBatchRun(t, mgr, started.ID)
+	if run.Status != "success" || run.SkippedCount != 1 || run.FailedCount != 0 || run.GeneratedCount != 0 {
+		t.Fatalf("unsupported archive should be skipped, got run=%+v", run)
+	}
+}
+
+func TestBgmSlotPoolFastWarmingLIFOAndCancelQueued(t *testing.T) {
+	if foregroundBudget != 1500*time.Millisecond {
+		t.Fatalf("default foregroundBudget = %v, want 1500ms", foregroundBudget)
+	}
+
+	store, first, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if svc.bgmSlots.capacity != 10 {
+		t.Fatalf("bgmSlots capacity = %d, want 10", svc.bgmSlots.capacity)
+	}
+
+	ctx := database.WithUserScope(t.Context(), database.UserScope{
+		UserID: "scroller", AllowedLibraryIDs: []string{first.LibraryID},
+	})
+	for i := 1; i <= 14; i++ {
+		id := fmt.Sprintf("scroll-s-%d", i)
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,'','','scan')`, id, first.LibraryID, id, id, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,is_nsfw,cover_source,updated_at)
+VALUES(?,?,0,'bangumi','')`, id, 5000+i); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	raw := testPNG(t, 20, 30)
+	gates := make(map[int64]chan struct{})
+	started := make(map[int64]chan struct{})
+	var mu sync.Mutex
+	var acquiredOrder []int64
+	for i := 1; i <= 14; i++ {
+		subj := int64(5000 + i)
+		gates[subj] = make(chan struct{})
+		started[subj] = make(chan struct{})
+	}
+	defer func() {
+		for _, ch := range gates {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+	}()
+
+	svc.SetPublicBangumiCoverFetcher(func(ctx context.Context, _ string, subjectID int64) ([]byte, error) {
+		mu.Lock()
+		acquiredOrder = append(acquiredOrder, subjectID)
+		st := started[subjectID]
+		gt := gates[subjectID]
+		mu.Unlock()
+		close(st)
+		select {
+		case <-gt:
+			return raw, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	// 1. Occupy all 10 slots with subjects 5001..5010.
+	var activeWG sync.WaitGroup
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("scroll-s-%d", i)
+		activeWG.Go(func() {
+			_, _, _ = svc.Get(ctx, id)
+		})
+	}
+	for i := 1; i <= 10; i++ {
+		select {
+		case <-started[int64(5000+i)]:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("slot %d did not start", i)
+		}
+	}
+
+	// 2. While all 10 slots are full, GetForThumbnail for subject 5011 must return ErrCoverWarming
+	// quickly (~60ms queuedForegroundBudget), NOT waiting the full 1500ms foregroundBudget!
+	t0 := time.Now()
+	_, found, err := svc.GetForThumbnail(ctx, "scroll-s-11")
+	elapsed := time.Since(t0)
+	if found || err != ErrCoverWarming {
+		t.Fatalf("queued GetForThumbnail: found=%v err=%v, want ErrCoverWarming", found, err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("queued GetForThumbnail took %v, expected fast return (~60ms)", elapsed)
+	}
+
+	// 3. Enqueue 5012 and 5013 (background warming), plus 5014 whose foreground ctx cancels immediately while queued.
+	_, _, err = svc.GetForThumbnail(ctx, "scroll-s-12")
+	if err != ErrCoverWarming {
+		t.Fatalf("5012 err=%v", err)
+	}
+	_, _, err = svc.GetForThumbnail(ctx, "scroll-s-13")
+	if err != ErrCoverWarming {
+		t.Fatalf("5013 err=%v", err)
+	}
+	abortCtx, abortCancel := context.WithCancel(ctx)
+	abortDone := make(chan error, 1)
+	go func() {
+		_, _, err := svc.GetForThumbnail(abortCtx, "scroll-s-14")
+		abortDone <- err
+	}()
+	// Wait until 5014 is queued in bgmSlots, then abort it.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		svc.bgmSlots.mu.Lock()
+		_, queued := svc.bgmSlots.byKey["pub:"+filepath.Join(svc.bgmDir, "bgm_5014.jpg")]
+		svc.bgmSlots.mu.Unlock()
+		if queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("5014 did not enqueue")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	abortCancel()
+	if err := <-abortDone; err != context.Canceled {
+		t.Fatalf("aborted queued request err=%v, want context.Canceled", err)
+	}
+
+	// 4. Release 1 slot (5001): LIFO must grant it to 5013 (latest non-aborted queued cover), NOT 5011 or aborted 5014!
+	close(gates[5001])
+	select {
+	case <-started[5013]:
+	case <-time.After(3 * time.Second):
+		t.Fatal("LIFO top 5013 did not acquire freed slot")
+	}
+	select {
+	case <-started[5011]:
+		t.Fatal("older 5011 unexpectedly ran before LIFO top 5013")
+	case <-started[5014]:
+		t.Fatal("aborted 5014 unexpectedly ran")
+	default:
+	}
+
+	// Release remaining gates and ensure 5011..5013 finish while 5014 was never fetched and never negative-cached.
+	for i := 2; i <= 13; i++ {
+		close(gates[int64(5000+i)])
+	}
+	activeWG.Wait()
+	for _, subj := range []int64{5011, 5012, 5013} {
+		select {
+		case <-started[subj]:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("queued subject %d did not complete", subj)
+		}
+	}
+	select {
+	case <-started[5014]:
+		t.Fatal("aborted subject 5014 should never have been fetched")
+	default:
+	}
+	svc.bgmMu.RLock()
+	_, negCached := svc.bgmFailures["pub:"+filepath.Join(svc.bgmDir, "bgm_5014.jpg")]
+	svc.bgmMu.RUnlock()
+	if negCached {
+		t.Fatal("aborted queued subject 5014 was erroneously negative-cached")
+	}
+}

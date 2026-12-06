@@ -386,3 +386,39 @@ func TestPublicBangumiCoverFetcherPermanentNoRetryAndCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestPublicBangumiCoverFetcherSharesLiveClientTransportPool(t *testing.T) {
+	live := bangumi.NewLiveClient()
+	defer live.CloseIdleConnections()
+
+	fetcher := newPublicBangumiCoverFetcherWithTransport(live.SharedTransport)
+	defer fetcher.closeIdleConnections()
+
+	c1 := fetcher.httpClient("")
+	tr1, ok := c1.Transport.(*http.Transport)
+	if !ok || tr1 == nil {
+		t.Fatalf("expected *http.Transport, got %T", c1.Transport)
+	}
+	liveTr, err := live.SharedTransport("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr1 != liveTr {
+		t.Fatal("publicBangumiCoverFetcher did not share LiveClient's underlying *http.Transport")
+	}
+	if tr1.MaxIdleConns != 64 || tr1.MaxIdleConnsPerHost != 16 || tr1.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("unexpected shared transport pool settings: MaxIdleConns=%d MaxIdleConnsPerHost=%d IdleConnTimeout=%v",
+			tr1.MaxIdleConns, tr1.MaxIdleConnsPerHost, tr1.IdleConnTimeout)
+	}
+
+	// Switching proxy updates the shared transport and closes old idle connections.
+	c2 := fetcher.httpClient("http://127.0.0.1:18089")
+	tr2, ok := c2.Transport.(*http.Transport)
+	if !ok || tr2 == nil || tr2 == tr1 {
+		t.Fatalf("expected new *http.Transport on proxy switch, got %T same=%v", c2.Transport, tr2 == tr1)
+	}
+	liveTr2, err := live.SharedTransport("http://127.0.0.1:18089")
+	if err != nil || liveTr2 != tr2 {
+		t.Fatalf("LiveClient and publicBangumiCoverFetcher diverged after proxy switch: err=%v same=%v", err, liveTr2 == tr2)
+	}
+}

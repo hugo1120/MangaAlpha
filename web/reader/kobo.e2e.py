@@ -43,6 +43,7 @@ def verify(context, origin, root):
     page = context.new_page()
     page.goto("/account")
     panel = page.locator("#kobo")
+    panel.locator("summary", has_text="新增 Kobo 设备").click()
     create = panel.locator("[data-kobo-device-form]").last
     expect(create.locator("[name=modelId]")).to_have_value("")
     create.get_by_label("设备名称").fill("Fixture Kobo")
@@ -64,7 +65,7 @@ def verify(context, origin, root):
     expect(panel.get_by_role("button", name="一键采用")).to_have_count(0)
     assert api("GET", DEVICE_API)["devices"][0]["modelId"] == "kobo_libra_colour"
 
-    panel.get_by_role("link", name="发送到 Kobo").click()
+    page.locator("#devices").get_by_role("link", name="发送到 Kobo").click()
     send = page.locator("#kobo-send-panel")
     expect(send.get_by_text(re.compile(r"/ 5 GiB · 单本上限 200 MiB"))).to_be_visible()
     expect(send.get_by_role("checkbox", name=re.compile("自动转为 KePub"))).to_be_checked()

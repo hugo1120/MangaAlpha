@@ -127,11 +127,12 @@ func (s *Store) ApplyGalleryTitleUpdates(ctx context.Context, updates []GalleryT
 	for start := 0; start < len(updates); start += GalleryTitleBatchSize {
 		batch := updates[start:min(start+GalleryTitleBatchSize, len(updates))]
 		err := RetryOnBusyDefault(ctx, func() error {
-			tx, err := s.db.BeginTx(ctx, nil)
+			mtx, err := s.beginTx(ctx)
 			if err != nil {
 				return err
 			}
-			defer tx.Rollback()
+			defer mtx.Rollback()
+			tx := mtx.tx
 			update, err := tx.PrepareContext(ctx, `
 UPDATE series_metadata SET title=?,title_sort=?,alternate_titles_json=?,title_source_projection=?,updated_at=?
 WHERE series_id=? AND updated_at=? AND title=? AND title_sort=? AND alternate_titles_json=?
@@ -182,7 +183,7 @@ WHERE s.id=? ON CONFLICT(series_id) DO NOTHING`,
 				n, _ := res.RowsAffected()
 				count += int(n)
 			}
-			if err := tx.Commit(); err != nil {
+			if err := mtx.Commit(); err != nil {
 				return err
 			}
 			total += count

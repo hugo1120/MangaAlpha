@@ -57,12 +57,26 @@ type Client struct {
 	limiter *rate.Limiter
 }
 
+func newOneOneFiveTransport() *http.Transport {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	return tr
+}
+
 func New(store *database.Store, logger *slog.Logger) *Client {
 	c := &Client{
 		store:  store,
 		logger: logger,
 		http: &http.Client{
-			Timeout: 45 * time.Second,
+			Timeout:   45 * time.Second,
+			Transport: newOneOneFiveTransport(),
 		},
 	}
 	c.Reload(context.Background())

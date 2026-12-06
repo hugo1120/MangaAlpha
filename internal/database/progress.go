@@ -3,7 +3,6 @@ package database
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -186,11 +185,12 @@ func tombstoneCutoffText() string {
 
 func (s *Store) DeleteSeriesReadProgress(ctx context.Context, seriesID string) error {
 	userID := UserIDFromContext(ctx)
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	now := nowText()
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at)
@@ -216,16 +216,17 @@ WHERE user_id=? AND (series_id=? OR book_id IN (
 	if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE deleted_at<?`, tombstoneCutoffText()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func (s *Store) MarkSeriesCompleted(ctx context.Context, seriesID string) error {
 	userID := UserIDFromContext(ctx)
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	now := nowText()
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_read_progress(user_id,book_id,series_id,completed,read_date,completed_at,updated_at)
@@ -248,7 +249,7 @@ WHERE user_id=? AND (series_id=? OR book_id IN (
 ))`, userID, seriesID, seriesID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func (s *Store) UpdateSeriesReadProgress(
@@ -257,11 +258,12 @@ func (s *Store) UpdateSeriesReadProgress(
 	lastBookNumberSortRead float64,
 ) error {
 	userID := UserIDFromContext(ctx)
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	now := nowText()
 	if _, err := tx.ExecContext(ctx, `
@@ -329,7 +331,7 @@ WHERE user_id=? AND book_id IN (
 	if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE deleted_at<?`, tombstoneCutoffText()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func (s *Store) CompletedBookIDsBySeries(ctx context.Context, seriesID string) (map[string]bool, error) {
@@ -583,28 +585,7 @@ WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_b
 
 func (s *Store) writeBookProgress(ctx context.Context, operation string, write func(*sql.Tx) error) error {
 	err := RetryOnBusyDefault(ctx, func() error {
-		conn, err := s.db.Conn(ctx)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		if err := write(tx); err != nil {
-			return err
-		}
-		err = tx.Commit()
-		if IsBusyError(err) {
-			// SQLite leaves a busy COMMIT transaction open. database/sql
-			// has already closed tx, so roll it back on the same connection.
-			if _, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rollbackErr != nil {
-				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-			}
-		}
-		return err
+		return s.WithTx(ctx, write)
 	})
 	if err != nil && !errors.Is(err, ErrStaleBookProgressWrite) {
 		return fmt.Errorf("%s: %w", operation, err)

@@ -174,10 +174,11 @@ func (m *Manager) StatFileSize(
 	libraryRootPath string,
 	fileRelPath string,
 ) (int64, error) {
-	rt, err := m.runtimeFor(account)
+	rt, cleanup, err := m.runtimeFor(account)
 	if err != nil {
 		return 0, err
 	}
+	defer cleanup()
 	fullRemotePath := JoinRemotePath(libraryRootPath, fileRelPath)
 	targetURL, _, err := buildTargetURL(account.BaseURL, fullRemotePath, false)
 	if err != nil {
@@ -228,10 +229,11 @@ func (m *Manager) FetchRange(
 		return nil, errors.New("invalid range bounds")
 	}
 	expected := end - start + 1
-	rt, err := m.runtimeFor(account)
+	rt, cleanup, err := m.runtimeFor(account)
 	if err != nil {
 		return nil, err
 	}
+	defer cleanup()
 	fullRemotePath := JoinRemotePath(libraryRootPath, fileRelPath)
 	targetURL, _, err := buildTargetURL(account.BaseURL, fullRemotePath, false)
 	if err != nil {
@@ -252,6 +254,9 @@ func (m *Manager) FetchRange(
 		return req, nil
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
 		code := diagnostics.ClassifyError(err)
 		diagnostics.Default().Record(diagnostics.Event{
 			Level:      diagnostics.LevelError,
@@ -310,6 +315,9 @@ func (m *Manager) FetchRange(
 	case http.StatusPartialContent:
 		data, err := io.ReadAll(io.LimitReader(resp.Body, expected+1))
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil, err
+			}
 			code := diagnostics.ClassifyError(err)
 			diagnostics.Default().Record(diagnostics.Event{
 				Level:      diagnostics.LevelError,
@@ -403,10 +411,11 @@ func (m *Manager) propfind(
 	remoteDir string,
 	depth string,
 ) ([]Entry, error) {
-	rt, err := m.runtimeFor(account)
+	rt, cleanup, err := m.runtimeFor(account)
 	if err != nil {
 		return nil, err
 	}
+	defer cleanup()
 	cleanDir := CleanRemotePath(remoteDir)
 	targetURL, expectedSelfPath, err := buildTargetURL(account.BaseURL, cleanDir, true)
 	if err != nil {
@@ -427,6 +436,9 @@ func (m *Manager) propfind(
 		return req, nil
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
 		code := diagnostics.ClassifyError(err)
 		diagnostics.Default().Record(diagnostics.Event{
 			Level:      diagnostics.LevelError,
@@ -848,32 +860,53 @@ func parseWebDAVTime(value string) time.Time {
 	return time.Now().UTC()
 }
 
-func (m *Manager) runtimeFor(account database.WebDAVAccountSecret) (*accountRuntime, error) {
-	baseURL, err := ValidateBaseURL(account.BaseURL)
-	if err != nil {
-		return nil, err
+func (m *Manager) RemoveAccount(accountID string) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return
 	}
-	rps := account.RatePerSecond
-	if rps <= 0 {
-		rps = 8
-	}
-	sig := fmt.Sprintf("%s|%s|%v|%f|%s", baseURL, account.Username, account.InsecureTLS, rps, account.UpdatedAt)
-	key := account.ID
-	if key == "" {
-		key = sig
-	}
-
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existing, ok := m.clients[key]; ok && existing.signature == sig {
-		return existing, nil
+	existing := m.clients[accountID]
+	delete(m.clients, accountID)
+	m.mu.Unlock()
+	if existing != nil && existing.http != nil {
+		existing.http.CloseIdleConnections()
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+}
+
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	clients := make([]*accountRuntime, 0, len(m.clients))
+	for id, rt := range m.clients {
+		clients = append(clients, rt)
+		delete(m.clients, id)
+	}
+	m.mu.Unlock()
+	for _, rt := range clients {
+		if rt != nil && rt.http != nil {
+			rt.http.CloseIdleConnections()
+		}
+	}
+}
+
+func newAccountRuntime(sig string, account database.WebDAVAccountSecret, rps float64) *accountRuntime {
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
 	transport.ResponseHeaderTimeout = 45 * time.Second
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 16
+	transport.IdleConnTimeout = 90 * time.Second
 	if account.InsecureTLS {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicit opt-in for LAN self-signed NAS WebDAV
 	}
-	rt := &accountRuntime{
+	return &accountRuntime{
 		signature: sig,
 		http: &http.Client{
 			Timeout:   90 * time.Second,
@@ -907,8 +940,39 @@ func (m *Manager) runtimeFor(account database.WebDAVAccountSecret) (*accountRunt
 		},
 		limiter: rate.NewLimiter(rate.Limit(rps), max(1, int(rps))),
 	}
+}
+
+func (m *Manager) runtimeFor(account database.WebDAVAccountSecret) (*accountRuntime, func(), error) {
+	baseURL, err := ValidateBaseURL(account.BaseURL)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	rps := account.RatePerSecond
+	if rps <= 0 {
+		rps = 8
+	}
+	sig := fmt.Sprintf("%s|%s|%v|%f|%s", baseURL, account.Username, account.InsecureTLS, rps, account.UpdatedAt)
+	key := strings.TrimSpace(account.ID)
+	if key == "" {
+		// Ephemeral account (e.g. TestConnection before saving): never store in m.clients
+		// and close idle connections immediately after the request completes.
+		rt := newAccountRuntime(sig, account, rps)
+		return rt, func() { rt.http.CloseIdleConnections() }, nil
+	}
+
+	m.mu.Lock()
+	if existing, ok := m.clients[key]; ok && existing.signature == sig {
+		m.mu.Unlock()
+		return existing, func() {}, nil
+	}
+	prev := m.clients[key]
+	rt := newAccountRuntime(sig, account, rps)
 	m.clients[key] = rt
-	return rt, nil
+	m.mu.Unlock()
+	if prev != nil && prev.http != nil {
+		prev.http.CloseIdleConnections()
+	}
+	return rt, func() {}, nil
 }
 
 func isIgnoredName(name string) bool {

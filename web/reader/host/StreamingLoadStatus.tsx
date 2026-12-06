@@ -18,7 +18,11 @@ import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import { KomgaHostBridge, type ChapterEPUBError, type NextReadableChapterTarget } from '@/host/KomgaHostBridge.ts';
 import { ReaderBackgroundColor, ReaderResumeMode } from '@/features/reader/Reader.types.ts';
 import { ReaderService } from '@/features/reader/services/ReaderService.ts';
-import { useReaderSettingsStore } from '@/features/reader/stores/ReaderStore.ts';
+import {
+    getReaderPagesStore,
+    useReaderPagesStore,
+    useReaderSettingsStore,
+} from '@/features/reader/stores/ReaderStore.ts';
 
 export interface BookLoadProgress {
     active: boolean;
@@ -128,6 +132,229 @@ function stageFallbackLabel(stage: string | undefined, mode: 'index' | 'page'): 
     }
 }
 
+const MAX_ACTIVE_LOAD_STATUS_POLLERS = 1;
+const LOAD_STATUS_POLL_INTERVAL_MS = 350;
+
+interface LoadStatusPollerEntry {
+    id: number;
+    bookId: string;
+    pageNumber: number;
+    startedAt: number;
+    readyAt: number;
+    lastStatus: BookLoadProgress | null;
+    detailVisible: boolean;
+    onUpdate: (status: BookLoadProgress | null, elapsedMs: number, detailVisible: boolean) => void;
+}
+
+interface ActiveLoadStatusPoll {
+    entry: LoadStatusPollerEntry;
+    controller: AbortController | null;
+    timer: ReturnType<typeof setTimeout> | null;
+}
+
+function isDocumentHidden(): boolean {
+    return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+}
+
+function compareLoadStatusEntries(
+    a: LoadStatusPollerEntry,
+    b: LoadStatusPollerEntry,
+    currentPageNumber: number,
+    activeBookId: string | null,
+): number {
+    const aIsIndex = a.pageNumber === 0;
+    const bIsIndex = b.pageNumber === 0;
+    if (aIsIndex !== bIsIndex) return aIsIndex ? -1 : 1;
+
+    if (activeBookId) {
+        const aIsActiveBook = a.bookId === activeBookId;
+        const bIsActiveBook = b.bookId === activeBookId;
+        if (aIsActiveBook !== bIsActiveBook) return aIsActiveBook ? -1 : 1;
+    }
+
+    if (!aIsIndex && !bIsIndex) {
+        const aDist = Math.abs(a.pageNumber - currentPageNumber);
+        const bDist = Math.abs(b.pageNumber - currentPageNumber);
+        if (aDist !== bDist) return aDist - bDist;
+
+        const aForward = a.pageNumber >= currentPageNumber;
+        const bForward = b.pageNumber >= currentPageNumber;
+        if (aForward !== bForward) return aForward ? -1 : 1;
+
+        if (a.pageNumber !== b.pageNumber) return a.pageNumber - b.pageNumber;
+    }
+
+    return a.id - b.id;
+}
+
+class LoadStatusPollCoordinator {
+    private nextId = 1;
+
+    private readonly entries = new Map<number, LoadStatusPollerEntry>();
+
+    private readonly activePolls = new Map<number, ActiveLoadStatusPoll>();
+
+    private listeningVisibility = false;
+
+    private readonly onVisibilityChange = () => {
+        if (isDocumentHidden()) {
+            this.pauseAll();
+        } else {
+            this.reschedule();
+        }
+    };
+
+    private ensureVisibilityListener(): void {
+        if (this.listeningVisibility || typeof document === 'undefined') return;
+        document.addEventListener('visibilitychange', this.onVisibilityChange);
+        this.listeningVisibility = true;
+    }
+
+    private maybeDetachVisibilityListener(): void {
+        if (!this.listeningVisibility || this.entries.size > 0 || typeof document === 'undefined') return;
+        document.removeEventListener('visibilitychange', this.onVisibilityChange);
+        this.listeningVisibility = false;
+    }
+
+    private stopActivePoll(entryId: number): void {
+        const state = this.activePolls.get(entryId);
+        if (!state) return;
+        this.activePolls.delete(entryId);
+        if (state.timer !== null) {
+            clearTimeout(state.timer);
+            state.timer = null;
+        }
+        if (state.controller) {
+            state.controller.abort();
+            state.controller = null;
+        }
+    }
+
+    private pauseAll(): void {
+        for (const entryId of Array.from(this.activePolls.keys())) {
+            this.stopActivePoll(entryId);
+        }
+    }
+
+    private startActivePoll(entry: LoadStatusPollerEntry): void {
+        const state: ActiveLoadStatusPoll = {
+            entry,
+            controller: null,
+            timer: null,
+        };
+        this.activePolls.set(entry.id, state);
+        const remainingDelay = Math.max(0, entry.readyAt - Date.now());
+        if (remainingDelay > 0) {
+            state.timer = setTimeout(() => {
+                void this.pollOnce(state);
+            }, remainingDelay);
+        } else {
+            void this.pollOnce(state);
+        }
+    }
+
+    private async pollOnce(state: ActiveLoadStatusPoll): Promise<void> {
+        const { entry } = state;
+        if (this.activePolls.get(entry.id) !== state || isDocumentHidden()) {
+            return;
+        }
+        state.timer = null;
+        entry.detailVisible = true;
+        entry.onUpdate(entry.lastStatus, Date.now() - entry.startedAt, true);
+
+        const controller = new AbortController();
+        state.controller = controller;
+        const endpoint =
+            entry.pageNumber > 0
+                ? `/api/v1/books/${encodeURIComponent(entry.bookId)}/load-status?page=${entry.pageNumber}`
+                : `/api/v1/books/${encodeURIComponent(entry.bookId)}/load-status`;
+
+        try {
+            const resp = await fetch(endpoint, {
+                credentials: 'same-origin',
+                headers: { 'X-FK115-UI': '1' },
+                signal: controller.signal,
+            });
+            if (resp.ok && this.activePolls.get(entry.id) === state && !isDocumentHidden()) {
+                const data = (await resp.json()) as BookLoadProgress;
+                if (this.activePolls.get(entry.id) === state && !isDocumentHidden()) {
+                    entry.lastStatus = data;
+                    entry.onUpdate(data, Date.now() - entry.startedAt, true);
+                }
+            }
+        } catch {
+            // Ignore transient abort/network errors during polling
+        } finally {
+            if (state.controller === controller) {
+                state.controller = null;
+            }
+        }
+
+        if (this.activePolls.get(entry.id) === state && !isDocumentHidden()) {
+            entry.onUpdate(entry.lastStatus, Date.now() - entry.startedAt, true);
+            state.timer = setTimeout(() => {
+                void this.pollOnce(state);
+            }, LOAD_STATUS_POLL_INTERVAL_MS);
+        }
+    }
+
+    public register(
+        bookId: string,
+        pageNumber: number,
+        delayMs: number,
+        onUpdate: (status: BookLoadProgress | null, elapsedMs: number, detailVisible: boolean) => void,
+    ): () => void {
+        const now = Date.now();
+        const entry: LoadStatusPollerEntry = {
+            id: this.nextId++,
+            bookId,
+            pageNumber,
+            startedAt: now,
+            readyAt: now + delayMs,
+            lastStatus: null,
+            detailVisible: delayMs === 0,
+            onUpdate,
+        };
+        this.entries.set(entry.id, entry);
+        this.ensureVisibilityListener();
+        this.reschedule();
+
+        return () => {
+            this.entries.delete(entry.id);
+            this.stopActivePoll(entry.id);
+            this.maybeDetachVisibilityListener();
+            this.reschedule();
+        };
+    }
+
+    public reschedule(): void {
+        if (isDocumentHidden() || this.entries.size === 0) {
+            this.pauseAll();
+            return;
+        }
+        const currentPageNumber = Math.max(1, (getReaderPagesStore().currentPageIndex ?? 0) + 1);
+        const activeBookId = KomgaHostBridge.getActiveBookId();
+        const ranked = Array.from(this.entries.values()).sort((a, b) =>
+            compareLoadStatusEntries(a, b, currentPageNumber, activeBookId),
+        );
+        const desired = ranked.slice(0, MAX_ACTIVE_LOAD_STATUS_POLLERS);
+        const desiredIds = new Set(desired.map((entry) => entry.id));
+
+        for (const entryId of Array.from(this.activePolls.keys())) {
+            if (!desiredIds.has(entryId)) {
+                this.stopActivePoll(entryId);
+            }
+        }
+        for (const entry of desired) {
+            if (!this.activePolls.has(entry.id)) {
+                this.startActivePoll(entry);
+            }
+        }
+    }
+}
+
+const loadStatusCoordinator = new LoadStatusPollCoordinator();
+
 function useBookLoadStatus(
     bookId: string | undefined,
     pageNumber: number,
@@ -137,6 +364,7 @@ function useBookLoadStatus(
     const [status, setStatus] = useState<BookLoadProgress | null>(null);
     const [elapsedMs, setElapsedMs] = useState(0);
     const [detailVisible, setDetailVisible] = useState(delayMs === 0);
+    const currentPageIndex = useReaderPagesStore('currentPageIndex');
 
     useEffect(() => {
         if (!active || !bookId) {
@@ -148,51 +376,32 @@ function useBookLoadStatus(
 
         setStatus(null);
         setElapsedMs(0);
-        const startedAt = Date.now();
+        setDetailVisible(delayMs === 0);
+
         let cancelled = false;
-        let pollTimer: ReturnType<typeof setTimeout> | null = null;
-        let currentController: AbortController | null = null;
-
-        const endpoint =
-            pageNumber > 0
-                ? `/api/v1/books/${encodeURIComponent(bookId)}/load-status?page=${pageNumber}`
-                : `/api/v1/books/${encodeURIComponent(bookId)}/load-status`;
-
-        const pollOnce = async () => {
-            if (cancelled) return;
-            setDetailVisible(true);
-            setElapsedMs(Date.now() - startedAt);
-            currentController = new AbortController();
-            try {
-                const resp = await fetch(endpoint, {
-                    credentials: 'same-origin',
-                    headers: { 'X-FK115-UI': '1' },
-                    signal: currentController.signal,
-                });
-                if (resp.ok && !cancelled) {
-                    const data = (await resp.json()) as BookLoadProgress;
-                    if (!cancelled) setStatus(data);
-                }
-            } catch {
-                // Ignore transient abort/network errors during polling
-            }
-            if (!cancelled) {
-                setElapsedMs(Date.now() - startedAt);
-                pollTimer = setTimeout(pollOnce, 350);
-            }
-        };
-
-        const startTimer = setTimeout(() => {
-            pollOnce().catch(() => {});
-        }, delayMs);
+        const unregister = loadStatusCoordinator.register(
+            bookId,
+            pageNumber,
+            delayMs,
+            (nextStatus, nextElapsedMs, nextDetailVisible) => {
+                if (cancelled) return;
+                setStatus(nextStatus);
+                setElapsedMs(nextElapsedMs);
+                setDetailVisible(nextDetailVisible);
+            },
+        );
 
         return () => {
             cancelled = true;
-            clearTimeout(startTimer);
-            if (pollTimer) clearTimeout(pollTimer);
-            if (currentController) currentController.abort();
+            unregister();
         };
     }, [bookId, pageNumber, active, delayMs]);
+
+    useEffect(() => {
+        if (active && bookId) {
+            loadStatusCoordinator.reschedule();
+        }
+    }, [active, bookId, currentPageIndex]);
 
     return { status, elapsedMs, detailVisible };
 }

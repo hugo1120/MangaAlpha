@@ -32,16 +32,18 @@ func (coverUnavailableError) Error() string          { return "Bangumi cover una
 func (coverUnavailableError) CoverUnavailable() bool { return true }
 
 type LiveClient struct {
-	baseURL           string
-	clientMu          sync.RWMutex
-	http              *http.Client
-	proxyRaw          string
-	limiter           *rate.Limiter
-	coverLimiter      *rate.Limiter
-	coverCheckLimiter *rate.Limiter
-	readToken         func(context.Context) string
-	coverRetryWaits   []time.Duration
-	coverRetryWait    func(context.Context, time.Duration) error
+	baseURL             string
+	clientMu            sync.RWMutex
+	http                *http.Client
+	transport           *http.Transport
+	customTestTransport bool
+	proxyRaw            string
+	limiter             *rate.Limiter
+	coverLimiter        *rate.Limiter
+	coverCheckLimiter   *rate.Limiter
+	readToken           func(context.Context) string
+	coverRetryWaits     []time.Duration
+	coverRetryWait      func(context.Context, time.Duration) error
 }
 
 func NewLiveClient() *LiveClient {
@@ -49,6 +51,7 @@ func NewLiveClient() *LiveClient {
 	return &LiveClient{
 		baseURL:           "https://api.bgm.tv",
 		http:              newLiveHTTPClient(tr),
+		transport:         tr,
 		limiter:           rate.NewLimiter(rate.Limit(2.0), 2),
 		coverLimiter:      rate.NewLimiter(rate.Limit(12.0), 8),
 		coverCheckLimiter: rate.NewLimiter(rate.Limit(8.0), 6),
@@ -98,15 +101,92 @@ func IsTransientCoverHTTPStatus(code int) bool {
 }
 
 func (c *LiveClient) SetProxyURL(proxyURL string) error {
-	tr, err := NewBangumiTransport(proxyURL, 20*time.Second)
+	_, normalized, err := ValidateProxyURL(proxyURL)
+	if err != nil {
+		return err
+	}
+	c.clientMu.RLock()
+	same := !c.customTestTransport && c.transport != nil && c.proxyRaw == normalized
+	c.clientMu.RUnlock()
+	if same {
+		return nil
+	}
+	tr, err := NewBangumiTransport(normalized, 20*time.Second)
 	if err != nil {
 		return err
 	}
 	c.clientMu.Lock()
+	if !c.customTestTransport && c.transport != nil && c.proxyRaw == normalized {
+		c.clientMu.Unlock()
+		tr.CloseIdleConnections()
+		return nil
+	}
+	prev := c.transport
+	c.transport = tr
 	c.http = newLiveHTTPClient(tr)
-	c.proxyRaw = proxyURL
+	c.customTestTransport = false
+	c.proxyRaw = normalized
 	c.clientMu.Unlock()
+	if prev != nil {
+		prev.CloseIdleConnections()
+	}
 	return nil
+}
+
+// SharedTransport returns the underlying pooled *http.Transport matching proxyURL,
+// allowing public Bangumi cover downloads and LiveClient API requests to share
+// warm keep-alive connections for the same proxy configuration.
+func (c *LiveClient) SharedTransport(proxyURL string) (*http.Transport, error) {
+	_, normalized, err := ValidateProxyURL(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	c.clientMu.RLock()
+	if c.transport != nil && c.proxyRaw == normalized {
+		tr := c.transport
+		c.clientMu.RUnlock()
+		return tr, nil
+	}
+	c.clientMu.RUnlock()
+
+	tr, err := NewBangumiTransport(normalized, 20*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	c.clientMu.Lock()
+	if c.transport != nil && c.proxyRaw == normalized {
+		existing := c.transport
+		c.clientMu.Unlock()
+		tr.CloseIdleConnections()
+		return existing, nil
+	}
+	prev := c.transport
+	c.transport = tr
+	if !c.customTestTransport {
+		c.http = newLiveHTTPClient(tr)
+	}
+	c.proxyRaw = normalized
+	c.clientMu.Unlock()
+	if prev != nil {
+		prev.CloseIdleConnections()
+	}
+	return tr, nil
+}
+
+func (c *LiveClient) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+	c.clientMu.RLock()
+	tr := c.transport
+	client := c.http
+	c.clientMu.RUnlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 }
 
 func trustedBangumiAPI(u *url.URL) bool {

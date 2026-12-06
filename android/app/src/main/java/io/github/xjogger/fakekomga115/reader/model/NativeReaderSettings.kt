@@ -113,6 +113,11 @@ internal class NativeReaderSettings(
         series = unpack(all, seriesKey)
     }
 
+    suspend fun loadFrom(all: JSONObject) = ReaderWrites.settings.withLock {
+        global = unpack(all, globalKey)
+        series = unpack(all, seriesKey)
+    }
+
     private fun unpack(all: JSONObject, key: String): JSONObject {
         val value = all.optJSONObject(key)?.opt("value")
         val result = when (value) {

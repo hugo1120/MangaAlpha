@@ -15,10 +15,146 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 )
+
+const (
+	downURLNegativeCacheTTL = 15 * time.Second
+	maxDownURLNegativeCache = 2048
+)
+
+var (
+	shared115RangeTransportOnce sync.Once
+	shared115RangeTransportInst *http.Transport
+	defaultDownURLCoord         = newDownURLCoordinator()
+)
+
+func newShared115RangeTransport() *http.Transport {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ResponseHeaderTimeout = 45 * time.Second
+	return tr
+}
+
+func shared115RangeTransport() *http.Transport {
+	shared115RangeTransportOnce.Do(func() {
+		shared115RangeTransportInst = newShared115RangeTransport()
+	})
+	return shared115RangeTransportInst
+}
+
+type downURLNegEntry struct {
+	err         error
+	until       time.Time
+	consecutive int
+}
+
+type downURLCoordinator struct {
+	flight   singleflight.Group
+	mu       sync.Mutex
+	negCache map[string]downURLNegEntry
+	nowFn    func() time.Time
+}
+
+func newDownURLCoordinator() *downURLCoordinator {
+	return &downURLCoordinator{
+		negCache: make(map[string]downURLNegEntry),
+		nowFn:    time.Now,
+	}
+}
+
+func (c *downURLCoordinator) now() time.Time {
+	if c == nil {
+		return time.Now()
+	}
+	c.mu.Lock()
+	fn := c.nowFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (c *downURLCoordinator) setNowFunc(fn func() time.Time) {
+	c.mu.Lock()
+	c.nowFn = fn
+	c.mu.Unlock()
+}
+
+func (c *downURLCoordinator) checkNegative(key string) error {
+	now := c.now()
+	c.mu.Lock()
+	entry, ok := c.negCache[key]
+	if ok && !entry.until.IsZero() && !now.Before(entry.until) {
+		delete(c.negCache, key)
+		ok = false
+	}
+	c.mu.Unlock()
+	if ok && !entry.until.IsZero() && now.Before(entry.until) {
+		return entry.err
+	}
+	return nil
+}
+
+func (c *downURLCoordinator) recordFailure(key string, err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.negCache) >= maxDownURLNegativeCache {
+		for k, v := range c.negCache {
+			if !v.until.IsZero() && !now.Before(v.until) {
+				delete(c.negCache, k)
+			}
+		}
+		if len(c.negCache) >= maxDownURLNegativeCache {
+			for k := range c.negCache {
+				delete(c.negCache, k)
+				break
+			}
+		}
+	}
+	entry := c.negCache[key]
+	entry.consecutive++
+	entry.err = err
+	if isPermanentDownURLError(err) || entry.consecutive >= 2 {
+		entry.until = now.Add(downURLNegativeCacheTTL)
+	}
+	c.negCache[key] = entry
+}
+
+func (c *downURLCoordinator) clearFailure(key string) {
+	c.mu.Lock()
+	delete(c.negCache, key)
+	c.mu.Unlock()
+}
+
+func isPermanentDownURLError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no download url") ||
+		strings.Contains(msg, "not configured") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "404") ||
+		strings.Contains(msg, "403") ||
+		strings.Contains(msg, "401")
+}
 
 type RemoteReaderAt struct {
 	ctx    context.Context
@@ -28,12 +164,14 @@ type RemoteReaderAt struct {
 	cache  *cache.Manager
 	http   *http.Client
 	logger *slog.Logger
+	coord  *downURLCoordinator
+
+	// fetchDownURL optionally overrides client.DownloadURL in tests.
+	fetchDownURL func(ctx context.Context, fileID, pickCode, userAgent string) (oneonefive.Download, error)
 
 	blockSize int64
 	maxBytes  int64
 	ua        string
-
-	urlMu sync.Mutex
 }
 
 func NewRemoteReaderAt(
@@ -68,8 +206,9 @@ func NewRemoteReaderAtWithBlockSize(
 		store:     store,
 		client:    client,
 		cache:     cacheManager,
-		http:      &http.Client{Timeout: 90 * time.Second},
+		http:      &http.Client{Timeout: 90 * time.Second, Transport: shared115RangeTransport()},
 		logger:    logger,
+		coord:     defaultDownURLCoord,
 		blockSize: blockSize,
 		maxBytes:  store.Int64Setting(ctx, "range_cache_max_bytes", 10<<30),
 		ua:        oneonefive.UserAgent,
@@ -123,20 +262,29 @@ func (r *RemoteReaderAt) blockKey(index int64) string {
 	)
 }
 
+func drainAndCloseBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.CopyN(io.Discard, body, 4096)
+	_ = body.Close()
+}
+
 func (r *RemoteReaderAt) fetchBlock(ctx context.Context, index int64) ([]byte, error) {
 	start := index * r.blockSize
 	end := min(start+r.blockSize-1, r.book.Size-1)
 	expected := end - start + 1
+	failedURL := ""
 	for attempt := 0; attempt < 2; attempt++ {
 		reportLoadProvider(ctx, database.Provider115)
 		reportLoadStage(ctx, "", "正在向 115 网盘请求直链并拉取数据分块…")
-		download, err := r.downloadURL(ctx, attempt > 0)
+		download, err := r.downloadURL(ctx, failedURL)
 		if err != nil {
-			return nil, err
+			return nil, wrapRemoteIOError(err)
 		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, download.URL, nil)
 		if err != nil {
-			return nil, err
+			return nil, wrapRemoteIOError(err)
 		}
 		request.Header.Set("User-Agent", download.UserAgent)
 		request.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
@@ -144,31 +292,33 @@ func (r *RemoteReaderAt) fetchBlock(ctx context.Context, index int64) ([]byte, e
 		started := time.Now()
 		response, err := r.http.Do(request)
 		if err != nil {
-			return nil, err
+			return nil, wrapRemoteIOError(err)
 		}
 		if response.StatusCode == http.StatusOK {
-			response.Body.Close()
+			drainAndCloseBody(response.Body)
 			return nil, ErrRangeNotSupported
 		}
 		if response.StatusCode == http.StatusUnauthorized ||
 			response.StatusCode == http.StatusForbidden ||
 			response.StatusCode == http.StatusNotFound ||
 			response.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-			response.Body.Close()
-			r.invalidateDownloadURL(ctx)
+			drainAndCloseBody(response.Body)
+			failedURL = download.URL
+			r.invalidateDownloadURL(ctx, download.URL)
 			continue
 		}
 		if response.StatusCode != http.StatusPartialContent {
-			response.Body.Close()
-			return nil, fmt.Errorf("range request returned HTTP %d", response.StatusCode)
+			status := response.StatusCode
+			drainAndCloseBody(response.Body)
+			return nil, wrapRemoteIOError(fmt.Errorf("range request returned HTTP %d", status))
 		}
 		data, readErr := readAllReporting(ctx, io.LimitReader(response.Body, expected+1))
 		response.Body.Close()
 		if readErr != nil {
-			return nil, readErr
+			return nil, wrapRemoteIOError(readErr)
 		}
 		if int64(len(data)) != expected {
-			return nil, fmt.Errorf("range request returned %d bytes, expected %d", len(data), expected)
+			return nil, wrapRemoteIOError(fmt.Errorf("range request returned %d bytes, expected %d", len(data), expected))
 		}
 		if err := r.store.RecordBookDownload(ctx, r.book, expected, time.Since(started)); err != nil {
 			r.logger.Warn("record range download stats", "book", r.book.ID, "error", err)
@@ -176,49 +326,112 @@ func (r *RemoteReaderAt) fetchBlock(ctx context.Context, index int64) ([]byte, e
 		r.logger.Debug("range read", "file", r.book.FileID, "offset", start, "length", expected)
 		return data, nil
 	}
-	return nil, errors.New("download URL remained invalid after refresh")
+	return nil, wrapRemoteIOError(errors.New("download URL remained invalid after refresh"))
 }
 
-func (r *RemoteReaderAt) downloadURL(ctx context.Context, force bool) (oneonefive.Download, error) {
-	r.urlMu.Lock()
-	defer r.urlMu.Unlock()
-	key, uaHash := r.downloadCacheKey()
-	if !force {
-		var item oneonefive.Download
-		var expireText string
-		err := r.store.DB().QueryRowContext(ctx, `
+func (r *RemoteReaderAt) lookupCachedDownloadURL(ctx context.Context, key string) (oneonefive.Download, bool, error) {
+	var item oneonefive.Download
+	var expireText string
+	err := r.store.DB().QueryRowContext(ctx, `
 SELECT url,user_agent,expire_at FROM downurl_cache WHERE cache_key=?`, key).
-			Scan(&item.URL, &item.UserAgent, &expireText)
-		if err == nil {
-			expire, parseErr := time.Parse(time.RFC3339Nano, expireText)
-			if parseErr == nil && time.Until(expire) > 30*time.Second {
-				return item, nil
-			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return oneonefive.Download{}, err
-		}
+		Scan(&item.URL, &item.UserAgent, &expireText)
+	if errors.Is(err, sql.ErrNoRows) {
+		return oneonefive.Download{}, false, nil
 	}
-	item, err := r.client.DownloadURL(ctx, r.book.FileID, r.book.PickCode, r.ua)
 	if err != nil {
+		return oneonefive.Download{}, false, err
+	}
+	expire, parseErr := time.Parse(time.RFC3339Nano, expireText)
+	if parseErr == nil && time.Until(expire) > 30*time.Second && item.URL != "" {
+		return item, true, nil
+	}
+	return oneonefive.Download{}, false, nil
+}
+
+func (r *RemoteReaderAt) coordinator() *downURLCoordinator {
+	if r.coord != nil {
+		return r.coord
+	}
+	return defaultDownURLCoord
+}
+
+func (r *RemoteReaderAt) downloadURL(ctx context.Context, failedURL string) (oneonefive.Download, error) {
+	key, uaHash := r.downloadCacheKey()
+	if item, ok, err := r.lookupCachedDownloadURL(ctx, key); err != nil {
 		return oneonefive.Download{}, err
+	} else if ok && (failedURL == "" || item.URL != failedURL) {
+		return item, nil
 	}
-	ttl := time.Duration(r.store.Int64Setting(ctx, "downurl_ttl_seconds", 1200)) * time.Second
-	if ttl < time.Minute {
-		ttl = time.Minute
+
+	coord := r.coordinator()
+	flightKey := fmt.Sprintf("%p:%p:%s:%s", r.client, r.store, r.book.PickCode, uaHash)
+	if negErr := coord.checkNegative(flightKey); negErr != nil {
+		return oneonefive.Download{}, negErr
 	}
-	now := time.Now().UTC()
-	_, err = r.store.DB().ExecContext(ctx, `
+
+	resCh := coord.flight.DoChan(flightKey, func() (any, error) {
+		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+
+		// Re-check downurl_cache inside singleflight: another request may already have
+		// refreshed the URL to a fresh link different from failedURL.
+		if item, ok, err := r.lookupCachedDownloadURL(dlCtx, key); err != nil {
+			return nil, err
+		} else if ok && (failedURL == "" || item.URL != failedURL) {
+			return item, nil
+		}
+		if negErr := coord.checkNegative(flightKey); negErr != nil {
+			return nil, negErr
+		}
+
+		var (
+			item oneonefive.Download
+			err  error
+		)
+		if r.fetchDownURL != nil {
+			item, err = r.fetchDownURL(dlCtx, r.book.FileID, r.book.PickCode, r.ua)
+		} else if r.client != nil {
+			item, err = r.client.DownloadURL(dlCtx, r.book.FileID, r.book.PickCode, r.ua)
+		} else {
+			err = errors.New("115 client is not configured")
+		}
+		if err != nil {
+			coord.recordFailure(flightKey, err)
+			return nil, err
+		}
+		coord.clearFailure(flightKey)
+
+		ttl := time.Duration(r.store.Int64Setting(dlCtx, "downurl_ttl_seconds", 1200)) * time.Second
+		if ttl < time.Minute {
+			ttl = time.Minute
+		}
+		now := time.Now().UTC()
+		_, err = r.store.DB().ExecContext(dlCtx, `
 INSERT INTO downurl_cache(cache_key,pick_code,ua_hash,url,user_agent,expire_at,created_at)
 VALUES(?,?,?,?,?,?,?)
 ON CONFLICT(cache_key) DO UPDATE SET
  url=excluded.url,user_agent=excluded.user_agent,expire_at=excluded.expire_at,created_at=excluded.created_at`,
-		key, r.book.PickCode, uaHash, item.URL, item.UserAgent,
-		now.Add(ttl).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
-	return item, database.OptionalCacheWriteError(ctx, "upsert downurl_cache", err)
+			key, r.book.PickCode, uaHash, item.URL, item.UserAgent,
+			now.Add(ttl).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+		return item, database.OptionalCacheWriteError(dlCtx, "upsert downurl_cache", err)
+	})
+	select {
+	case <-ctx.Done():
+		return oneonefive.Download{}, ctx.Err()
+	case res := <-resCh:
+		if res.Err != nil {
+			return oneonefive.Download{}, res.Err
+		}
+		return res.Val.(oneonefive.Download), nil
+	}
 }
 
-func (r *RemoteReaderAt) invalidateDownloadURL(ctx context.Context) {
+func (r *RemoteReaderAt) invalidateDownloadURL(ctx context.Context, failedURL string) {
 	key, _ := r.downloadCacheKey()
+	if failedURL != "" {
+		_, _ = r.store.DB().ExecContext(ctx, `DELETE FROM downurl_cache WHERE cache_key=? AND url=?`, key, failedURL)
+		return
+	}
 	_, _ = r.store.DB().ExecContext(ctx, `DELETE FROM downurl_cache WHERE cache_key=?`, key)
 }
 

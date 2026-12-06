@@ -263,7 +263,7 @@ func (r *WebDAVReaderAt) fetchBlock(ctx context.Context, index int64) ([]byte, e
 		if errors.Is(err, webdav.ErrRangeNotSupported) {
 			return nil, ErrRangeNotSupported
 		}
-		return nil, err
+		return nil, wrapRemoteIOError(err)
 	}
 	reportLoadBytes(ctx, int64(len(data)), 0)
 	if err := r.store.RecordBookDownload(ctx, r.book, expected, time.Since(started)); err != nil && r.logger != nil {

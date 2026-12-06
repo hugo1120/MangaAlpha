@@ -91,7 +91,7 @@
   - 支持独立专用代理（`http` / `https` / `socks5` / `socks5h`），统一加速 Bangumi、元数据市场/封面抓取与 GitHub 更新检测，**不影响 115 与 WebDAV 直连流量**。
 - **Bangumi 单向进度追踪**在至少读完一卷或一话后触发，按账号向 Bangumi 同步卷进度（`vol_status`）和话进度（`ep_status`）。
 - **NSFW 精准分级与默认隐藏**：严格依据 Bangumi 官方 `nsfw: true` 字段与扩展源分级规则（如 `gallery_v1` 严格按 `Non-H` 分类豁免，辅以未命中目录成人关键词识别与手动锁定）标记，默认隐藏；支持按用户授权与个人开关独立控制。
-- **多用户分权体系、跨平台更新与自升级、AI Agent API**。支持 1 个主管理员和多个普通用户（`argon2id` 密码哈希），按账号分配书库及 NSFW 访问权限。阅读数据、客户端设置、API Key 与 Bangumi 追踪均按账号隔离。接口支持 Session Cookie、HTTP Basic Auth、Bearer 和 `X-API-Key`；受保护真实封面在携带经核验的 `?u=<userId>&v=<coverVer>` 且非 NSFW 显示账号时返回 `private, max-age=300, must-revalidate` 与 `ETag`（未带作用域或开启 NSFW 显示的账号返回 `private, no-cache` + `ETag`），内置阅读器正文页图在携带匹配的 `?u=<userId>` 时返回 `private, max-age=3600` + `ETag`，裸页图、`/raw` 与占位回退保持 `private, no-store`。服务端每 24 小时检测更新，支持校验 `SHA256SUMS` 后自升级，也可导出脱敏诊断日志；本地与桌面端在移动蜂窝网络下同步保护远程离线包下载。管理员专属 `/api/agent/v1` 支持查询扩展数据源、绑定元数据和调度多源刮削。[Agent API 参考手册](docs/AGENT_API.md)
+- **多用户分权体系、跨平台更新与自升级、AI Agent API**。支持 1 个主管理员和多个普通用户（`argon2id` 密码哈希），按账号分配书库及 NSFW 访问权限。阅读数据、客户端设置、API Key 与 Bangumi 追踪均按账号隔离。接口支持 Session Cookie、HTTP Basic Auth、Bearer 和 `X-API-Key`；受保护真实封面在携带经核验的 `?u=<userId>&v=<coverVer>` 且非 NSFW 显示账号时返回 `private, max-age=86400, must-revalidate` 与 `ETag`（未带作用域或开启 NSFW 显示的账号返回 `private, no-cache` + `ETag`），内置阅读器正文页图在携带匹配的 `?u=<userId>` 时返回 `private, max-age=3600` + `ETag`，裸页图、`/raw` 与占位回退保持 `private, no-store`。服务端每 24 小时检测更新，支持校验 `SHA256SUMS` 后自升级，也可导出脱敏诊断日志；本地与桌面端在移动蜂窝网络下同步保护远程离线包下载。管理员专属 `/api/agent/v1` 支持查询扩展数据源、绑定元数据和调度多源刮削。[Agent API 参考手册](docs/AGENT_API.md)
 
 ---
 
@@ -111,7 +111,7 @@
 
 ### 方式一：Windows 下载即用
 
-1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v3.9.0_windows_amd64.zip`）并解压。
+1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v4.0.0_windows_amd64.zip`）并解压。
 2. 双击运行 `mangaalpha.exe`（无控制台黑窗，自动常驻系统托盘）后，默认浏览器会自动打开 `http://127.0.0.1:25600/` 并引导完成首次管理员用户名与密码设置；点击托盘小鱼图标可随时打开书架，右键菜单可打开管理后台、数据目录、运行日志（`mangaalpha.log`）或安全退出服务。如需以无托盘命令行/Windows 服务模式运行，可附加 `--no-tray` 参数。
 3. **数据目录策略（v3.7.0+）**：未显式传入 `--data-dir` / `FK115_DATA_DIR` 时，全新安装默认优先在 `mangaalpha.exe` 同目录创建并使用 `data` 文件夹（避免长期占用 C 盘空间）；若安装目录无读写权限（如 `C:\Program Files\`）则自动回退至 `%LOCALAPPDATA%\fake-komga-115\data`。从旧版原地升级且 C 盘已有主库 `fake-komga-115.db` 时会自动沿用旧目录，零数据丢失；如需迁出 C 盘，右键托盘退出程序后将旧数据目录整体复制到 `mangaalpha.exe` 同目录并命名为 `data` 即可自动切换。
 
@@ -136,7 +136,7 @@ docker run -d \
   -v mangaalpha-data:/data \
   -v /share/manga:/manga:ro \
   -e TZ=Asia/Shanghai \
-  xjogger/mangaalpha:v3.9.0
+  xjogger/mangaalpha:v4.0.0
 ```
 
 > 镜像说明：主镜像仓库为 `xjogger/mangaalpha`（自 `v3.8.0` 起由发版流水线双仓自动构建同步）；旧镜像地址 `blacktal/fake-komga-115` 继续同步推送完全一致的多架构镜像，已有部署无需迁移。
@@ -229,6 +229,7 @@ systemctl --user start fake-komga-115
 - [docs/AGENT_API.md](docs/AGENT_API.md)：AI Agent 专用书库管理接口（`/api/agent/v1`）参考手册
 - [docs/METADATA_SOURCES.md](docs/METADATA_SOURCES.md)：开放元数据市场（`repo.json`）、离线索引规范、标签翻译词典、脱敏映射包与 SSRF 防护规范
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构、鉴权、多源流式读取、多源元数据中心与内置阅读器原理
+- [docs/INVARIANTS.md](docs/INVARIANTS.md)：六大故障域架构不变量、隐藏假设台账与守卫单测索引
 - [docs/REVERSE_PROXY.md](docs/REVERSE_PROXY.md)：公网部署安全清单与 Caddy / Nginx / NPM / Cloudflare Tunnel HTTPS 反向代理示例
 - [docs/RELEASING.md](docs/RELEASING.md)：维护者的发版、性能回归校验、产物验证与 Docker `latest` 切换流程
 - [scripts/perf/README.md](scripts/perf/README.md)：纯合成大库（最高 50 万卷）三层性能回归测试套件与弱网跨版本对比说明

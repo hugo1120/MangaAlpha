@@ -140,7 +140,11 @@ type trackerManager struct {
 	limiter *rate.Limiter
 
 	mu                   sync.Mutex
-	refreshMu            sync.Mutex
+	globalAppMu          sync.Mutex
+	userRefreshMu        sync.Mutex
+	userRefreshLocks     map[string]*sync.Mutex
+	cooldownMu           sync.Mutex
+	oauthCooldowns       map[string]oauthRefreshCooldown
 	oauthBaseURL         string
 	debounce             time.Duration
 	timers               map[trackerQueueItem]*time.Timer
@@ -156,6 +160,8 @@ func newTrackerManager(svc *Service) *trackerManager {
 	tm := &trackerManager{
 		svc:                  svc,
 		limiter:              rate.NewLimiter(rate.Limit(1.0), 2),
+		userRefreshLocks:     make(map[string]*sync.Mutex),
+		oauthCooldowns:       make(map[string]oauthRefreshCooldown),
 		debounce:             defaultTrackerDebounce,
 		timers:               make(map[trackerQueueItem]*time.Timer),
 		seriesMarkedComplete: make(map[trackerQueueItem]bool),
@@ -169,6 +175,21 @@ func newTrackerManager(svc *Service) *trackerManager {
 	go tm.worker()
 	go tm.refreshLoop()
 	return tm
+}
+
+func (tm *trackerManager) userRefreshLock(userID string) *sync.Mutex {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		userID = database.PrimaryAdminUserID
+	}
+	tm.userRefreshMu.Lock()
+	defer tm.userRefreshMu.Unlock()
+	lock := tm.userRefreshLocks[userID]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		tm.userRefreshLocks[userID] = lock
+	}
+	return lock
 }
 
 func (tm *trackerManager) Close() {
@@ -457,34 +478,66 @@ func (tm *trackerManager) SeriesSummary(ctx context.Context, subjectID int64) *S
 }
 
 func (tm *trackerManager) UpdateConfig(ctx context.Context, upd TrackerConfigUpdate) (TrackerStatus, error) {
-	tm.refreshMu.Lock()
-	defer tm.refreshMu.Unlock()
+	var normalizedNSFWMode string
+	if upd.NSFWMode != nil {
+		var err error
+		normalizedNSFWMode, err = normalizeTrackerNSFWMode(*upd.NSFWMode)
+		if err != nil {
+			return TrackerStatus{}, err
+		}
+	}
+
+	// Perform external network verification outside any lock so one user's token
+	// verification never stalls other users' tracker or OAuth operations.
+	var verifiedToken string
+	var verifiedUser TrackerUser
+	var verifiedExpiresAt string
+	if !upd.ClearToken && upd.AccessToken != nil {
+		if tok := strings.TrimSpace(*upd.AccessToken); tok != "" {
+			user, err := tm.VerifyToken(ctx, tok)
+			if err != nil {
+				return TrackerStatus{}, err
+			}
+			expiresAt := ""
+			if ts, ok := tm.QueryTokenStatus(ctx, tok); ok {
+				expiresAt = ts.UTC().Format(time.RFC3339)
+			}
+			verifiedToken = tok
+			verifiedUser = user
+			verifiedExpiresAt = expiresAt
+		}
+	}
+
+	userID := database.UserIDFromContext(ctx)
+	userLock := tm.userRefreshLock(userID)
+	userLock.Lock()
+	defer userLock.Unlock()
+
 	cfg := tm.loadConfig(ctx)
 	previousToken, previousRefreshToken := cfg.Token, cfg.RefreshToken
 	scope, hasScope := database.UserScopeFromContext(ctx)
 	canEditGlobalApp := !hasScope || scope.IsAdmin
 
 	if upd.NSFWMode != nil {
-		mode, err := normalizeTrackerNSFWMode(*upd.NSFWMode)
-		if err != nil {
-			return TrackerStatus{}, err
-		}
-		cfg.NSFWMode = mode
+		cfg.NSFWMode = normalizedNSFWMode
 	}
 	if upd.PrivateDefault != nil {
 		cfg.PrivateDefault = *upd.PrivateDefault
 	}
 
-	if canEditGlobalApp {
+	if canEditGlobalApp && (upd.ClearCustomOAuthApp || upd.CustomOAuthClientID != nil || upd.CustomOAuthClientSecret != nil) {
+		tm.globalAppMu.Lock()
 		if upd.ClearCustomOAuthApp {
 			for _, k := range []string{SettingTrackerOAuthClientID, SettingTrackerOAuthClientSecret} {
 				if err := tm.svc.store.SetSetting(ctx, k, ""); err != nil {
+					tm.globalAppMu.Unlock()
 					return TrackerStatus{}, err
 				}
 			}
 			cfg.CustomOAuthClientID = ""
 			cfg.CustomOAuthClientSecret = ""
-		} else if upd.CustomOAuthClientID != nil || upd.CustomOAuthClientSecret != nil {
+			tm.clearAllOAuthCooldowns()
+		} else {
 			nextID := cfg.CustomOAuthClientID
 			nextSecret := cfg.CustomOAuthClientSecret
 			if upd.CustomOAuthClientID != nil {
@@ -500,20 +553,26 @@ func (tm *trackerManager) UpdateConfig(ctx context.Context, upd TrackerConfigUpd
 				_ = tm.svc.store.SetSetting(ctx, SettingTrackerOAuthClientSecret, "")
 				cfg.CustomOAuthClientID = ""
 				cfg.CustomOAuthClientSecret = ""
+				tm.clearAllOAuthCooldowns()
 			} else {
 				if nextID == "" || nextSecret == "" {
+					tm.globalAppMu.Unlock()
 					return TrackerStatus{}, errors.New("自定义 Bangumi OAuth 应用需同时填写 App ID 和 App Secret")
 				}
 				if err := tm.svc.store.SetSetting(ctx, SettingTrackerOAuthClientID, nextID); err != nil {
+					tm.globalAppMu.Unlock()
 					return TrackerStatus{}, err
 				}
 				if err := tm.svc.store.SetSetting(ctx, SettingTrackerOAuthClientSecret, nextSecret); err != nil {
+					tm.globalAppMu.Unlock()
 					return TrackerStatus{}, err
 				}
 				cfg.CustomOAuthClientID = nextID
 				cfg.CustomOAuthClientSecret = nextSecret
+				tm.clearAllOAuthCooldowns()
 			}
 		}
+		tm.globalAppMu.Unlock()
 	}
 
 	if upd.ClearToken {
@@ -531,34 +590,25 @@ func (tm *trackerManager) UpdateConfig(ctx context.Context, upd TrackerConfigUpd
 		if err := tm.saveUserConfig(ctx, cfg); err != nil {
 			return TrackerStatus{}, err
 		}
+		tm.clearOAuthCooldown(userID)
 		if previousToken != "" || previousRefreshToken != "" {
-			tm.svc.invalidateUserCoverFailures(database.UserIDFromContext(ctx))
+			tm.svc.invalidateUserCoverFailures(userID)
 		}
 		return tm.Status(ctx, 30)
 	}
 
-	if upd.AccessToken != nil {
-		tok := strings.TrimSpace(*upd.AccessToken)
-		if tok != "" {
-			user, err := tm.VerifyToken(ctx, tok)
-			if err != nil {
-				return TrackerStatus{}, err
-			}
-			expiresAt := ""
-			if ts, ok := tm.QueryTokenStatus(ctx, tok); ok {
-				expiresAt = ts.UTC().Format(time.RFC3339)
-			}
-			cfg.Token = tok
-			cfg.AuthMode = TrackerAuthModePAT
-			cfg.RefreshToken = ""
-			cfg.OAuthRedirectURI = ""
-			cfg.ExpiresAt = expiresAt
-			cfg.LastRefreshAt = ""
-			cfg.LastRefreshError = ""
-			cfg.Username = user.Username
-			cfg.Nickname = user.Nickname
-			cfg.UserID = strconv.FormatInt(user.ID, 10)
-		}
+	if verifiedToken != "" {
+		cfg.Token = verifiedToken
+		cfg.AuthMode = TrackerAuthModePAT
+		cfg.RefreshToken = ""
+		cfg.OAuthRedirectURI = ""
+		cfg.ExpiresAt = verifiedExpiresAt
+		cfg.LastRefreshAt = ""
+		cfg.LastRefreshError = ""
+		cfg.Username = verifiedUser.Username
+		cfg.Nickname = verifiedUser.Nickname
+		cfg.UserID = strconv.FormatInt(verifiedUser.ID, 10)
+		tm.clearOAuthCooldown(userID)
 	}
 
 	if upd.Enabled != nil {
@@ -571,9 +621,9 @@ func (tm *trackerManager) UpdateConfig(ctx context.Context, upd TrackerConfigUpd
 	if err := tm.saveUserConfig(ctx, cfg); err != nil {
 		return TrackerStatus{}, err
 	}
-	if (upd.AccessToken != nil && strings.TrimSpace(*upd.AccessToken) != "") ||
+	if verifiedToken != "" ||
 		previousToken != cfg.Token || previousRefreshToken != cfg.RefreshToken {
-		tm.svc.invalidateUserCoverFailures(database.UserIDFromContext(ctx))
+		tm.svc.invalidateUserCoverFailures(userID)
 	}
 	return tm.Status(ctx, 30)
 }

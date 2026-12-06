@@ -744,7 +744,7 @@ func (s *Server) komgaBookFile(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	reader, _, modTime, closer, err := s.archive.OpenBookStream(r.Context(), book)
+	reader, _, modTime, closer, err := s.archive.OpenBookStream(database.WithOptionalCacheWrites(r.Context(), s.logger), book)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book file not found.")
@@ -766,7 +766,7 @@ func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "Book not found.")
 		return
 	}
-	pages, err := s.archive.ListPages(r.Context(), book)
+	pages, err := s.archive.ListPages(database.WithOptionalCacheWrites(r.Context(), s.logger), book)
 	if err != nil {
 		s.archiveErrorForBook(w, book.ID, err)
 		return
@@ -910,6 +910,25 @@ func (s *Server) patchKomgaBookMetadata(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func writeThumbnailCanceled(w http.ResponseWriter, r *http.Request, err error) bool {
+	if errors.Is(err, context.Canceled) || (r != nil && errors.Is(r.Context().Err(), context.Canceled)) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.WriteHeader(499)
+		return true
+	}
+	if r != nil && errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.WriteHeader(http.StatusGatewayTimeout)
+		return true
+	}
+	if r != nil && r.Context().Err() != nil {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.WriteHeader(499)
+		return true
+	}
+	return false
+}
+
 func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	id := chi.URLParam(r, "bookID")
@@ -918,6 +937,9 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, ok, err := s.thumbs.GetBookCoverForThumbnail(r.Context(), id)
+	if writeThumbnailCanceled(w, r, err) {
+		return
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 		return
@@ -959,6 +981,9 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 	} else {
 		data, ok, err = s.thumbs.GetForThumbnail(r.Context(), id)
 	}
+	if writeThumbnailCanceled(w, r, err) {
+		return
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
 		return
@@ -974,6 +999,9 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeKomgaThumbnailFallback(w http.ResponseWriter, r *http.Request, err error) {
+	if writeThumbnailCanceled(w, r, err) {
+		return
+	}
 	query := r.URL.Query()
 	if errors.Is(err, thumbnail.ErrCoverWarming) && query.Get("defer") == "1" {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -1008,7 +1036,7 @@ func (s *Server) writeKomgaCover(w http.ResponseWriter, r *http.Request, data th
 	cacheControl := "private, no-cache"
 	// An NSFW-enabled account can lose permission while its credentials stay the same.
 	if uid != "" && q.Get("v") != "" && !showNSFW {
-		cacheControl = "private, max-age=300, must-revalidate"
+		cacheControl = "private, max-age=86400, must-revalidate"
 	}
 	w.Header().Set("Cache-Control", cacheControl)
 	if matchesETag(r, etag, false) {

@@ -8,7 +8,9 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestBooksPageCountCache(t *testing.T) {
@@ -147,16 +149,60 @@ func TestUserShowNSFWShelfRevisionMigration(t *testing.T) {
 	if _, err := s.ClaimAdmin(ctx, "owner", "test-password"); err != nil {
 		t.Fatal(err)
 	}
-	user, err := s.CreateUser(ctx, CreateUserInput{Username: "reader", Password: "test-password", AllowNSFW: true})
+	if err := s.UpsertLibrary(ctx, Library{ID: "lib", Name: "Lib", RootCID: "lib", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedV33Book(t, s, "lib", "sfw", "sfw-1")
+	seedV33Book(t, s, "lib", "nsfw", "nsfw-1")
+	execV33(t, s, `INSERT INTO series_metadata(series_id,is_nsfw,updated_at) VALUES('nsfw',1,'')`)
+
+	userA, err := s.CreateUser(ctx, CreateUserInput{Username: "reader-a", Password: "test-password", AllLibraries: true, AllowNSFW: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	execV33(t, s, "DROP TRIGGER fk115_shelf_users_show_nsfw_update")
+	userB, err := s.CreateUser(ctx, CreateUserInput{Username: "reader-b", Password: "test-password", AllLibraries: true, AllowNSFW: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an older database that still carries deprecated preference triggers.
+	execV33(t, s, `CREATE TRIGGER fk115_shelf_users_show_nsfw_update
+AFTER UPDATE OF show_nsfw, allow_nsfw ON users
+WHEN OLD.show_nsfw IS NOT NEW.show_nsfw OR OLD.allow_nsfw IS NOT NEW.allow_nsfw
+BEGIN
+  UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1;
+END`)
 	for range 2 {
 		if err := applyMigrations(s.db); err != nil {
 			t.Fatal(err)
 		}
 	}
+	var legacyTrigger int
+	if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='fk115_shelf_users_show_nsfw_update'`).Scan(&legacyTrigger); err != nil || legacyTrigger != 0 {
+		t.Fatalf("deprecated trigger still present: count=%d err=%v", legacyTrigger, err)
+	}
+
+	// Warm both users' shelf caches.
+	ctxA0 := WithUserScope(ctx, userA.Scope())
+	ctxB := WithUserScope(ctx, userB.Scope())
+	if _, n, err := s.SeriesPage(ctxA0, SeriesQuery{Size: 20}); err != nil || n != 1 {
+		t.Fatalf("userA initial series = %d, %v", n, err)
+	}
+	if _, n, err := s.SeriesPage(ctxB, SeriesQuery{Size: 20}); err != nil || n != 1 {
+		t.Fatalf("userB initial series = %d, %v", n, err)
+	}
+	// Put a sentinel into userB's cached series page to prove userA's preference toggle does not blow it away.
+	keyB := `series:["","",20]|v=` + s.VisibilityCacheKey(ctxB)
+	s.shelf.mu.Lock()
+	entryB, okB := s.shelf.items[keyB]
+	if okB {
+		s.shelf.items[keyB] = shelfCacheEntry{entryB.revision, seriesPageResult{total: 77}}
+	}
+	s.shelf.mu.Unlock()
+	if !okB {
+		t.Fatalf("expected cached series page for userB (%q)", keyB)
+	}
+
 	revision := func() int64 {
 		t.Helper()
 		rev, err := s.shelfRevision(ctx, false)
@@ -166,11 +212,56 @@ func TestUserShowNSFWShelfRevisionMigration(t *testing.T) {
 		return rev.catalog
 	}
 	before := revision()
-	if _, err := s.SetUserShowNSFW(ctx, user.ID, true); err != nil {
+	if _, err := s.SetUserShowNSFW(ctx, userA.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if after := revision(); after != before+1 {
-		t.Fatalf("NSFW preference revision %d -> %d", before, after)
+	if after := revision(); after != before {
+		t.Fatalf("per-user NSFW toggle bumped global catalog revision %d -> %d", before, after)
+	}
+	// Toggling userA immediately sees NSFW series via its new VisibilityCacheKey.
+	updatedA, err := s.UserByID(ctx, userA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxA1 := WithUserScope(ctx, updatedA.Scope())
+	if _, n, err := s.SeriesPage(ctxA1, SeriesQuery{Size: 20}); err != nil || n != 2 {
+		t.Fatalf("userA after enabling show_nsfw = %d, %v, want 2", n, err)
+	}
+	// userB's cached sentinel must still be intact (not invalidated by userA's toggle).
+	if _, n, err := s.SeriesPage(ctxB, SeriesQuery{Size: 20}); err != nil || n != 77 {
+		t.Fatalf("userB cache was unexpectedly invalidated: got total=%d err=%v, want sentinel 77", n, err)
+	}
+	// Restore the real entry for the shared visibility key before verifying userA toggling back off.
+	s.shelf.mu.Lock()
+	s.shelf.items[keyB] = entryB
+	s.shelf.mu.Unlock()
+	// Toggling back off immediately hides NSFW again.
+	if _, err := s.SetUserShowNSFW(ctx, userA.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	updatedA2, err := s.UserByID(ctx, userA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, n, err := s.SeriesPage(WithUserScope(ctx, updatedA2.Scope()), SeriesQuery{Size: 20}); err != nil || n != 1 {
+		t.Fatalf("userA after disabling show_nsfw = %d, %v, want 1", n, err)
+	}
+	// Unscoped global settings.show_nsfw toggle must also immediately take effect without bumping catalog.
+	beforeGlobal := revision()
+	if err := s.SetSetting(ctx, "show_nsfw", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if afterGlobal := revision(); afterGlobal != beforeGlobal {
+		t.Fatalf("global settings.show_nsfw bumped catalog revision %d -> %d", beforeGlobal, afterGlobal)
+	}
+	if _, n, err := s.SeriesPage(ctx, SeriesQuery{Size: 20}); err != nil || n != 2 {
+		t.Fatalf("unscoped global show_nsfw=true series = %d, %v, want 2", n, err)
+	}
+	if err := s.SetSetting(ctx, "show_nsfw", "false"); err != nil {
+		t.Fatal(err)
+	}
+	if _, n, err := s.SeriesPage(ctx, SeriesQuery{Size: 20}); err != nil || n != 1 {
+		t.Fatalf("unscoped global show_nsfw=false series = %d, %v, want 1", n, err)
 	}
 }
 
@@ -652,5 +743,262 @@ func TestShelfCacheDynamicPageSizesAndWarmup(t *testing.T) {
 		if !ok || entry.revision != rev {
 			t.Fatalf("missing or stale global warmup key %s: hit=%v", wantKey, ok)
 		}
+	}
+}
+
+func TestShelfRevisionNarrowedTriggers(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "narrow-triggers.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.UpsertLibrary(ctx, Library{ID: "lib", Name: "Lib", RootCID: "lib", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedV33Book(t, s, "lib", "ser1", "book1")
+	execV33(t, s, `INSERT INTO series_metadata(series_id,title,updated_at) VALUES('ser1','Init','2026-01-01T00:00:00Z')`)
+	execV33(t, s, `INSERT INTO book_metadata(book_id,title,number,authors_json,tags_json,bgm_is_nsfw,explicit_empty,updated_at)
+VALUES('book1','Vol 1','1','[]','[]',0,0,'2026-01-01T00:00:00Z')`)
+
+	catRev := func() int64 {
+		t.Helper()
+		rev, err := s.shelfRevision(ctx, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rev.catalog
+	}
+
+	// Internal cache / detail / layout writes MUST NOT bump shelf_revision.catalog.
+	before := catRev()
+	if err := s.SetSeriesBgmCoverPath(ctx, "ser1", 0, "/cache/bgm.jpg"); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`UPDATE series_metadata SET ext_cover_path='/cache/ext.jpg' WHERE series_id='ser1'`,
+		`UPDATE book_metadata SET bgm_cover_path='/cache/b1.jpg', ext_cover_path='/cache/e1.jpg',
+			bgm_cover_url='https://example.test/b1.jpg', ext_cover_url='https://example.test/e1.jpg',
+			custom_cover_path='/cache/c1.jpg', custom_cover_url='https://example.test/c1.jpg',
+			summary='Detail summary', isbn='978-000', links_json='[{"label":"x","url":"https://example.test"}]',
+			story_arc='Arc', story_arc_number='1', comicinfo_version='v1', comicinfo_status='parsed',
+			title_lock=1, summary_lock=1 WHERE book_id='book1'`,
+		`UPDATE books SET size=2048, updated_at='2026-01-02T00:00:00Z',
+			epub_layout='fixed', epub_layout_version='v2', reading_dir_hint='RTL' WHERE id='book1'`,
+	} {
+		execV33(t, s, stmt)
+	}
+	if after := catRev(); after != before {
+		t.Fatalf("internal cache/detail updates bumped catalog revision %d -> %d", before, after)
+	}
+
+	// Shelf-visible projection updates MUST still bump shelf_revision.catalog.
+	for _, tc := range []struct {
+		name string
+		stmt string
+	}{
+		{"book_metadata.title", `UPDATE book_metadata SET title='Vol 1 Revised' WHERE book_id='book1'`},
+		{"book_metadata.number", `UPDATE book_metadata SET number='01' WHERE book_id='book1'`},
+		{"book_metadata.authors_json", `UPDATE book_metadata SET authors_json='[{"name":"Author","role":"writer"}]' WHERE book_id='book1'`},
+		{"book_metadata.tags_json", `UPDATE book_metadata SET tags_json='["action"]' WHERE book_id='book1'`},
+		{"book_metadata.bgm_is_nsfw", `UPDATE book_metadata SET bgm_is_nsfw=1 WHERE book_id='book1'`},
+		{"book_metadata.explicit_empty", `UPDATE book_metadata SET explicit_empty=1 WHERE book_id='book1'`},
+		{"series_metadata.title", `UPDATE series_metadata SET title='Series Revised' WHERE series_id='ser1'`},
+		{"books.name", `UPDATE books SET name='book1-renamed.cbz' WHERE id='book1'`},
+	} {
+		cur := catRev()
+		execV33(t, s, tc.stmt)
+		if next := catRev(); next != cur+1 {
+			t.Fatalf("%s did not bump catalog revision: %d -> %d", tc.name, cur, next)
+		}
+	}
+}
+
+func TestCreateShelfRevisionsRepairsDriftedTriggers(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "drift.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Replace both an unconditional trigger (libraries_update) and a projected trigger (books_update)
+	// with stale definitions, and inject deprecated settings/users triggers.
+	for _, stmt := range []string{
+		`DROP TRIGGER IF EXISTS fk115_shelf_libraries_update`,
+		`CREATE TRIGGER fk115_shelf_libraries_update AFTER UPDATE ON libraries BEGIN SELECT 1; END`,
+		`DROP TRIGGER IF EXISTS fk115_shelf_books_update`,
+		`CREATE TRIGGER fk115_shelf_books_update AFTER UPDATE ON books WHEN OLD.size IS NOT NEW.size BEGIN UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1; END`,
+		`CREATE TRIGGER fk115_shelf_settings_update AFTER UPDATE ON settings BEGIN UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1; END`,
+		`CREATE TRIGGER fk115_shelf_users_show_nsfw_update AFTER UPDATE ON users BEGIN UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1; END`,
+	} {
+		execV33(t, s, stmt)
+	}
+
+	if err := applyMigrations(s.db); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, obsolete := range []string{"fk115_shelf_settings_update", "fk115_shelf_users_show_nsfw_update"} {
+		var count int
+		if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name=?`, obsolete).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("obsolete trigger %s survived migration: count=%d err=%v", obsolete, count, err)
+		}
+	}
+	var libSQL, booksSQL string
+	if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='trigger' AND name='fk115_shelf_libraries_update'`).Scan(&libSQL); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(libSQL, "UPDATE shelf_revision SET catalog=catalog+1") {
+		t.Fatalf("drifted libraries trigger was not rebuilt: %s", libSQL)
+	}
+	if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='trigger' AND name='fk115_shelf_books_update'`).Scan(&booksSQL); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(booksSQL, "OLD.size") || strings.Contains(booksSQL, "OLD.updated_at") {
+		t.Fatalf("drifted books trigger still tracks size/updated_at: %s", booksSQL)
+	}
+}
+
+func TestLoadShelfCachedNoDiscardSnowballAndCancel(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "flight.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// 1. Mid-flight revision bump: must return computed snapshot without discarding/re-running,
+	// and must skip writing the stale-revision result into the cache.
+	var calls atomic.Int32
+	val, err := shelfCachedByKey(ctx, s, "mid-flight-key", false, func(fnCtx context.Context) (string, error) {
+		calls.Add(1)
+		if _, err := s.db.ExecContext(fnCtx, `UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1`); err != nil {
+			return "", err
+		}
+		return "fresh-snapshot", nil
+	})
+	if err != nil || val != "fresh-snapshot" {
+		t.Fatalf("shelfCachedByKey = %q, %v; want fresh-snapshot", val, err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("loader ran %d times on mid-flight revision bump, want 1", got)
+	}
+	s.shelf.mu.Lock()
+	_, cached := s.shelf.items["mid-flight-key"]
+	s.shelf.mu.Unlock()
+	if cached {
+		t.Fatal("stale-revision result must not be written into shelf cache")
+	}
+
+	// 2. Canceling the sole waiter must cancel the flight's calcCtx instead of stranding a 30s query.
+	started := make(chan struct{})
+	calcCanceled := make(chan struct{})
+	reqCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, err := shelfCachedByKey(reqCtx, s, "cancel-key", false, func(fnCtx context.Context) (string, error) {
+			close(started)
+			<-fnCtx.Done()
+			close(calcCanceled)
+			return "", fnCtx.Err()
+		})
+		done <- err
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled caller err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller did not return after cancel")
+	}
+	select {
+	case <-calcCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sole waiter cancellation did not cancel underlying flight context")
+	}
+}
+
+func TestShelfCachePutItemEvictsStaleBeforeHotAndWarmOrder(t *testing.T) {
+	// 1. Stale-revision entries are evicted before current-revision entries.
+	var c shelfCache
+	staleRev := shelfRevision{catalog: 1}
+	curRev := shelfRevision{catalog: 2}
+	for i := range 200 {
+		c.putItem(fmt.Sprintf("stale-%03d", i), staleRev, i)
+	}
+	for i := range shelfCacheMaxItems - 200 {
+		c.putItem(fmt.Sprintf("hot-%03d", i), curRev, i)
+	}
+	c.putItem("hot-new", curRev, 999)
+	if len(c.items) != shelfCacheMaxItems-200+1 {
+		t.Fatalf("expected all 200 stale items evicted and all hot items kept, len=%d", len(c.items))
+	}
+	if _, ok := c.getItem("hot-000", curRev); !ok {
+		t.Fatal("current-revision hot entry was unexpectedly evicted")
+	}
+
+	// 2. When full with current-revision items only, partial LRU eviction preserves recently accessed items
+	// and never clears the entire map.
+	c = shelfCache{}
+	for i := range shelfCacheMaxItems {
+		c.putItem(fmt.Sprintf("k-%03d", i), curRev, i)
+	}
+	// Touch k-000 so it becomes MRU.
+	if _, ok := c.getItem("k-000", curRev); !ok {
+		t.Fatal("expected k-000 hit")
+	}
+	c.putItem("k-overflow", curRev, 999)
+	if len(c.items) < shelfCacheMaxItems-shelfCacheMaxItems/8 {
+		t.Fatalf("putItem cleared too many items on overflow: len=%d", len(c.items))
+	}
+	if _, ok := c.getItem("k-000", curRev); !ok {
+		t.Fatal("recently touched entry k-000 was evicted")
+	}
+	if _, ok := c.getItem("k-001", curRev); ok {
+		t.Fatal("oldest untouched entry k-001 should have been evicted")
+	}
+
+	// 3. warmShelfQueries leaves global lastModifiedDate,desc at the MRU front of groupedShelfCache
+	// with slices.Clip applied (cap == len), and aborts immediately when revision changes mid-run.
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "warm-order.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, id := range []string{"lib-a", "lib-b"} {
+		if err := s.UpsertLibrary(ctx, Library{ID: id, Name: id, RootCID: id, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		insertCatalogSeries(t, s, id, id+"-s1", id+" Series 1", []catalogBookTime{{modified: "2026-01-01T00:00:00Z"}})
+		insertCatalogSeries(t, s, id, id+"-s2", id+" Series 2", []catalogBookTime{{modified: "2026-01-02T00:00:00Z"}})
+	}
+	s.warmShelfQueries(ctx, true)
+	rev, err := s.shelfRevision(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.shelf.mu.Lock()
+	front := s.shelf.grouped.order.Front()
+	var frontKey string
+	var frontIDs []string
+	if front != nil {
+		entry := front.Value.(groupedShelfEntry)
+		frontKey = entry.key
+		frontIDs = entry.ids
+	}
+	s.shelf.mu.Unlock()
+	const wantFrontKey = `grouped-series:["all:0","","lastmodifieddate,desc"]`
+	if frontKey != wantFrontKey {
+		t.Fatalf("groupedShelfCache MRU front = %q, want %q", frontKey, wantFrontKey)
+	}
+	if cap(frontIDs) != len(frontIDs) {
+		t.Fatalf("grouped IDs slice not clipped: len=%d cap=%d", len(frontIDs), cap(frontIDs))
+	}
+	if _, ok := s.shelf.grouped.get(wantFrontKey, rev); !ok {
+		t.Fatal("global lastmodifieddate,desc missing from grouped cache after warmup")
 	}
 }

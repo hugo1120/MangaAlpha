@@ -488,10 +488,13 @@ func (s *Service) CacheBookBangumiCover(ctx context.Context, bookID string, meta
 		if match.NSFW && !s.store.ShowNSFW(ctx) {
 			return Data{}, false, nil
 		}
-		var err error
-		meta, err = s.bindBookBangumiCover(ctx, bookID, meta.BgmSubjectID, *match, force)
-		if err != nil {
-			return Data{}, false, err
+		if meta.BgmSubjectID != match.SubjectID || meta.BgmCoverURL != match.CoverURL || meta.BgmIsNSFW != match.NSFW ||
+			(meta.MatchOrigin == "" && meta.ExtEntryID == "") {
+			var err error
+			meta, err = s.bindBookBangumiCover(ctx, bookID, meta.BgmSubjectID, *match, force)
+			if err != nil {
+				return Data{}, false, err
+			}
 		}
 	}
 	if meta.BgmSubjectID <= 0 || (meta.BgmIsNSFW && !s.store.ShowNSFW(ctx)) {
@@ -517,7 +520,9 @@ ON CONFLICT(book_id) DO UPDATE SET
  match_origin=CASE WHEN book_metadata.match_origin='' AND book_metadata.ext_entry_id='' THEN 'auto' ELSE book_metadata.match_origin END,
  updated_at=excluded.updated_at
 WHERE book_metadata.bgm_subject_id=? AND coalesce(book_metadata.match_origin,'') NOT IN ('manual','agent','manual_unmatched')
- AND (book_metadata.bgm_subject_id=0 OR (? AND book_metadata.match_origin<>''))`,
+ AND (book_metadata.bgm_subject_id=0 OR (? AND book_metadata.match_origin<>''))
+ AND NOT (book_metadata.bgm_subject_id=excluded.bgm_subject_id AND book_metadata.bgm_cover_url=excluded.bgm_cover_url
+  AND book_metadata.bgm_is_nsfw=excluded.bgm_is_nsfw AND (book_metadata.match_origin<>'' OR book_metadata.ext_entry_id<>''))`,
 		match.SubjectID, match.CoverURL, match.NSFW, time.Now().UTC().Format(time.RFC3339Nano),
 		bookID, match.ParentSubjectID, match.ParentSubjectID, match.NSFW, previousID, force)
 	if err != nil {

@@ -137,11 +137,12 @@ func (s *Store) RecordClientConnection(ctx context.Context, userID, authKind, ap
 		return err
 	}
 	id := "cc_" + hexID
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	now := nowText()
 	result, err := tx.ExecContext(ctx, `
@@ -169,7 +170,7 @@ DELETE FROM auth_client_connections WHERE user_id=? AND id NOT IN (
 )`, userID, userID, maxClientConnectionsPerUser); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func (s *Store) ListClientConnectionsForUser(ctx context.Context, userID string) ([]ClientConnection, error) {
@@ -208,11 +209,12 @@ func (s *Store) UpdateClientConnectionLabel(ctx context.Context, userID, connID 
 	if err != nil {
 		return ClientConnection{}, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return ClientConnection{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	var item ClientConnection
 	err = tx.QueryRowContext(ctx, `
@@ -239,7 +241,7 @@ WHERE c.user_id = ? AND c.id = ? AND (c.auth_kind != 'apikey' OR k.id IS NOT NUL
 	); err != nil {
 		return ClientConnection{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return ClientConnection{}, err
 	}
 	item.Label = nextLabel

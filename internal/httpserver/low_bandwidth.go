@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -70,7 +71,12 @@ func (s *Server) lowBandwidthPage(r *http.Request, bookID string, pageNumber int
 	data := resamplePage(original)
 	if data != nil && s.cache != nil && ctx.Err() == nil {
 		maxBytes := s.store.Int64Setting(ctx, "page_cache_max_bytes", 1<<30)
-		_ = s.cache.Put(ctx, cache.TypePage, key, data, maxBytes)
+		optCtx := database.WithOptionalCacheWrites(ctx, s.logger)
+		putCtx, cancel := context.WithTimeout(optCtx, 250*time.Millisecond)
+		defer cancel()
+		if err := s.cache.Put(putCtx, cache.TypePage, key, data, maxBytes); err != nil {
+			_ = database.OptionalCacheWriteError(optCtx, "upsert low_bandwidth page cache entry", err)
+		}
 	}
 	return data
 }

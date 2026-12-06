@@ -346,16 +346,17 @@ func (s *Store) ApplyScrapedMetadata(
 	series Series,
 	incoming ScrapedMetadata,
 ) (SeriesMetadata, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return SeriesMetadata{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	_, booksChanged, err := s.applyScrapedMetadataTx(ctx, tx, series, incoming, false, false, nil, false)
 	if err != nil {
 		return SeriesMetadata{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return SeriesMetadata{}, err
 	}
 	if booksChanged {
@@ -541,11 +542,12 @@ type SeriesComicInfoBackfill struct {
 }
 
 func (s *Store) BackfillSeriesMetadataFromComicInfo(ctx context.Context, seriesID string, patch SeriesComicInfoBackfill) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	current, err := scanRawSeriesMetadataRow(tx.QueryRowContext(ctx,
 		`SELECT `+seriesMetadataColumns+` FROM series_metadata WHERE series_id=?`, seriesID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -578,7 +580,7 @@ func (s *Store) BackfillSeriesMetadataFromComicInfo(ctx context.Context, seriesI
 	if err := saveSeriesMetadataTx(ctx, tx, current, nowText()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func applySeriesFields(m *SeriesMetadata, incoming ScrapedMetadata, onlyEmpty bool) bool {
@@ -644,11 +646,17 @@ func queryUnionHasNSFWSource(ctx context.Context, db interface {
 	var hasNSFWSource bool
 	err := db.QueryRowContext(ctx, `
 SELECT EXISTS (
-SELECT 1
-FROM union_series_sources uss
-JOIN series_metadata ssm ON ssm.series_id=uss.source_series_id
-WHERE uss.union_series_id=? AND ssm.is_nsfw=1
-)`, seriesID).Scan(&hasNSFWSource)
+  SELECT 1
+  FROM union_series_sources uss
+  JOIN series_metadata ssm ON ssm.series_id=uss.source_series_id
+  WHERE uss.union_series_id=? AND ssm.is_nsfw=1
+) OR EXISTS (
+  SELECT 1
+  FROM union_series_sources uss
+  JOIN books b ON b.series_id=uss.source_series_id
+  JOIN book_metadata bm ON bm.book_id=b.id
+  WHERE uss.union_series_id=? AND bm.bgm_is_nsfw=1
+)`, seriesID, seriesID).Scan(&hasNSFWSource)
 	return hasNSFWSource, err
 }
 
@@ -683,11 +691,12 @@ func (s *Store) MarkSeriesScrapeStatusWithNSFW(
 }
 
 func (s *Store) ClearSeriesBangumiBinding(ctx context.Context, series Series) (SeriesMetadata, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return SeriesMetadata{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	current, err := scanSeriesMetadataRow(tx.QueryRowContext(ctx,
 		`SELECT `+seriesMetadataColumns+` FROM series_metadata WHERE series_id=?`, series.ID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -726,7 +735,7 @@ func (s *Store) ClearSeriesBangumiBinding(ctx context.Context, series Series) (S
 	if err := saveSeriesMetadataTx(ctx, tx, current, nowText()); err != nil {
 		return SeriesMetadata{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return SeriesMetadata{}, err
 	}
 	if booksChanged {
@@ -758,11 +767,12 @@ func (s *Store) PatchOneShotMetadata(ctx context.Context, series Series, patch S
 func (s *Store) patchSeriesMetadata(
 	ctx context.Context, series Series, patch SeriesMetadataPatch, bookPatch *OneShotBookMetadataPatch,
 ) (SeriesMetadata, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return SeriesMetadata{}, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if bookPatch != nil {
 		if err := validateOneShotBookPatch(ctx, tx, series.ID, bookPatch.BookID); err != nil {
 			return SeriesMetadata{}, err
@@ -955,7 +965,7 @@ func (s *Store) patchSeriesMetadata(
 	if err != nil {
 		return SeriesMetadata{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return SeriesMetadata{}, err
 	}
 	if booksChanged {
@@ -1029,11 +1039,12 @@ func (s *Store) ClearSeriesExternalBinding(ctx context.Context, series Series) (
 // ClearSeriesExternalBindingWithCoverRefs returns distinct imported references
 // removed from this series. Use IsImportedCoverRefReferenced before reclaiming a file.
 func (s *Store) ClearSeriesExternalBindingWithCoverRefs(ctx context.Context, series Series) (SeriesMetadata, []string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return SeriesMetadata{}, nil, err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	current, err := scanSeriesMetadataRow(tx.QueryRowContext(ctx,
 		`SELECT `+seriesMetadataColumns+` FROM series_metadata WHERE series_id=?`, series.ID))
@@ -1101,7 +1112,7 @@ WHERE book_id IN (SELECT id FROM books WHERE series_id=?)
 	if err != nil {
 		return SeriesMetadata{}, nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return SeriesMetadata{}, nil, err
 	}
 	metadata, err := s.SeriesMetadataByID(ctx, series)
@@ -1121,15 +1132,16 @@ type rematchLegacyKey struct{}
 var ErrMetadataChanged = errors.New("series metadata changed during automatic scraping")
 
 func (s *Store) saveSeriesMetadata(ctx context.Context, m SeriesMetadata, now string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	mtx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 	if err := saveSeriesMetadataTx(ctx, tx, m, now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return mtx.Commit()
 }
 
 func clearNSFWBooksOnSafeSeries(ctx context.Context, tx *sql.Tx, seriesID string) (bool, error) {

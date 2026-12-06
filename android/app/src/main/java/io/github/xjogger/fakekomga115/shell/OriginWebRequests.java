@@ -8,19 +8,24 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import okhttp3.Cache;
 import okhttp3.CacheControl;
@@ -46,14 +51,76 @@ public final class OriginWebRequests {
 
     private static final String CACHE_DIR_NAME = "origin-web-http-cache";
     private static final long CACHE_MAX_BYTES = 48L * 1024L * 1024L;
+    private static final int REVALIDATION_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+    private static final int REVALIDATION_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
     private static final String OWNER_PREFS_NAME = "origin_http_cache_state";
     private static final String OWNER_PREFS_KEY = "owner";
+    static final long DEFAULT_OWNER_SYNC_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final CacheControl BYPASS_CACHE = new CacheControl.Builder().noCache().noStore().build();
 
     private static final Object CACHE_LOCK = new Object();
+    private static final AtomicLong sharedOwnerVersion = new AtomicLong();
     private static File sharedCacheDir;
     private static Cache sharedCache;
     private static OkHttpClient sharedClient;
+
+    private static final class RevalidatedEntry {
+        final String etag;
+        final String lastModified;
+        final String mime;
+        final String encoding;
+        final Map<String, String> headers;
+        final byte[] body;
+
+        RevalidatedEntry(String etag, String lastModified, String mime, String encoding,
+                Map<String, String> headers, byte[] body) {
+            this.etag = etag;
+            this.lastModified = lastModified;
+            this.mime = mime;
+            this.encoding = encoding;
+            this.headers = headers;
+            this.body = body;
+        }
+    }
+
+    /**
+     * Bounded per-instance in-memory ETag/Last-Modified revalidation store for requests that
+     * bypass the shared OkHttp disk cache (e.g. local mode or unversioned covers). Android's
+     * WebResourceResponse rejects status codes in [300, 399], so this store lets the server
+     * respond with 304 Not Modified (zero body transfer) while returning a valid 200 response
+     * to WebView. Every entry is keyed by (url, cookies) and cleared on owner switch or close.
+     */
+    private static final class RevalidationCache {
+        private final LinkedHashMap<String, RevalidatedEntry> entries = new LinkedHashMap<>(32, 0.75f, true);
+        private int totalBytes;
+
+        synchronized RevalidatedEntry get(String key) {
+            return entries.get(key);
+        }
+
+        synchronized void put(String key, RevalidatedEntry entry) {
+            if (entry.body.length > REVALIDATION_MAX_ENTRY_BYTES) return;
+            RevalidatedEntry previous = entries.put(key, entry);
+            if (previous != null) totalBytes -= previous.body.length;
+            totalBytes += entry.body.length;
+            Iterator<Map.Entry<String, RevalidatedEntry>> it = entries.entrySet().iterator();
+            while (totalBytes > REVALIDATION_MAX_TOTAL_BYTES && it.hasNext()) {
+                RevalidatedEntry evicted = it.next().getValue();
+                totalBytes -= evicted.body.length;
+                it.remove();
+            }
+        }
+
+        synchronized void remove(String key) {
+            RevalidatedEntry removed = entries.remove(key);
+            if (removed != null) totalBytes -= removed.body.length;
+        }
+
+        synchronized void clear() {
+            entries.clear();
+            totalBytes = 0;
+        }
+    }
 
     private final ServerOrigin origin;
     private final boolean local;
@@ -65,6 +132,14 @@ public final class OriginWebRequests {
     private final Cache cache;
     private final CacheOwnerStore ownerStore;
     private final Object ownerLock;
+    private final boolean usesSharedOwner;
+    private final LongSupplier clockNanos;
+    private final long ownerSyncIntervalNanos;
+    private final RevalidationCache revalidationCache = new RevalidationCache();
+    private volatile String cachedOwner;
+    private volatile String cachedSessionIdentity;
+    private volatile long lastOwnerSyncNanos;
+    private volatile long observedSharedOwnerVersion = -1L;
     private volatile boolean closed;
 
     public OriginWebRequests(Context context, ServerOrigin origin, boolean local,
@@ -82,10 +157,20 @@ public final class OriginWebRequests {
         this.subresourceClient = this.client.newBuilder().readTimeout(90, TimeUnit.SECONDS).build();
         this.ownerStore = sharedOwnerStore(appContext);
         this.ownerLock = CACHE_LOCK;
+        this.usesSharedOwner = true;
+        this.clockNanos = System::nanoTime;
+        this.ownerSyncIntervalNanos = DEFAULT_OWNER_SYNC_INTERVAL_NANOS;
     }
 
     OriginWebRequests(ServerOrigin origin, boolean local, String userAgent, String deviceId,
             Navigation navigation, OkHttpClient client, Cache cache, CacheOwnerStore ownerStore) {
+        this(origin, local, userAgent, deviceId, navigation, client, cache, ownerStore,
+                System::nanoTime, DEFAULT_OWNER_SYNC_INTERVAL_NANOS);
+    }
+
+    OriginWebRequests(ServerOrigin origin, boolean local, String userAgent, String deviceId,
+            Navigation navigation, OkHttpClient client, Cache cache, CacheOwnerStore ownerStore,
+            LongSupplier clockNanos, long ownerSyncIntervalNanos) {
         this.origin = origin;
         this.local = local;
         this.userAgent = userAgent;
@@ -96,6 +181,9 @@ public final class OriginWebRequests {
         this.cache = cache != null ? cache : client.cache();
         this.ownerStore = ownerStore != null ? ownerStore : new MemoryOwnerStore();
         this.ownerLock = new Object();
+        this.usesSharedOwner = false;
+        this.clockNanos = clockNanos != null ? clockNanos : System::nanoTime;
+        this.ownerSyncIntervalNanos = Math.max(0L, ownerSyncIntervalNanos);
     }
 
     OriginWebRequests(ServerOrigin origin, boolean local, String userAgent, String deviceId,
@@ -106,6 +194,7 @@ public final class OriginWebRequests {
 
     public void close() {
         closed = true;
+        revalidationCache.clear();
         Dispatcher dispatcher = client.dispatcher();
         cancelTaggedCalls(dispatcher.queuedCalls());
         cancelTaggedCalls(dispatcher.runningCalls());
@@ -144,22 +233,58 @@ public final class OriginWebRequests {
                 }
             }
             store.set(nextOwner);
+            sharedOwnerVersion.incrementAndGet();
         }
     }
 
     void syncCacheOwner() {
-        if (local) return;
+        syncCacheOwner(null, clockNanos.getAsLong());
+    }
+
+    private boolean syncCacheOwner(String preReadSessionIdentity, long nowNanos) {
+        if (local) return false;
+        String identity = preReadSessionIdentity != null
+                ? preReadSessionIdentity
+                : extractSessionIdentity(origin == null ? "" : ServerHttp.cookies(origin.url + "/", false));
+        String nextOwner = computeOwnerFromIdentity(origin, false, identity);
         synchronized (ownerLock) {
-            String nextOwner = computeOwner(origin, false);
             String prevOwner = ownerStore.get();
-            if (prevOwner.equals(nextOwner)) return;
-            if (!prevOwner.isEmpty() && cache != null) {
-                try {
-                    cache.evictAll();
-                } catch (IOException ignored) {}
+            boolean changed = !prevOwner.equals(nextOwner);
+            boolean localOwnerChanged = cachedOwner != null && !cachedOwner.equals(nextOwner);
+            boolean sharedVersionChanged = usesSharedOwner
+                    && observedSharedOwnerVersion != -1L
+                    && observedSharedOwnerVersion != sharedOwnerVersion.get();
+            boolean evicted = false;
+            if (changed) {
+                if (!prevOwner.isEmpty()) {
+                    revalidationCache.clear();
+                    if (cache != null) {
+                        try {
+                            cache.evictAll();
+                            evicted = true;
+                        } catch (IOException ignored) {}
+                    }
+                }
+                ownerStore.set(nextOwner);
+                if (usesSharedOwner) {
+                    sharedOwnerVersion.incrementAndGet();
+                }
             }
-            ownerStore.set(nextOwner);
+            if (localOwnerChanged || sharedVersionChanged) {
+                revalidationCache.clear();
+            }
+            cachedSessionIdentity = identity;
+            cachedOwner = nextOwner;
+            lastOwnerSyncNanos = nowNanos;
+            if (usesSharedOwner) {
+                observedSharedOwnerVersion = sharedOwnerVersion.get();
+            }
+            return evicted || (changed && !prevOwner.isEmpty()) || localOwnerChanged || sharedVersionChanged;
         }
+    }
+
+    String currentCacheOwner() {
+        return cachedOwner;
     }
 
     public WebResourceResponse intercept(WebResourceRequest request) {
@@ -179,7 +304,10 @@ public final class OriginWebRequests {
         Map<String, String> requestHeaders = request.getRequestHeaders();
         boolean hasRange = false;
         if (requestHeaders != null) {
-            for (String key : requestHeaders.keySet()) {
+            for (Map.Entry<String, String> header : requestHeaders.entrySet()) {
+                String key = header.getKey();
+                String value = header.getValue();
+                if (key == null || value == null) continue;
                 if ("range".equalsIgnoreCase(key)) {
                     hasRange = true;
                     break;
@@ -188,13 +316,34 @@ public final class OriginWebRequests {
         }
 
         String address = uri.toString();
-        OkHttpClient callClient = request.isForMainFrame() ? client : subresourceClient;
+        boolean mainFrame = request.isForMainFrame();
+        OkHttpClient callClient = mainFrame ? client : subresourceClient;
         for (int hop = 0; hop <= 5 && !closed; hop++) {
             Response response = null;
             try {
-                if (!local) syncCacheOwner();
+                String cookies = ServerHttp.cookies(address, local);
+                boolean ownerSwitched = false;
+                if (!local) {
+                    long nowNanos = clockNanos.getAsLong();
+                    String sessionIdentity = extractSessionIdentity(cookies);
+                    String currentOwner = cachedOwner;
+                    boolean needsSync = mainFrame
+                            || currentOwner == null
+                            || !sessionIdentity.equals(cachedSessionIdentity)
+                            || (usesSharedOwner && observedSharedOwnerVersion != sharedOwnerVersion.get())
+                            || (nowNanos - lastOwnerSyncNanos) >= ownerSyncIntervalNanos;
+                    if (needsSync) {
+                        ownerSwitched = syncCacheOwner(mainFrame ? null : sessionIdentity, nowNanos);
+                    }
+                }
                 Uri currentUri = Uri.parse(address);
                 boolean cacheable = isCacheableRequest(currentUri, method, local, hasRange);
+                boolean canRevalidateInMemory = !cacheable && "GET".equals(method) && !hasRange
+                        && isRevalidatablePath(currentUri);
+                String revalidationKey = canRevalidateInMemory ? (address + "\n" + cookies) : null;
+                RevalidatedEntry revalidatedEntry = (revalidationKey != null && !ownerSwitched)
+                        ? revalidationCache.get(revalidationKey)
+                        : null;
                 Request.Builder reqBuilder = new Request.Builder().url(address);
                 if ("HEAD".equals(method)) {
                     reqBuilder.head();
@@ -216,12 +365,22 @@ public final class OriginWebRequests {
                 if (deviceId != null) {
                     reqBuilder.header(ServerHttp.DEVICE_ID_HEADER, deviceId);
                 }
-                String cookies = ServerHttp.cookies(address, local);
                 if (!cookies.isEmpty()) {
                     reqBuilder.header("Cookie", cookies);
                 }
+                boolean allowClientConditionals = hop == 0
+                        && !ownerSwitched
+                        && (local || isSafeForClientConditionals(currentUri, cachedOwner));
                 if (!cacheable) {
                     reqBuilder.cacheControl(BYPASS_CACHE);
+                    if (revalidatedEntry != null && allowClientConditionals) {
+                        // Send the exact validators paired with our cached body so a 304 response
+                        // can always be materialized into a valid 200 WebResourceResponse.
+                        if (revalidatedEntry.etag != null) reqBuilder.header("If-None-Match", revalidatedEntry.etag);
+                        if (revalidatedEntry.lastModified != null) {
+                            reqBuilder.header("If-Modified-Since", revalidatedEntry.lastModified);
+                        }
+                    }
                 }
                 reqBuilder.tag(OriginWebRequests.class, this);
 
@@ -232,17 +391,17 @@ public final class OriginWebRequests {
                 if (networkResponse != null) {
                     Map<String, List<String>> netHeaders = networkResponse.headers().toMultimap();
                     ServerHttp.acceptCookies(address, local, netHeaders);
-                    if (!local && hasSetCookie(netHeaders)) {
+                    if (!local && (hasSetCookie(netHeaders) || networkResponse.code() == 401)) {
                         syncCacheOwner();
                     }
                 }
 
                 int status = response.code();
-                if (status >= 300 && status < 400) {
+                if (isRedirectStatus(status)) {
                     String location = response.header("Location");
                     if (location == null) throw new IOException("Redirect has no location");
                     Uri target = Uri.parse(URI.create(address).resolve(location).toString());
-                    if (request.isForMainFrame()) {
+                    if (mainFrame) {
                         navigation.redirect(uri, target);
                         return empty(204, "No Content");
                     }
@@ -252,8 +411,19 @@ public final class OriginWebRequests {
                     response = null;
                     continue;
                 }
-                if (status >= 400 && request.isForMainFrame()) navigation.failed(uri, "HTTP_" + status);
-                WebResourceResponse webResponse = toWebResourceResponse(response, status, method);
+                if (status == 304 && revalidatedEntry != null) {
+                    WebResourceResponse revalidated = toRevalidatedWebResourceResponse(
+                            response, revalidatedEntry, revalidationKey);
+                    response.close();
+                    response = null;
+                    return revalidated;
+                }
+                if (status >= 400) {
+                    if (revalidationKey != null) revalidationCache.remove(revalidationKey);
+                    if (mainFrame) navigation.failed(uri, "HTTP_" + status);
+                }
+                WebResourceResponse webResponse = toWebResourceResponse(
+                        response, status, method, revalidationKey);
                 response = null; // The response stream owns the OkHttp Response.
                 return webResponse;
             } catch (Exception ignored) {
@@ -266,7 +436,49 @@ public final class OriginWebRequests {
         return empty(502, "Bad Gateway");
     }
 
-    private WebResourceResponse toWebResourceResponse(Response response, int status, String method) {
+    private WebResourceResponse toRevalidatedWebResourceResponse(
+            Response notModified, RevalidatedEntry cached, String revalidationKey) {
+        Map<String, String> merged = new LinkedHashMap<>(cached.headers);
+        Map<String, String> canonicalNames = new LinkedHashMap<>();
+        for (String existingKey : merged.keySet()) {
+            canonicalNames.put(existingKey.toLowerCase(Locale.ROOT), existingKey);
+        }
+        Headers rawHeaders = notModified.headers();
+        for (int i = 0, size = rawHeaders.size(); i < size; i++) {
+            String name = rawHeaders.name(i);
+            if (name == null || isExcludedResponseHeader(name)) continue;
+            String lower = name.toLowerCase(Locale.ROOT);
+            if ("content-length".equals(lower) || "content-encoding".equals(lower)) continue;
+            String value = rawHeaders.value(i);
+            String existing = canonicalNames.get(lower);
+            if (existing != null) {
+                merged.put(existing, value);
+            } else {
+                canonicalNames.put(lower, name);
+                merged.put(name, value);
+            }
+        }
+        String nextEtag = notModified.header("ETag");
+        String nextLastModified = notModified.header("Last-Modified");
+        if (revalidationKey != null) {
+            if (hasNoStore(notModified.header("Cache-Control"))) {
+                revalidationCache.remove(revalidationKey);
+            } else {
+                revalidationCache.put(revalidationKey, new RevalidatedEntry(
+                        nextEtag != null ? nextEtag : cached.etag,
+                        nextLastModified != null ? nextLastModified : cached.lastModified,
+                        cached.mime,
+                        cached.encoding,
+                        merged,
+                        cached.body));
+            }
+        }
+        return new WebResourceResponse(cached.mime, cached.encoding, 200, "OK",
+                merged, new ByteArrayInputStream(cached.body));
+    }
+
+    private WebResourceResponse toWebResourceResponse(
+            Response response, int status, String method, String revalidationKey) throws IOException {
         String type = response.header("Content-Type");
         if (type == null) type = "application/octet-stream";
         String[] parts = type.split(";");
@@ -317,9 +529,55 @@ public final class OriginWebRequests {
         String finalReason = (reason == null || reason.isEmpty()) ? "HTTP " + status : reason;
         ResponseBody bodyObj = response.body();
         if ("HEAD".equals(method) || status == 204 || bodyObj == null) {
+            if (revalidationKey != null) {
+                revalidationCache.remove(revalidationKey);
+            }
             response.close();
             return new WebResourceResponse(mime, encoding, status, finalReason, headers,
                     new ByteArrayInputStream(new byte[0]));
+        }
+        String etag = response.header("ETag");
+        String lastModified = response.header("Last-Modified");
+        boolean shouldBufferForRevalidation = revalidationKey != null
+                && status == 200
+                && (etag != null || lastModified != null)
+                && !hasNoStore(response.header("Cache-Control"))
+                && bodyObj.contentLength() <= REVALIDATION_MAX_ENTRY_BYTES;
+        if (shouldBufferForRevalidation) {
+            InputStream rawBody = bodyObj.byteStream();
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int n;
+            boolean exceeded = false;
+            while ((n = rawBody.read(chunk)) != -1) {
+                buffer.write(chunk, 0, n);
+                if (buffer.size() > REVALIDATION_MAX_ENTRY_BYTES) {
+                    exceeded = true;
+                    break;
+                }
+            }
+            if (!exceeded) {
+                byte[] bytes = buffer.toByteArray();
+                response.close();
+                revalidationCache.put(revalidationKey, new RevalidatedEntry(
+                        etag, lastModified, mime, encoding, new LinkedHashMap<>(headers), bytes));
+                return new WebResourceResponse(mime, encoding, status, finalReason, headers,
+                        new ByteArrayInputStream(bytes));
+            }
+            revalidationCache.remove(revalidationKey);
+            InputStream combined = new SequenceInputStream(new ByteArrayInputStream(buffer.toByteArray()), rawBody);
+            return new WebResourceResponse(mime, encoding, status, finalReason, headers,
+                    new FilterInputStream(combined) {
+                        @Override public void close() throws IOException {
+                            try {
+                                super.close();
+                            } finally {
+                                response.close();
+                            }
+                        }
+                    });
+        } else if (revalidationKey != null) {
+            revalidationCache.remove(revalidationKey);
         }
         InputStream body = bodyObj.byteStream();
         return new WebResourceResponse(mime, encoding, status, finalReason, headers,
@@ -343,6 +601,72 @@ public final class OriginWebRequests {
         String encodedPath = uri.getEncodedPath();
         if (encodedPath == null || encodedPath.isEmpty()) return false;
         List<String> segments = uri.getPathSegments();
+        if (!hasSafeSegments(segments)) return false;
+        if (isPublicStaticSegments(encodedPath, segments)) return true;
+        String first = segments.get(0);
+        int n = segments.size();
+        if (!encodedPath.endsWith("/") && "api".equals(first) && n >= 5 && "v1".equals(segments.get(1))) {
+            boolean isThumbnailPath = false;
+            if (n == 5 && "thumbnail".equals(segments.get(4))) {
+                String resource = segments.get(2);
+                isThumbnailPath = "series".equals(resource)
+                        || "books".equals(resource)
+                        || "collections".equals(resource)
+                        || "readlists".equals(resource);
+            } else if (n == 7 && "books".equals(segments.get(2))
+                    && "pages".equals(segments.get(4))
+                    && "thumbnail".equals(segments.get(6))) {
+                isThumbnailPath = true;
+            }
+            if (isThumbnailPath) {
+                return singleNonEmptyQueryParam(uri, "u") != null
+                        && singleNonEmptyQueryParam(uri, "v") != null;
+            }
+            if (n == 6 && "books".equals(segments.get(2))
+                    && "pages".equals(segments.get(4))
+                    && isPositivePageNumber(segments.get(5))) {
+                return singleNonEmptyQueryParam(uri, "u") != null;
+            }
+        }
+        return false;
+    }
+
+    static boolean isRevalidatablePath(Uri uri) {
+        if (isCacheablePath(uri)) return true;
+        if (uri == null) return false;
+        String encodedPath = uri.getEncodedPath();
+        if (encodedPath == null || encodedPath.isEmpty() || encodedPath.endsWith("/")) return false;
+        List<String> segments = uri.getPathSegments();
+        if (!hasSafeSegments(segments)) return false;
+        int n = segments.size();
+        if (!"api".equals(segments.get(0)) || n < 5 || !"v1".equals(segments.get(1))) return false;
+        if (n == 5 && "thumbnail".equals(segments.get(4))) {
+            String resource = segments.get(2);
+            return "series".equals(resource)
+                    || "books".equals(resource)
+                    || "collections".equals(resource)
+                    || "readlists".equals(resource);
+        }
+        return n == 7 && "books".equals(segments.get(2))
+                && "pages".equals(segments.get(4))
+                && "thumbnail".equals(segments.get(6));
+    }
+
+    private static boolean hasNoStore(String cacheControl) {
+        if (cacheControl == null || cacheControl.isEmpty()) return false;
+        return cacheControl.toLowerCase(Locale.ROOT).contains("no-store");
+    }
+
+    private static boolean isSafeForClientConditionals(Uri uri, String currentOwner) {
+        if (currentOwner != null && !currentOwner.isEmpty()) return true;
+        if (uri == null) return false;
+        String encodedPath = uri.getEncodedPath();
+        if (encodedPath == null || encodedPath.isEmpty()) return false;
+        List<String> segments = uri.getPathSegments();
+        return hasSafeSegments(segments) && isPublicStaticSegments(encodedPath, segments);
+    }
+
+    private static boolean hasSafeSegments(List<String> segments) {
         if (segments == null || segments.isEmpty()) return false;
         for (String seg : segments) {
             if (seg == null || seg.isEmpty() || ".".equals(seg) || "..".equals(seg)
@@ -350,6 +674,10 @@ public final class OriginWebRequests {
                 return false;
             }
         }
+        return true;
+    }
+
+    private static boolean isPublicStaticSegments(String encodedPath, List<String> segments) {
         String first = segments.get(0);
         int n = segments.size();
         if ("ui".equals(first) && n >= 2 && !encodedPath.endsWith("/")) {
@@ -367,35 +695,39 @@ public final class OriginWebRequests {
                     && ("mangaalpha-icon.png".equals(segments.get(1))
                     || "mangaalpha-icon-dark.png".equals(segments.get(1)));
         }
-        if (n == 1 && "favicon.ico".equals(first) && !encodedPath.endsWith("/")) {
-            return true;
+        return n == 1 && "favicon.ico".equals(first) && !encodedPath.endsWith("/");
+    }
+
+    private static String singleNonEmptyQueryParam(Uri uri, String key) {
+        List<String> values = uri.getQueryParameters(key);
+        if (values == null || values.size() != 1) return null;
+        String value = values.get(0);
+        return value != null && !value.isEmpty() ? value : null;
+    }
+
+    private static boolean isPositivePageNumber(String segment) {
+        if (segment == null || segment.isEmpty()) return false;
+        boolean nonZero = false;
+        for (int i = 0; i < segment.length(); i++) {
+            char ch = segment.charAt(i);
+            if (ch < '0' || ch > '9') return false;
+            if (ch != '0') nonZero = true;
         }
-        if (!encodedPath.endsWith("/") && "api".equals(first) && n >= 5 && "v1".equals(segments.get(1))) {
-            boolean isThumbnailPath = false;
-            if (n == 5 && "thumbnail".equals(segments.get(4))) {
-                String resource = segments.get(2);
-                isThumbnailPath = "series".equals(resource)
-                        || "books".equals(resource)
-                        || "collections".equals(resource)
-                        || "readlists".equals(resource);
-            } else if (n == 7 && "books".equals(segments.get(2))
-                    && "pages".equals(segments.get(4))
-                    && "thumbnail".equals(segments.get(6))) {
-                isThumbnailPath = true;
-            }
-            if (isThumbnailPath) {
-                String u = uri.getQueryParameter("u");
-                String v = uri.getQueryParameter("v");
-                return u != null && !u.isEmpty() && v != null && !v.isEmpty();
-            }
-        }
-        return false;
+        return nonZero;
+    }
+
+    private static boolean isRedirectStatus(int status) {
+        return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
     }
 
     static String computeOwner(ServerOrigin origin, boolean local) {
         if (local || origin == null) return "";
         String cookies = ServerHttp.cookies(origin.url + "/", false);
-        if (cookies.isEmpty()) return "";
+        return computeOwnerFromIdentity(origin, false, extractSessionIdentity(cookies));
+    }
+
+    private static String extractSessionIdentity(String cookies) {
+        if (cookies == null || cookies.isEmpty()) return "";
         StringBuilder identity = new StringBuilder();
         for (String item : cookies.split(";")) {
             String cookie = item.trim();
@@ -406,8 +738,12 @@ public final class OriginWebRequests {
                 }
             }
         }
-        if (identity.length() == 0) return "";
-        return origin.url + "|" + sha256Base64(identity.toString());
+        return identity.toString();
+    }
+
+    private static String computeOwnerFromIdentity(ServerOrigin origin, boolean local, String identity) {
+        if (local || origin == null || identity == null || identity.isEmpty()) return "";
+        return origin.url + "|" + sha256Base64(identity);
     }
 
     private static String sha256Base64(String text) {

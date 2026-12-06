@@ -40,6 +40,13 @@ type Store struct {
 	ftsStopCancel  context.CancelFunc
 	ftsWake        chan struct{}
 	ftsWG          sync.WaitGroup
+
+	downloadMu            sync.Mutex
+	downloadPending       map[string]pendingDownloadStat
+	downloadStop          chan struct{}
+	downloadClosed        bool
+	downloadWorkerRunning bool
+	downloadWG            sync.WaitGroup
 }
 
 func Open(path string) (*Store, error) {
@@ -89,6 +96,7 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error {
+	s.stopDownloadStatsWorker()
 	if s.ftsStopCancel != nil {
 		s.ftsStopCancel()
 	}
@@ -225,15 +233,9 @@ func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := setUserShowNSFWTx(ctx, tx, PrimaryAdminUserID, show, now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return setUserShowNSFWTx(ctx, tx, PrimaryAdminUserID, show, now)
+	})
 }
 
 func upsertSetting(ctx context.Context, db interface {
@@ -670,38 +672,20 @@ ON CONFLICT(id) DO UPDATE SET
  oneshots_directory=excluded.oneshots_directory,
  updated_at=excluded.updated_at`
 	if provider == ProviderWebDAV {
-		conn, err := s.db.Conn(ctx)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-		if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-			return err
-		}
-		committed := false
-		defer func() {
-			if !committed {
-				_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		return s.WithTx(ctx, func(tx *sql.Tx) error {
+			var exists int
+			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM webdav_accounts WHERE id=?`, webdavAccountID).Scan(&exists); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrWebDAVAccountNotFound
+				}
+				return err
 			}
-		}()
-		var exists int
-		if err := conn.QueryRowContext(ctx, `SELECT 1 FROM webdav_accounts WHERE id=?`, webdavAccountID).Scan(&exists); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrWebDAVAccountNotFound
-			}
+			_, err := tx.ExecContext(ctx, upsertSQL,
+				item.ID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
+				webdavAccountID, strings.TrimSpace(item.RootPath),
+				item.Enabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), now, now)
 			return err
-		}
-		if _, err := conn.ExecContext(ctx, upsertSQL,
-			item.ID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-			webdavAccountID, strings.TrimSpace(item.RootPath),
-			item.Enabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), now, now); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-			return err
-		}
-		committed = true
-		return nil
+		})
 	}
 	_, err := s.db.ExecContext(ctx, upsertSQL,
 		item.ID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
@@ -735,11 +719,12 @@ func (s *Store) DeleteLibrary(ctx context.Context, id string) error {
 		defer conn.ExecContext(context.Background(), `PRAGMA cache_size = -16384`)
 	}
 
-	tx, err := conn.BeginTx(ctx, nil)
+	mtx, err := beginConnTx(ctx, conn)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer mtx.Rollback()
+	tx := mtx.tx
 
 	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
 		return err
@@ -783,7 +768,7 @@ WHERE union_series_id IN (SELECT id FROM series WHERE library_id=?)`, id); err !
 	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1, progress=progress+1 WHERE id=1`); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := mtx.Commit(); err != nil {
 		return err
 	}
 	s.invalidateArchiveIndexStats()

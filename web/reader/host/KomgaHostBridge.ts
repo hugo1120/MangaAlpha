@@ -430,9 +430,16 @@ class KomgaBridgeImpl {
     private fullListLoads = new Map<number, Promise<SeriesBundle | undefined>>();
 
     private warmPage?: {
+        bookId: string;
+        page: number;
         pathname: string;
+        userId: string | null;
         lowBandwidth: string | null;
+        deferredAccountPolicy: boolean;
         revision: number;
+        controller: AbortController;
+        timeoutTimer?: ReturnType<typeof setTimeout>;
+        releaseTimer?: ReturnType<typeof setTimeout>;
         response: Promise<Blob | null>;
     };
 
@@ -616,6 +623,7 @@ class KomgaBridgeImpl {
             const uid = me?.id ? String(me.id).trim() : '';
             if (uid && uid !== this.currentUserId) {
                 this.identityMismatch = true;
+                this.clearWarmPage(true);
                 this.cancelAllPendingProgress();
                 window.location.reload();
             }
@@ -631,7 +639,9 @@ class KomgaBridgeImpl {
     private lowBandwidthPreferences: LowBandwidthPreferences | null = null;
     private lowBandwidthRevision = 0;
     private lowBandwidthSaving = false;
+    private lowBandwidthInitPromise: Promise<void> = Promise.resolve();
     private lowBandwidthListeners = new Set<() => void>();
+    private lowBandwidthInvalidationListeners = new Set<() => void>();
     private lowBandwidthSession = new Map<string, 'enabled' | 'dismissed'>();
     private pageSizes = new Map<string, Map<number, number>>();
     private averagePageSizes = new Map<string, number>();
@@ -641,26 +651,60 @@ class KomgaBridgeImpl {
         return () => { this.lowBandwidthListeners.delete(listener); };
     };
 
+    public subscribeLowBandwidthInvalidation = (listener: () => void): (() => void) => {
+        this.lowBandwidthInvalidationListeners.add(listener);
+        return () => { this.lowBandwidthInvalidationListeners.delete(listener); };
+    };
+
     public getLowBandwidthPreferences = () => this.lowBandwidthPreferences;
 
-    private applyLowBandwidthPreferences(preferences: LowBandwidthPreferences) {
-        if (this.lowBandwidthPreferences &&
-            this.lowBandwidthPreferences.lowBandwidthEffective !== preferences.lowBandwidthEffective) {
+    public isActiveBookTemporaryLowBandwidth = (): boolean =>
+        Boolean(this.activeBookId && this.lowBandwidthSession.get(this.activeBookId) === 'enabled');
+
+    private isEffectiveLowBandwidth(bookId: string): boolean {
+        if (this.lowBandwidthSession.get(bookId) === 'enabled') return true;
+        return Boolean(this.lowBandwidthPreferences?.lowBandwidthEffective);
+    }
+
+    private locationOrigin(): string {
+        return window.location?.origin || 'http://localhost';
+    }
+
+    private notifyLowBandwidthInvalidation(): void {
+        this.lowBandwidthInvalidationListeners.forEach((listener) => {
+            try {
+                listener();
+            } catch {
+                // Keep bridge state and remaining subscribers unaffected.
+            }
+        });
+    }
+
+    private applyLowBandwidthPreferences(preferences: LowBandwidthPreferences, forceInvalidate = false) {
+        const hadPrevious = this.lowBandwidthPreferences !== null;
+        const effectiveChanged = hadPrevious &&
+            this.lowBandwidthPreferences!.lowBandwidthEffective !== preferences.lowBandwidthEffective;
+        const initialEnabled = !hadPrevious && preferences.lowBandwidthEffective;
+        if (effectiveChanged || forceInvalidate) {
             this.lowBandwidthRevision++;
+            this.clearWarmPage(true);
         }
         this.lowBandwidthPreferences = preferences;
         this.lowBandwidthListeners.forEach((listener) => listener());
+        if (effectiveChanged || forceInvalidate || initialEnabled) {
+            this.notifyLowBandwidthInvalidation();
+        }
     }
 
     private async refreshLowBandwidth() {
         if (this.lowBandwidthSaving || this.identityMismatch) return;
         const previous = this.lowBandwidthPreferences;
         try {
-            const { preferences, user } = await komgaFetch<{ preferences: LowBandwidthPreferences; user: { id: string } }>(
+            const { preferences, user } = await komgaFetch<{ preferences?: LowBandwidthPreferences; user?: { id?: string } }>(
                 '/admin/api/me',
             );
             const userId = await this.ensureUserContext();
-            if (!userId || this.identityMismatch || user.id !== userId) return;
+            if (!userId || this.identityMismatch || user?.id !== userId) return;
             if (preferences && !this.lowBandwidthSaving && this.lowBandwidthPreferences === previous) {
                 this.applyLowBandwidthPreferences(preferences);
             }
@@ -682,7 +726,16 @@ class KomgaBridgeImpl {
                     body: JSON.stringify({ lowBandwidthMode: value }),
                 },
             );
-            this.applyLowBandwidthPreferences(preferences);
+            let clearedSessionOverride = false;
+            if (!value) {
+                for (const [bookId, state] of this.lowBandwidthSession.entries()) {
+                    if (state === 'enabled') {
+                        this.lowBandwidthSession.delete(bookId);
+                        clearedSessionOverride = true;
+                    }
+                }
+            }
+            this.applyLowBandwidthPreferences(preferences, clearedSessionOverride);
         } finally {
             this.lowBandwidthSaving = false;
         }
@@ -696,19 +749,26 @@ class KomgaBridgeImpl {
     public setLowBandwidthSession(bookId: string, enabled: boolean) {
         if (!this.allowLowBandwidthPrompt(bookId)) return;
         this.lowBandwidthSession.set(bookId, enabled ? 'enabled' : 'dismissed');
+        if (enabled) {
+            this.clearWarmPage(true);
+        }
         this.lowBandwidthListeners.forEach((listener) => listener());
+        if (enabled) {
+            this.notifyLowBandwidthInvalidation();
+        }
     }
 
     public readerPageURL(src: string, bookId: string): string {
-        const temporary = this.lowBandwidthSession.get(bookId) === 'enabled';
-        if (!temporary && this.lowBandwidthRevision === 0) return src;
-        const url = new URL(src, window.location.origin);
-        if (temporary) {
+        const url = new URL(src, this.locationOrigin());
+        if (this.currentUserId) {
+            url.searchParams.set('u', this.currentUserId);
+        }
+        if (this.isEffectiveLowBandwidth(bookId)) {
             url.searchParams.set('low_bw', '1');
         } else {
-            // A fresh URL lets the server apply the updated preference to an already displayed page.
-            url.searchParams.set('reader_bw_revision', String(this.lowBandwidthRevision));
+            url.searchParams.delete('low_bw');
         }
+        url.searchParams.delete('reader_bw_revision');
         return url.href;
     }
 
@@ -1131,11 +1191,12 @@ class KomgaBridgeImpl {
         } catch {
             // History state may be unavailable in restricted contexts.
         }
-        void this.refreshLowBandwidth();
+        this.lowBandwidthInitPromise = this.refreshLowBandwidth();
         window.addEventListener('hashchange', () => this.onHashChange());
         window.addEventListener('popstate', () => this.onPopState());
         window.addEventListener('pagehide', () => {
             this.isUnloading = true;
+            this.clearWarmPage(true);
             if (this.pendingExit?.timer) clearTimeout(this.pendingExit.timer);
             if (!this.returnHintWritten) this.writeReaderReturnHint(undefined, this.hasUnconfirmedProgress());
             this.flushAllProgress(true);
@@ -1200,6 +1261,10 @@ class KomgaBridgeImpl {
 
     public getBookIdForChapter(chapterId: number): string | undefined {
         return this.chaptersById.get(chapterId)?.bookId;
+    }
+
+    public getActiveBookId(): string | null {
+        return this.activeBookId;
     }
 
     public getSeriesAutoWebtoonPolicy(mangaId: number): SeriesAutoWebtoonPolicy {
@@ -1606,13 +1671,14 @@ class KomgaBridgeImpl {
         this.entryPages.set(bookId, pages);
         // The viewer handles an encrypted archive or unsupported EPUB once mounted.
         void pages.catch(() => {});
+        this.clearWarmPage(true);
         if (pageOneBased !== undefined && Number.isSafeInteger(pageOneBased) && pageOneBased >= 1 &&
             !this.encryptedBooks.has(bookId) && !this.unsupportedEPUBBooks.has(bookId)) {
             this.warmInitialPage(bookId, bookPath, pageOneBased, user);
         }
 
         const [series, initialBook] = await Promise.all([
-            seriesRequest, bookRequest, settings,
+            seriesRequest, bookRequest, settings, this.lowBandwidthInitPromise,
         ]);
         if (this.identityMismatch || initialBook.seriesId !== seriesId) {
             throw new Error('未找到该系列下的漫画卷');
@@ -1625,9 +1691,13 @@ class KomgaBridgeImpl {
         const order = Math.max(1, resolvedBook.readerSourceOrder ?? 1);
         const bundle = this.buildSeriesBundle(series, [resolvedBook], order);
         const found = bundle.chaptersDesc.find((chapter) => chapter.bookId === bookId)!;
+        const bookChanged = this.activeBookId !== bookId;
         this.activeSeriesId = seriesId;
         this.activeBookId = bookId;
         this.activeChapterId = found.chapterId;
+        if (bookChanged && this.lowBandwidthSession.size > 0) {
+            this.lowBandwidthListeners.forEach((listener) => listener());
+        }
         if (pageOneBased !== undefined && Number.isSafeInteger(pageOneBased) && pageOneBased >= 1) {
             found.lastPageRead = pageOneBased - 1;
             this.livePages.delete(found.chapterId);
@@ -1696,49 +1766,89 @@ class KomgaBridgeImpl {
         }
     }
 
+    private clearWarmPage(abortInFlight = true): void {
+        const warm = this.warmPage;
+        if (!warm) return;
+        this.warmPage = undefined;
+        if (warm.timeoutTimer !== undefined) clearTimeout(warm.timeoutTimer);
+        if (warm.releaseTimer !== undefined) clearTimeout(warm.releaseTimer);
+        if (abortInFlight) {
+            try {
+                warm.controller.abort();
+            } catch {
+                // Ignore abort errors on already-settled requests.
+            }
+        }
+    }
+
     private warmInitialPage(bookId: string, bookPath: string, page: number, user: Promise<string>): void {
+        this.clearWarmPage(true);
         const pathname = `${bookPath}/pages/${page}`;
-        const url = new URL(this.readerPageURL(pathname, bookId), window.location.origin);
+        const url = new URL(this.readerPageURL(pathname, bookId), this.locationOrigin());
+        const userId = url.searchParams.get('u');
         const lowBandwidth = url.searchParams.get('low_bw');
+        const deferredAccountPolicy =
+            this.lowBandwidthPreferences === null && this.lowBandwidthSession.get(bookId) !== 'enabled';
         url.searchParams.set('updateProgress', 'false');
         const controller = new AbortController();
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const warm: {
-            pathname: string;
-            lowBandwidth: string | null;
-            revision: number;
-            response: Promise<Blob | null>;
-        } = {
+        const warm: NonNullable<KomgaBridgeImpl['warmPage']> = {
+            bookId,
+            page,
             pathname,
+            userId,
             lowBandwidth,
+            deferredAccountPolicy,
             revision: this.lowBandwidthRevision,
+            controller,
             response: Promise.resolve(null),
         };
         warm.response = komgaResponse(url.pathname + url.search, { signal: controller.signal }, user)
             .then((res) => res.blob())
             .catch(() => {
-                if (this.warmPage === warm) this.warmPage = undefined;
+                if (this.warmPage === warm) this.clearWarmPage(false);
                 return null;
             })
             .finally(() => {
-                if (timer !== undefined) clearTimeout(timer);
+                if (warm.timeoutTimer !== undefined) {
+                    clearTimeout(warm.timeoutTimer);
+                    warm.timeoutTimer = undefined;
+                }
             });
         this.warmPage = warm;
-        timer = setTimeout(() => {
-            controller.abort();
-            if (this.warmPage === warm) this.warmPage = undefined;
+        warm.timeoutTimer = setTimeout(() => {
+            if (this.warmPage === warm) this.clearWarmPage(true);
         }, 30_000);
+        (warm.timeoutTimer as unknown as { unref?: () => void })?.unref?.();
+    }
+
+    private scheduleWarmPageRelease(warm: NonNullable<KomgaBridgeImpl['warmPage']>, delayMs = 2000): void {
+        if (warm.releaseTimer !== undefined) return;
+        void warm.response.finally(() => {
+            if (this.warmPage !== warm || warm.releaseTimer !== undefined) return;
+            warm.releaseTimer = setTimeout(() => {
+                if (this.warmPage === warm) this.clearWarmPage(false);
+            }, delayMs);
+            (warm.releaseTimer as unknown as { unref?: () => void })?.unref?.();
+        });
     }
 
     public getWarmedPage(src: string): Promise<Blob | null> | undefined {
         const warm = this.warmPage;
         if (!warm || this.identityMismatch || warm.revision !== this.lowBandwidthRevision) return undefined;
-        const url = new URL(src, window.location.origin);
-        if (url.origin === window.location.origin && url.pathname === warm.pathname &&
-            url.searchParams.get('low_bw') === warm.lowBandwidth) {
-            return warm.response;
+        const origin = this.locationOrigin();
+        const url = new URL(src, origin);
+        if (url.origin !== origin || url.pathname !== warm.pathname) return undefined;
+        if (warm.userId !== null && url.searchParams.get('u') !== warm.userId) return undefined;
+        const reqLowBw = url.searchParams.get('low_bw');
+        if (warm.deferredAccountPolicy) {
+            if (this.lowBandwidthSession.get(warm.bookId) === 'enabled') return undefined;
+            const effectiveLowBw = this.lowBandwidthPreferences?.lowBandwidthEffective ? '1' : null;
+            if (reqLowBw !== effectiveLowBw) return undefined;
+        } else if (reqLowBw !== warm.lowBandwidth) {
+            return undefined;
         }
-        return undefined;
+        this.scheduleWarmPageRelease(warm, 2000);
+        return warm.response;
     }
 
     private ensureFullChapterList(mangaId: number): Promise<SeriesBundle | undefined> {
@@ -1880,9 +1990,20 @@ class KomgaBridgeImpl {
         this.livePages.set(chapterId, pageIndex);
         const chapter = this.chaptersById.get(chapterId);
         if (chapter) {
+            const bookChanged = this.activeBookId !== chapter.bookId;
             this.activeSeriesId = chapter.seriesId;
             this.activeBookId = chapter.bookId;
             this.activeChapterId = chapter.chapterId;
+            if (this.warmPage) {
+                if (this.warmPage.bookId !== chapter.bookId) {
+                    this.clearWarmPage(true);
+                } else if (this.warmPage.page !== pageIndex + 1) {
+                    this.scheduleWarmPageRelease(this.warmPage, 1500);
+                }
+            }
+            if (bookChanged && this.lowBandwidthSession.size > 0) {
+                this.lowBandwidthListeners.forEach((listener) => listener());
+            }
         }
     }
 
@@ -2249,6 +2370,26 @@ class KomgaBridgeImpl {
         }
     }
 
+    private readCoverVersion(userId: string): string {
+        if (!userId || typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') {
+            return '';
+        }
+        try {
+            const raw = localStorage.getItem(`fk115_cover_ver_${userId}`);
+            return raw ? raw.trim() : '';
+        } catch {
+            return '';
+        }
+    }
+
+    private buildSeriesThumbnailUrl(seriesId: string): string {
+        const base = `/api/v1/series/${encodeURIComponent(seriesId)}/thumbnail`;
+        if (!this.currentUserId) return base;
+        const uid = encodeURIComponent(this.currentUserId);
+        const ver = this.readCoverVersion(this.currentUserId);
+        return ver ? `${base}?u=${uid}&v=${encodeURIComponent(ver)}&defer=1` : `${base}?u=${uid}&defer=1`;
+    }
+
     private buildMangaGql(bundle: SeriesBundle) {
         const s = bundle.series;
         const metaNodes = this.getMangaMeta(bundle.mangaId);
@@ -2264,7 +2405,7 @@ class KomgaBridgeImpl {
             __typename: 'MangaType',
             id: bundle.mangaId,
             title: s.metadata?.title || s.name,
-            thumbnailUrl: `/api/v1/series/${encodeURIComponent(bundle.seriesId)}/thumbnail`,
+            thumbnailUrl: this.buildSeriesThumbnailUrl(bundle.seriesId),
             thumbnailUrlLastFetched: 0,
             inLibrary: true,
             initialized: true,
@@ -2595,6 +2736,9 @@ class KomgaBridgeImpl {
                 if (!chap) {
                     throw new Error(`未找到章节缓存 (#${chapterId})`);
                 }
+                if (this.warmPage && this.warmPage.bookId !== chap.bookId) {
+                    this.clearWarmPage(true);
+                }
                 this.chapterEPUBErrors.delete(chap.chapterId);
                 const bundle = this.bundles.get(chap.mangaId);
                 let pending = this.entryPages.get(chap.bookId);
@@ -2620,6 +2764,9 @@ class KomgaBridgeImpl {
                             if (apiErr.code === 'EPUB_REFLOW_UNSUPPORTED') chap.epubLayout = 'reflow';
                             else if (apiErr.code === 'EPUB_DRM_UNSUPPORTED') chap.epubLayout = 'drm';
                             if (fileDownloadUrl) chap.fileDownloadUrl = fileDownloadUrl;
+                            if (this.warmPage?.bookId === chap.bookId) {
+                                this.clearWarmPage(true);
+                            }
                             this.unsupportedEPUBBooks.set(chap.bookId, apiErr.code);
                             this.chapterEPUBErrors.set(chap.chapterId, {
                                 code: apiErr.code,
@@ -2638,6 +2785,9 @@ class KomgaBridgeImpl {
                             throw err;
                         }
                         this.encryptedBooks.add(chap.bookId);
+                        if (this.warmPage?.bookId === chap.bookId) {
+                            this.clearWarmPage(true);
+                        }
                         const seriesTitle =
                             bundle?.series.metadata?.title?.trim() || bundle?.series.name || '';
                         // If another chapter's password dialog is currently open, wait for it first
@@ -2658,6 +2808,7 @@ class KomgaBridgeImpl {
                         }
                     }
                 }
+                await this.lowBandwidthInitPromise;
                 const count = komgaPages.length;
                 chap.pageCount = count;
                 if (count > 0) this.averagePageSizes.set(chap.bookId, chap.sizeBytes / count);
@@ -2665,7 +2816,7 @@ class KomgaBridgeImpl {
                 const pages = komgaPages.map((p) => {
                     const path = `/api/v1/books/${encodeURIComponent(chap.bookId)}/pages/${p.number}`;
                     if (!this.currentUserId && !this.incognito) return path;
-                    const url = new URL(path, window.location.origin);
+                    const url = new URL(path, this.locationOrigin());
                     if (this.currentUserId) {
                         url.searchParams.set('u', this.currentUserId);
                     }

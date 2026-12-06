@@ -1,9 +1,9 @@
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
 const { test } = require('node:test');
 const vm = require('node:vm');
+const { readAppJSSource } = require('./ui-bundle.cjs');
 
-const source = readFileSync('internal/httpserver/static/ui/app.js', 'utf8');
+const source = readAppJSSource();
 const start = source.indexOf('  async function browse115Drawer(');
 const end = source.indexOf('  // --- Admin Bangumi Scraper Center ---', start);
 assert.ok(start >= 0 && end > start);

@@ -6,12 +6,20 @@ import android.graphics.Color
 import android.graphics.Rect
 import io.github.xjogger.fakekomga115.reader.model.PageActionsHelper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import tachiyomi.decoder.ImageDecoder
 import java.io.BufferedInputStream
@@ -22,6 +30,7 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
 
@@ -58,11 +67,29 @@ internal class ReaderPageStore(
     suspend fun loadStatus(book: ReaderBook, page: ReaderPage): BookLoadStatus? = fetchStatus(book.id, page.number)
 
     @Volatile var lowBandwidth = false
+    @Volatile internal var beforeStartInFlightForTest: (suspend () -> Unit)? = null
 
     private val directory = Files.createTempDirectory(cacheDir.toPath(), "reader-pages-").toFile()
     private data class Cached(val file: File, val bytes: Long)
+    private class InFlightDownload(
+        val key: PageCacheKey,
+        val page: ReaderPage,
+        val revision: Int,
+        initialBackground: Boolean,
+    ) {
+        var foregroundWaiters: Int = if (initialBackground) 0 else 1
+        var backgroundWaiters: Int = if (initialBackground) 1 else 0
+        val promoted = CompletableDeferred<Unit>().apply {
+            if (!initialBackground) complete(Unit)
+        }
+        val result = CompletableDeferred<Unit>()
+        @Volatile var hasForeground: Boolean = !initialBackground
+        lateinit var job: Job
+    }
 
+    private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val files = LinkedHashMap<PageCacheKey, Cached>(16, 0.75f, true)
+    private val inFlight = mutableMapOf<PageCacheKey, InFlightDownload>()
     private val visibleFetches = Semaphore(3)
     private val backgroundFetches = Semaphore(1)
     private var bytes = 0L
@@ -110,16 +137,20 @@ internal class ReaderPageStore(
     suspend fun evict(book: ReaderBook, page: ReaderPage) {
         withContext(Dispatchers.IO) {
             page.inspectLock.withLock {
-                synchronized(files) {
+                val cancelledJob = synchronized(files) {
                     page.cacheRevision++
-                    files.remove(PageCacheKey(book.id, page.number, lowBandwidth))?.let { entry ->
+                    val key = PageCacheKey(book.id, page.number, lowBandwidth)
+                    val active = inFlight.remove(key)
+                    files.remove(key)?.let { entry ->
                         bytes -= entry.bytes
                         entry.file.delete()
                     }
                     page.transfer.value = null
                     page.size = null
                     page.splitRegions.clear()
+                    active?.job
                 }
+                cancelledJob?.cancel()
             }
         }
     }
@@ -335,13 +366,74 @@ internal class ReaderPageStore(
         var opened: FileInputStream? = null
         try {
             return withContext(Dispatchers.IO) {
-                val stream = if (background || original) {
-                    // Prefetch and exports never own the display request's page lock.
-                    cachedStream(key) ?: fetchFile(key, page, background)
-                } else {
-                    page.downloadLock.withLock { cachedStream(key) ?: fetchFile(key, page, background = false) }
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val streamOrDownload: Any = synchronized(files) {
+                        checkOpen()
+                        cachedStreamLocked(key)?.let { return@synchronized it }
+                        val existing = inFlight[key]
+                        if (existing != null && existing.revision == page.cacheRevision) {
+                            if (background) {
+                                existing.backgroundWaiters++
+                            } else {
+                                existing.foregroundWaiters++
+                                existing.hasForeground = true
+                                existing.promoted.complete(Unit)
+                            }
+                            existing
+                        } else {
+                            val created = InFlightDownload(key, page, page.cacheRevision, background)
+                            created.job = storeScope.launch(start = CoroutineStart.LAZY) {
+                                runDownload(created)
+                            }
+                            created.job.invokeOnCompletion { cause ->
+                                if (!created.result.isCompleted) {
+                                    created.result.completeExceptionally(
+                                        cause ?: CancellationException("Page download cancelled"),
+                                    )
+                                }
+                            }
+                            inFlight[key] = created
+                            created
+                        }
+                    }
+                    if (streamOrDownload is FileInputStream) {
+                        return@withContext streamOrDownload.also { opened = it }
+                    }
+                    val entry = streamOrDownload as InFlightDownload
+                    beforeStartInFlightForTest?.invoke()
+                    entry.job.start()
+                    var completed = false
+                    try {
+                        entry.result.await()
+                        completed = true
+                    } finally {
+                        val jobToCancel = synchronized(files) {
+                            if (background) {
+                                entry.backgroundWaiters = (entry.backgroundWaiters - 1).coerceAtLeast(0)
+                            } else {
+                                entry.foregroundWaiters = (entry.foregroundWaiters - 1).coerceAtLeast(0)
+                            }
+                            if (entry.foregroundWaiters == 0) {
+                                entry.hasForeground = false
+                            }
+                            if (!completed && entry.foregroundWaiters == 0 && entry.backgroundWaiters == 0) {
+                                if (inFlight[key] === entry) inFlight.remove(key)
+                                entry.job
+                            } else {
+                                null
+                            }
+                        }
+                        if (jobToCancel != null) {
+                            withContext(NonCancellable) {
+                                jobToCancel.cancelAndJoin()
+                            }
+                        }
+                    }
+                    cachedStream(key)?.let { return@withContext it.also { opened = it } }
                 }
-                stream.also { opened = it }
+                @Suppress("UNREACHABLE_CODE")
+                throw IllegalStateException("Unreachable")
             }
         } catch (error: Throwable) {
             runCatching { opened?.close() }
@@ -351,8 +443,12 @@ internal class ReaderPageStore(
 
     private fun cachedStream(key: PageCacheKey): FileInputStream? = synchronized(files) {
         checkOpen()
-        val entry = files[key] ?: return@synchronized null
-        try {
+        cachedStreamLocked(key)
+    }
+
+    private fun cachedStreamLocked(key: PageCacheKey): FileInputStream? {
+        val entry = files[key] ?: return null
+        return try {
             entry.file.inputStream()
         } catch (_: FileNotFoundException) {
             bytes -= entry.bytes
@@ -361,61 +457,144 @@ internal class ReaderPageStore(
         }
     }
 
-    private suspend fun fetchFile(key: PageCacheKey, page: ReaderPage, background: Boolean): FileInputStream {
-        val fetches = if (background) backgroundFetches else visibleFetches
-        return fetches.withPermit {
-            cachedStream(key)?.let { return@withPermit it }
-            val (temporary, revision) = synchronized(files) {
-                checkOpen()
-                File.createTempFile("page-", ".part", directory) to page.cacheRevision
-            }
-            val reportProgress = !background && !key.original
+    private suspend fun acquirePermit(entry: InFlightDownload): Pair<Semaphore, Boolean> {
+        if (entry.promoted.isCompleted) {
+            visibleFetches.acquire()
+            return visibleFetches to false
+        }
+        val winner = CompletableDeferred<Boolean>()
+        val bgPermitHeld = AtomicBoolean(false)
+        val callerCancelled = AtomicBoolean(false)
+        val bgWaiter = storeScope.launch {
             try {
-                val transfer: (InputStream, Long) -> Unit = { input, length ->
-                    if (length > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
-                    val stream = if (!reportProgress) input else input.withByteProgress(length) { loaded, total ->
+                backgroundFetches.acquire()
+                bgPermitHeld.set(true)
+                if (callerCancelled.get() || !winner.complete(true)) {
+                    if (bgPermitHeld.compareAndSet(true, false)) {
+                        backgroundFetches.release()
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                if (bgPermitHeld.compareAndSet(true, false)) {
+                    backgroundFetches.release()
+                }
+                throw cancel
+            }
+        }
+        val promoWaiter = storeScope.launch {
+            entry.promoted.await()
+            if (winner.complete(false)) {
+                bgWaiter.cancel()
+            }
+        }
+        try {
+            val useBackground = winner.await()
+            if (useBackground) {
+                promoWaiter.cancel()
+                bgPermitHeld.set(false)
+                return backgroundFetches to true
+            }
+            bgWaiter.cancel()
+            if (bgPermitHeld.compareAndSet(true, false)) {
+                backgroundFetches.release()
+            }
+            visibleFetches.acquire()
+            return visibleFetches to false
+        } catch (cancel: CancellationException) {
+            callerCancelled.set(true)
+            bgWaiter.cancel()
+            promoWaiter.cancel()
+            if (bgPermitHeld.compareAndSet(true, false)) {
+                backgroundFetches.release()
+            }
+            throw cancel
+        }
+    }
+
+    private suspend fun runDownload(entry: InFlightDownload) {
+        val key = entry.key
+        val page = entry.page
+        var semaphore: Semaphore? = null
+        var temporary: File? = null
+        var reportedProgress = false
+        try {
+            val (acquired, startedAsBackground) = acquirePermit(entry)
+            semaphore = acquired
+            val alreadyCached = synchronized(files) {
+                checkOpen()
+                files.containsKey(key)
+            }
+            if (alreadyCached) {
+                synchronized(files) {
+                    if (inFlight[key] === entry) inFlight.remove(key)
+                }
+                entry.result.complete(Unit)
+                return
+            }
+            val downloadJob = coroutineContext[Job]
+            val transfer: (InputStream, Long) -> Unit = { input, length ->
+                if (length > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
+                val file = synchronized(files) {
+                    checkOpen()
+                    temporary?.delete()
+                    File.createTempFile("page-", ".part", directory).also { temporary = it }
+                }
+                val stream = if (key.original) input else input.withByteProgress(length) { loaded, total ->
+                    if (entry.hasForeground) {
+                        reportedProgress = true
                         page.transfer.value = PageTransfer(loaded, total)
                     }
-                    temporary.outputStream().buffered().use { output ->
-                        val buffer = ByteArray(32 * 1024)
-                        var total = 0L
-                        while (true) {
-                            val count = stream.read(buffer)
-                            if (count == -1) break
-                            total += count
-                            if (total > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
-                            output.write(buffer, 0, count)
-                        }
-                        if (length >= 0 && total != length) throw IOException("Incomplete page download")
-                        if (total == 0L) throw IOException("Empty page")
+                }
+                file.outputStream().buffered().use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    var total = 0L
+                    while (true) {
+                        if (downloadJob?.isActive == false) throw CancellationException("Page download cancelled")
+                        val count = stream.read(buffer)
+                        if (count == -1) break
+                        total += count
+                        if (total > MAX_PAGE_BYTES) throw IOException("Page exceeds cache limit")
+                        output.write(buffer, 0, count)
                     }
+                    if (length >= 0 && total != length) throw IOException("Incomplete page download")
+                    if (total == 0L) throw IOException("Empty page")
                 }
-                try {
-                    fetchPage(key, background, transfer)
-                } catch (error: ReaderHttpError) {
-                    if (background || (error.status != 502 && error.status != 503)) throw error
-                    retryDelay(VISIBLE_PAGE_RETRY_DELAY_MS)
-                    coroutineContext.ensureActive()
-                    synchronized(files) { checkOpen() }
-                    fetchPage(key, background, transfer)
-                }
+            }
+            try {
+                fetchPage(key, startedAsBackground, transfer)
+            } catch (error: ReaderHttpError) {
+                if (!entry.hasForeground || (error.status != 502 && error.status != 503)) throw error
+                retryDelay(VISIBLE_PAGE_RETRY_DELAY_MS)
                 coroutineContext.ensureActive()
-                synchronized(files) {
-                    checkOpen()
-                    if (page.cacheRevision != revision) throw CancellationException("Page invalidated")
-                    cachedStream(key)?.let { return@synchronized it }
-                    val input = temporary.inputStream()
-                    val entry = Cached(temporary, temporary.length())
-                    files[key] = entry
-                    bytes += entry.bytes
+                synchronized(files) { checkOpen() }
+                fetchPage(key, false, transfer)
+            }
+            coroutineContext.ensureActive()
+            val written = temporary ?: throw IOException("Empty page")
+            synchronized(files) {
+                checkOpen()
+                if (page.cacheRevision != entry.revision) throw CancellationException("Page invalidated")
+                if (!files.containsKey(key)) {
+                    val cached = Cached(written, written.length())
+                    files[key] = cached
+                    bytes += cached.bytes
                     trim()
-                    input
                 }
-            } finally {
-                if (reportProgress) page.transfer.value = null
-                synchronized(files) {
-                    if (files[key]?.file != temporary) temporary.delete()
-                }
+                if (inFlight[key] === entry) inFlight.remove(key)
+            }
+            entry.result.complete(Unit)
+        } catch (error: Throwable) {
+            synchronized(files) {
+                if (inFlight[key] === entry) inFlight.remove(key)
+            }
+            entry.result.completeExceptionally(error)
+            if (error is CancellationException) throw error
+        } finally {
+            semaphore?.release()
+            if (reportedProgress) page.transfer.value = null
+            synchronized(files) {
+                val file = temporary
+                if (file != null && files[key]?.file != file) file.delete()
             }
         }
     }
@@ -438,9 +617,12 @@ internal class ReaderPageStore(
     fun close() {
         synchronized(files) {
             closed = true
+            inFlight.values.forEach { it.job.cancel() }
+            inFlight.clear()
             files.clear()
             directory.deleteRecursively()
         }
+        storeScope.cancel()
     }
 
     companion object {

@@ -4,6 +4,8 @@ import android.graphics.Rect
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -15,8 +17,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import io.github.xjogger.fakekomga115.selectPrefetchPages
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -136,9 +140,13 @@ class ReaderPageStoreTest {
         runBlocking {
             val backgroundStarted = Channel<Int>(Channel.UNLIMITED)
             val releaseBackground = CompletableDeferred<Unit>()
-            val pages = (1..2).map { ReaderPage(it, null) }
+            val fetchCounts = mutableMapOf<Int, Int>()
+            val pages = (1..3).map { ReaderPage(it, null) }
             val store = ReaderPageStore(temporary.root, { true }) { key, background, transfer ->
                 val number = key.number
+                synchronized(fetchCounts) {
+                    fetchCounts[number] = (fetchCounts[number] ?: 0) + 1
+                }
                 if (background) {
                     backgroundStarted.send(number)
                     releaseBackground.await()
@@ -146,22 +154,133 @@ class ReaderPageStoreTest {
                 transfer(byteArrayOf(number.toByte()).inputStream(), 1)
             }
             try {
+                // Page 1 occupies the single background permit; page 2 is queued behind it.
                 val first = launch { store.prefetch(book, pages[0]) }
                 assertEquals(1, withTimeout(5_000) { backgroundStarted.receive() })
                 val queued = launch { store.prefetch(book, pages[1]) }
 
-                // Visible reads must be independent even for the same page as a background request.
-                for (page in pages) {
-                    assertEquals(page.number, withTimeout(5_000) { store.open(book, page).use { it.read() } })
-                }
-                assertTrue(first.isActive)
-                first.cancelAndJoin()
+                // Foreground read for queued page 2 promotes out of background queue immediately,
+                // and foreground read for unprefetched page 3 passes active background work too.
+                assertEquals(2, withTimeout(5_000) { store.open(book, pages[1]).use { it.read() } })
+                assertEquals(3, withTimeout(5_000) { store.open(book, pages[2]).use { it.read() } })
                 queued.join()
+
+                // Foreground read for active page 1 shares the in-flight fetch without starting a duplicate,
+                // and cancelling the background caller does not interrupt the foreground caller.
+                val visiblePage1 = async { store.open(book, pages[0]).use { it.read() } }
+                first.cancelAndJoin()
+                releaseBackground.complete(Unit)
+                assertEquals(1, withTimeout(5_000) { visiblePage1.await() })
+
+                assertEquals(mapOf(1 to 1, 2 to 1, 3 to 1), synchronized(fetchCounts) { fetchCounts.toMap() })
             } finally {
                 releaseBackground.complete(Unit)
                 store.close()
             }
         }
+    }
+
+    @Test
+    fun concurrentForegroundAndBackgroundShareSingleDownloadAndSurviveBackgroundCancel() = runBlocking {
+        val fetchStarted = CompletableDeferred<Unit>()
+        val allowFinish = CompletableDeferred<Unit>()
+        val calls = AtomicInteger(0)
+        val store = ReaderPageStore(temporary.root, { true }) { _, _, transfer ->
+            calls.incrementAndGet()
+            fetchStarted.complete(Unit)
+            allowFinish.await()
+            transfer(byteArrayOf(77, 88).inputStream(), 2)
+        }
+        val page = ReaderPage(2, null)
+        try {
+            val foreground = async { store.open(book, page).use { it.readBytes() } }
+            withTimeout(5_000) { fetchStarted.await() }
+            val background = launch { store.prefetch(book, page) }
+
+            background.cancelAndJoin()
+            allowFinish.complete(Unit)
+
+            assertEquals(listOf(77.toByte(), 88.toByte()), withTimeout(5_000) { foreground.await().toList() })
+            assertEquals(1, calls.get())
+        } finally {
+            allowFinish.complete(Unit)
+            store.close()
+        }
+    }
+
+    @Test
+    fun backgroundHalfwayDownloadContinuesForForegroundAfterBackgroundCancels() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val calls = AtomicInteger(0)
+        val store = ReaderPageStore(temporary.root, { true }) { _, _, transfer ->
+            calls.incrementAndGet()
+            started.complete(Unit)
+            finish.await()
+            transfer(byteArrayOf(99).inputStream(), 1)
+        }
+        val page = ReaderPage(5, null)
+        try {
+            val bg = launch { store.prefetch(book, page) }
+            withTimeout(5_000) { started.await() }
+
+            val fg = async { store.open(book, page).use { it.read() } }
+            // Give foreground a moment to attach, then cancel background.
+            bg.cancelAndJoin()
+            assertTrue(fg.isActive)
+            finish.complete(Unit)
+
+            assertEquals(99, withTimeout(5_000) { fg.await() })
+            assertEquals(1, calls.get())
+        } finally {
+            finish.complete(Unit)
+            store.close()
+        }
+    }
+
+    @Test
+    fun cancellingAllWaitersCancelsUnderlyingFetchAndRemovesPartFile() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val store = ReaderPageStore(temporary.root, { true }) { _, _, transfer ->
+            try {
+                transfer(object : java.io.InputStream() {
+                    override fun read(): Int = 1
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        started.complete(Unit)
+                        Thread.sleep(5)
+                        b[off] = 1
+                        return 1
+                    }
+                }, 1024 * 1024)
+            } finally {
+                cancelled.complete(Unit)
+            }
+        }
+        val page = ReaderPage(3, null)
+        try {
+            val fg = launch { store.open(book, page).close() }
+            withTimeout(5_000) { started.await() }
+            val bg = launch { store.prefetch(book, page) }
+
+            bg.cancelAndJoin()
+            assertFalse(cancelled.isCompleted)
+            fg.cancelAndJoin()
+            withTimeout(5_000) { cancelled.await() }
+            assertTrue(temporary.root.walkTopDown().none { it.isFile && it.extension == "part" })
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun selectPrefetchPagesSkipsMountedAdjacentPagesAndFillsQuota() {
+        val pages = (1..10).map { ReaderPage(it, null) }
+        assertEquals(listOf(3, 4, 5, 6), selectPrefetchPages(pages, currentPage = 1, skipPages = setOf(2)).map { it.number })
+        assertEquals(listOf(5, 6, 7, 8), selectPrefetchPages(pages, currentPage = 2, skipPages = setOf(3, 4)).map { it.number })
+        assertEquals(listOf(2, 3, 4, 5), selectPrefetchPages(pages, currentPage = 1, skipPages = setOf(1)).map { it.number })
+        assertEquals(listOf(2, 3, 4, 5), selectPrefetchPages(pages, currentPage = 1, skipPages = emptySet()).map { it.number })
+        assertEquals(listOf(9, 10), selectPrefetchPages(pages, currentPage = 7, skipPages = setOf(8)).map { it.number })
     }
 
     @Test
@@ -231,6 +350,36 @@ class ReaderPageStoreTest {
                 assertTrue(page.splitRegions.isEmpty())
                 assertEquals(4, store.open(book, page).use { it.read() })
                 assertEquals(5, transfers)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
+    fun cancellingUnstartedLazyDownloadViaEvictOrCloseCompletesWaitersWithoutHanging() = runBlocking {
+        for (mode in listOf("evict", "close")) {
+            val fetchCalls = AtomicInteger(0)
+            val page = ReaderPage(9, null)
+            lateinit var store: ReaderPageStore
+            store = ReaderPageStore(temporary.root, { true }) { _, _, transfer ->
+                fetchCalls.incrementAndGet()
+                transfer(byteArrayOf(7).inputStream(), 1)
+            }
+            store.beforeStartInFlightForTest = {
+                // Cancel the LAZY job strictly before entry.job.start() is called!
+                if (mode == "evict") {
+                    store.evict(book, page)
+                } else {
+                    store.close()
+                }
+            }
+            try {
+                val failure = withTimeout(3_000) {
+                    runCatching { store.open(book, page).use { it.read() } }.exceptionOrNull()
+                }
+                assertTrue("Expected CancellationException for $mode, got $failure", failure is CancellationException)
+                assertEquals("Unstarted LAZY download should not invoke fetchPage on $mode", 0, fetchCalls.get())
             } finally {
                 store.close()
             }

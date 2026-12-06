@@ -157,7 +157,7 @@ INSERT INTO series_metadata(series_id,updated_at) VALUES('series','2026-01-01T00
 		var bareETag string
 		for _, tc := range []struct{ query, cache string }{
 			{"", "private, no-cache"},
-			{scoped, "private, max-age=300, must-revalidate"},
+			{scoped, "private, max-age=86400, must-revalidate"},
 			{"?u=" + reader.ID, "private, no-cache"},
 		} {
 			first := request("reader", path+tc.query, "", http.StatusOK)

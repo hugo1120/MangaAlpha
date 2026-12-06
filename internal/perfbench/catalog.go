@@ -313,15 +313,11 @@ func seedAccounts(ctx context.Context, store *database.Store, m Manifest) error 
 	if err := store.SetSetting(ctx, "page_prefetch_count", "0"); err != nil {
 		return err
 	}
-	tx, err := store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	// Leave enough distinct timestamps and series for several history pages.
-	count := min(800, scales[m.Scale].visible/3)
-	for role, user := range []string{database.PrimaryAdminUserID, reader.ID} {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO book_read_progress
+	return store.WithTx(ctx, func(tx *sql.Tx) error {
+		// Leave enough distinct timestamps and series for several history pages.
+		count := min(800, scales[m.Scale].visible/3)
+		for role, user := range []string{database.PrimaryAdminUserID, reader.ID} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO book_read_progress
 (user_id,book_id,series_id,completed,page,read_date,completed_at,updated_at)
 SELECT ?, b.id, b.series_id, b.number_sort=1, CASE WHEN b.number_sort=1 THEN 49 ELSE 3+b.rowid%38 END,
  strftime('%Y-%m-%dT%H:%M:%SZ', ?, printf('-%d minutes',b.rowid/10)),
@@ -330,15 +326,16 @@ SELECT ?, b.id, b.series_id, b.number_sort=1, CASE WHEN b.number_sort=1 THEN 49 
 FROM books b JOIN series_metadata sm ON sm.series_id=b.series_id
 WHERE b.library_id=? AND b.number_sort<=2 AND sm.is_nsfw=0 AND b.rowid%2=?
 ORDER BY b.rowid LIMIT ?`, user, fixtureTime.Format(timeLayout), fixtureTime.Format(timeLayout), fixtureTime.Format(timeLayout), mainLibrary, role, count); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO book_page_progress
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO book_page_progress
 (user_id,book_id,series_id,last_loaded_page,max_loaded_page,page_count,updated_at)
 SELECT user_id,book_id,series_id,page,page,50,updated_at FROM book_read_progress WHERE user_id=?`, user); err != nil {
-			return err
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 func seedCovers(ctx context.Context, store *database.Store, dir string, m Manifest) error {

@@ -7,7 +7,7 @@
  */
 
 import type { ReaderCustomFilterLike, ReaderMangaFilter } from './ReaderFilterTypes.ts';
-import { computeLevelCurveLUT } from './ReaderFilterTypes.ts';
+import { computeLevelCurveLUT, evaluateLevelChannel } from './ReaderFilterTypes.ts';
 
 export type FilterRendererKind = 'webgl2' | 'canvas2d';
 
@@ -115,7 +115,7 @@ function canvasToBlob(canvas: AnyCanvas, type: string, quality?: number): Promis
 
 async function encodeCanvas(canvas: AnyCanvas): Promise<Blob> {
     try {
-        const blob = await canvasToBlob(canvas, 'image/webp', 0.94);
+        const blob = await canvasToBlob(canvas, 'image/webp', 0.96);
         if (blob && blob.size > 0 && blob.type !== 'image/png') return blob;
         if (blob && blob.size > 0) return blob;
     } catch {
@@ -190,6 +190,21 @@ float kernelSupport(int mode) {
 }
 `;
 
+// Spatial convolutions sample straight-alpha textures. Blurring RGB and alpha
+// independently lets the RGB of fully transparent pixels bleed into edges, so
+// every tap is premultiplied, accumulated, and safely unpremultiplied. Opaque
+// pixels have alpha == 1 and are bit-for-bit unchanged.
+const PREMULTIPLY_FUNCTIONS = `
+vec4 samplePremultiplied(sampler2D tex, vec2 uv) {
+    vec4 c = texture(tex, uv);
+    return vec4(c.rgb * c.a, c.a);
+}
+
+vec4 unpremultiplyColor(vec4 c) {
+    return c.a > 1.0e-5 ? vec4(c.rgb / c.a, c.a) : vec4(0.0);
+}
+`;
+
 const H_RESAMPLE_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -204,6 +219,7 @@ uniform float uOutW;
 uniform int uMode;
 
 ${KERNEL_FUNCTIONS}
+${PREMULTIPLY_FUNCTIONS}
 
 void main() {
     float gx = uTargetOriginX + vUv.x * uOutW;
@@ -219,12 +235,12 @@ void main() {
         float center = base + float(k);
         float weight = sampleKernel((center - srcX) / ratio, uMode);
         if (abs(weight) < 1.0e-7) continue;
-        acc += texture(uSource, vec2(center / uSrcSize.x, vUv.y)) * weight;
+        acc += samplePremultiplied(uSource, vec2(center / uSrcSize.x, vUv.y)) * weight;
         weightSum += weight;
     }
     fragColor = abs(weightSum) > 1.0e-6
-        ? acc / weightSum
-        : texture(uSource, vec2(srcX / uSrcSize.x, vUv.y));
+        ? unpremultiplyColor(acc / weightSum)
+        : unpremultiplyColor(samplePremultiplied(uSource, vec2(srcX / uSrcSize.x, vUv.y)));
 }`;
 
 const V_RESAMPLE_FRAGMENT = `#version 300 es
@@ -241,6 +257,7 @@ uniform float uOutH;
 uniform int uMode;
 
 ${KERNEL_FUNCTIONS}
+${PREMULTIPLY_FUNCTIONS}
 
 void main() {
     float gy = uTargetOriginY + vUv.y * uOutH;
@@ -256,12 +273,12 @@ void main() {
         float center = base + float(k);
         float weight = sampleKernel((center - srcY) / ratio, uMode);
         if (abs(weight) < 1.0e-7) continue;
-        acc += texture(uSource, vec2(vUv.x, center / uSrcSize.y)) * weight;
+        acc += samplePremultiplied(uSource, vec2(vUv.x, center / uSrcSize.y)) * weight;
         weightSum += weight;
     }
     fragColor = abs(weightSum) > 1.0e-6
-        ? clamp(acc / weightSum, 0.0, 1.0)
-        : texture(uSource, vec2(vUv.x, srcY / uSrcSize.y));
+        ? clamp(unpremultiplyColor(acc / weightSum), 0.0, 1.0)
+        : unpremultiplyColor(samplePremultiplied(uSource, vec2(vUv.x, srcY / uSrcSize.y)));
 }`;
 
 const DESCREEN_H_FRAGMENT = `#version 300 es
@@ -273,6 +290,8 @@ uniform sampler2D uSource;
 uniform vec2 uSrcSize;
 uniform float uSigma;
 
+${PREMULTIPLY_FUNCTIONS}
+
 void main() {
     float px = vUv.x * uSrcSize.x;
     float base = floor(px) + 0.5;
@@ -283,10 +302,10 @@ void main() {
     for (int k = -10; k <= 10; ++k) {
         if (k < -radius || k > radius) continue;
         float weight = exp(-float(k * k) / (2.0 * sigma * sigma));
-        acc += texture(uSource, vec2((base + float(k)) / uSrcSize.x, vUv.y)) * weight;
+        acc += samplePremultiplied(uSource, vec2((base + float(k)) / uSrcSize.x, vUv.y)) * weight;
         weightSum += weight;
     }
-    fragColor = acc / max(weightSum, 1.0e-6);
+    fragColor = unpremultiplyColor(acc / max(weightSum, 1.0e-6));
 }`;
 
 const DESCREEN_V_FRAGMENT = `#version 300 es
@@ -298,6 +317,8 @@ uniform sampler2D uSource;
 uniform vec2 uSrcSize;
 uniform float uSigma;
 
+${PREMULTIPLY_FUNCTIONS}
+
 void main() {
     float py = vUv.y * uSrcSize.y;
     float base = floor(py) + 0.5;
@@ -308,10 +329,10 @@ void main() {
     for (int k = -10; k <= 10; ++k) {
         if (k < -radius || k > radius) continue;
         float weight = exp(-float(k * k) / (2.0 * sigma * sigma));
-        acc += texture(uSource, vec2(vUv.x, (base + float(k)) / uSrcSize.y)) * weight;
+        acc += samplePremultiplied(uSource, vec2(vUv.x, (base + float(k)) / uSrcSize.y)) * weight;
         weightSum += weight;
     }
-    fragColor = acc / max(weightSum, 1.0e-6);
+    fragColor = unpremultiplyColor(acc / max(weightSum, 1.0e-6));
 }`;
 
 const SHARPEN_FRAGMENT = `#version 300 es
@@ -325,6 +346,8 @@ uniform float uAmount;
 uniform float uRadius;
 uniform float uThreshold;
 
+${PREMULTIPLY_FUNCTIONS}
+
 float luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
@@ -333,7 +356,7 @@ void main() {
     vec4 center = texture(uSource, vUv);
     float sigma = max(0.5, uRadius);
     int radius = int(clamp(ceil(sigma * 2.0), 1.0, 6.0));
-    vec3 blur = vec3(0.0);
+    vec4 blur = vec4(0.0);
     float weightSum = 0.0;
     for (int y = -6; y <= 6; ++y) {
         if (abs(y) > radius) continue;
@@ -342,17 +365,19 @@ void main() {
             float d2 = float(x * x + y * y);
             float weight = exp(-d2 / (2.0 * sigma * sigma));
             vec2 offset = vec2(float(x), float(y)) / uSrcSize;
-            blur += texture(uSource, vUv + offset).rgb * weight;
+            blur += samplePremultiplied(uSource, vUv + offset) * weight;
             weightSum += weight;
         }
     }
     blur /= max(weightSum, 1.0e-6);
-    float delta = luma(center.rgb) - luma(blur);
+    vec3 centerPm = center.rgb * center.a;
+    float delta = luma(centerPm) - luma(blur.rgb);
     float threshold = uThreshold / 255.0;
     if (abs(delta) > threshold) {
-        center.rgb += delta * (uAmount / 100.0);
+        centerPm += delta * (uAmount / 100.0);
     }
-    fragColor = vec4(clamp(center.rgb, 0.0, 1.0), center.a);
+    vec3 rgb = center.a > 1.0e-5 ? centerPm / center.a : vec3(0.0);
+    fragColor = vec4(clamp(rgb, 0.0, 1.0), center.a);
 }`;
 
 const COLOR_FRAGMENT = `#version 300 es
@@ -421,12 +446,14 @@ vec3 applyHsv(vec3 c) {
     vec3 hsv = rgb2hsv(c);
     hsv.x = fract(hsv.x + uHsv.x / 360.0 + 1.0);
     float saturation = uHsv.y / 100.0;
+    // NeeView HsvEffect.fx: positive adjustments scale by the current
+    // saturation/value so already-dark or already-gray pixels stay stable.
     hsv.y = saturation >= 0.0
-        ? hsv.y + (1.0 - hsv.y) * saturation
+        ? hsv.y + (1.0 - hsv.y) * saturation * hsv.y
         : hsv.y * (1.0 + saturation);
     float value = uHsv.z / 100.0;
     hsv.z = value >= 0.0
-        ? hsv.z + (1.0 - hsv.z) * value
+        ? hsv.z + (1.0 - hsv.z) * value * hsv.z
         : hsv.z * (1.0 + value);
     return hsv2rgb(clamp(hsv, 0.0, 1.0));
 }
@@ -435,8 +462,10 @@ vec3 applyColorSelect(vec3 c) {
     if (uSelectEnabled < 0.5) return c;
     vec3 hsv = rgb2hsv(c);
     float distanceToHue = abs(fract(fract(uSelect.x / 360.0 - hsv.x + 1.0) + 0.5) - 0.5);
+    // The persisted curve is 1..20 and represents 0.01..0.20.
+    float curve = max(uSelect.z / 100.0, 1.0e-4);
     float radius = clamp(
-        3.141592653589793 * (distanceToHue - (uSelect.y / 100.0) * 0.5) / max(uSelect.z, 1.0e-4),
+        3.141592653589793 * (distanceToHue - (uSelect.y / 100.0) * 0.5) / curve,
         0.0,
         3.141592653589793
     );
@@ -466,18 +495,24 @@ vec3 applyBasic(vec3 c) {
     float angle = uBasicA.w * 3.141592653589793 / 180.0;
     float cosA = cos(angle);
     float sinA = sin(angle);
-    mat3 hueRotation = mat3(
+    // GLSL fills mat3 column-by-column, so passing row-major factors would
+    // apply M^T. Dot with each CPU row instead to stay channel-exact.
+    vec3 row0 = vec3(
         0.213 + cosA * 0.787 - sinA * 0.213,
         0.715 - cosA * 0.715 - sinA * 0.715,
-        0.072 - cosA * 0.072 + sinA * 0.928,
+        0.072 - cosA * 0.072 + sinA * 0.928
+    );
+    vec3 row1 = vec3(
         0.213 - cosA * 0.213 + sinA * 0.143,
         0.715 + cosA * 0.285 + sinA * 0.140,
-        0.072 - cosA * 0.072 - sinA * 0.283,
+        0.072 - cosA * 0.072 - sinA * 0.283
+    );
+    vec3 row2 = vec3(
         0.213 - cosA * 0.213 - sinA * 0.787,
         0.715 - cosA * 0.715 + sinA * 0.715,
         0.072 + cosA * 0.928 + sinA * 0.072
     );
-    c = hueRotation * c;
+    c = vec3(dot(c, row0), dot(c, row1), dot(c, row2));
     if (uBasicB.x > 0.5) {
         c = vec3(
             dot(c, vec3(0.393, 0.769, 0.189)),
@@ -504,7 +539,8 @@ void main() {
 
 class WebGLFilterRendererImpl {
     private gl: WebGL2RenderingContext | null = null;
-    private glInitTried = false;
+    private glInitAttempts = 0;
+    private glUnavailable = false;
     private contextLost = false;
     private hasColorBufferFloat = false;
     private programs = new Map<string, ProgramInfo>();
@@ -676,10 +712,15 @@ class WebGLFilterRendererImpl {
     };
 
     private ensureGL(): WebGL2RenderingContext | null {
-        if (this.glInitTried) {
-            return this.contextLost ? null : this.gl;
+        if (this.gl && !this.contextLost) return this.gl;
+        if (this.contextLost || this.glUnavailable) return null;
+        // Allow two retries (three attempts total) for transient shader/FBO
+        // failures before permanently falling back to Canvas2D.
+        if (this.glInitAttempts >= 3) {
+            this.glUnavailable = true;
+            return null;
         }
-        this.glInitTried = true;
+        this.glInitAttempts += 1;
         try {
             const canvas = createCanvas(1, 1);
             const gl = canvas.getContext('webgl2', {
@@ -692,17 +733,24 @@ class WebGLFilterRendererImpl {
                 desynchronized: true,
             }) as WebGL2RenderingContext | null;
             if (!gl) return null;
-            this.gl = gl;
             const eventTarget = canvas as unknown as EventTarget;
             eventTarget.addEventListener?.('webglcontextlost', this.handleContextLost as EventListener, false);
             eventTarget.addEventListener?.('webglcontextrestored', this.handleContextRestored, false);
+            this.programs.clear();
+            this.quadBuffer = null;
             this.initGLResources(gl);
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
             gl.disable(gl.BLEND);
             gl.disable(gl.DEPTH_TEST);
+            this.gl = gl;
+            this.glInitAttempts = 0;
             return gl;
         } catch {
+            this.programs.clear();
+            this.quadBuffer = null;
+            this.gl = null;
+            if (this.glInitAttempts >= 3) this.glUnavailable = true;
             return null;
         }
     }
@@ -923,16 +971,25 @@ class WebGLFilterRendererImpl {
         const supportY = needsResample ? KERNEL_SUPPORT_MAX * Math.max(1, scaleY) : 0;
         const padSourceX = needsResample ? Math.ceil(supportX) + TILE_OVERLAP : 0;
         const padSourceY = needsResample ? Math.ceil(supportY) + TILE_OVERLAP : 0;
-        const padTargetX = needsResample
+        // The GPU sharpen pass uses a square kernel whose radius can reach six
+        // target pixels. Every tile needs at least `radius + 1` target-space
+        // overlap, otherwise the seam loses the outer convolution ring.
+        const sharpenRadiusPx = sharpenEnabled
+            ? Math.min(6, Math.max(1, Math.ceil(Math.max(0.5, mangaFilter.antiMoire.sharpenRadius) * 2)))
+            : 0;
+        const basePadTargetX = needsResample
             ? Math.max(1, Math.ceil(padSourceX / scaleX))
             : descreenEnabled || sharpenEnabled
               ? TILE_OVERLAP
               : 0;
-        const padTargetY = needsResample
+        const basePadTargetY = needsResample
             ? Math.max(1, Math.ceil(padSourceY / scaleY))
             : descreenEnabled || sharpenEnabled
               ? TILE_OVERLAP
               : 0;
+        const sharpenPad = sharpenEnabled ? sharpenRadiusPx + 1 : 0;
+        const padTargetX = Math.max(basePadTargetX, sharpenPad);
+        const padTargetY = Math.max(basePadTargetY, sharpenPad);
 
         const maxCoreWidth = needsResample
             ? Math.max(
@@ -1193,14 +1250,28 @@ class WebGLFilterRendererImpl {
         throwIfAborted(signal);
 
         const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
-        if (mangaFilter.antiMoire.enabled && mangaFilter.antiMoire.sharpenEnabled) {
+        const antiMoire = mangaFilter.antiMoire;
+        if (antiMoire.enabled && antiMoire.descreen > 0) {
+            // Canvas2D fallback mirrors the GPU's separable Gaussian low-pass.
+            // Applying it after the final scale keeps the temporary buffers at
+            // the (already capped) target resolution.
+            applyCpuDescreen(
+                imageData.data,
+                targetWidth,
+                targetHeight,
+                0.3 + (antiMoire.descreen / 100) * 2.4,
+                signal,
+            );
+        }
+        if (antiMoire.enabled && antiMoire.sharpenEnabled) {
             applyCpuUnsharpMask(
                 imageData.data,
                 targetWidth,
                 targetHeight,
-                mangaFilter.antiMoire.sharpenAmount,
-                mangaFilter.antiMoire.sharpenRadius,
-                mangaFilter.antiMoire.sharpenThreshold,
+                antiMoire.sharpenAmount,
+                antiMoire.sharpenRadius,
+                antiMoire.sharpenThreshold,
+                signal,
             );
         }
         throwIfAborted(signal);
@@ -1282,6 +1353,82 @@ function frac(value: number): number {
     return value - Math.floor(value);
 }
 
+function applyCpuDescreen(
+    data: Uint8ClampedArray,
+    width: number,
+    height: number,
+    sigma: number,
+    signal: AbortSignal,
+): void {
+    if (width <= 0 || height <= 0) return;
+    const radius = Math.min(10, Math.max(1, Math.ceil(Math.max(0.3, sigma) * 2.5)));
+    const kernel: number[] = [];
+    let kernelSum = 0;
+    for (let offset = -radius; offset <= radius; offset += 1) {
+        const weight = Math.exp(-(offset * offset) / (2 * sigma * sigma));
+        kernel.push(weight);
+        kernelSum += weight;
+    }
+    const temp = new Uint8ClampedArray(data.length);
+
+    // Horizontal pass. RGB is alpha-weighted so the color of fully
+    // transparent pixels cannot bleed into the visible edge.
+    for (let y = 0; y < height; y += 1) {
+        throwIfAborted(signal);
+        for (let x = 0; x < width; x += 1) {
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            let a = 0;
+            let cursor = 0;
+            for (let offset = -radius; offset <= radius; offset += 1) {
+                const sampleX = Math.min(width - 1, Math.max(0, x + offset));
+                const sourceOffset = (y * width + sampleX) * 4;
+                const alpha = data[sourceOffset + 3] / 255;
+                const weight = kernel[cursor];
+                r += data[sourceOffset] * alpha * weight;
+                g += data[sourceOffset + 1] * alpha * weight;
+                b += data[sourceOffset + 2] * alpha * weight;
+                a += alpha * weight;
+                cursor += 1;
+            }
+            const destination = (y * width + x) * 4;
+            temp[destination] = a > 1e-5 ? r / a : 0;
+            temp[destination + 1] = a > 1e-5 ? g / a : 0;
+            temp[destination + 2] = a > 1e-5 ? b / a : 0;
+            temp[destination + 3] = (a / kernelSum) * 255;
+        }
+    }
+
+    // Vertical pass.
+    for (let y = 0; y < height; y += 1) {
+        throwIfAborted(signal);
+        for (let x = 0; x < width; x += 1) {
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            let a = 0;
+            let cursor = 0;
+            for (let offset = -radius; offset <= radius; offset += 1) {
+                const sampleY = Math.min(height - 1, Math.max(0, y + offset));
+                const sourceOffset = (sampleY * width + x) * 4;
+                const alpha = temp[sourceOffset + 3] / 255;
+                const weight = kernel[cursor];
+                r += temp[sourceOffset] * alpha * weight;
+                g += temp[sourceOffset + 1] * alpha * weight;
+                b += temp[sourceOffset + 2] * alpha * weight;
+                a += alpha * weight;
+                cursor += 1;
+            }
+            const destination = (y * width + x) * 4;
+            data[destination] = a > 1e-5 ? r / a : 0;
+            data[destination + 1] = a > 1e-5 ? g / a : 0;
+            data[destination + 2] = a > 1e-5 ? b / a : 0;
+            data[destination + 3] = (a / kernelSum) * 255;
+        }
+    }
+}
+
 function applyCpuUnsharpMask(
     data: Uint8ClampedArray,
     width: number,
@@ -1289,11 +1436,13 @@ function applyCpuUnsharpMask(
     amount: number,
     radius: number,
     threshold: number,
+    signal: AbortSignal,
 ): void {
     if (amount <= 0 || width <= 0 || height <= 0) return;
     const count = width * height;
     const luma = new Float32Array(count);
     for (let index = 0; index < count; index += 1) {
+        if ((index & 0xffff) === 0) throwIfAborted(signal);
         const offset = index * 4;
         luma[index] =
             (0.2126 * data[offset] + 0.7152 * data[offset + 1] + 0.0722 * data[offset + 2]) / 255;
@@ -1313,6 +1462,7 @@ function applyCpuUnsharpMask(
 
     const blurred = new Float32Array(count);
     for (let y = 0; y < height; y += 1) {
+        throwIfAborted(signal);
         for (let x = 0; x < width; x += 1) {
             let sum = 0;
             let cursor = 0;
@@ -1331,6 +1481,7 @@ function applyCpuUnsharpMask(
     const gain = amount / 100;
     const cutoff = threshold / 255;
     for (let index = 0; index < count; index += 1) {
+        if ((index & 0xffff) === 0) throwIfAborted(signal);
         const delta = luma[index] - blurred[index];
         if (Math.abs(delta) <= cutoff) continue;
         const adjustment = delta * gain * 255;
@@ -1379,7 +1530,7 @@ function hsvToRgb(hue: number, saturation: number, value: number): [number, numb
     }
 }
 
-function applyCpuHsv(
+export function applyHsvPixel(
     r: number,
     g: number,
     b: number,
@@ -1390,13 +1541,14 @@ function applyCpuHsv(
     const hsv = rgbToHsv(r, g, b);
     hsv[0] = frac(hsv[0] + hue / 360 + 1);
     const sat = saturation / 100;
-    hsv[1] = sat >= 0 ? hsv[1] + (1 - hsv[1]) * sat : hsv[1] * (1 + sat);
+    // Mirrors NeeView HsvEffect.fx:38-39 (which mirrors the GLSL shader).
+    hsv[1] = sat >= 0 ? hsv[1] + (1 - hsv[1]) * sat * hsv[1] : hsv[1] * (1 + sat);
     const val = value / 100;
-    hsv[2] = val >= 0 ? hsv[2] + (1 - hsv[2]) * val : hsv[2] * (1 + val);
+    hsv[2] = val >= 0 ? hsv[2] + (1 - hsv[2]) * val * hsv[2] : hsv[2] * (1 + val);
     return hsvToRgb(clamp(hsv[0], 0, 1), clamp(hsv[1], 0, 1), clamp(hsv[2], 0, 1));
 }
 
-function applyCpuColorSelect(
+export function applyColorSelectPixel(
     r: number,
     g: number,
     b: number,
@@ -1406,8 +1558,10 @@ function applyCpuColorSelect(
 ): [number, number, number] {
     const hsv = rgbToHsv(r, g, b);
     const distance = Math.abs(frac(frac(hue / 360 - hsv[0] + 1) + 0.5) - 0.5);
+    // `curve` is persisted as 1..20 and represents 0.01..0.20.
+    const curveFraction = Math.max(curve / 100, 1e-4);
     const radius = clamp(
-        (Math.PI * (distance - (range / 100) * 0.5)) / Math.max(curve, 1e-4),
+        (Math.PI * (distance - (range / 100) * 0.5)) / curveFraction,
         0,
         Math.PI,
     );
@@ -1440,7 +1594,44 @@ function applyCpuColorTone(
     ];
 }
 
-function applyCpuBasic(
+/**
+ * Row-major hue-rotation matrix shared with the GLSL shader. GLSL's `mat3`
+ * constructor fills columns, so the shader must dot each of these rows (see
+ * `applyBasic`); passing them directly into `mat3(...)` would transpose it.
+ */
+export function basicHueRotationMatrix(hueDegrees: number): number[] {
+    const angle = (hueDegrees * Math.PI) / 180;
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    return [
+        0.213 + cosA * 0.787 - sinA * 0.213,
+        0.715 - cosA * 0.715 - sinA * 0.715,
+        0.072 - cosA * 0.072 + sinA * 0.928,
+        0.213 - cosA * 0.213 + sinA * 0.143,
+        0.715 + cosA * 0.285 + sinA * 0.14,
+        0.072 - cosA * 0.072 - sinA * 0.283,
+        0.213 - cosA * 0.213 - sinA * 0.787,
+        0.715 - cosA * 0.715 + sinA * 0.715,
+        0.072 + cosA * 0.928 + sinA * 0.072,
+    ];
+}
+
+/** Applies the row-major hue matrix exactly like the fixed GLSL dot products. */
+export function applyBasicHueMatrix(
+    r: number,
+    g: number,
+    b: number,
+    hueDegrees: number,
+): [number, number, number] {
+    const matrix = basicHueRotationMatrix(hueDegrees);
+    return [
+        matrix[0] * r + matrix[1] * g + matrix[2] * b,
+        matrix[3] * r + matrix[4] * g + matrix[5] * b,
+        matrix[6] * r + matrix[7] * g + matrix[8] * b,
+    ];
+}
+
+function applyBasicPixel(
     r: number,
     g: number,
     b: number,
@@ -1467,26 +1658,7 @@ function applyCpuBasic(
     green = gray + (green - gray) * saturationFactor;
     blue = gray + (blue - gray) * saturationFactor;
 
-    const angle = (hueDegrees * Math.PI) / 180;
-    const cosA = Math.cos(angle);
-    const sinA = Math.sin(angle);
-    const matrix = [
-        0.213 + cosA * 0.787 - sinA * 0.213,
-        0.715 - cosA * 0.715 - sinA * 0.715,
-        0.072 - cosA * 0.072 + sinA * 0.928,
-        0.213 - cosA * 0.213 + sinA * 0.143,
-        0.715 + cosA * 0.285 + sinA * 0.14,
-        0.072 - cosA * 0.072 - sinA * 0.283,
-        0.213 - cosA * 0.213 - sinA * 0.787,
-        0.715 - cosA * 0.715 + sinA * 0.715,
-        0.072 + cosA * 0.928 + sinA * 0.072,
-    ];
-    const rotatedR = matrix[0] * red + matrix[1] * green + matrix[2] * blue;
-    const rotatedG = matrix[3] * red + matrix[4] * green + matrix[5] * blue;
-    const rotatedB = matrix[6] * red + matrix[7] * green + matrix[8] * blue;
-    red = rotatedR;
-    green = rotatedG;
-    blue = rotatedB;
+    [red, green, blue] = applyBasicHueMatrix(red, green, blue, hueDegrees);
 
     if (sepia) {
         const sepiaR = 0.393 * red + 0.769 * green + 0.189 * blue;
@@ -1510,79 +1682,136 @@ function applyCpuBasic(
     return [clamp(red, 0, 1), clamp(green, 0, 1), clamp(blue, 0, 1)];
 }
 
+export interface ColorPipelineContext {
+    monoTint: [number, number, number];
+    toneDark: [number, number, number];
+    toneLight: [number, number, number];
+    brightness: number;
+    contrast: number;
+    saturation: number;
+    hue: number;
+    sepia: boolean;
+    grayscale: boolean;
+    invert: boolean;
+}
+
+export function createColorPipelineContext(
+    mangaFilter: ReaderMangaFilter,
+    customFilter: ReaderCustomFilterLike,
+): ColorPipelineContext {
+    return {
+        monoTint: hexToRgb(mangaFilter.monochrome.tintColor),
+        toneDark: hexToRgb(mangaFilter.colorTone.darkColor),
+        toneLight: hexToRgb(mangaFilter.colorTone.lightColor),
+        brightness: basicNumber(customFilter, 'brightness', 100),
+        contrast: basicNumber(customFilter, 'contrast', 100),
+        saturation: basicNumber(customFilter, 'saturate', 100),
+        hue: basicNumber(customFilter, 'hue', 0),
+        sepia: customFilter.sepia === true,
+        grayscale: customFilter.grayscale === true,
+        invert: customFilter.invert === true,
+    };
+}
+
+function applyColorPipelineWithContext(
+    r: number,
+    g: number,
+    b: number,
+    mangaFilter: ReaderMangaFilter,
+    context: ColorPipelineContext,
+): [number, number, number] {
+    if (mangaFilter.level.enabled) {
+        r = evaluateLevelChannel(r, mangaFilter.level);
+        g = evaluateLevelChannel(g, mangaFilter.level);
+        b = evaluateLevelChannel(b, mangaFilter.level);
+    }
+    if (mangaFilter.hsv.enabled) {
+        const hsv = mangaFilter.hsv;
+        [r, g, b] = applyHsvPixel(r, g, b, hsv.hue, hsv.saturation, hsv.value);
+    }
+    if (mangaFilter.colorSelect.enabled) {
+        const select = mangaFilter.colorSelect;
+        [r, g, b] = applyColorSelectPixel(r, g, b, select.hue, select.range, select.curve);
+    }
+    if (mangaFilter.monochrome.enabled) {
+        const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const amount = clamp(mangaFilter.monochrome.intensity / 100, 0, 1);
+        r += (luma * context.monoTint[0] - r) * amount;
+        g += (luma * context.monoTint[1] - g) * amount;
+        b += (luma * context.monoTint[2] - b) * amount;
+    }
+    if (mangaFilter.colorTone.enabled) {
+        const tone = mangaFilter.colorTone;
+        [r, g, b] = applyCpuColorTone(
+            r,
+            g,
+            b,
+            context.toneDark,
+            context.toneLight,
+            tone.toneAmount,
+            tone.desaturation,
+        );
+    }
+    return applyBasicPixel(
+        r,
+        g,
+        b,
+        context.brightness,
+        context.contrast,
+        context.saturation,
+        context.hue,
+        context.sepia,
+        context.grayscale,
+        context.invert,
+    );
+}
+
+/**
+ * Reference per-pixel implementation of the entire baked color pipeline.
+ * Exported so `scripts/reader-filter.test.cjs` can compare it against the
+ * shader formulas without a browser.
+ */
+export function applyColorPipelinePixel(
+    r: number,
+    g: number,
+    b: number,
+    mangaFilter: ReaderMangaFilter,
+    customFilter: ReaderCustomFilterLike,
+): [number, number, number] {
+    return applyColorPipelineWithContext(
+        r,
+        g,
+        b,
+        mangaFilter,
+        createColorPipelineContext(mangaFilter, customFilter),
+    );
+}
+
 function applyCpuColorFilters(
     data: Uint8ClampedArray,
     mangaFilter: ReaderMangaFilter,
     customFilter: ReaderCustomFilterLike,
     signal: AbortSignal,
 ): void {
-    const level = mangaFilter.level;
-    const levelLut = level.enabled ? computeLevelCurveLUT(level, 256) : null;
-    const hsv = mangaFilter.hsv;
-    const select = mangaFilter.colorSelect;
-    const mono = mangaFilter.monochrome;
-    const tone = mangaFilter.colorTone;
-    const monoTint = hexToRgb(mono.tintColor);
-    const toneDark = hexToRgb(tone.darkColor);
-    const toneLight = hexToRgb(tone.lightColor);
-    const brightness = basicNumber(customFilter, 'brightness', 100);
-    const contrast = basicNumber(customFilter, 'contrast', 100);
-    const saturation = basicNumber(customFilter, 'saturate', 100);
-    const hue = basicNumber(customFilter, 'hue', 0);
-    const sepia = customFilter.sepia === true;
-    const grayscale = customFilter.grayscale === true;
-    const invert = customFilter.invert === true;
-
+    const context = createColorPipelineContext(mangaFilter, customFilter);
+    // The bulk path uses a 256-entry LUT so leveling does not call `pow()` for
+    // every channel of every pixel. The exported reference pipeline keeps the
+    // exact shader formula for parity tests.
+    const levelLut = mangaFilter.level.enabled
+        ? computeLevelCurveLUT(mangaFilter.level, 256)
+        : null;
+    const pixelFilter = levelLut
+        ? { ...mangaFilter, level: { ...mangaFilter.level, enabled: false } }
+        : mangaFilter;
     for (let index = 0; index < data.length; index += 4) {
         if ((index & 0xffff) === 0) throwIfAborted(signal);
-        let r = data[index] / 255;
-        let g = data[index + 1] / 255;
-        let b = data[index + 2] / 255;
-
-        if (levelLut) {
-            r = levelLut[data[index]];
-            g = levelLut[data[index + 1]];
-            b = levelLut[data[index + 2]];
-        }
-
-        if (hsv.enabled) {
-            [r, g, b] = applyCpuHsv(r, g, b, hsv.hue, hsv.saturation, hsv.value);
-        }
-        if (select.enabled) {
-            [r, g, b] = applyCpuColorSelect(r, g, b, select.hue, select.range, select.curve);
-        }
-        if (mono.enabled) {
-            const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            const amount = clamp(mono.intensity / 100, 0, 1);
-            r += (luma * monoTint[0] - r) * amount;
-            g += (luma * monoTint[1] - g) * amount;
-            b += (luma * monoTint[2] - b) * amount;
-        }
-        if (tone.enabled) {
-            [r, g, b] = applyCpuColorTone(
-                r,
-                g,
-                b,
-                toneDark,
-                toneLight,
-                tone.toneAmount,
-                tone.desaturation,
-            );
-        }
-
-        [r, g, b] = applyCpuBasic(
-            r,
-            g,
-            b,
-            brightness,
-            contrast,
-            saturation,
-            hue,
-            sepia,
-            grayscale,
-            invert,
+        const [r, g, b] = applyColorPipelineWithContext(
+            levelLut ? levelLut[data[index]] : data[index] / 255,
+            levelLut ? levelLut[data[index + 1]] : data[index + 1] / 255,
+            levelLut ? levelLut[data[index + 2]] : data[index + 2] / 255,
+            pixelFilter,
+            context,
         );
-
         data[index] = r * 255;
         data[index + 1] = g * 255;
         data[index + 2] = b * 255;

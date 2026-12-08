@@ -6,7 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Chip from '@mui/material/Chip';
@@ -158,6 +158,14 @@ export const MangaFilterSettings = ({
     );
     const activePreset = matchMangaFilterPreset(mangaFilter);
 
+    useEffect(() => {
+        if (mangaFilter.hsv.enabled || mangaFilter.colorSelect.enabled) setHsvOpen(true);
+    }, [mangaFilter.hsv.enabled, mangaFilter.colorSelect.enabled]);
+
+    useEffect(() => {
+        if (mangaFilter.colorTone.enabled) setToneOpen(true);
+    }, [mangaFilter.colorTone.enabled]);
+
     const commitFilter = (next: ReaderMangaFilter, commit = true) => {
         update({ ...customFilter, mangaFilter: next }, commit);
     };
@@ -285,7 +293,7 @@ export const MangaFilterSettings = ({
                     onChangeCommitted={(value) => patchModule('antiMoire', { descreen: value }, true)}
                 />
                 <ToggleRow
-                    label="保持原始像素（不放大）"
+                    label="不放大超过原图分辨率"
                     checked={antiMoire.dotKeep}
                     disabled={!antiMoire.enabled}
                     onChange={(checked) => patchModule('antiMoire', { dotKeep: checked }, true)}
@@ -663,6 +671,7 @@ export const MangaFilterSettings = ({
                             min={MANGA_FILTER_LIMITS.colorSelect.curve.min}
                             max={MANGA_FILTER_LIMITS.colorSelect.curve.max}
                             disabled={!colorSelect.enabled}
+                            format={(value) => (value / 100).toFixed(2)}
                             onChange={(value) => patchModule('colorSelect', { curve: value }, false)}
                             onChangeCommitted={(value) => patchModule('colorSelect', { curve: value }, true)}
                         />

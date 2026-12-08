@@ -79,7 +79,10 @@ export interface ReaderColorSelectFilter {
     hue: number;
     /** 0..100 (percent of the hue wheel). */
     range: number;
-    /** 1..20 falloff curve. */
+    /**
+     * 1..20 falloff curve, representing `0.01..0.20` after the mandatory
+     * `/ 100` conversion shared by the GPU and CPU implementations.
+     */
     curve: number;
 }
 
@@ -155,6 +158,231 @@ export const MANGA_FILTER_LIMITS = {
         curve: { min: 1, max: 20, step: 1 },
     },
 } as const;
+
+/**
+ * Hard pixel budgets for every baked page, including the color-only path used
+ * when anti-moire is disabled. A 1200x60000 strip must never allocate a
+ * 1200x60000 RGBA buffer even if no resampling pass runs.
+ */
+export const MAX_TARGET_DIMENSION = 8192;
+export const MAX_TARGET_PIXELS = 32_000_000;
+
+/** Numeric mirrors of the upstream reader enums (kept DOM/React free). */
+export const FILTER_PAGE_SCALE_MODE = {
+    WIDTH: 0,
+    HEIGHT: 1,
+    SCREEN: 2,
+    ORIGINAL: 3,
+} as const;
+
+export const FILTER_READING_MODE = {
+    SINGLE_PAGE: 0,
+    DOUBLE_PAGE: 1,
+    CONTINUOUS_VERTICAL: 2,
+    CONTINUOUS_HORIZONTAL: 3,
+    WEBTOON: 4,
+} as const;
+
+export interface TargetFilterSizeOptions {
+    /** When anti-moire is off the page keeps its original pixel size (still capped). */
+    antiMoireEnabled?: boolean;
+    /** Never upscale the baked pixels beyond the source resolution. */
+    dotKeep?: boolean;
+    maxDimension?: number;
+    /**
+     * Horizontal/vertical CSS pixels removed from the viewport before layout
+     * (vertical scrollbar `ySize`, horizontal scrollbar `xSize`, safe-area
+     * insets, etc.). Kept numeric so the whole layout stays unit-testable.
+     */
+    horizontalOffset?: number;
+    verticalOffset?: number;
+}
+
+export interface TargetFilterSizeResult {
+    width: number;
+    height: number;
+    cssWidth: number;
+    cssHeight: number;
+    devicePixelRatio: number;
+}
+
+function normalizePageScaleMode(value: number | string | undefined): number {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    switch (value) {
+        case 'HEIGHT':
+            return FILTER_PAGE_SCALE_MODE.HEIGHT;
+        case 'SCREEN':
+            return FILTER_PAGE_SCALE_MODE.SCREEN;
+        case 'ORIGINAL':
+            return FILTER_PAGE_SCALE_MODE.ORIGINAL;
+        case 'WIDTH':
+        default:
+            return FILTER_PAGE_SCALE_MODE.WIDTH;
+    }
+}
+
+function normalizeReadingMode(value: number | string | undefined): number {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    switch (value) {
+        case 'DOUBLE_PAGE':
+            return FILTER_READING_MODE.DOUBLE_PAGE;
+        case 'CONTINUOUS_VERTICAL':
+            return FILTER_READING_MODE.CONTINUOUS_VERTICAL;
+        case 'CONTINUOUS_HORIZONTAL':
+            return FILTER_READING_MODE.CONTINUOUS_HORIZONTAL;
+        case 'WEBTOON':
+            return FILTER_READING_MODE.WEBTOON;
+        case 'SINGLE_PAGE':
+        default:
+            return FILTER_READING_MODE.SINGLE_PAGE;
+    }
+}
+
+function clampSize(value: number, min: number, max: number): number {
+    return Math.min(max, Math.max(min, value));
+}
+
+function capPixelBudget(width: number, height: number, maxDimension: number): [number, number] {
+    let nextWidth = Math.max(1, width);
+    let nextHeight = Math.max(1, height);
+    if (nextWidth > maxDimension || nextHeight > maxDimension) {
+        const scale = Math.min(maxDimension / nextWidth, maxDimension / nextHeight);
+        nextWidth *= scale;
+        nextHeight *= scale;
+    }
+    if (nextWidth * nextHeight > MAX_TARGET_PIXELS) {
+        const scale = Math.sqrt(MAX_TARGET_PIXELS / (nextWidth * nextHeight));
+        nextWidth *= scale;
+        nextHeight *= scale;
+    }
+    return [nextWidth, nextHeight];
+}
+
+/**
+ * Computes the pixel size of the baked page.
+ *
+ * The CSS layout mirrors upstream `getReaderImageStyling` /
+ * `shouldApplyReaderWidth` (including `WIDTH`/`SCREEN`-only reader width and
+ * half-width double-page slots), then multiplies by a capped device pixel
+ * ratio. Every path — including `antiMoireEnabled === false` — is clamped by
+ * `MAX_TARGET_DIMENSION` and `MAX_TARGET_PIXELS`, and `!shouldStretchPage`
+ * (or `dotKeep`) can never produce more pixels than the source.
+ */
+export function computeTargetFilterSize(
+    origWidth: number,
+    origHeight: number,
+    pageScaleMode: number | string | undefined,
+    readingMode: number | string | undefined,
+    doublePage: boolean,
+    readerWidth: { value: number; enabled: boolean } | number | undefined,
+    shouldStretchPage: boolean,
+    readerNavBarWidth: number,
+    safeAreaInset: number,
+    viewport: { width: number; height: number },
+    devicePixelRatio: number,
+    options: TargetFilterSizeOptions = {},
+): TargetFilterSizeResult {
+    const sourceWidth = Math.max(1, Math.round(origWidth || 1));
+    const sourceHeight = Math.max(1, Math.round(origHeight || 1));
+    const dpr = clampSize(Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1, 1, 2.5);
+    const maxDimension = clampSize(
+        Math.round(options.maxDimension ?? MAX_TARGET_DIMENSION),
+        512,
+        MAX_TARGET_DIMENSION,
+    );
+    const clampToSource = !shouldStretchPage || options.dotKeep === true;
+
+    let cssWidth = sourceWidth;
+    let cssHeight = sourceHeight;
+    let targetWidth = sourceWidth;
+    let targetHeight = sourceHeight;
+
+    if (options.antiMoireEnabled !== false) {
+        const safeArea = Math.max(0, safeAreaInset || 0);
+        const navBar = Math.max(0, readerNavBarWidth || 0);
+        const viewportWidth = Math.max(1, viewport?.width || sourceWidth);
+        const viewportHeight = Math.max(1, viewport?.height || sourceHeight);
+        const horizontalOffset = Math.max(0, options.horizontalOffset || 0);
+        const verticalOffset = Math.max(0, options.verticalOffset || 0);
+        const availableWidth = Math.max(1, viewportWidth - navBar - safeArea * 2 - horizontalOffset);
+        const availableHeight = Math.max(1, viewportHeight - safeArea * 2 - verticalOffset);
+
+        const scaleMode = normalizePageScaleMode(pageScaleMode);
+        const mode = normalizeReadingMode(readingMode);
+        const isVertical =
+            mode === FILTER_READING_MODE.CONTINUOUS_VERTICAL || mode === FILTER_READING_MODE.WEBTOON;
+        const aspectRatio = sourceWidth / sourceHeight;
+
+        const numericReaderWidth =
+            typeof readerWidth === 'number'
+                ? Number.isFinite(readerWidth)
+                    ? readerWidth
+                    : 100
+                : readerWidth?.enabled
+                  ? Number(readerWidth.value)
+                  : undefined;
+        const appliesReaderWidth =
+            Number.isFinite(numericReaderWidth) &&
+            (scaleMode === FILTER_PAGE_SCALE_MODE.WIDTH || scaleMode === FILTER_PAGE_SCALE_MODE.SCREEN);
+        const widthFraction =
+            clampSize(appliesReaderWidth ? (numericReaderWidth as number) / 100 : 1, 0.1, 1) *
+            (doublePage && !isVertical ? 0.5 : 1);
+
+        const fullWidth = availableWidth * widthFraction;
+        const fullHeight = availableHeight;
+
+        if (scaleMode === FILTER_PAGE_SCALE_MODE.ORIGINAL) {
+            // Original returns `{}` in CSS (naturalWidth CSS px), so baking above
+            // sourceWidth on high-DPR screens would physically enlarge the page.
+            cssWidth = sourceWidth;
+            cssHeight = sourceHeight;
+            [targetWidth, targetHeight] = capPixelBudget(sourceWidth, sourceHeight, maxDimension);
+        } else {
+            if (scaleMode === FILTER_PAGE_SCALE_MODE.HEIGHT) {
+                cssHeight = shouldStretchPage ? fullHeight : Math.min(sourceHeight, fullHeight);
+                cssWidth = cssHeight * aspectRatio;
+            } else if (scaleMode === FILTER_PAGE_SCALE_MODE.SCREEN) {
+                const fitScale = Math.min(fullWidth / sourceWidth, fullHeight / sourceHeight);
+                const scale = shouldStretchPage ? fitScale : Math.min(1, fitScale);
+                cssWidth = sourceWidth * scale;
+                cssHeight = sourceHeight * scale;
+            } else {
+                // WIDTH: max-width is the reader width slot; `shouldStretchPage`
+                // only adds a matching min-width (never overrides the max).
+                cssWidth = shouldStretchPage ? fullWidth : Math.min(sourceWidth, fullWidth);
+                cssHeight = cssWidth / aspectRatio;
+            }
+
+            [targetWidth, targetHeight] = capPixelBudget(cssWidth * dpr, cssHeight * dpr, maxDimension);
+        }
+    } else {
+        // Color-only bakes still start from the source size and must respect
+        // the same dimension/pixel caps to avoid OOM on long-strip pages.
+        [targetWidth, targetHeight] = capPixelBudget(sourceWidth, sourceHeight, maxDimension);
+    }
+
+    let width = Math.max(1, Math.min(maxDimension, Math.round(targetWidth / 8) * 8));
+    let height = Math.max(1, Math.min(maxDimension, Math.round(targetHeight / 8) * 8));
+    if (width * height > MAX_TARGET_PIXELS) {
+        const scale = Math.sqrt(MAX_TARGET_PIXELS / (width * height));
+        width = Math.max(1, Math.floor(width * scale));
+        height = Math.max(1, Math.floor(height * scale));
+    }
+    if (clampToSource) {
+        // `roundTo8` may overshoot tiny sources (e.g. 12 -> 16); clamp after
+        // alignment so the baked bitmap is never larger than the source.
+        width = Math.max(1, Math.min(width, sourceWidth));
+        height = Math.max(1, Math.min(height, sourceHeight));
+    }
+
+    return {
+        width,
+        height,
+        cssWidth,
+        cssHeight,
+        devicePixelRatio: dpr,
+    };
+}
 
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 

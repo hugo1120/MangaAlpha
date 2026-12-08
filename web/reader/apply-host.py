@@ -2982,14 +2982,14 @@ export const useReaderAutoCrop = (
 
     # 13f. ReaderPage: measure the original page, bake advanced filters, and keep CSS filters for the fast path.
     reader_page = root / "src" / "features" / "reader" / "viewer" / "components" / "ReaderPage.tsx"
-    replace_exact(reader_page, "import { memo, useCallback } from 'react';", "import { memo, useCallback, useEffect, useRef, useState } from 'react';")
+    replace_exact(reader_page, "import { memo, useCallback } from 'react';", "import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';")
     replace_exact(
         reader_page,
         """import { useReaderAutoCrop } from '@/features/reader/services/ReaderAutoCropService.ts';
 import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';""",
         """import { useReaderAutoCropState } from '@/features/reader/services/ReaderAutoCropService.ts';
 import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
-import { computeTargetFilterSize, useReaderImageFilter } from '@/host/ReaderImageFilterService.ts';
+import { computeTargetFilterSize, measureSafeAreaInsets, useReaderFilterViewport, useReaderImageFilter } from '@/host/ReaderImageFilterService.ts';
 import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilterTypes.ts';""",
     )
     replace_exact(
@@ -3026,6 +3026,27 @@ import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilte
     )
     replace_exact(
         reader_page,
+        """    const isTabletWidth = MediaQuery.useIsTabletWidth();
+    const scrollbar = useReaderScrollbarStore((state) => state);""",
+        """    const isTabletWidth = MediaQuery.useIsTabletWidth();
+    const scrollbar = useReaderScrollbarStore((state) => state);
+    const viewport = useReaderFilterViewport();
+    const safeAreaOffsets = useMemo(
+        () => measureSafeAreaInsets(safeAreaInset),
+        [
+            safeAreaInset.top,
+            safeAreaInset.right,
+            safeAreaInset.bottom,
+            safeAreaInset.left,
+            viewport.width,
+            viewport.height,
+        ],
+    );
+    const horizontalOffset = (scrollbar?.ySize ?? 0) + safeAreaOffsets.horizontal;
+    const verticalOffset = (scrollbar?.xSize ?? 0) + safeAreaOffsets.vertical;""",
+    )
+    replace_exact(
+        reader_page,
         "    const updateRef = useCallback((element: HTMLElement | null) => setRef?.(pagesIndex, element), [pagesIndex, setRef]);",
         """    const updateRef = useCallback(
         (element: HTMLElement | null) => setRef?.(pagesIndex, element),
@@ -3059,11 +3080,13 @@ import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilte
               shouldStretchPage,
               readerNavBarWidth,
               0,
-              { width: window.innerWidth, height: window.innerHeight },
-              window.devicePixelRatio,
+              { width: viewport.width, height: viewport.height },
+              viewport.devicePixelRatio,
               {
                   antiMoireEnabled: mangaFilter.antiMoire.enabled,
                   dotKeep: mangaFilter.antiMoire.dotKeep,
+                  horizontalOffset,
+                  verticalOffset,
               },
           )
         : undefined;
@@ -3073,7 +3096,7 @@ import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilte
         targetWidth: target?.width ?? 1,
         targetHeight: target?.height ?? 1,
         enabled: Boolean(target),
-        priority: props.priority,
+        priority: (props.priority ?? 0) + (display || isPrimaryPage ? 100 : 0),
         autoCropPending,
     });
     const advancedActive = Boolean(target && filterResult.advancedActive);
@@ -3108,7 +3131,7 @@ import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilte
     replace_exact(
         reader_page,
         "                filter: getCustomFilterString(customFilter),",
-        """                filter: advancedActive ? '' : getCustomFilterString(customFilter),
+        """                filter: filterResult.bakedSrc ? '' : getCustomFilterString(customFilter),
                 imageRendering: pixelated ? 'pixelated' : undefined,""",
     )
 

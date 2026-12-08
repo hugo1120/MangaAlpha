@@ -8,7 +8,6 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { requestManager, type ImageRequest } from '@/lib/requests/RequestManager.ts';
-import { ReadingMode, ReaderPageScaleMode } from '@/features/reader/Reader.types.ts';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
 import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
 import {
@@ -16,6 +15,17 @@ import {
     hasActiveAdvancedFilter,
     type ReaderCustomFilterLike,
 } from '@/host/ReaderFilterTypes.ts';
+
+export {
+    MAX_TARGET_DIMENSION,
+    MAX_TARGET_PIXELS,
+    computeTargetFilterSize,
+} from '@/host/ReaderFilterTypes.ts';
+export type {
+    TargetFilterSizeOptions,
+    TargetFilterSizeResult,
+} from '@/host/ReaderFilterTypes.ts';
+
 import {
     WebGLFilterRenderer,
     type FilterRendererKind,
@@ -23,24 +33,9 @@ import {
 
 const FILTER_CACHE_LIMIT = 120;
 const FILTER_BAKE_DEBOUNCE_MS = 75;
-const MAX_TARGET_DIMENSION = 8192;
-const MAX_TARGET_PIXELS = 32_000_000;
-
-export interface TargetFilterSizeOptions {
-    /** When anti-moire is off the page should keep its original pixel size. */
-    antiMoireEnabled?: boolean;
-    /** Avoid upscaling beyond the source resolution. */
-    dotKeep?: boolean;
-    maxDimension?: number;
-}
-
-export interface TargetFilterSizeResult {
-    width: number;
-    height: number;
-    cssWidth: number;
-    cssHeight: number;
-    devicePixelRatio: number;
-}
+const FILTER_BAKE_RETRY_MS = 900;
+const FILTER_BAKE_MAX_RETRIES = 2;
+const VIEWPORT_REFRESH_DEBOUNCE_MS = 100;
 
 interface FilterCacheEntry {
     key: string;
@@ -69,6 +64,48 @@ interface InflightBake {
 const filterCache = new Map<string, FilterCacheEntry>();
 const inflightBakes = new Map<string, InflightBake>();
 
+/**
+ * Reference counts for blob URLs currently rendered by a `<img>`.
+ *
+ * LRU eviction and low-bandwidth clearing must not revoke a URL that is still
+ * on screen (scrolling a 120+ page strip would otherwise turn visible images
+ * into broken thumbnails). Pinned URLs are skipped by eviction and revoked
+ * only once their last consumer unpins them and they are no longer cached.
+ */
+const pinnedUrls = new Map<string, number>();
+
+function isPinnedUrl(url: string): boolean {
+    return (pinnedUrls.get(url) ?? 0) > 0;
+}
+
+function isCachedUrl(url: string): boolean {
+    for (const entry of filterCache.values()) {
+        if (entry.url === url) return true;
+    }
+    return false;
+}
+
+function pinUrl(url: string | undefined): void {
+    if (!url || !url.startsWith('blob:')) return;
+    pinnedUrls.set(url, (pinnedUrls.get(url) ?? 0) + 1);
+}
+
+function unpinUrl(url: string | undefined): void {
+    if (!url || !url.startsWith('blob:')) return;
+    const count = pinnedUrls.get(url);
+    if (!count) return;
+    if (count > 1) {
+        pinnedUrls.set(url, count - 1);
+        return;
+    }
+    pinnedUrls.delete(url);
+    if (!isCachedUrl(url)) URL.revokeObjectURL(url);
+}
+
+function revokeUnlessPinned(url: string): void {
+    if (!isPinnedUrl(url)) URL.revokeObjectURL(url);
+}
+
 function abortError(reason?: unknown): Error {
     if (reason instanceof Error) return reason;
     return new DOMException('Reader image filter aborted', 'AbortError');
@@ -76,157 +113,6 @@ function abortError(reason?: unknown): Error {
 
 function isAbortError(error: unknown): boolean {
     return Boolean(error && typeof error === 'object' && (error as { name?: string }).name === 'AbortError');
-}
-
-function clamp(value: number, min: number, max: number): number {
-    return Math.min(max, Math.max(min, value));
-}
-
-function roundTo8(value: number): number {
-    return Math.max(8, Math.round(value / 8) * 8);
-}
-
-function normalizeScaleMode(pageScaleMode: ReaderPageScaleMode | number | string | undefined): number {
-    if (typeof pageScaleMode === 'number') return pageScaleMode;
-    switch (pageScaleMode) {
-        case 'HEIGHT':
-            return ReaderPageScaleMode.HEIGHT;
-        case 'SCREEN':
-            return ReaderPageScaleMode.SCREEN;
-        case 'ORIGINAL':
-            return ReaderPageScaleMode.ORIGINAL;
-        default:
-            return ReaderPageScaleMode.WIDTH;
-    }
-}
-
-function normalizeReadingMode(readingMode: ReadingMode | number | string | undefined): number {
-    if (typeof readingMode === 'number') return readingMode;
-    switch (readingMode) {
-        case 'DOUBLE_PAGE':
-            return ReadingMode.DOUBLE_PAGE;
-        case 'CONTINUOUS_VERTICAL':
-            return ReadingMode.CONTINUOUS_VERTICAL;
-        case 'CONTINUOUS_HORIZONTAL':
-            return ReadingMode.CONTINUOUS_HORIZONTAL;
-        case 'WEBTOON':
-            return ReadingMode.WEBTOON;
-        default:
-            return ReadingMode.SINGLE_PAGE;
-    }
-}
-
-/**
- * Computes the pixel size of the baked page. The page is sized exactly like
- * the CSS placeholder (reader width, double page slot, nav bar and safe area
- * insets) and then multiplied by a capped device pixel ratio.
- */
-export function computeTargetFilterSize(
-    origWidth: number,
-    origHeight: number,
-    pageScaleMode: ReaderPageScaleMode | number | string | undefined,
-    readingMode: ReadingMode | number | string | undefined,
-    doublePage: boolean,
-    readerWidth: { value: number; enabled: boolean } | number | undefined,
-    shouldStretchPage: boolean,
-    readerNavBarWidth: number,
-    safeAreaInset: number,
-    viewport: { width: number; height: number },
-    devicePixelRatio: number,
-    options: TargetFilterSizeOptions = {},
-): TargetFilterSizeResult {
-    const sourceWidth = Math.max(1, Math.round(origWidth || 1));
-    const sourceHeight = Math.max(1, Math.round(origHeight || 1));
-    const dpr = clamp(Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1, 1, 2.5);
-
-    if (options.antiMoireEnabled === false) {
-        return {
-            width: sourceWidth,
-            height: sourceHeight,
-            cssWidth: sourceWidth,
-            cssHeight: sourceHeight,
-            devicePixelRatio: dpr,
-        };
-    }
-
-    const safeArea = Math.max(0, safeAreaInset || 0);
-    const navBar = Math.max(0, readerNavBarWidth || 0);
-    const viewportWidth = Math.max(1, viewport?.width || sourceWidth);
-    const viewportHeight = Math.max(1, viewport?.height || sourceHeight);
-    const availableWidth = Math.max(1, viewportWidth - navBar - safeArea * 2);
-    const availableHeight = Math.max(1, viewportHeight - safeArea * 2);
-
-    const widthSetting =
-        typeof readerWidth === 'number'
-            ? { value: readerWidth, enabled: true }
-            : readerWidth ?? { value: 100, enabled: false };
-    const widthFraction = clamp(
-        shouldStretchPage ? 1 : widthSetting.enabled ? widthSetting.value / 100 : 1,
-        0.1,
-        1,
-    );
-
-    const scaleMode = normalizeScaleMode(pageScaleMode);
-    const mode = normalizeReadingMode(readingMode);
-    const isVertical = mode === ReadingMode.CONTINUOUS_VERTICAL || mode === ReadingMode.WEBTOON;
-    const aspectRatio = sourceWidth / sourceHeight;
-    const slotWidth = doublePage && !isVertical ? availableWidth / 2 : availableWidth;
-
-    let cssWidth = slotWidth * widthFraction;
-    let cssHeight = cssWidth / aspectRatio;
-
-    if (isVertical) {
-        cssHeight = cssWidth / aspectRatio;
-    } else if (scaleMode === ReaderPageScaleMode.ORIGINAL) {
-        cssWidth = sourceWidth / dpr;
-        cssHeight = sourceHeight / dpr;
-    } else if (scaleMode === ReaderPageScaleMode.HEIGHT) {
-        cssHeight = availableHeight;
-        cssWidth = cssHeight * aspectRatio;
-        if (cssWidth > slotWidth) {
-            const scale = slotWidth / cssWidth;
-            cssWidth *= scale;
-            cssHeight *= scale;
-        }
-    } else if (scaleMode === ReaderPageScaleMode.SCREEN) {
-        const scale = Math.min(slotWidth / cssWidth, availableHeight / cssHeight, 1);
-        cssWidth *= scale;
-        cssHeight *= scale;
-    }
-
-    let targetWidth = cssWidth * dpr;
-    let targetHeight = cssHeight * dpr;
-
-    if (scaleMode === ReaderPageScaleMode.ORIGINAL && !isVertical) {
-        targetWidth = sourceWidth;
-        targetHeight = sourceHeight;
-    }
-
-    const maxDimension = Math.max(512, options.maxDimension ?? MAX_TARGET_DIMENSION);
-    if (targetWidth > maxDimension || targetHeight > maxDimension) {
-        const scale = Math.min(maxDimension / targetWidth, maxDimension / targetHeight);
-        targetWidth *= scale;
-        targetHeight *= scale;
-    }
-    const pixelScale = Math.min(1, Math.sqrt(MAX_TARGET_PIXELS / (targetWidth * targetHeight)));
-    if (pixelScale < 1) {
-        targetWidth *= pixelScale;
-        targetHeight *= pixelScale;
-    }
-
-    if (options.dotKeep) {
-        const scale = Math.min(1, sourceWidth / targetWidth, sourceHeight / targetHeight);
-        targetWidth *= scale;
-        targetHeight *= scale;
-    }
-
-    return {
-        width: roundTo8(targetWidth),
-        height: roundTo8(targetHeight),
-        cssWidth,
-        cssHeight,
-        devicePixelRatio: dpr,
-    };
 }
 
 export function buildFilterCacheKey(
@@ -253,12 +139,21 @@ function touchFilterCache(key: string): FilterCacheEntry | undefined {
 function putFilterCache(entry: FilterCacheEntry): void {
     const previous = filterCache.get(entry.key);
     if (previous && previous.url !== entry.url) {
-        URL.revokeObjectURL(previous.url);
+        revokeUnlessPinned(previous.url);
     }
     filterCache.delete(entry.key);
     filterCache.set(entry.key, entry);
     while (filterCache.size > FILTER_CACHE_LIMIT) {
-        const oldestKey = filterCache.keys().next().value as string | undefined;
+        // Never evict a URL that is still mounted in an <img>. If every entry
+        // is pinned the cache may briefly exceed the soft limit; those entries
+        // are revoked by `unpinUrl` as soon as the visible pages move on.
+        let oldestKey: string | undefined;
+        for (const [key, value] of filterCache) {
+            if (!isPinnedUrl(value.url)) {
+                oldestKey = key;
+                break;
+            }
+        }
         if (oldestKey === undefined) break;
         const oldest = filterCache.get(oldestKey);
         filterCache.delete(oldestKey);
@@ -269,7 +164,10 @@ function putFilterCache(entry: FilterCacheEntry): void {
 /** Low-bandwidth mode changes the page URL, so every baked page is stale. */
 export function clearReaderImageFilterCache(): void {
     for (const entry of filterCache.values()) {
-        URL.revokeObjectURL(entry.url);
+        // Pinned URLs are still rendered; mark them evicted by removing them
+        // from the cache now and let `unpinUrl` revoke them once React has
+        // swapped the <img> `src`.
+        revokeUnlessPinned(entry.url);
     }
     filterCache.clear();
     for (const bake of inflightBakes.values()) {
@@ -570,8 +468,12 @@ export function useReaderImageFilter(options: UseReaderImageFilterOptions): UseR
         if (peekFilterCache(cacheKey)) return;
         let cancelled = false;
         const controller = new AbortController();
+        let retries = 0;
+        let retryTimer: number | undefined;
         setPending(true);
-        const timer = window.setTimeout(() => {
+
+        const start = () => {
+            if (cancelled) return;
             requestFilterBake(
                 cacheKey,
                 resolvedSrc,
@@ -589,14 +491,25 @@ export function useReaderImageFilter(options: UseReaderImageFilterOptions): UseR
                 },
                 (error) => {
                     if (cancelled || isAbortError(error)) return;
+                    // Transient GPU/network blips should not leave the page
+                    // permanently stuck on the CSS fast path. Retry with a
+                    // short backoff, then give up until the inputs change.
+                    if (retries < FILTER_BAKE_MAX_RETRIES) {
+                        retries += 1;
+                        retryTimer = window.setTimeout(start, FILTER_BAKE_RETRY_MS * retries);
+                        return;
+                    }
                     setPending(false);
                 },
             );
-        }, FILTER_BAKE_DEBOUNCE_MS);
+        };
+
+        const timer = window.setTimeout(start, FILTER_BAKE_DEBOUNCE_MS);
 
         return () => {
             cancelled = true;
             window.clearTimeout(timer);
+            if (retryTimer !== undefined) window.clearTimeout(retryTimer);
             controller.abort(abortError('Reader page filter re-requested'));
         };
     }, [active, autoCropPending, cacheKey, resolvedSrc, signature, targetWidth, targetHeight]);
@@ -606,16 +519,23 @@ export function useReaderImageFilter(options: UseReaderImageFilterOptions): UseR
         updateInflightPriority(cacheKey, priority);
     }, [active, cacheKey, priority]);
 
+    const cachedNow = active ? peekFilterCache(cacheKey) : undefined;
+    const retained =
+        active && display && display.source === resolvedSrc && peekFilterCache(display.key)?.url === display.url
+            ? display.url
+            : undefined;
+    const bakedSrc = cachedNow?.url ?? retained;
+
+    useEffect(() => {
+        if (!bakedSrc) return undefined;
+        pinUrl(bakedSrc);
+        return () => unpinUrl(bakedSrc);
+    }, [bakedSrc]);
+
     if (!active) {
         return { src: resolvedSrc, bakedSrc: undefined, advancedActive: false, pending: false, renderer: null };
     }
 
-    const cachedNow = peekFilterCache(cacheKey);
-    const retained =
-        display && display.source === resolvedSrc && peekFilterCache(display.key)?.url === display.url
-            ? display.url
-            : undefined;
-    const bakedSrc = cachedNow?.url ?? retained;
     return {
         src: bakedSrc ?? resolvedSrc,
         bakedSrc,
@@ -623,4 +543,153 @@ export function useReaderImageFilter(options: UseReaderImageFilterOptions): UseR
         pending,
         renderer: cachedNow?.renderer ?? renderer,
     };
+}
+
+export interface ReaderFilterViewport {
+    width: number;
+    height: number;
+    devicePixelRatio: number;
+}
+
+let viewportMetrics: ReaderFilterViewport | undefined;
+let viewportRefreshTimer: number | undefined;
+let viewportDprQuery: MediaQueryList | undefined;
+let viewportListening = false;
+const viewportSubscribers = new Set<(metrics: ReaderFilterViewport) => void>();
+
+function readViewportMetrics(): ReaderFilterViewport {
+    if (typeof window === 'undefined') {
+        return { width: 1, height: 1, devicePixelRatio: 1 };
+    }
+    return {
+        width: Math.max(1, window.innerWidth),
+        height: Math.max(1, window.innerHeight),
+        devicePixelRatio: window.devicePixelRatio || 1,
+    };
+}
+
+function publishViewportMetrics(): void {
+    viewportMetrics = readViewportMetrics();
+    for (const subscriber of viewportSubscribers) subscriber(viewportMetrics);
+}
+
+function scheduleViewportRefresh(): void {
+    if (typeof window === 'undefined') return;
+    window.clearTimeout(viewportRefreshTimer);
+    viewportRefreshTimer = window.setTimeout(publishViewportMetrics, VIEWPORT_REFRESH_DEBOUNCE_MS);
+}
+
+function watchViewportDpr(): void {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    viewportDprQuery?.removeEventListener?.('change', handleViewportDprChange);
+    viewportDprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    viewportDprQuery.addEventListener?.('change', handleViewportDprChange);
+}
+
+function handleViewportDprChange(): void {
+    scheduleViewportRefresh();
+    watchViewportDpr();
+}
+
+function startViewportListening(): void {
+    if (viewportListening || typeof window === 'undefined') return;
+    viewportListening = true;
+    window.addEventListener('resize', scheduleViewportRefresh);
+    window.addEventListener('orientationchange', scheduleViewportRefresh);
+    window.visualViewport?.addEventListener('resize', scheduleViewportRefresh);
+    watchViewportDpr();
+}
+
+function stopViewportListening(): void {
+    if (!viewportListening || typeof window === 'undefined') return;
+    viewportListening = false;
+    window.removeEventListener('resize', scheduleViewportRefresh);
+    window.removeEventListener('orientationchange', scheduleViewportRefresh);
+    window.visualViewport?.removeEventListener('resize', scheduleViewportRefresh);
+    viewportDprQuery?.removeEventListener?.('change', handleViewportDprChange);
+    viewportDprQuery = undefined;
+    window.clearTimeout(viewportRefreshTimer);
+    viewportRefreshTimer = undefined;
+}
+
+/**
+ * Debounced, shared viewport/DPR metrics. All mounted pages subscribe to a
+ * single set of listeners so a 120-page strip does not register 120 resize
+ * handlers. Re-baking is triggered 100ms after the browser settles.
+ */
+export function useReaderFilterViewport(): ReaderFilterViewport {
+    const [metrics, setMetrics] = useState<ReaderFilterViewport>(
+        () => viewportMetrics ?? readViewportMetrics(),
+    );
+    useEffect(() => {
+        const update = (next: ReaderFilterViewport) => setMetrics(next);
+        viewportSubscribers.add(update);
+        startViewportListening();
+        const current = viewportMetrics ?? readViewportMetrics();
+        viewportMetrics = current;
+        setMetrics(current);
+        return () => {
+            viewportSubscribers.delete(update);
+            if (viewportSubscribers.size === 0) stopViewportListening();
+        };
+    }, []);
+    return metrics;
+}
+
+export interface SafeAreaFlags {
+    top?: boolean;
+    right?: boolean;
+    bottom?: boolean;
+    left?: boolean;
+}
+
+export interface SafeAreaOffsets {
+    horizontal: number;
+    vertical: number;
+}
+
+/**
+ * Resolves the CSS `env(safe-area-inset-*)` values that upstream
+ * `getSafeAreaInsets()` enables into numeric CSS pixels for the bake budget.
+ * Results are cached per viewport size so a 120-page strip performs one probe
+ * instead of one layout-forcing probe per mounted page.
+ */
+let safeAreaCacheKey = '';
+let safeAreaCache: SafeAreaOffsets = { horizontal: 0, vertical: 0 };
+
+export function measureSafeAreaInsets(flags: SafeAreaFlags | undefined): SafeAreaOffsets {
+    if (!flags || typeof document === 'undefined' || !document.body) {
+        return { horizontal: 0, vertical: 0 };
+    }
+    if (!flags.top && !flags.right && !flags.bottom && !flags.left) {
+        return { horizontal: 0, vertical: 0 };
+    }
+    const viewportKey =
+        typeof window === 'undefined' ? '' : `${window.innerWidth}x${window.innerHeight}`;
+    const cacheKey = `${Number(Boolean(flags.top))}${Number(Boolean(flags.right))}${Number(
+        Boolean(flags.bottom),
+    )}${Number(Boolean(flags.left))}|${viewportKey}`;
+    if (cacheKey === safeAreaCacheKey) return safeAreaCache;
+    const probe = document.createElement('div');
+    probe.setAttribute('aria-hidden', 'true');
+    probe.style.cssText =
+        'position:fixed;left:-9999px;top:-9999px;width:0;height:0;visibility:hidden;pointer-events:none;';
+    probe.style.paddingTop = flags.top ? 'env(safe-area-inset-top, 0px)' : '0px';
+    probe.style.paddingRight = flags.right ? 'env(safe-area-inset-right, 0px)' : '0px';
+    probe.style.paddingBottom = flags.bottom ? 'env(safe-area-inset-bottom, 0px)' : '0px';
+    probe.style.paddingLeft = flags.left ? 'env(safe-area-inset-left, 0px)' : '0px';
+    document.body.appendChild(probe);
+    const computed = getComputedStyle(probe);
+    const read = (value: string) => {
+        const numeric = parseFloat(value);
+        return Number.isFinite(numeric) ? Math.max(0, numeric) : 0;
+    };
+    const top = read(computed.paddingTop);
+    const right = read(computed.paddingRight);
+    const bottom = read(computed.paddingBottom);
+    const left = read(computed.paddingLeft);
+    probe.remove();
+    safeAreaCacheKey = cacheKey;
+    safeAreaCache = { horizontal: right + left, vertical: top + bottom };
+    return safeAreaCache;
 }

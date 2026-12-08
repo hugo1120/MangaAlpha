@@ -41,6 +41,11 @@ def main() -> None:
     shutil.copy2(host_dir / "host" / "ReaderSwipeGesture.ts", target_host_dir / "ReaderSwipeGesture.ts")
     shutil.copy2(host_dir / "host" / "StreamingLoadStatus.tsx", target_host_dir / "StreamingLoadStatus.tsx")
     shutil.copy2(host_dir / "host" / "LowBandwidthSetting.tsx", target_host_dir / "LowBandwidthSetting.tsx")
+    shutil.copy2(host_dir / "host" / "ReaderFilterTypes.ts", target_host_dir / "ReaderFilterTypes.ts")
+    shutil.copy2(host_dir / "host" / "WebGLFilterRenderer.ts", target_host_dir / "WebGLFilterRenderer.ts")
+    shutil.copy2(host_dir / "host" / "ReaderImageFilterService.ts", target_host_dir / "ReaderImageFilterService.ts")
+    shutil.copy2(host_dir / "host" / "MangaFilterSettings.tsx", target_host_dir / "MangaFilterSettings.tsx")
+    shutil.copy2(host_dir / "host" / "ReaderFilterQuickControl.tsx", target_host_dir / "ReaderFilterQuickControl.tsx")
     shutil.copy2(host_dir / "host" / "KomgaReaderApp.tsx", root / "src" / "App.tsx")
 
     # 2. Relax Node engine constraint & simplify build script in package.json
@@ -129,7 +134,7 @@ export default defineConfig(() => ({
     background_script_start = html_text.index("        <script>\n            const backgroundColor =")
     background_script_end = html_text.index("        </script>\n", background_script_start) + len("        </script>\n")
     html_text = html_text[:background_script_start] + html_text[background_script_end:]
-    idx_html.write_text(html_text, encoding="utf-8")
+    idx_html.write_text(html_text, encoding="utf-8", newline="\n")
 
     # 4b. Default localization to Simplified Chinese (zh-Hans) and await catalog before initial render
     i18n_ts = root / "src" / "i18n" / "index.ts"
@@ -1988,7 +1993,48 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
         "{isVisible && !!isLoading && <PageLoadProgress src={src} small={small} />}",
     )
 
+    replace_exact(
+        spinner_img,
+        """    retryKeyPrefix?: string;
+
+    ref?: Ref<HTMLImageElement | HTMLDivElement | null>;""",
+        """    retryKeyPrefix?: string;
+    overrideSrc?: string;
+    onSourceDimensions?: (src: string, width: number, height: number) => void;
+
+    ref?: Ref<HTMLImageElement | HTMLDivElement | null>;""",
+    )
     replace_exact(spinner_img, "        src,\n        alt,", "        src: originalSrc,\n        alt,")
+    replace_exact(
+        spinner_img,
+        "        priority,\n        retryKeyPrefix,",
+        "        priority,\n        retryKeyPrefix,\n        overrideSrc,\n        onSourceDimensions,",
+    )
+    replace_exact(
+        spinner_img,
+        "    const [imageSourceUrl, setImageSourceUrl] = useState<string>();",
+        """    const [resolvedImage, setResolvedImage] = useState<{ src: string; url: string }>();
+    const imageSourceUrl = resolvedImage?.src === src ? resolvedImage.url : undefined;""",
+    )
+    replace_exact(
+        spinner_img,
+        "                setImageSourceUrl(image);",
+        "                setResolvedImage({ src, url: image });",
+    )
+    replace_exact(
+        spinner_img,
+        "                    src={imageSourceUrl}",
+        """                    src={overrideSrc ?? imageSourceUrl}
+                    onLoad={(event) => {
+                        if (!overrideSrc && imageSourceUrl && event.currentTarget.naturalWidth > 0) {
+                            onSourceDimensions?.(
+                                src,
+                                event.currentTarget.naturalWidth,
+                                event.currentTarget.naturalHeight,
+                            );
+                        }
+                    }}""",
+    )
     replace_exact(
         spinner_img,
         "    const { t } = useLingui();",
@@ -2776,6 +2822,614 @@ export const useReaderAutoCrop = (
             activeImageRequestRef.current?.updatePriority?.(priority);
         }
     }, [priority]);""",
+    )
+    # 13. Manga anti-moire / advanced image filters (host modules copied in step 1)
+    # 13a. Reader setting types: move "customFilter" from global to per-series scope and add "mangaFilter".
+    reader_types = root / "src" / "features" / "reader" / "Reader.types.ts"
+    replace_exact(
+        reader_types,
+        "import type { NavbarContextType } from '@/features/navigation-bar/NavigationBar.types.ts';",
+        """import type { NavbarContextType } from '@/features/navigation-bar/NavigationBar.types.ts';
+import type { ReaderMangaFilter } from '@/host/ReaderFilterTypes.ts';""",
+    )
+    replace_exact(
+        reader_types,
+        """    sepia: boolean;
+    grayscale: boolean;
+    invert: boolean;
+}""",
+        """    sepia: boolean;
+    grayscale: boolean;
+    invert: boolean;
+    mangaFilter: ReaderMangaFilter;
+}""",
+    )
+    replace_exact(reader_types, "    customFilter: ReaderCustomFilter;\n", "")
+    replace_exact(
+        reader_types,
+        """    shouldCropBorders: boolean;
+}""",
+        """    shouldCropBorders: boolean;
+    customFilter: ReaderCustomFilter;
+}""",
+    )
+
+    # 13b. Defaults: custom filter is no longer a global-only setting.
+    reader_consts = root / "src/features/reader/settings/ReaderSettings.constants.tsx"
+    replace_exact(
+        reader_consts,
+        "import { ScrollDirection } from '@/base/Base.types';",
+        """import { ScrollDirection } from '@/base/Base.types';
+import { DEFAULT_MANGA_FILTER } from '@/host/ReaderFilterTypes.ts';""",
+    )
+    replace_exact(reader_consts, "    customFilter: undefined,\n", "")
+    replace_exact(
+        reader_consts,
+        """        sepia: false,
+        grayscale: false,
+        invert: false,
+    },
+    pageGap: PAGE_GAP.default,""",
+        """        sepia: false,
+        grayscale: false,
+        invert: false,
+        mangaFilter: DEFAULT_MANGA_FILTER,
+    },
+    pageGap: PAGE_GAP.default,""",
+    )
+
+    # 13c. Metadata conversion and constraints for mangaFilter + legacy records.
+    metadata_consts = root / "src/features/metadata/Metadata.constants.ts"
+    replace_exact(
+        metadata_consts,
+        "import { DEFAULT_CATEGORY_METADATA } from '@/features/category/services/CategoryMetadata.ts';",
+        """import { DEFAULT_CATEGORY_METADATA } from '@/features/category/services/CategoryMetadata.ts';
+import { sanitizeMangaFilter } from '@/host/ReaderFilterTypes.ts';""",
+    )
+    replace_exact(
+        metadata_consts,
+        "        convert: convertToObject<ReaderCustomFilter>,",
+        """        convert: (value: string, defaultValue: ReaderCustomFilter): ReaderCustomFilter => {
+            const merged = convertToObject<ReaderCustomFilter>(value, defaultValue);
+            return {
+                ...merged,
+                mangaFilter: sanitizeMangaFilter(merged.mangaFilter),
+            };
+        },""",
+    )
+    replace_exact(
+        metadata_consts,
+        """                    alpha: coerceIn(value.rgba.value.alpha, CUSTOM_FILTER.rgba.alpha.min, CUSTOM_FILTER.rgba.alpha.max),
+                },
+            },
+        }),""",
+        """                    alpha: coerceIn(value.rgba.value.alpha, CUSTOM_FILTER.rgba.alpha.min, CUSTOM_FILTER.rgba.alpha.max),
+                },
+            },
+            mangaFilter: sanitizeMangaFilter(value.mangaFilter),
+        }),""",
+    )
+
+    # 13d. Unwrap the per-series `{value,isDefault}` customFilter wrapper.
+    reader_screen = root / "src" / "features" / "reader" / "screens" / "Reader.tsx"
+    replace_exact(
+        reader_screen,
+        """        invertColors: state.customFilter.invert,
+        applySepia: state.customFilter.sepia,
+        applyGrayscale: state.customFilter.grayscale,""",
+        """        invertColors: state.customFilter.value.invert,
+        applySepia: state.customFilter.value.sepia,
+        applyGrayscale: state.customFilter.value.grayscale,""",
+    )
+    replace_exact(
+        root / "src/features/reader/filters/ReaderRGBAFilter.tsx",
+        "    } = useReaderSettingsStore((state) => state.customFilter.rgba);",
+        "    } = useReaderSettingsStore((state) => state.customFilter.value.rgba);",
+    )
+    replace_exact(
+        root / "src/features/reader/viewer/ReaderViewer.tsx",
+        "        customFilter: state.customFilter,",
+        "        customFilter: state.customFilter.value,",
+    )
+
+    # 13e. Auto crop service exposes whether a crop is still in flight so filters wait for the cropped pixels.
+    auto_crop = root / "src" / "features" / "reader" / "services" / "ReaderAutoCropService.ts"
+    replace_exact(
+        auto_crop,
+        """export const useReaderAutoCrop = (
+    src: string | undefined,
+    enabled: boolean,
+    priority?: QueuePriority,
+): string | undefined => {""",
+        """export const useReaderAutoCropState = (
+    src: string | undefined,
+    enabled: boolean,
+    priority?: QueuePriority,
+): { src: string | undefined; pending: boolean } => {""",
+    )
+    replace_exact(
+        auto_crop,
+        """    if (!src || !enabled) {
+        return src;
+    }
+
+    const isCurrentCrop =
+        cropState !== undefined &&
+        cropState.src === src &&
+        cropState.generation === generation &&
+        (prevSrc === undefined || prevSrc === src);
+    return (isCurrentCrop ? cropState.url : cachedUrl) ?? src;
+};""",
+        """    if (!src || !enabled) {
+        return { src, pending: false };
+    }
+
+    const isCurrentCrop =
+        cropState !== undefined &&
+        cropState.src === src &&
+        cropState.generation === generation &&
+        (prevSrc === undefined || prevSrc === src);
+    const resolvedCropSrc = (isCurrentCrop ? cropState.url : cachedUrl) ?? src;
+    return { src: resolvedCropSrc, pending: !cachedUrl && !isCurrentCrop };
+};
+
+export const useReaderAutoCrop = (
+    src: string | undefined,
+    enabled: boolean,
+    priority?: QueuePriority,
+): string | undefined => useReaderAutoCropState(src, enabled, priority).src;""",
+    )
+
+    # 13f. ReaderPage: measure the original page, bake advanced filters, and keep CSS filters for the fast path.
+    reader_page = root / "src" / "features" / "reader" / "viewer" / "components" / "ReaderPage.tsx"
+    replace_exact(reader_page, "import { memo, useCallback } from 'react';", "import { memo, useCallback, useEffect, useRef, useState } from 'react';")
+    replace_exact(
+        reader_page,
+        """import { useReaderAutoCrop } from '@/features/reader/services/ReaderAutoCropService.ts';
+import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';""",
+        """import { useReaderAutoCropState } from '@/features/reader/services/ReaderAutoCropService.ts';
+import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
+import { computeTargetFilterSize, useReaderImageFilter } from '@/host/ReaderImageFilterService.ts';
+import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilterTypes.ts';""",
+    )
+    replace_exact(
+        reader_page,
+        """                case 'rgba':
+                    return '';""",
+        """                case 'rgba':
+                case 'mangaFilter':
+                    return '';""",
+    )
+    replace_exact(
+        reader_page,
+        """    const { src } = props;
+    const resolvedSrc = useReaderPageURL(src);
+    const shouldCropBorders = useReaderSettingsStore((state) => state.shouldCropBorders.value);
+    const autoCroppedSrc = useReaderAutoCrop(
+        resolvedSrc,
+        Boolean(shouldCropBorders && (shouldLoad || isLoaded)),
+        props.priority,
+    );""",
+        """    const { src } = props;
+    const resolvedSrc = useReaderPageURL(src);
+    const shouldCropBorders = useReaderSettingsStore((state) => state.shouldCropBorders.value);
+    const { src: autoCroppedSrc, pending: autoCropPending } = useReaderAutoCropState(
+        resolvedSrc,
+        Boolean(shouldCropBorders && (shouldLoad || isLoaded)),
+        props.priority,
+    );
+    const baseSrc = autoCroppedSrc ?? resolvedSrc;
+    const mangaFilter = sanitizeMangaFilter(customFilter.mangaFilter);
+    const advancedFilterEnabled = hasActiveAdvancedFilter(mangaFilter);
+    const [sourceSize, setSourceSize] = useState<{ src: string; width: number; height: number }>();
+    const imgElementRef = useRef<HTMLImageElement | null>(null);""",
+    )
+    replace_exact(
+        reader_page,
+        "    const updateRef = useCallback((element: HTMLElement | null) => setRef?.(pagesIndex, element), [pagesIndex, setRef]);",
+        """    const updateRef = useCallback(
+        (element: HTMLElement | null) => setRef?.(pagesIndex, element),
+        [pagesIndex, setRef],
+    );
+    const composedImgRef = useCallback(
+        (element: HTMLElement | null) => {
+            imgElementRef.current = element instanceof HTMLImageElement ? element : null;
+            updateRef(element);
+        },
+        [updateRef],
+    );
+
+    const handleSourceDimensions = useCallback((loadedSrc: string, width: number, height: number) => {
+        setSourceSize((prev) =>
+            prev?.src === loadedSrc && prev.width === width && prev.height === height
+                ? prev
+                : { src: loadedSrc, width, height },
+        );
+    }, []);
+
+    const measuredSource = sourceSize?.src === baseSrc ? sourceSize : undefined;
+    const target = measuredSource
+        ? computeTargetFilterSize(
+              measuredSource.width,
+              measuredSource.height,
+              pageScaleMode,
+              readingMode,
+              doublePage,
+              readerWidth,
+              shouldStretchPage,
+              readerNavBarWidth,
+              0,
+              { width: window.innerWidth, height: window.innerHeight },
+              window.devicePixelRatio,
+              {
+                  antiMoireEnabled: mangaFilter.antiMoire.enabled,
+                  dotKeep: mangaFilter.antiMoire.dotKeep,
+              },
+          )
+        : undefined;
+    const filterResult = useReaderImageFilter({
+        src: baseSrc,
+        customFilter,
+        targetWidth: target?.width ?? 1,
+        targetHeight: target?.height ?? 1,
+        enabled: Boolean(target),
+        priority: props.priority,
+        autoCropPending,
+    });
+    const advancedActive = Boolean(target && filterResult.advancedActive);
+    const overrideSrc = advancedActive ? filterResult.bakedSrc : undefined;
+
+    useEffect(() => {
+        const image = imgElementRef.current;
+        if (!advancedFilterEnabled || !isLoaded || !image || overrideSrc) {
+            return;
+        }
+        if (sourceSize?.src === baseSrc || !image.complete || !image.currentSrc) {
+            return;
+        }
+        const { naturalWidth: width, naturalHeight: height } = image;
+        if (width > 0 && height > 0) {
+            setSourceSize({ src: baseSrc, width, height });
+        }
+    }, [advancedFilterEnabled, baseSrc, isLoaded, overrideSrc, sourceSize]);
+
+    const pixelated =
+        advancedActive &&
+        mangaFilter.antiMoire.dotKeep &&
+        Math.abs((target?.width ?? 0) - (measuredSource?.width ?? 0)) <= 8 &&
+        Math.abs((target?.height ?? 0) - (measuredSource?.height ?? 0)) <= 8;""",
+    )
+    replace_exact(
+        reader_page,
+        "            src={autoCroppedSrc ?? resolvedSrc}",
+        "            src={baseSrc}\n            overrideSrc={overrideSrc}\n            onSourceDimensions={handleSourceDimensions}",
+    )
+    replace_exact(reader_page, "            ref={updateRef}", "            ref={composedImgRef}")
+    replace_exact(
+        reader_page,
+        "                filter: getCustomFilterString(customFilter),",
+        """                filter: advancedActive ? '' : getCustomFilterString(customFilter),
+                imageRendering: pixelated ? 'pixelated' : undefined,""",
+    )
+
+    # 13g. Filter settings pane: advanced controls plus the existing basic CSS controls, scoped per series.
+    filter_settings = root / "src/features/reader/filters/settings/ReaderFilterSettings.tsx"
+    filter_settings.write_text(
+        """/*
+ * Copyright (C) Contributors to the Suwayomi project
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import Divider from '@mui/material/Divider';
+import Stack from '@mui/material/Stack';
+import { ReaderSettingBrightness } from '@/features/reader/filters/settings/components/ReaderSettingBrightness.tsx';
+import { ReaderSettingContrast } from '@/features/reader/filters/settings/components/ReaderSettingContrast.tsx';
+import { ReaderSettingSaturate } from '@/features/reader/filters/settings/components/ReaderSettingSaturate.tsx';
+import { ReaderSettingHue } from '@/features/reader/filters/settings/components/ReaderSettingHue.tsx';
+import { ReaderSettingRGBA } from '@/features/reader/filters/settings/components/ReaderSettingRGBA.tsx';
+import { ReaderSettingSepia } from '@/features/reader/filters/settings/components/ReaderSettingSepia.tsx';
+import { ReaderSettingGrayscale } from '@/features/reader/filters/settings/components/ReaderSettingGrayscale.tsx';
+import { ReaderSettingInvert } from '@/features/reader/filters/settings/components/ReaderSettingInvert.tsx';
+import type { ReaderSettingsTypeProps } from '@/features/reader/Reader.types.ts';
+import { DEFAULT_READER_SETTINGS } from '@/features/reader/settings/ReaderSettings.constants.tsx';
+import { MangaFilterSettings } from '@/host/MangaFilterSettings.tsx';
+import { ResetButton } from '@/base/components/buttons/ResetButton.tsx';
+
+export const ReaderFilterSettings = ({
+    settings: { customFilter: customFilterSetting },
+    updateSetting,
+    onDefault,
+    setTransparent,
+    isDefaultable,
+}: ReaderSettingsTypeProps) => {
+    const customFilter = customFilterSetting.value;
+    const update = (value: any, commit?: boolean) => {
+        updateSetting('customFilter', value, commit);
+        setTransparent?.(commit === undefined ? false : !commit);
+    };
+    const isGlobalDefault = !isDefaultable;
+    const reset = isGlobalDefault
+        ? () => updateSetting('customFilter', DEFAULT_READER_SETTINGS.customFilter, true, true)
+        : () => onDefault?.('customFilter');
+
+    return (
+        <Stack sx={{ gap: 2 }}>
+            <MangaFilterSettings
+                customFilter={customFilter}
+                update={update}
+                isGlobalDefault={isGlobalDefault}
+                isDefault={customFilterSetting.isDefault}
+                onFollowGlobal={onDefault ? () => onDefault('customFilter') : undefined}
+                onMakeGlobal={() => updateSetting('customFilter', customFilter, true, true)}
+            />
+            <Divider />
+            <ReaderSettingBrightness
+                brightness={customFilter.brightness}
+                updateSetting={(key, value, commit) =>
+                    update(
+                        {
+                            ...customFilter,
+                            [key]: value,
+                        },
+                        commit,
+                    )
+                }
+            />
+            <ReaderSettingContrast
+                contrast={customFilter.contrast}
+                updateSetting={(key, value, commit) =>
+                    update(
+                        {
+                            ...customFilter,
+                            [key]: value,
+                        },
+                        commit,
+                    )
+                }
+            />
+            <ReaderSettingSaturate
+                saturate={customFilter.saturate}
+                updateSetting={(key, value, commit) =>
+                    update(
+                        {
+                            ...customFilter,
+                            [key]: value,
+                        },
+                        commit,
+                    )
+                }
+            />
+            <ReaderSettingHue
+                hue={customFilter.hue}
+                updateSetting={(key, value, commit) =>
+                    update(
+                        {
+                            ...customFilter,
+                            [key]: value,
+                        },
+                        commit,
+                    )
+                }
+            />
+            <ReaderSettingRGBA
+                rgba={customFilter.rgba}
+                updateSetting={(key, value, commit) =>
+                    update(
+                        {
+                            ...customFilter,
+                            [key]: value,
+                        },
+                        commit,
+                    )
+                }
+            />
+            <ReaderSettingSepia
+                sepia={customFilter.sepia}
+                updateSetting={(value) =>
+                    update({
+                        ...customFilter,
+                        sepia: value,
+                    })
+                }
+            />
+            <ReaderSettingGrayscale
+                grayscale={customFilter.grayscale}
+                updateSetting={(value) =>
+                    update({
+                        ...customFilter,
+                        grayscale: value,
+                    })
+                }
+            />
+            <ReaderSettingInvert
+                invert={customFilter.invert}
+                updateSetting={(value) =>
+                    update({
+                        ...customFilter,
+                        invert: value,
+                    })
+                }
+            />
+            <Stack sx={{ alignItems: 'end' }}>
+                <ResetButton onClick={reset} variant="outlined" />
+            </Stack>
+        </Stack>
+    );
+};
+""",
+        encoding="utf-8",
+    )
+
+    # 13h. The filter tab is defaultable per series, including on the global defaults screen.
+    replace_exact(
+        root / "src/features/reader/settings/components/ReaderSettingsTabs.tsx",
+        """                                    <ReaderFilterSettings
+                                        settings={settings}
+                                        updateSetting={(...args) => updateSetting(...args)}
+                                        isDefaultable""",
+        """                                    <ReaderFilterSettings
+                                        settings={settings}
+                                        updateSetting={(...args) => updateSetting(...args)}
+                                        // @ts-expect-error - TS2322: Type boolean is not assignable to type true
+                                        isDefaultable={!areDefaultSettings}""",
+    )
+
+    # 13i. Allow the overlay to open the settings dialog on a specific tab (quick filter entry point).
+    replace_exact(
+        root / "src/features/reader/overlay/ReaderOverlay.types.ts",
+        "    openSettings: () => void;",
+        "    openSettings: (tab?: number) => void;",
+    )
+    reader_overlay_screen = root / "src/features/reader/overlay/ReaderOverlay.tsx"
+    replace_exact(
+        reader_overlay_screen,
+        "import { useReaderOverlayStore } from '@/features/reader/stores/ReaderStore.ts';",
+        """import { useReaderOverlayStore } from '@/features/reader/stores/ReaderStore.ts';
+import { ReaderSettingTab } from '@/features/reader/settings/ReaderSettings.constants.tsx';""",
+    )
+    replace_exact(
+        reader_overlay_screen,
+        "    const [areSettingsOpen, setAreSettingsOpen] = useState(false);",
+        """    const [areSettingsOpen, setAreSettingsOpen] = useState(false);
+    const [settingsInitialTab, setSettingsInitialTab] = useState<number>(ReaderSettingTab.LAYOUT);
+
+    const openSettings = useCallback((tab?: number) => {
+        setSettingsInitialTab(tab ?? ReaderSettingTab.LAYOUT);
+        setAreSettingsOpen(true);
+    }, []);""",
+    )
+    replace_exact(reader_overlay_screen, "<ReaderNavBarDesktop isVisible={isVisible} openSettings={() => setAreSettingsOpen(true)} />", "<ReaderNavBarDesktop isVisible={isVisible} openSettings={openSettings} />")
+    replace_exact(
+        reader_overlay_screen,
+        """                    <ReaderBottomBarMobile
+                        openSettings={() => setAreSettingsOpen(true)}
+                        isVisible={isVisible}
+                        topOffset={mobileHeaderHeight}
+                    />""",
+        """                    <ReaderBottomBarMobile
+                        openSettings={openSettings}
+                        isVisible={isVisible}
+                        topOffset={mobileHeaderHeight}
+                    />""",
+    )
+    replace_exact(
+        reader_overlay_screen,
+        "            <ReaderSettings isOpen={areSettingsOpen} close={() => setAreSettingsOpen(false)} />",
+        "            <ReaderSettings isOpen={areSettingsOpen} close={() => setAreSettingsOpen(false)} initialTab={settingsInitialTab} />",
+    )
+
+    reader_settings_dialog = root / "src/features/reader/settings/screens/ReaderSettings.tsx"
+    replace_exact(reader_settings_dialog, "import { useState } from 'react';", "import { useEffect, useState } from 'react';")
+    replace_exact(
+        reader_settings_dialog,
+        "export const ReaderSettings = ({ isOpen, close }: { isOpen: boolean; close: () => void }) => {",
+        """export const ReaderSettings = ({
+    isOpen,
+    close,
+    initialTab,
+}: {
+    isOpen: boolean;
+    close: () => void;
+    initialTab?: number;
+}) => {""",
+    )
+    replace_exact(
+        reader_settings_dialog,
+        "    const [activeTab, setActiveTab] = useState(0);",
+        """    const [activeTab, setActiveTab] = useState(initialTab ?? 0);
+    useEffect(() => {
+        if (isOpen) {
+            setActiveTab(initialTab ?? 0);
+        }
+    }, [isOpen, initialTab]);""",
+    )
+
+    mobile_bottom_bar = root / "src/features/reader/overlay/navigation/mobile/ReaderBottomBarMobile.tsx"
+    replace_exact(
+        mobile_bottom_bar,
+        """                            <CustomTooltip title={t`Settings`}>
+                                <IconButton onClick={openSettings} color="inherit">""",
+        """                            <CustomTooltip title={t`Settings`}>
+                                <IconButton onClick={() => openSettings()} color="inherit">""",
+    )
+    replace_exact(
+        mobile_bottom_bar,
+        "                        <ReaderBottomBarMobileQuickSettings />",
+        "                        <ReaderBottomBarMobileQuickSettings openSettings={openSettings} />",
+    )
+
+    desktop_quick = root / "src/features/reader/overlay/navigation/desktop/quick-settings/ReaderNavBarDesktopQuickSettings.tsx"
+    replace_exact(
+        desktop_quick,
+        "import { useReaderSettingsStore } from '@/features/reader/stores/ReaderStore.ts';",
+        """import { useReaderSettingsStore } from '@/features/reader/stores/ReaderStore.ts';
+import { ReaderSettingTab } from '@/features/reader/settings/ReaderSettings.constants.tsx';
+import { ReaderFilterQuickControl } from '@/host/ReaderFilterQuickControl.tsx';""",
+    )
+    replace_exact(
+        desktop_quick,
+        "    const { readingMode, shouldOffsetDoubleSpreads, pageScaleMode, shouldStretchPage, readingDirection, autoScroll } =\n        useReaderSettingsStore(",
+        "    const { readingMode, shouldOffsetDoubleSpreads, pageScaleMode, shouldStretchPage, readingDirection, autoScroll, customFilter } =\n        useReaderSettingsStore(",
+    )
+    replace_exact(
+        desktop_quick,
+        "            'autoScroll',\n        );",
+        "            'autoScroll',\n            'customFilter',\n        );",
+    )
+    replace_exact(
+        desktop_quick,
+        """            <ReaderNavBarDesktopAutoScroll
+                autoScroll={autoScroll}
+                setAutoScroll={(...args) => ReaderService.updateSetting('autoScroll', ...args)}
+            />""",
+        """            <ReaderNavBarDesktopAutoScroll
+                autoScroll={autoScroll}
+                setAutoScroll={(...args) => ReaderService.updateSetting('autoScroll', ...args)}
+            />
+            <ReaderFilterQuickControl
+                customFilter={customFilter.value}
+                update={(value, commit) => ReaderService.updateSetting('customFilter', value, commit)}
+                openFilters={() => openSettings(ReaderSettingTab.FILTER)}
+            />""",
+    )
+
+    mobile_quick = root / "src/features/reader/overlay/navigation/mobile/quick-settings/ReaderBottomBarMobileQuickSettings.tsx"
+    replace_exact(
+        mobile_quick,
+        "import { DefaultSettingFootnote } from '@/features/reader/settings/components/DefaultSettingFootnote.tsx';",
+        """import { DefaultSettingFootnote } from '@/features/reader/settings/components/DefaultSettingFootnote.tsx';
+import type { ReaderBottomBarMobileProps } from '@/features/reader/overlay/ReaderOverlay.types.ts';
+import { ReaderSettingTab } from '@/features/reader/settings/ReaderSettings.constants.tsx';
+import { ReaderFilterQuickControl } from '@/host/ReaderFilterQuickControl.tsx';""",
+    )
+    replace_exact(
+        mobile_quick,
+        "const BaseReaderBottomBarMobileQuickSettings = () => {",
+        "const BaseReaderBottomBarMobileQuickSettings = ({ openSettings }: Pick<ReaderBottomBarMobileProps, 'openSettings'>) => {",
+    )
+    replace_exact(
+        mobile_quick,
+        "    const { readingMode, readingDirection, autoScroll } = useReaderSettingsStore(\n        'readingMode',\n        'readingDirection',\n        'autoScroll',\n    );",
+        "    const { readingMode, readingDirection, autoScroll, customFilter } = useReaderSettingsStore(\n        'readingMode',\n        'readingDirection',\n        'autoScroll',\n        'customFilter',\n    );",
+    )
+    replace_exact(
+        mobile_quick,
+        """            <ReaderSettingAutoScroll
+                autoScroll={autoScroll}
+                setAutoScroll={(...args) => ReaderService.updateSetting('autoScroll', ...args)}
+            />""",
+        """            <ReaderSettingAutoScroll
+                autoScroll={autoScroll}
+                setAutoScroll={(...args) => ReaderService.updateSetting('autoScroll', ...args)}
+            />
+            <ReaderFilterQuickControl
+                customFilter={customFilter.value}
+                update={(value, commit) => ReaderService.updateSetting('customFilter', value, commit)}
+                openFilters={() => openSettings(ReaderSettingTab.FILTER)}
+            />""",
     )
 
 

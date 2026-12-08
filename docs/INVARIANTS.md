@@ -169,3 +169,14 @@
 - **易冲突改动**：重命名或删除 `window.__mangaalphaOnReaderReturn`，或移除 `reader-return.js` 中的 `hasNativeReaderReturnHandler()` 判断。
 - **破坏后果**：从 Android 原生阅读器返回书架首页时，原生脚本与 SPA 同步钩子双跑发两遍请求甚至互相覆盖 DOM。
 - **守卫单测**：`ReaderReturnScriptTest`（`android/app/src/test/.../ReaderReturnScriptTest.java`）、`scripts/invariants-gate.test.cjs`。
+
+### 6.7 漫画滤镜烘焙缓存键、单 WebGL2 上下文与省流缓存失效
+- **隐藏假设**：
+  - 页图滤镜烘焙结果的浏览器缓存键严格为 `(inputSrc, filterSignature, targetWidth, targetHeight)`；`filterSignature` 只包含会改变像素的 `mangaFilter` 子模块与基础 CSS（`brightness/contrast/saturate/hue/sepia/grayscale/invert`）**启用值**，`rgba` 仅是 DOM 覆盖层，必须排除，禁用中的子模块也不得进入签名。LRU 上限为 `120`，淘汰/清空时必须 `URL.revokeObjectURL`。
+  - 进程内只允许存在一个离屏 WebGL2 上下文（`web/reader/host/WebGLFilterRenderer.ts`），所有烘焙请求进入串行优先级队列；超过 `MAX_TEXTURE_SIZE` 安全上限（`min(max, 2048)`）时按目标空间分块，源侧保留 `16px` 重叠 + 插值核支撑后精确裁回，禁止出现拼缝。上下文丢失/恢复与任何 GPU 失败必须降级到 Canvas2D 渐进缩放路径，不得让页面空图。
+  - 取图必须复用 `requestManager.requestImage`（`ImageSingleflight`），最终 URL 必须经 `useReaderPageURL`；`blob:`/`data:` 源仅允许本地 `Image` 解码，严禁绕过省流与 `?u=<userId>` 缓存隔离。`KomgaHostBridge.subscribeLowBandwidthInvalidation` 触发时必须同时清空全部烘焙缓存并中止在途烘焙。
+  - `antiMoire.enabled === false` 时目标像素尺寸等于原图尺寸（仅其余调色 pass 生效）；`dotKeep === true` 时目标尺寸不得超过原图分辨率，禁止隐式放大。
+  - `customFilter`（含 `mangaFilter`）已迁入 `IReaderSettingsManga` 的按系列作用域：窗口快速开关与滤镜面板默认写当前系列，只有显式「设为全局默认」才写全局元数据，「恢复跟随全局」删除系列键后回落到全局默认；全局设置页只是默认值编辑器，不得把系列改动隐式提升为全局。
+- **易冲突改动**：把 `rgba` 或未启用参数放入缓存键导致无意义重烘焙/命中错误缓存；为每页/每次渲染新建 WebGL 上下文；分块渲染不做重叠裁切；滤镜取图直接 `fetch(originalSrc)` 绕过 `useReaderPageURL`/`ImageSingleflight`；省流切换后只换 URL 而不清缓存与在途请求。
+- **破坏后果**：拖动滑块产生缓存风暴或显示旧滤镜像素；GPU 上下文耗尽导致阅读器崩溃；分块接缝出现亮线/错位；翻页双倍流量或 `low_bw=1` 后仍显示高流量旧图；去网关闭时仍强行放大造成模糊与内存膨胀。
+- **守卫单测**：`scripts/reader-filter.test.cjs`（Level 公式、`sanitizeMangaFilter` 边界、`hasActiveAdvancedFilter` 快路径、签名稳定性、预设合法性）、`scripts/invariants-gate.test.cjs`（静态校验 `ReaderImageFilterService.ts` 复用 `requestManager.requestImage` 与 `subscribeLowBandwidthInvalidation`，且禁止绕过页图 URL 的裸 `fetch('/api/v1/books/`）、`web/reader/progress.e2e.py`（`manga_filters_moire_levels_and_per_series_scope`）。

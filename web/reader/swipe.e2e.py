@@ -507,9 +507,20 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         # 1. Mobile quick toggle enables the magnifier and persists it per series.
         page.touchscreen.tap(195, 422)
         expect(page.get_by_text("Volume 01.cbz").first).to_be_visible()
-        page.get_by_role("button", name="开启气泡放大", exact=True).click()
+        # Mobile quick toggles live inside the bottom bar's "Quick settings" dialog,
+        # unlike the desktop navigation which renders them inline.
+        quick_settings = page.locator('button:has(svg[data-testid="AppSettingsAltIcon"])')
+        expect(quick_settings).to_be_visible()
+        quick_settings.click()
+        bubble_toggle = page.get_by_role("button", name="开启气泡放大", exact=True)
+        expect(bubble_toggle).to_be_visible()
+        bubble_toggle.click()
         expect(page.get_by_role("button", name="气泡放大已开启", exact=True)).to_be_visible()
-        page.touchscreen.tap(195, 422)
+        # Close the quick-settings dialog first; Escape may also dismiss the overlay.
+        page.keyboard.press("Escape")
+        expect(page.get_by_role("dialog")).not_to_be_visible()
+        if page.get_by_text("Volume 01.cbz").first.is_visible():
+            page.touchscreen.tap(195, 422)
         expect(page.get_by_text("Volume 01.cbz").first).not_to_be_visible()
 
         deadline = time.monotonic() + 10

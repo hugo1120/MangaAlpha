@@ -360,4 +360,25 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /stopPropagation\s*\(/,
     'ReaderBubbleMagnifier must stop propagation for popup keyboard/click events'
   );
+
+  assert.match(
+    applyHost,
+    /\.glob\(\s*["']\*\.po["']\s*\)/,
+    'apply-host.py must register bubble catalog entries for every .po locale'
+  );
+  assert.equal(
+    applyHost.includes('("Bubble", "气泡")') && applyHost.includes('("Magnify bubble", "气泡放大")'),
+    true,
+    'zh-Hans must translate the bubble tab and hotkey labels'
+  );
+  assert.equal(
+    applyHost.includes('("Bubble", "氣泡")') && applyHost.includes('("Magnify bubble", "氣泡放大")'),
+    true,
+    'zh-Hant must translate the bubble tab and hotkey labels'
+  );
+  assert.equal(
+    applyHost.includes('translations.get(msgid, msgid)'),
+    true,
+    'en.po and untranslated locales must fall back to the msgid instead of a Lingui hash'
+  );
 });

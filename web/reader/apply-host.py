@@ -3792,17 +3792,30 @@ import { ReaderBubbleQuickControl } from '@/host/ReaderBubbleQuickControl.tsx';"
         "            hideBackdrop={activeTab === ReaderSettingTab.FILTER || activeTab === ReaderSettingTab.BUBBLE}",
     )
 
-    # 14h. Short Chinese catalog entries for the new tab and hotkey.
-    catalog = root / "src/i18n/locales/zh-Hans.po"
-    catalog_text = catalog.read_text(encoding="utf-8")
-    additions = [
-        ('msgid "Bubble"', 'msgid "Bubble"\nmsgstr "气泡"\n'),
-        ('msgid "Magnify bubble"', 'msgid "Magnify bubble"\nmsgstr "气泡放大"\n'),
-    ]
-    for marker, entry in additions:
-        if marker not in catalog_text:
-            catalog_text += f"\n{entry}"
-    catalog.write_text(catalog_text, encoding="utf-8")
+    # 14h. Short catalog entries for the new tab and hotkey across every locale.
+    # Lingui's production build replaces msg`...` with a six-character hash, so a
+    # catalog without these msgids (notably en.po) renders as a raw hash instead
+    # of falling back to the English source text. Seed translations where known
+    # and an identity msgstr everywhere else.
+    bubble_catalog = {
+        "zh-Hans": (("Bubble", "气泡"), ("Magnify bubble", "气泡放大")),
+        "zh-Hant": (("Bubble", "氣泡"), ("Magnify bubble", "氣泡放大")),
+    }
+    locales_dir = root / "src" / "i18n" / "locales"
+    catalogs = sorted(locales_dir.glob("*.po"))
+    if not catalogs:
+        raise SystemExit(f"no .po catalogs found under {locales_dir}")
+    for catalog in catalogs:
+        catalog_text = catalog.read_text(encoding="utf-8")
+        if catalog_text and not catalog_text.endswith("\n"):
+            catalog_text += "\n"
+        translations = dict(bubble_catalog.get(catalog.stem, ()))
+        for msgid in ("Bubble", "Magnify bubble"):
+            marker = f'msgid "{msgid}"'
+            if marker not in catalog_text:
+                msgstr = translations.get(msgid, msgid)
+                catalog_text += f'\n{marker}\nmsgstr "{msgstr}"\n'
+        catalog.write_text(catalog_text, encoding="utf-8")
 
 
 if __name__ == "__main__":

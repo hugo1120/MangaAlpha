@@ -374,12 +374,18 @@ func (s *Server) routes() chi.Router {
 	r.Route("/opds/v1.2", s.komgaOPDSRoutes)
 
 	// Komga v1 & v2 compatibility API
+	r.Get("/sse/v1/events", s.komgaSSEEvents)
+	r.Get("/api/logout", s.authLogoutHandler)
+	r.Post("/api/logout", s.authLogoutHandler)
 	r.Route("/api/v1", func(r chi.Router) {
 		s.komgaRoutes(r)
 		r.Post("/eink/probe", s.postEinkProbe)
 	})
 	r.Get("/api/v2/users/me", s.komgaMe)
 	r.Patch("/api/v2/users/me/password", s.komgaPatchMyPassword)
+	r.Get("/api/v2/users/me/api-keys", s.komgaListMyAPIKeys)
+	r.Post("/api/v2/users/me/api-keys", s.komgaCreateMyAPIKey)
+	r.Delete("/api/v2/users/me/api-keys/{keyID}", s.komgaDeleteMyAPIKey)
 	r.Get("/api/v2/authors", s.komgaAuthorsV2)
 	r.Get("/api/v2/series/{seriesID}/read-progress/tachiyomi", s.getSeriesProgress)
 	r.Put("/api/v2/series/{seriesID}/read-progress/tachiyomi", s.putSeriesProgress)

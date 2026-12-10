@@ -1,11 +1,13 @@
 package httpserver
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"sort"
@@ -45,7 +47,9 @@ var webUIClientSettingRanges = map[string]struct {
 // strings in client_settings (including "0"/"1" toggles and view modes).
 var webUIClientSettingEnums = map[string]map[string]struct{}{
 	"webui.shelf.infiniteScroll": {"0": {}, "1": {}},
+	"webui.shelf.expandAdvanced": {"0": {}, "1": {}},
 	"webui.series.booksView":     {"list": {}, "cover": {}},
+	"webui.ui.coverFit":          {"cover": {}, "contain": {}},
 }
 
 type komgaSearchFilters struct {
@@ -62,12 +66,26 @@ type komgaSearchFilters struct {
 	Authors       []string
 	Languages     []string
 	OneShot       *bool
+	Filter        *database.FilterNode
 	Empty         bool
 }
 
 type komgaSearchRequest struct {
 	Condition      json.RawMessage `json:"condition"`
 	FullTextSearch *string         `json:"fullTextSearch"`
+}
+
+func wantsKomgaSessionToken(r *http.Request) (wants bool, remember bool) {
+	if r == nil {
+		return false, false
+	}
+	_, hasAuthTokenHdr := r.Header["X-Auth-Token"]
+	q := r.URL.Query()
+	if q.Has("remember-me") {
+		val := strings.TrimSpace(q.Get("remember-me"))
+		remember = !strings.EqualFold(val, "false") && val != "0"
+	}
+	return hasAuthTokenHdr || remember, remember
 }
 
 func (s *Server) komgaMe(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +104,24 @@ func (s *Server) komgaMe(w http.ResponseWriter, r *http.Request) {
 		if !sharedAll && len(principal.AllowedLibraryIDs) > 0 {
 			sharedLibs = append([]string(nil), principal.AllowedLibraryIDs...)
 		}
+		if wantsSession, remember := wantsKomgaSessionToken(r); wantsSession {
+			switch {
+			case principal.Method == "session" && principal.RawSession != "":
+				// Echo active session token without creating duplicate auth_sessions rows.
+				w.Header().Set("X-Auth-Token", principal.RawSession)
+			case principal.Method == "basic":
+				rawToken, _, err := s.store.CreateSessionForUser(r.Context(), principal.UserID, principal.Username, remember, r.UserAgent())
+				if err != nil {
+					s.writeDBError(w, r, err)
+					return
+				}
+				if devID := requestDeviceID(r); devID != "" {
+					_ = s.store.BindSessionDeviceID(r.Context(), rawToken, principal.UserID, devID)
+				}
+				s.setSessionCookies(w, r, rawToken, remember)
+				w.Header().Set("X-Auth-Token", rawToken)
+			}
+		}
 	} else if admin, has, err := s.store.Admin(r.Context()); err == nil && has && admin.Username != "" {
 		email = admin.Username
 	}
@@ -99,6 +135,10 @@ func (s *Server) komgaMe(w http.ResponseWriter, r *http.Request) {
 		"labelsExclude":      []string{},
 		"ageRestriction":     nil,
 	})
+}
+
+func (s *Server) komgaGlobalClientSettings(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
 func (s *Server) komgaClientSettings(w http.ResponseWriter, r *http.Request) {
@@ -315,6 +355,7 @@ func formatAllowedSettingValues(allowed map[string]struct{}) string {
 
 func (s *Server) komgaSeriesList(w http.ResponseWriter, r *http.Request) {
 	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
+	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
 	filters, ok := readKomgaSearchRequest(w, r, "series")
 	if !ok {
 		return
@@ -331,9 +372,11 @@ func (s *Server) komgaSeriesList(w http.ResponseWriter, r *http.Request) {
 		Authors:       filters.Authors,
 		Languages:     filters.Languages,
 		OneShot:       filters.OneShot,
+		Filter:        filters.Filter,
 		Empty:         filters.Empty,
 		Page:          page,
 		Size:          size,
+		Unpaged:       unpaged,
 		Sort:          r.URL.Query().Get("sort"),
 	})
 	if err != nil {
@@ -345,11 +388,12 @@ func (s *Server) komgaSeriesList(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, makePage(out, page, size, total, false))
+	writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
 }
 
 func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
+	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
 	filters, ok := readKomgaSearchRequest(w, r, "books")
 	if !ok {
 		return
@@ -363,9 +407,11 @@ func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 		Tags:        filters.Tags,
 		Authors:     filters.Authors,
 		OneShot:     filters.OneShot,
+		Filter:      filters.Filter,
 		Empty:       filters.Empty,
 		Page:        page,
 		Size:        size,
+		Unpaged:     unpaged,
 		Sort:        r.URL.Query().Get("sort"),
 	})
 	if err != nil {
@@ -377,7 +423,7 @@ func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, makePage(out, page, size, total, false))
+	writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
 }
 
 func readKomgaSearchRequest(
@@ -387,7 +433,7 @@ func readKomgaSearchRequest(
 ) (komgaSearchFilters, bool) {
 	var request komgaSearchRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err := decoder.Decode(&request); err != nil {
+	if err := decoder.Decode(&request); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return komgaSearchFilters{}, false
 	}
@@ -395,7 +441,7 @@ func readKomgaSearchRequest(
 	if request.FullTextSearch != nil {
 		filters.Search = strings.TrimSpace(*request.FullTextSearch)
 	}
-	if len(request.Condition) != 0 && string(request.Condition) != "null" {
+	if len(request.Condition) != 0 && string(bytes.TrimSpace(request.Condition)) != "null" {
 		if err := applyKomgaCondition(request.Condition, target, &filters); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_SEARCH_CONDITION", err.Error())
 			return komgaSearchFilters{}, false
@@ -457,277 +503,454 @@ func parseLegacyAuthorParams(r *http.Request) []string {
 	return out
 }
 
+const (
+	maxKomgaConditionDepth = 16
+	maxKomgaConditionNodes = 256
+)
+
 func applyKomgaCondition(raw json.RawMessage, target string, filters *komgaSearchFilters) error {
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &object); err != nil {
+	budget := maxKomgaConditionNodes
+	node, err := parseKomgaConditionNode(raw, target, 0, &budget)
+	if err != nil {
 		return err
 	}
-	if allOfRaw, ok := object["allOf"]; ok {
-		var children []json.RawMessage
-		if err := json.Unmarshal(allOfRaw, &children); err != nil {
-			return err
+	simplified := simplifyFilterNode(node)
+	applySimplifiedFilterNode(simplified, target, filters)
+	return nil
+}
+
+func parseKomgaConditionNode(raw json.RawMessage, target string, depth int, budget *int) (database.FilterNode, error) {
+	if depth > maxKomgaConditionDepth {
+		return database.FilterNode{}, errors.New("search condition nesting depth exceeded")
+	}
+	if *budget <= 0 {
+		return database.FilterNode{}, errors.New("search condition complexity limit exceeded")
+	}
+	*budget--
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return database.FilterNode{ConstTrue: true}, nil
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &object); err != nil {
+		return database.FilterNode{}, err
+	}
+	if len(object) == 0 {
+		return database.FilterNode{ConstTrue: true}, nil
+	}
+	if allOfRaw, ok := object["allOf"]; ok && len(object) == 1 {
+		var rawChildren []json.RawMessage
+		if err := json.Unmarshal(allOfRaw, &rawChildren); err != nil {
+			return database.FilterNode{}, err
 		}
-		for _, child := range children {
-			if err := applyKomgaCondition(child, target, filters); err != nil {
-				return err
+		if len(rawChildren) == 0 {
+			return database.FilterNode{ConstTrue: true}, nil
+		}
+		children := make([]database.FilterNode, 0, len(rawChildren))
+		for _, childRaw := range rawChildren {
+			child, err := parseKomgaConditionNode(childRaw, target, depth+1, budget)
+			if err != nil {
+				return database.FilterNode{}, err
 			}
+			children = append(children, child)
 		}
-		return nil
+		return database.FilterNode{AllOf: children}, nil
 	}
-	if anyOfRaw, ok := object["anyOf"]; ok {
-		return applyKomgaAnyOf(anyOfRaw, target, filters)
-	}
-	return applyKomgaSimpleCondition(object, target, filters)
-}
-
-func applyKomgaAnyOf(
-	raw json.RawMessage,
-	target string,
-	filters *komgaSearchFilters,
-) error {
-	var children []json.RawMessage
-	if err := json.Unmarshal(raw, &children); err != nil {
-		return err
-	}
-	if len(children) == 0 {
-		return nil
-	}
-	matchedValid := 0
-	for _, child := range children {
-		field, value, boolValue, empty, unsupported, err := parseKomgaSimpleCondition(child)
-		if err != nil {
-			return err
+	if anyOfRaw, ok := object["anyOf"]; ok && len(object) == 1 {
+		var rawChildren []json.RawMessage
+		if err := json.Unmarshal(anyOfRaw, &rawChildren); err != nil {
+			return database.FilterNode{}, err
 		}
-		if unsupported || empty {
-			continue
+		if len(rawChildren) == 0 {
+			return database.FilterNode{ConstTrue: true}, nil
 		}
-		matchedValid++
-		applyKomgaField(field, value, boolValue, target, filters)
-	}
-	if matchedValid == 0 {
-		filters.Empty = true
-	}
-	return nil
-}
-
-func applyKomgaSimpleCondition(
-	object map[string]json.RawMessage,
-	target string,
-	filters *komgaSearchFilters,
-) error {
-	encoded, err := json.Marshal(object)
-	if err != nil {
-		return err
-	}
-	field, value, boolValue, empty, unsupported, err := parseKomgaSimpleCondition(encoded)
-	if err != nil {
-		return err
-	}
-	switch {
-	case unsupported, empty:
-		filters.Empty = true
-	default:
-		applyKomgaField(field, value, boolValue, target, filters)
-	}
-	return nil
-}
-
-func parseKomgaSimpleCondition(raw json.RawMessage) (
-	field string,
-	value string,
-	boolValue *bool,
-	empty bool,
-	unsupported bool,
-	err error,
-) {
-	var object map[string]json.RawMessage
-	if err = json.Unmarshal(raw, &object); err != nil {
-		return "", "", nil, false, false, err
+		children := make([]database.FilterNode, 0, len(rawChildren))
+		for _, childRaw := range rawChildren {
+			child, err := parseKomgaConditionNode(childRaw, target, depth+1, budget)
+			if err != nil {
+				return database.FilterNode{}, err
+			}
+			children = append(children, child)
+		}
+		return database.FilterNode{AnyOf: children}, nil
 	}
 	if len(object) != 1 {
-		return "", "", nil, false, true, nil
+		return database.FilterNode{ConstFalse: true}, nil
 	}
-	for key, rawCondition := range object {
-		field = key
-		var condition struct {
-			Operator json.RawMessage `json:"operator"`
-			Value    json.RawMessage `json:"value"`
-		}
-		if err = json.Unmarshal(rawCondition, &condition); err != nil {
-			return "", "", nil, false, false, err
-		}
-		operator := trimJSONPrimitive(condition.Operator)
-		switch strings.ToLower(field) {
-		case "deleted":
-			switch operator {
-			case "isfalse":
-				return field, "", boolPtr(false), false, false, nil
-			case "istrue":
-				return field, "", boolPtr(true), true, false, nil
-			}
-		case "oneshot":
-			switch operator {
-			case "isfalse":
-				return field, "", boolPtr(false), false, false, nil
-			case "istrue":
-				return field, "", boolPtr(true), false, false, nil
-			}
-		case "libraryid", "collectionid", "readlistid", "seriesid", "readstatus", "seriesstatus", "genre", "tag", "publisher", "language":
-			if operator != "is" && operator != "" {
-				return field, "", nil, false, true, nil
-			}
-			if err = json.Unmarshal(condition.Value, &value); err != nil {
-				return "", "", nil, false, false, err
-			}
-			return field, value, nil, false, false, nil
-		case "mediastatus":
-			if operator != "is" && operator != "" {
-				return field, "", nil, false, true, nil
-			}
-			if err = json.Unmarshal(condition.Value, &value); err != nil {
-				return "", "", nil, false, false, err
-			}
-			if !strings.EqualFold(strings.TrimSpace(value), "READY") {
-				return field, value, nil, true, false, nil
-			}
-			return field, value, nil, false, false, nil
-		case "title":
-			if operator != "is" && operator != "contains" && operator != "" {
-				return field, "", nil, false, true, nil
-			}
-			if err = json.Unmarshal(condition.Value, &value); err != nil {
-				return "", "", nil, false, false, err
-			}
-			return field, value, nil, false, false, nil
-		case "author":
-			if operator != "is" && operator != "" {
-				return field, "", nil, false, true, nil
-			}
-			var authorObj struct {
-				Name string `json:"name"`
-			}
-			if err = json.Unmarshal(condition.Value, &authorObj); err == nil && authorObj.Name != "" {
-				return field, authorObj.Name, nil, false, false, nil
-			}
-			if err = json.Unmarshal(condition.Value, &value); err == nil && value != "" {
-				return field, value, nil, false, false, nil
-			}
-			return field, "", nil, true, false, nil
-		default:
-			return field, "", nil, false, true, nil
-		}
+	for field, rawCondition := range object {
+		return parseKomgaSimpleCondition(field, rawCondition, target)
 	}
-	return "", "", nil, false, true, nil
+	return database.FilterNode{ConstFalse: true}, nil
 }
 
-func applyKomgaField(
-	field, value string,
-	boolValue *bool,
-	target string,
-	filters *komgaSearchFilters,
-) {
-	value = strings.TrimSpace(value)
-	switch strings.ToLower(field) {
+func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, target string) (database.FilterNode, error) {
+	var condition struct {
+		Operator json.RawMessage `json:"operator"`
+		Value    json.RawMessage `json:"value"`
+		DateTime json.RawMessage `json:"dateTime"`
+	}
+	if err := json.Unmarshal(rawCondition, &condition); err != nil {
+		return database.FilterNode{}, err
+	}
+	op := trimJSONPrimitive(condition.Operator)
+	if op == "" {
+		op = "is"
+	}
+	lowerField := strings.ToLower(strings.TrimSpace(field))
+
+	unmarshalString := func(raw json.RawMessage) (string, error) {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(s), nil
+	}
+
+	switch lowerField {
 	case "deleted":
-		if boolValue != nil && *boolValue {
-			filters.Empty = true
+		switch op {
+		case "isfalse":
+			return database.FilterNode{ConstTrue: true}, nil
+		case "istrue":
+			return database.FilterNode{ConstFalse: true}, nil
+		default:
+			return database.FilterNode{ConstFalse: true}, nil
 		}
 	case "oneshot":
-		filters.OneShot = boolValue
-	case "libraryid":
-		if value != "" {
-			filters.LibraryIDs = appendUnique(filters.LibraryIDs, value)
-		}
-	case "collectionid":
-		if target != "series" {
-			filters.Empty = true
-			return
-		}
-		if value != "" {
-			filters.CollectionIDs = appendUnique(filters.CollectionIDs, value)
-		}
-	case "readlistid":
-		if target != "books" {
-			filters.Empty = true
-			return
-		}
-		if value != "" {
-			filters.ReadListIDs = appendUnique(filters.ReadListIDs, value)
-		}
-	case "seriesid":
-		if target != "books" {
-			filters.Empty = true
-			return
-		}
-		if value != "" {
-			if filters.SeriesID != "" && filters.SeriesID != value {
-				filters.Empty = true
-				return
-			}
-			filters.SeriesID = value
+		switch op {
+		case "isfalse":
+			return database.FilterNode{Field: "oneshot", Op: "isfalse", BoolValue: boolPtr(false)}, nil
+		case "istrue":
+			return database.FilterNode{Field: "oneshot", Op: "istrue", BoolValue: boolPtr(true)}, nil
+		default:
+			return database.FilterNode{ConstFalse: true}, nil
 		}
 	case "mediastatus":
-		if !strings.EqualFold(value, "READY") {
-			filters.Empty = true
+		if op != "is" && op != "isnot" {
+			return database.FilterNode{ConstFalse: true}, nil
 		}
+		val, err := unmarshalString(condition.Value)
+		if err != nil {
+			return database.FilterNode{}, err
+		}
+		ready := strings.EqualFold(val, "READY")
+		if (op == "is" && ready) || (op == "isnot" && !ready) {
+			return database.FilterNode{ConstTrue: true}, nil
+		}
+		return database.FilterNode{ConstFalse: true}, nil
+	case "libraryid", "tag":
+		if op != "is" && op != "isnot" {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		val, err := unmarshalString(condition.Value)
+		if err != nil {
+			return database.FilterNode{}, err
+		}
+		return database.FilterNode{Field: lowerField, Op: op, Value: val}, nil
+	case "collectionid", "genre", "publisher", "language":
+		if target != "series" || (op != "is" && op != "isnot") {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		val, err := unmarshalString(condition.Value)
+		if err != nil {
+			return database.FilterNode{}, err
+		}
+		return database.FilterNode{Field: lowerField, Op: op, Value: val}, nil
+	case "readlistid", "seriesid":
+		if target != "books" || (op != "is" && op != "isnot") {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		val, err := unmarshalString(condition.Value)
+		if err != nil {
+			return database.FilterNode{}, err
+		}
+		return database.FilterNode{Field: lowerField, Op: op, Value: val}, nil
+	case "readstatus":
+		if op != "is" && op != "isnot" {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		val, err := unmarshalString(condition.Value)
+		if err != nil {
+			return database.FilterNode{}, err
+		}
+		statuses, ok := normalizeReadStatuses([]string{val})
+		if !ok || len(statuses) == 0 {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		return database.FilterNode{Field: "readstatus", Op: op, Value: statuses[0]}, nil
+	case "seriesstatus", "status":
+		if target != "series" || (op != "is" && op != "isnot") {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		val, err := unmarshalString(condition.Value)
+		if err != nil {
+			return database.FilterNode{}, err
+		}
+		sList, ok := normalizeSeriesStatuses([]string{val})
+		if !ok || len(sList) == 0 {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		return database.FilterNode{Field: "status", Op: op, Value: sList[0]}, nil
+	case "author":
+		if op != "is" && op != "isnot" {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		var authorObj struct {
+			Name string `json:"name"`
+			Role string `json:"role"`
+		}
+		if err := json.Unmarshal(condition.Value, &authorObj); err == nil &&
+			(strings.TrimSpace(authorObj.Name) != "" || strings.TrimSpace(authorObj.Role) != "") {
+			name := strings.TrimSpace(authorObj.Name)
+			if name == "" {
+				return database.FilterNode{ConstFalse: true}, nil
+			}
+			return database.FilterNode{Field: "author", Op: op, Value: name, Role: strings.TrimSpace(authorObj.Role)}, nil
+		}
+		var name string
+		if err := json.Unmarshal(condition.Value, &name); err == nil {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				return database.FilterNode{ConstFalse: true}, nil
+			}
+			return database.FilterNode{Field: "author", Op: op, Value: name}, nil
+		}
+		return database.FilterNode{ConstFalse: true}, nil
 	case "title":
-		if value != "" {
-			if filters.Search == "" {
-				filters.Search = value
+		switch op {
+		case "is", "isnot", "contains", "doesnotcontain", "beginswith", "doesnotbeginwith", "endswith", "doesnotendwith":
+		default:
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		val, err := unmarshalString(condition.Value)
+		if err != nil {
+			return database.FilterNode{}, err
+		}
+		return database.FilterNode{Field: "title", Op: op, Value: val}, nil
+	case "releasedate":
+		switch op {
+		case "isnull", "isnotnull":
+			return database.FilterNode{Field: "releasedate", Op: op}, nil
+		case "after", "before", "is", "isnot":
+			rawDate := condition.DateTime
+			if len(bytes.TrimSpace(rawDate)) == 0 || bytes.Equal(bytes.TrimSpace(rawDate), []byte("null")) {
+				rawDate = condition.Value
+			}
+			dateStr, err := unmarshalString(rawDate)
+			if err != nil {
+				return database.FilterNode{}, err
+			}
+			normalized, err := normalizeReleaseDateFilterValue(dateStr)
+			if err != nil {
+				return database.FilterNode{}, err
+			}
+			return database.FilterNode{Field: "releasedate", Op: op, Value: normalized}, nil
+		default:
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+	default:
+		return database.FilterNode{ConstFalse: true}, nil
+	}
+}
+
+func normalizeReleaseDateFilterValue(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("releaseDate requires a date or dateTime value")
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02"} {
+		if parsed, err := time.Parse(layout, raw); err == nil {
+			return parsed.Format("2006-01-02"), nil
+		}
+	}
+	return "", fmt.Errorf("invalid releaseDate %q", raw)
+}
+
+func simplifyFilterNode(node database.FilterNode) database.FilterNode {
+	if node.ConstTrue || node.ConstFalse {
+		return node
+	}
+	if len(node.AllOf) > 0 {
+		out := make([]database.FilterNode, 0, len(node.AllOf))
+		for _, child := range node.AllOf {
+			c := simplifyFilterNode(child)
+			if c.ConstFalse {
+				return database.FilterNode{ConstFalse: true}
+			}
+			if c.ConstTrue {
+				continue
+			}
+			if len(c.AllOf) > 0 {
+				out = append(out, c.AllOf...)
 			} else {
-				filters.Search = filters.Search + " " + value
+				out = append(out, c)
 			}
 		}
-	case "readstatus":
-		statuses, ok := normalizeReadStatuses([]string{value})
-		if !ok || len(statuses) == 0 {
-			filters.Empty = true
-			return
+		switch len(out) {
+		case 0:
+			return database.FilterNode{ConstTrue: true}
+		case 1:
+			return out[0]
+		default:
+			return database.FilterNode{AllOf: out}
 		}
-		filters.ReadStatuses = appendUnique(filters.ReadStatuses, statuses...)
-	case "seriesstatus":
-		if target != "series" {
-			filters.Empty = true
-			return
+	}
+	if len(node.AnyOf) > 0 {
+		out := make([]database.FilterNode, 0, len(node.AnyOf))
+		for _, child := range node.AnyOf {
+			c := simplifyFilterNode(child)
+			if c.ConstTrue {
+				return database.FilterNode{ConstTrue: true}
+			}
+			if c.ConstFalse {
+				continue
+			}
+			if len(c.AnyOf) > 0 {
+				out = append(out, c.AnyOf...)
+			} else {
+				out = append(out, c)
+			}
 		}
-		sList, ok := normalizeSeriesStatuses([]string{value})
-		if !ok || len(sList) == 0 {
-			filters.Empty = true
-			return
+		switch len(out) {
+		case 0:
+			return database.FilterNode{ConstFalse: true}
+		case 1:
+			return out[0]
+		default:
+			return database.FilterNode{AnyOf: out}
 		}
-		filters.Statuses = appendUnique(filters.Statuses, sList...)
-	case "genre":
-		if target != "series" {
-			filters.Empty = true
-			return
+	}
+	return node
+}
+
+type simpleFilterExtraction struct {
+	field   string
+	values  []string
+	boolVal *bool
+	ok      bool
+}
+
+func extractSimplePositiveTerm(term database.FilterNode, target string) simpleFilterExtraction {
+	isMultiField := func(field string) bool {
+		if target == "series" {
+			switch field {
+			case "libraryid", "collectionid", "readstatus", "status", "genre", "tag", "publisher", "author", "language":
+				return true
+			}
+		} else {
+			switch field {
+			case "libraryid", "readlistid", "readstatus", "tag", "author":
+				return true
+			}
 		}
-		if value != "" {
-			filters.Genres = appendUnique(filters.Genres, value)
+		return false
+	}
+
+	if term.Field != "" {
+		if term.Field == "oneshot" && term.BoolValue != nil {
+			return simpleFilterExtraction{field: "oneshot", boolVal: term.BoolValue, ok: true}
 		}
-	case "tag":
-		if value != "" {
-			filters.Tags = appendUnique(filters.Tags, value)
+		if term.Op == "is" && term.Role == "" && term.Value != "" {
+			if isMultiField(term.Field) || (target == "books" && term.Field == "seriesid") {
+				return simpleFilterExtraction{field: term.Field, values: []string{term.Value}, ok: true}
+			}
 		}
-	case "publisher":
-		if target != "series" {
-			filters.Empty = true
-			return
+		return simpleFilterExtraction{}
+	}
+	if len(term.AnyOf) > 0 {
+		field := ""
+		var values []string
+		for _, child := range term.AnyOf {
+			if child.Field == "" || child.Op != "is" || child.Role != "" || child.Value == "" {
+				return simpleFilterExtraction{}
+			}
+			if !isMultiField(child.Field) && !(target == "books" && child.Field == "seriesid") {
+				return simpleFilterExtraction{}
+			}
+			if field == "" {
+				field = child.Field
+			} else if child.Field != field {
+				return simpleFilterExtraction{}
+			}
+			values = appendUnique(values, child.Value)
 		}
-		if value != "" {
-			filters.Publishers = appendUnique(filters.Publishers, value)
+		if field == "seriesid" && len(values) != 1 {
+			return simpleFilterExtraction{}
 		}
-	case "author":
-		if value != "" {
-			filters.Authors = appendUnique(filters.Authors, value)
+		if field != "" && len(values) > 0 {
+			return simpleFilterExtraction{field: field, values: values, ok: true}
 		}
-	case "language":
-		if target != "series" {
-			filters.Empty = true
-			return
+	}
+	return simpleFilterExtraction{}
+}
+
+func applySimplifiedFilterNode(root database.FilterNode, target string, filters *komgaSearchFilters) {
+	if root.ConstTrue {
+		return
+	}
+	if root.ConstFalse {
+		filters.Empty = true
+		return
+	}
+	terms := []database.FilterNode{root}
+	if len(root.AllOf) > 0 {
+		terms = root.AllOf
+	}
+	extractions := make([]simpleFilterExtraction, len(terms))
+	fieldCounts := make(map[string]int, len(terms))
+	for i, term := range terms {
+		ext := extractSimplePositiveTerm(term, target)
+		extractions[i] = ext
+		if ext.ok {
+			fieldCounts[ext.field]++
 		}
-		if value != "" {
-			filters.Languages = appendUnique(filters.Languages, value)
+	}
+
+	var remaining []database.FilterNode
+	for i, term := range terms {
+		ext := extractions[i]
+		// Only flatten into fast-path slices when a field appears at most once in the
+		// top-level AND conjunction (so `tag=A AND tag=B` stays an intersection, not OR).
+		if ext.ok && fieldCounts[ext.field] == 1 {
+			switch ext.field {
+			case "oneshot":
+				filters.OneShot = ext.boolVal
+			case "libraryid":
+				filters.LibraryIDs = appendUnique(filters.LibraryIDs, ext.values...)
+			case "collectionid":
+				filters.CollectionIDs = appendUnique(filters.CollectionIDs, ext.values...)
+			case "readlistid":
+				filters.ReadListIDs = appendUnique(filters.ReadListIDs, ext.values...)
+			case "seriesid":
+				filters.SeriesID = ext.values[0]
+			case "readstatus":
+				filters.ReadStatuses = appendUnique(filters.ReadStatuses, ext.values...)
+			case "status":
+				filters.Statuses = appendUnique(filters.Statuses, ext.values...)
+			case "genre":
+				filters.Genres = appendUnique(filters.Genres, ext.values...)
+			case "tag":
+				filters.Tags = appendUnique(filters.Tags, ext.values...)
+			case "publisher":
+				filters.Publishers = appendUnique(filters.Publishers, ext.values...)
+			case "author":
+				filters.Authors = appendUnique(filters.Authors, ext.values...)
+			case "language":
+				filters.Languages = appendUnique(filters.Languages, ext.values...)
+			}
+			continue
 		}
+		remaining = append(remaining, term)
+	}
+	switch len(remaining) {
+	case 0:
+		filters.Filter = nil
+	case 1:
+		node := remaining[0]
+		filters.Filter = &node
+	default:
+		filters.Filter = &database.FilterNode{AllOf: remaining}
 	}
 }
 

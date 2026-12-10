@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -930,4 +931,129 @@ ORDER BY g.day_key DESC,g.latest DESC,g.group_key,a.sort_at DESC,a.book_id ASC`
 		out.Groups[n-1].Books = append(out.Groups[n-1].Books, item)
 	}
 	return out, rows.Err()
+}
+
+type OnDeckQuery struct {
+	LibraryIDs []string
+	Page       int
+	Size       int
+	Unpaged    bool
+}
+
+// OnDeckBooks returns the next unread book for each visible series that has at
+// least one completed book and zero in-progress books for the current user,
+// ordered by most recent progress activity DESC (tie-broken by series_id ASC).
+// Driven from book_read_progress so large libraries avoid scanning books/series.
+func (s *Store) OnDeckBooks(ctx context.Context, q OnDeckQuery) ([]Book, int64, error) {
+	if q.Page < 0 {
+		q.Page = 0
+	}
+	if q.Size <= 0 || q.Size > 500 {
+		q.Size = 20
+	}
+	enabledLibs, err := s.catalogLibraryIDs(ctx, q.LibraryIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	libs, empty := intersectLibraryIDs(q.LibraryIDs, enabledLibs)
+	if empty {
+		return []Book{}, 0, nil
+	}
+	userID := UserIDFromContext(ctx)
+	excludeNSFW := !s.ShowNSFW(ctx)
+	limit := q.Size
+	offset := min(q.Page, math.MaxInt/q.Size) * q.Size
+	if q.Unpaged {
+		limit = unpagedBooksLimit()
+		offset = 0
+	}
+	nsfwClause := ""
+	if excludeNSFW {
+		nsfwClause = ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.is_nsfw=1)`
+	}
+	args := make([]any, 0, len(libs)+4)
+	args = append(args, userID)
+	for _, id := range libs {
+		args = append(args, id)
+	}
+	args = append(args, userID, limit, offset)
+	query := `
+WITH candidate_series AS (
+  SELECT p.series_id, MAX(p.updated_at) AS last_read_at
+  FROM book_read_progress p
+  JOIN series s ON s.id=p.series_id
+  WHERE p.user_id=? AND s.library_id IN ` + Placeholders(len(libs)) + nsfwClause + `
+  GROUP BY p.series_id
+  HAVING SUM(CASE WHEN p.completed=1 THEN 1 ELSE 0 END) > 0
+     AND SUM(CASE WHEN p.completed=0 THEN 1 ELSE 0 END) = 0
+),
+on_deck AS MATERIALIZED (
+  SELECT
+    c.series_id,
+    c.last_read_at,
+    (
+      SELECT b.id
+      FROM books b INDEXED BY idx_books_series_eff_number
+      WHERE b.series_id=c.series_id
+        AND NOT EXISTS (
+          SELECT 1 FROM book_read_progress p2
+          WHERE p2.user_id=? AND p2.book_id=b.id
+        )
+      ORDER BY b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC
+      LIMIT 1
+    ) AS book_id
+  FROM candidate_series c
+),
+_total AS (
+  SELECT COUNT(*) AS n FROM on_deck WHERE book_id IS NOT NULL
+),
+_page AS (
+  SELECT book_id, last_read_at, series_id
+  FROM on_deck
+  WHERE book_id IS NOT NULL
+  ORDER BY last_read_at DESC, series_id ASC
+  LIMIT ? OFFSET ?
+)
+SELECT
+  b.id,coalesce(b.series_id,''),coalesce(b.library_id,''),coalesce(b.file_id,''),coalesce(b.parent_cid,''),
+  coalesce(b.name,''),coalesce(b.size,0),coalesce(b.pick_code,''),coalesce(b.sha1,''),
+  b.file_created_at,b.file_modified_at,coalesce(b.effective_number_sort,0),coalesce(b.created_at,''),coalesce(b.updated_at,''),
+  coalesce(z.page_count,0),coalesce(b.epub_mode_override,''),coalesce(b.epub_layout,''),
+  coalesce(b.epub_layout_version,''),coalesce(b.reading_dir_hint,''),_total.n
+FROM _total
+LEFT JOIN _page ON 1=1
+LEFT JOIN books b ON b.id=_page.book_id
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
+ORDER BY _page.last_read_at DESC, _page.series_id ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]Book, 0)
+	var total int64
+	for rows.Next() {
+		var item Book
+		var id, fileCreated, fileModified sql.NullString
+		var created, updated string
+		if err := rows.Scan(
+			&id, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
+			&item.Name, &item.Size, &item.PickCode, &item.SHA1, &fileCreated, &fileModified,
+			&item.NumberSort, &created, &updated, &item.PageCount,
+			&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint,
+			&total,
+		); err != nil {
+			return nil, 0, err
+		}
+		if !id.Valid || id.String == "" {
+			continue
+		}
+		item.ID = id.String
+		item.FileCreatedAt = parseNullableTime(fileCreated)
+		item.FileModifiedAt = parseNullableTime(fileModified)
+		item.CreatedAt = parseTime(created)
+		item.UpdatedAt = parseTime(updated)
+		out = append(out, item)
+	}
+	return out, total, rows.Err()
 }

@@ -34,10 +34,13 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/sse/v1/events", s.komgaSSEEvents)
 	r.Get("/libraries", s.komgaLibraries)
 	r.Get("/users/me", s.komgaMe)
+	r.Get("/client-settings/global/list", s.komgaGlobalClientSettings)
 	r.Get("/client-settings/user/list", s.komgaClientSettings)
 	r.Patch("/client-settings/user", s.patchKomgaClientSettings)
 
 	r.Get("/series", s.komgaSeries)
+	r.Get("/series/new", s.komgaSeriesNew)
+	r.Get("/series/updated", s.komgaSeriesUpdated)
 	r.Post("/series/list", s.komgaSeriesList)
 	r.Get("/series/{seriesID}", s.komgaSeriesByID)
 	r.Get("/series/{seriesID}/collections", s.komgaSeriesCollections)
@@ -48,6 +51,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/series/{seriesID}/thumbnail", s.komgaSeriesThumbnail)
 
 	r.Get("/books", s.komgaBooks)
+	r.Get("/books/ondeck", s.komgaBooksOnDeck)
 	r.Post("/books/list", s.komgaBooksList)
 	r.Get("/books/{bookID}", s.komgaBookByID)
 	r.Get("/books/{bookID}/file", s.komgaBookFile)
@@ -182,6 +186,7 @@ func (s *Server) bookshelfSeries(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group bool) {
 	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
+	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
 	filters := legacyKomgaFilters(r, "series")
 	items, total, err := s.store.SeriesPage(r.Context(), database.SeriesQuery{
 		Search:        filters.Search,
@@ -200,6 +205,7 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 		Empty:         filters.Empty,
 		Page:          page,
 		Size:          size,
+		Unpaged:       unpaged,
 		Sort:          r.URL.Query().Get("sort"),
 	})
 	if err != nil {
@@ -211,7 +217,65 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, makePage(out, page, size, total, false))
+	writeJSON(w, 200, makePage(out, page, size, total, unpaged))
+}
+
+func (s *Server) komgaSeriesNew(w http.ResponseWriter, r *http.Request) {
+	s.serveKomgaSeriesDashboard(w, r, "createdDate,desc")
+}
+
+func (s *Server) komgaSeriesUpdated(w http.ResponseWriter, r *http.Request) {
+	s.serveKomgaSeriesDashboard(w, r, "lastModifiedDate,desc")
+}
+
+func (s *Server) serveKomgaSeriesDashboard(w http.ResponseWriter, r *http.Request, defaultSort string) {
+	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
+	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
+	empty := queryBoolIsTrueOrInvalid(r, "deleted")
+	items, total, err := s.store.SeriesPage(r.Context(), database.SeriesQuery{
+		LibraryIDs: listQuery(r, "library_id"),
+		OneShot:    boolQuery(r, "oneshot"),
+		Empty:      empty,
+		Page:       page,
+		Size:       size,
+		Unpaged:    unpaged,
+		Sort:       defaultSort,
+	})
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	out, err := s.seriesDTOs(r, items)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
+}
+
+func (s *Server) komgaBooksOnDeck(w http.ResponseWriter, r *http.Request) {
+	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
+	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
+	if queryBoolIsTrueOrInvalid(r, "deleted") {
+		writeJSON(w, http.StatusOK, makePage([]any{}, page, size, 0, unpaged))
+		return
+	}
+	items, total, err := s.store.OnDeckBooks(r.Context(), database.OnDeckQuery{
+		LibraryIDs: listQuery(r, "library_id"),
+		Page:       page,
+		Size:       size,
+		Unpaged:    unpaged,
+	})
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	out, err := s.bookDTOs(r, items)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
 }
 
 func (s *Server) komgaSeriesByID(w http.ResponseWriter, r *http.Request) {

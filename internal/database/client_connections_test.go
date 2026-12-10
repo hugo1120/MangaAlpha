@@ -450,3 +450,20 @@ func TestClientConnectionsStoreLifecycleAndCascade(t *testing.T) {
 		t.Fatalf("expected 0 connections for deleted bob, got %d (%v)", bobRemaining, err)
 	}
 }
+
+func TestClientConnectionLabelKMReader(t *testing.T) {
+	cases := []struct {
+		ua   string
+		kind string
+		want string
+	}{
+		{"KMReader/1.4.0 (iPhone; iOS 18.0)", "komga", "KMReader"},
+		{"kmreader-macos/0.9.2 CFNetwork/1498", "api", "KMReader"},
+		{"Mozilla/5.0 KMReader/2.0", "komga", "KMReader"},
+	}
+	for _, tc := range cases {
+		if got := DefaultClientConnectionLabel(tc.ua, tc.kind); got != tc.want {
+			t.Fatalf("DefaultClientConnectionLabel(%q, %q) = %q, want %q", tc.ua, tc.kind, got, tc.want)
+		}
+	}
+}

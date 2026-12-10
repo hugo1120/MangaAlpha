@@ -39,6 +39,16 @@ func TestValidateClientSettingWebUIDisplayRanges(t *testing.T) {
 		{"booksView invalid grid", "webui.series.booksView", value("grid"), true, `"cover" or "list"`},
 		{"booksView empty", "webui.series.booksView", value(""), true, `"cover" or "list"`},
 		{"booksView deletion", "webui.series.booksView", nil, false, ""},
+		{"coverFit cover", "webui.ui.coverFit", value("cover"), false, ""},
+		{"coverFit contain", "webui.ui.coverFit", value("contain"), false, ""},
+		{"coverFit invalid fill", "webui.ui.coverFit", value("fill"), true, `"contain" or "cover"`},
+		{"coverFit empty", "webui.ui.coverFit", value(""), true, `"contain" or "cover"`},
+		{"coverFit deletion", "webui.ui.coverFit", nil, false, ""},
+		{"expandAdvanced enabled", "webui.shelf.expandAdvanced", value("1"), false, ""},
+		{"expandAdvanced disabled", "webui.shelf.expandAdvanced", value("0"), false, ""},
+		{"expandAdvanced invalid true", "webui.shelf.expandAdvanced", value("true"), true, `"0" or "1"`},
+		{"expandAdvanced invalid 2", "webui.shelf.expandAdvanced", value("2"), true, `"0" or "1"`},
+		{"expandAdvanced deletion", "webui.shelf.expandAdvanced", nil, false, ""},
 		{"unrelated webui key untouched", "webui.reader.mode", value("rtl"), false, ""},
 	}
 	for _, tc := range cases {
@@ -174,5 +184,36 @@ func TestClientSettingsBooksViewHTTPAndMultiUserIsolation(t *testing.T) {
 	}
 	if got, ok := readBooksView("reader-alpha", "ReaderPass123!"); !ok || got != "cover" {
 		t.Fatalf("alpha booksView changed after admin delete: (%q, %v)", got, ok)
+	}
+
+	// #16/#20: webui.ui.coverFit and webui.shelf.expandAdvanced HTTP round-trip and rejection of invalid values.
+	if w := doJSON(http.MethodPatch, "/api/v1/client-settings/user", "reader-alpha", "ReaderPass123!", map[string]any{
+		"webui.ui.coverFit":          map[string]any{"value": " contain "},
+		"webui.shelf.expandAdvanced": map[string]any{"value": "1"},
+	}); w.Code != http.StatusNoContent {
+		t.Fatalf("patch coverFit + expandAdvanced: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := doJSON(http.MethodPatch, "/api/v1/client-settings/user", "reader-alpha", "ReaderPass123!", map[string]any{
+		"webui.ui.coverFit": map[string]any{"value": "stretch"},
+	}); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid coverFit status=%d, want 400 body=%s", w.Code, w.Body.String())
+	}
+	if w := doJSON(http.MethodPatch, "/api/v1/client-settings/user", "reader-alpha", "ReaderPass123!", map[string]any{
+		"webui.shelf.expandAdvanced": map[string]any{"value": "yes"},
+	}); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid expandAdvanced status=%d, want 400 body=%s", w.Code, w.Body.String())
+	}
+	listW := doJSON(http.MethodGet, "/api/v1/client-settings/user/list", "reader-alpha", "ReaderPass123!", nil)
+	if listW.Code != http.StatusOK {
+		t.Fatalf("list settings status=%d body=%s", listW.Code, listW.Body.String())
+	}
+	var allSettings map[string]struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(listW.Body.Bytes(), &allSettings); err != nil {
+		t.Fatal(err)
+	}
+	if allSettings["webui.ui.coverFit"].Value != "contain" || allSettings["webui.shelf.expandAdvanced"].Value != "1" {
+		t.Fatalf("unexpected persisted display enums: %+v", allSettings)
 	}
 }

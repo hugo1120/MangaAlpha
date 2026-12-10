@@ -21,6 +21,7 @@ var (
 	ErrInvalidCredentials  = errors.New("invalid username or password")
 	ErrInvalidUsername     = errors.New("username must be 1 to 64 characters without leading/trailing spaces")
 	ErrWeakPassword        = errors.New("password must be between 6 and 256 characters")
+	ErrDuplicateAPIKeyName = errors.New("API key with this comment already exists")
 	basicAuthCacheDuration = 5 * time.Minute
 )
 
@@ -537,11 +538,93 @@ WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND enabled=1)
 			return "", APIKey{}, ErrInvalidCredentials
 		}
 	} else {
-		if _, err := s.db.ExecContext(ctx, `
+		res, err := s.db.ExecContext(ctx, `
 INSERT INTO auth_api_keys(id,user_id,name,key_prefix,key_hash,created_at)
-VALUES(?,?,?,?,?,?)`, id, userID, name, prefix, keyHash, now); err != nil {
+SELECT ?,?,?,?,?,?
+WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND enabled=1)`,
+			id, userID, name, prefix, keyHash, now,
+			userID,
+		)
+		if err != nil {
 			return "", APIKey{}, err
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return "", APIKey{}, ErrInvalidCredentials
+		}
+	}
+	return rawKey, APIKey{
+		ID:        id,
+		UserID:    userID,
+		Name:      name,
+		KeyPrefix: prefix,
+		CreatedAt: now,
+	}, nil
+}
+
+// CreateUniqueNamedAPIKeyForUserIfSession atomically validates the user (and optional session),
+// rejects duplicate key names/comments for the same user (case-insensitive), and inserts the key.
+func (s *Store) CreateUniqueNamedAPIKeyForUserIfSession(ctx context.Context, userID, rawSessionToken, name string) (string, APIKey, error) {
+	userID = normalizeUserID(userID)
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 80 {
+		return "", APIKey{}, errors.New("API key name must be between 1 and 80 characters")
+	}
+	rawRandom, err := randomURLToken(28)
+	if err != nil {
+		return "", APIKey{}, err
+	}
+	rawKey := "fk115_" + rawRandom
+	id, err := randomHexID(16)
+	if err != nil {
+		return "", APIKey{}, err
+	}
+	prefix := rawKey[:12]
+	keyHash := sha256Hex(rawKey)
+	now := nowText()
+
+	mtx, err := s.beginTx(ctx)
+	if err != nil {
+		return "", APIKey{}, err
+	}
+	defer mtx.Rollback()
+	tx := mtx.tx
+
+	var enabled int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id=? AND enabled=1`, userID).Scan(&enabled); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", APIKey{}, ErrInvalidCredentials
+		}
+		return "", APIKey{}, err
+	}
+	if sessTok := strings.TrimSpace(rawSessionToken); sessTok != "" {
+		var sessValid int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT 1 FROM auth_sessions WHERE user_id=? AND token_hash=? AND expires_at>?`,
+			userID, sha256Hex(sessTok), now,
+		).Scan(&sessValid); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", APIKey{}, ErrInvalidCredentials
+			}
+			return "", APIKey{}, err
+		}
+	}
+	var dup int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM auth_api_keys WHERE user_id=? AND name=? COLLATE NOCASE LIMIT 1`,
+		userID, name,
+	).Scan(&dup); err == nil {
+		return "", APIKey{}, ErrDuplicateAPIKeyName
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return "", APIKey{}, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO auth_api_keys(id,user_id,name,key_prefix,key_hash,created_at) VALUES(?,?,?,?,?,?)`,
+		id, userID, name, prefix, keyHash, now,
+	); err != nil {
+		return "", APIKey{}, err
+	}
+	if err := mtx.Commit(); err != nil {
+		return "", APIKey{}, err
 	}
 	return rawKey, APIKey{
 		ID:        id,

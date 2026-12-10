@@ -88,8 +88,12 @@ func TestSeriesPageSortsByRemoteBookTimes(t *testing.T) {
 	}{
 		{"createdDate,asc", []string{"Beta", "Gamma", "Alpha"}},
 		{"createdDate,desc", []string{"Alpha", "Gamma", "Beta"}},
+		{"created,asc", []string{"Beta", "Gamma", "Alpha"}},
+		{"created,desc", []string{"Alpha", "Gamma", "Beta"}},
 		{"lastModifiedDate,asc", []string{"Beta", "Gamma", "Alpha"}},
 		{"lastModifiedDate,desc", []string{"Alpha", "Gamma", "Beta"}},
+		{"lastModified,asc", []string{"Beta", "Gamma", "Alpha"}},
+		{"lastModified,desc", []string{"Alpha", "Gamma", "Beta"}},
 	}
 	for _, test := range tests {
 		t.Run(test.sort, func(t *testing.T) {

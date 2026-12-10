@@ -529,6 +529,16 @@ func checkSameOriginCSRF(r *http.Request) bool {
 	if r == nil || !isUnsafeHTTPMethod(r.Method) {
 		return true
 	}
+	return checkSameOriginBrowserRequest(r)
+}
+
+// checkSameOriginBrowserRequest validates browser same-origin headers (Sec-Fetch-Site,
+// Origin, Referer) without exempting GET, while allowing plain LAN HTTP and native
+// clients (such as KMReader/Mihon/curl) that do not send browser fetch metadata.
+func checkSameOriginBrowserRequest(r *http.Request) bool {
+	if r == nil {
+		return true
+	}
 	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
 		if strings.EqualFold(sfs, "cross-site") {
 			return false

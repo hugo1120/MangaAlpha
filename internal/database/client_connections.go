@@ -55,6 +55,8 @@ func DefaultClientConnectionLabel(userAgent, lastPathKind string) string {
 		return "Tachiyomi"
 	case strings.Contains(lower, "komelia"):
 		return "Komelia"
+	case strings.Contains(lower, "kmreader"):
+		return "KMReader"
 	case strings.Contains(lower, "panels"):
 		return "Panels"
 	case strings.Contains(lower, "chunky"):

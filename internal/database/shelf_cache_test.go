@@ -1002,3 +1002,78 @@ func TestShelfCachePutItemEvictsStaleBeforeHotAndWarmOrder(t *testing.T) {
 		t.Fatal("global lastmodifieddate,desc missing from grouped cache after warmup")
 	}
 }
+
+func TestShelfCacheReverseTitleSortAndAliasNormalization(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "shelf-sort-alias.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.UpsertLibrary(ctx, Library{ID: "lib1", Name: "Lib 1", RootCID: "lib1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	insertCatalogSeries(t, s, "lib1", "s-alpha", "Alpha", []catalogBookTime{
+		{created: "2024-01-01T00:00:00Z", modified: "2024-01-10T00:00:00Z"},
+	})
+	insertCatalogSeries(t, s, "lib1", "s-zeta", "Zeta", []catalogBookTime{
+		{created: "2025-01-01T00:00:00Z", modified: "2025-01-10T00:00:00Z"},
+	})
+
+	// 1. metadata.titleSort,desc hits shelf_cache (proves #9 whitelist).
+	items, total, err := s.SeriesPage(ctx, SeriesQuery{Size: 20, Sort: "metadata.titleSort,desc"})
+	if err != nil || total != 2 || len(items) != 2 || items[0].ID != "s-zeta" || items[1].ID != "s-alpha" {
+		t.Fatalf("metadata.titleSort,desc = %+v total=%d err=%v", items, total, err)
+	}
+	visKey := s.VisibilityCacheKey(ctx)
+	revTitleKey := `series:["metadata.titlesort,desc","",20]|v=` + visKey
+	s.shelf.mu.Lock()
+	entry, found := s.shelf.items[revTitleKey]
+	if found {
+		s.shelf.items[revTitleKey] = shelfCacheEntry{entry.revision, seriesPageResult{total: 88}}
+	}
+	s.shelf.mu.Unlock()
+	if !found {
+		t.Fatalf("expected metadata.titleSort,desc to populate shelf_cache key %q", revTitleKey)
+	}
+	if _, gotTotal, err := s.SeriesPage(ctx, SeriesQuery{Size: 20, Sort: "metadata.titleSort,desc"}); err != nil || gotTotal != 88 {
+		t.Fatalf("metadata.titleSort,desc did not hit shelf_cache: total=%d err=%v, want sentinel 88", gotTotal, err)
+	}
+
+	// 2. lastModified,desc and lastModifiedDate,desc share the exact same shelf_cache key (no cache key split).
+	if _, gotTotal, err := s.SeriesPage(ctx, SeriesQuery{Size: 20, Sort: "lastModifiedDate,desc"}); err != nil || gotTotal != 2 {
+		t.Fatalf("lastModifiedDate,desc warm = %d err=%v", gotTotal, err)
+	}
+	modKey := `series:["lastmodifieddate,desc","",20]|v=` + visKey
+	s.shelf.mu.Lock()
+	modEntry, modFound := s.shelf.items[modKey]
+	if modFound {
+		s.shelf.items[modKey] = shelfCacheEntry{modEntry.revision, seriesPageResult{total: 91}}
+	}
+	s.shelf.mu.Unlock()
+	if !modFound {
+		t.Fatalf("expected lastModifiedDate,desc to populate shelf_cache key %q", modKey)
+	}
+	if _, gotTotal, err := s.SeriesPage(ctx, SeriesQuery{Size: 20, Sort: "lastModified,desc"}); err != nil || gotTotal != 91 {
+		t.Fatalf("lastModified,desc did not share cache entry with lastModifiedDate,desc: total=%d err=%v, want sentinel 91", gotTotal, err)
+	}
+
+	// 3. created,desc shares shelf_cache key with createdDate,desc.
+	if _, gotTotal, err := s.SeriesPage(ctx, SeriesQuery{Size: 20, Sort: "createdDate,desc"}); err != nil || gotTotal != 2 {
+		t.Fatalf("createdDate,desc warm = %d err=%v", gotTotal, err)
+	}
+	creKey := `series:["createddate,desc","",20]|v=` + visKey
+	s.shelf.mu.Lock()
+	creEntry, creFound := s.shelf.items[creKey]
+	if creFound {
+		s.shelf.items[creKey] = shelfCacheEntry{creEntry.revision, seriesPageResult{total: 92}}
+	}
+	s.shelf.mu.Unlock()
+	if !creFound {
+		t.Fatalf("expected createdDate,desc to populate shelf_cache key %q", creKey)
+	}
+	if _, gotTotal, err := s.SeriesPage(ctx, SeriesQuery{Size: 20, Sort: "created,desc"}); err != nil || gotTotal != 92 {
+		t.Fatalf("created,desc did not share cache entry with createdDate,desc: total=%d err=%v, want sentinel 92", gotTotal, err)
+	}
+}

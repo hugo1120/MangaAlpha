@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/cjk"
@@ -15,9 +16,99 @@ import (
 
 const (
 	defaultLargeUnpagedBooksThreshold = 2000
+	defaultMaxUnpagedSeries           = 50000
+	defaultMaxUnpagedBooks            = 10000
 	progressTombstoneRetention        = 90 * 24 * time.Hour
 	sqlInChunkSize                    = 400
 )
+
+var (
+	unpagedSeriesLimitOverride atomic.Int64
+	unpagedBooksLimitOverride  atomic.Int64
+)
+
+func unpagedSeriesLimit() int {
+	if v := unpagedSeriesLimitOverride.Load(); v > 0 {
+		return int(v)
+	}
+	return defaultMaxUnpagedSeries
+}
+
+func unpagedBooksLimit() int {
+	if v := unpagedBooksLimitOverride.Load(); v > 0 {
+		return int(v)
+	}
+	return defaultMaxUnpagedBooks
+}
+
+// SetUnpagedLimitsForTest overrides the unpaged query result caps for tests and
+// returns a function that restores the previous limits.
+func SetUnpagedLimitsForTest(seriesLimit, booksLimit int) func() {
+	prevSeries := unpagedSeriesLimitOverride.Swap(int64(seriesLimit))
+	prevBooks := unpagedBooksLimitOverride.Swap(int64(booksLimit))
+	return func() {
+		unpagedSeriesLimitOverride.Store(prevSeries)
+		unpagedBooksLimitOverride.Store(prevBooks)
+	}
+}
+
+// FilterNode represents a recursive boolean condition tree for SeriesQuery and BookQuery.
+type FilterNode struct {
+	AllOf      []FilterNode
+	AnyOf      []FilterNode
+	Field      string
+	Op         string
+	Value      string
+	Role       string
+	BoolValue  *bool
+	ConstTrue  bool
+	ConstFalse bool
+}
+
+func (n *FilterNode) needsSeriesFTS() bool {
+	if n == nil {
+		return false
+	}
+	for i := range n.AllOf {
+		if n.AllOf[i].needsSeriesFTS() {
+			return true
+		}
+	}
+	for i := range n.AnyOf {
+		if n.AnyOf[i].needsSeriesFTS() {
+			return true
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(n.Field)) {
+	case "publisher", "author", "tag", "genre":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeCatalogSort(sortValue string) string {
+	sortValue = strings.ToLower(strings.TrimSpace(sortValue))
+	if sortValue == "" {
+		return ""
+	}
+	field, dir, hasDir := strings.Cut(sortValue, ",")
+	field = strings.TrimSpace(field)
+	switch field {
+	case "lastmodified":
+		field = "lastmodifieddate"
+	case "created":
+		field = "createddate"
+	}
+	if !hasDir {
+		return field
+	}
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return field
+	}
+	return field + "," + dir
+}
 
 type SeriesQuery struct {
 	Search        string
@@ -35,9 +126,11 @@ type SeriesQuery struct {
 	GroupBangumi  bool
 	NSFWMode      string // "" = follow ShowNSFW(ctx), "all" = both, "only" = nsfw only, "exclude" = non-nsfw only
 	OneShot       *bool
+	Filter        *FilterNode
 	Empty         bool
 	Page          int
 	Size          int
+	Unpaged       bool
 	Sort          string
 }
 
@@ -51,6 +144,7 @@ type BookQuery struct {
 	Tags               []string
 	Authors            []string
 	OneShot            *bool
+	Filter             *FilterNode
 	Empty              bool
 	Page               int
 	Size               int
@@ -82,12 +176,13 @@ func (q SeriesQuery) offset() int {
 
 func (q SeriesQuery) hasSeriesFilters() bool {
 	return strings.TrimSpace(q.Search) != "" || strings.TrimSpace(q.ScrapeStatus) != "" ||
-		q.OneShot != nil || len(q.CollectionIDs)+len(q.ReadStatus)+len(q.Tags)+len(q.Genres)+
+		q.OneShot != nil || q.Filter != nil || len(q.CollectionIDs)+len(q.ReadStatus)+len(q.Tags)+len(q.Genres)+
 		len(q.Statuses)+len(q.Publishers)+len(q.Authors)+len(q.Languages) != 0
 }
 
 func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
 	q = q.normalizedPage()
+	q.Sort = normalizeCatalogSort(q.Sort)
 	if q.Empty {
 		return nil, 0, nil
 	}
@@ -117,7 +212,8 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 		}
 	}
 	needSeriesFTS := strings.TrimSpace(q.Search) != "" ||
-		len(q.Publishers)+len(q.Authors)+len(q.Tags)+len(q.Genres) > 0
+		len(q.Publishers)+len(q.Authors)+len(q.Tags)+len(q.Genres) > 0 ||
+		q.Filter.needsSeriesFTS()
 	seriesFTSReady := needSeriesFTS && s.ensureSearchFTSFresh(ctx, "s")
 
 	userID := UserIDFromContext(ctx)
@@ -160,7 +256,7 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 	}
 	filterArgs := append(sourceArgs, args...)
 
-	sortValue := strings.ToLower(strings.TrimSpace(q.Sort))
+	sortValue := normalizeCatalogSort(q.Sort)
 	dir := sortDirection(sortValue)
 	const metadataJoin = " LEFT JOIN series_metadata sm ON sm.series_id=s.id"
 	const seriesSource = " FROM series s"
@@ -256,7 +352,7 @@ SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
 			// libraries. Restricted scopes and NSFW-only queries keep narrower seeks.
 			pageFrom = seriesSource + " INDEXED BY " + dateIndex
 		}
-		if !q.IncludeHidden && strings.HasPrefix(sortValue, "bgmrank") && dir == "ASC" && q.NSFWMode != "only" {
+		if !q.IncludeHidden && !q.Unpaged && strings.HasPrefix(sortValue, "bgmrank") && dir == "ASC" && q.NSFWMode != "only" {
 			if items, ok, err := s.querySeriesBgmRankAscFast(ctx, q, enabledLibs, total); ok || err != nil {
 				return items, total, err
 			}
@@ -269,7 +365,11 @@ SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
 	if counted == "" {
 		queryArgs = append(queryArgs, filterArgs...)
 	}
-	queryArgs = append(queryArgs, q.Size, q.offset())
+	limit, offset := q.Size, q.offset()
+	if q.Unpaged {
+		limit, offset = unpagedSeriesLimit(), 0
+	}
+	queryArgs = append(queryArgs, limit, offset)
 
 	outerOrder := " ORDER BY p._sort" + strings.ReplaceAll(ties, "s.", "p.")
 	query := "WITH " + page + " SELECT " + seriesRowColumns +
@@ -610,6 +710,7 @@ func isGlobalUnfilteredUnpagedBooks(q BookQuery) bool {
 		len(q.Tags) == 0 &&
 		len(q.Authors) == 0 &&
 		q.OneShot == nil &&
+		q.Filter == nil &&
 		strings.TrimSpace(q.Sort) == ""
 }
 
@@ -620,6 +721,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 	if q.Size <= 0 || q.Size > 1000 {
 		q.Size = 20
 	}
+	q.Sort = normalizeCatalogSort(q.Sort)
 	if q.Empty {
 		return nil, 0, nil
 	}
@@ -658,12 +760,12 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 		}
 	}
 
-	needSeriesFTS := strings.TrimSpace(q.Search) != "" || len(q.Tags) > 0 || len(q.Authors) > 0
+	needSeriesFTS := strings.TrimSpace(q.Search) != "" || len(q.Tags) > 0 || len(q.Authors) > 0 || q.Filter.needsSeriesFTS()
 	needBooksFTS := strings.TrimSpace(q.Search) != ""
 	seriesFTSReady := needSeriesFTS && s.ensureSearchFTSFresh(ctx, "s")
 	booksFTSReady := needBooksFTS && s.ensureSearchFTSFresh(ctx, "b")
 
-	cacheCount := q.SeriesID == "" && q.Search == "" &&
+	cacheCount := q.SeriesID == "" && q.Search == "" && q.Filter == nil &&
 		len(q.ReadListIDs)+len(q.ReadStatus)+len(q.Tags)+len(q.Authors) == 0
 	progMode := progressTableMode(q.ReadStatus)
 	if progMode != "" {
@@ -713,7 +815,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 		}
 	}
 	order := bookNumberOrder
-	sortValue := strings.ToLower(strings.TrimSpace(q.Sort))
+	sortValue := normalizeCatalogSort(q.Sort)
 	var orderArgs []any
 	var bookDateGlobalIndex, bookDateLibIndex string
 	switch {
@@ -772,7 +874,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 	// and defer LEFT JOIN zip_indexes until AFTER LIMIT/OFFSET.
 	if strings.TrimSpace(q.Search) != "" && !q.Unpaged && progMode == "" {
 		noExtraBookFilters := q.SeriesID == "" && len(q.ReadListIDs) == 0 && len(q.ReadStatus) == 0 &&
-			len(q.Tags) == 0 && len(q.Authors) == 0 && q.OneShot == nil
+			len(q.Tags) == 0 && len(q.Authors) == 0 && q.OneShot == nil && q.Filter == nil
 		var candCTE string
 		var candQueryArgs []any
 		switch {
@@ -881,7 +983,10 @@ WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + `))`
 	queryArgs = append(queryArgs, sourceArgs...)
 	queryArgs = append(queryArgs, args...)
 	queryArgs = append(queryArgs, orderArgs...)
-	if !q.Unpaged {
+	if q.Unpaged {
+		query += ` LIMIT ?`
+		queryArgs = append(queryArgs, unpagedBooksLimit())
+	} else {
 		query += ` LIMIT ? OFFSET ?`
 		offset := q.Offset
 		if offset <= 0 {
@@ -966,7 +1071,9 @@ WHERE s.library_id IN ` + Placeholders(len(enabledLibs))
 		return []Book{}, 0, nil
 	}
 
-	out := make([]Book, 0, len(seriesIDs)*8)
+	limit := unpagedBooksLimit()
+	out := make([]Book, 0, min(len(seriesIDs)*8, limit))
+	var total int64
 	for _, chunk := range chunkStrings(seriesIDs, sqlInChunkSize) {
 		args := make([]any, len(chunk))
 		for i, id := range chunk {
@@ -989,9 +1096,13 @@ ORDER BY b.series_id ASC, b.effective_number_sort ASC, b.name COLLATE NOCASE ASC
 		if err != nil {
 			return nil, 0, err
 		}
-		out = append(out, part...)
+		total += int64(len(part))
+		if len(out) < limit {
+			take := min(len(part), limit-len(out))
+			out = append(out, part[:take]...)
+		}
 	}
-	return out, int64(len(out)), nil
+	return out, total, nil
 }
 
 func (s *Store) BookByID(ctx context.Context, id string) (Book, error) {
@@ -1446,6 +1557,16 @@ func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string, useF
 		clauses = append(clauses, "("+strings.Join(conditions, " OR ")+")")
 		args = append(args, condArgs...)
 	}
+	if q.Filter != nil {
+		filterSQL, filterArgs := compileFilterNode(q.Filter, "series", userID, useFTS)
+		if filterSQL == "0" {
+			return "", nil, true
+		}
+		if filterSQL != "" && filterSQL != "1" {
+			clauses = append(clauses, "("+filterSQL+")")
+			args = append(args, filterArgs...)
+		}
+	}
 	if len(clauses) == 0 {
 		return "", args, false
 	}
@@ -1596,10 +1717,498 @@ func buildBookFilters(q BookQuery, enabledLibs []string, excludeNSFW bool, userI
 		clauses = append(clauses, "("+strings.Join(conditions, " OR ")+")")
 		args = append(args, condArgs...)
 	}
+	if q.Filter != nil {
+		filterSQL, filterArgs := compileFilterNode(q.Filter, "book", userID, useSeriesFTS)
+		if filterSQL == "0" {
+			return "", nil, true
+		}
+		if filterSQL != "" && filterSQL != "1" {
+			clauses = append(clauses, "("+filterSQL+")")
+			args = append(args, filterArgs...)
+		}
+	}
 	if len(clauses) == 0 {
 		return "", args, false
 	}
 	return " WHERE " + strings.Join(clauses, " AND "), args, false
+}
+
+func compileFilterNode(node *FilterNode, target, userID string, useSeriesFTS bool) (string, []any) {
+	if node == nil || node.ConstTrue {
+		return "1", nil
+	}
+	if node.ConstFalse {
+		return "0", nil
+	}
+	if len(node.AllOf) > 0 {
+		parts := make([]string, 0, len(node.AllOf))
+		var args []any
+		for i := range node.AllOf {
+			sub, subArgs := compileFilterNode(&node.AllOf[i], target, userID, useSeriesFTS)
+			if sub == "0" {
+				return "0", nil
+			}
+			if sub == "" || sub == "1" {
+				continue
+			}
+			parts = append(parts, sub)
+			args = append(args, subArgs...)
+		}
+		if len(parts) == 0 {
+			return "1", nil
+		}
+		if len(parts) == 1 {
+			return parts[0], args
+		}
+		return "(" + strings.Join(parts, " AND ") + ")", args
+	}
+	if len(node.AnyOf) > 0 {
+		parts := make([]string, 0, len(node.AnyOf))
+		var args []any
+		for i := range node.AnyOf {
+			sub, subArgs := compileFilterNode(&node.AnyOf[i], target, userID, useSeriesFTS)
+			if sub == "1" {
+				return "1", nil
+			}
+			if sub == "" || sub == "0" {
+				continue
+			}
+			parts = append(parts, sub)
+			args = append(args, subArgs...)
+		}
+		if len(parts) == 0 {
+			return "0", nil
+		}
+		if len(parts) == 1 {
+			return parts[0], args
+		}
+		return "(" + strings.Join(parts, " OR ") + ")", args
+	}
+	return compileFilterLeaf(node, target, userID, useSeriesFTS)
+}
+
+func compileFilterLeaf(node *FilterNode, target, userID string, useSeriesFTS bool) (string, []any) {
+	field := strings.ToLower(strings.TrimSpace(node.Field))
+	op := strings.ToLower(strings.TrimSpace(node.Op))
+	val := strings.TrimSpace(node.Value)
+	role := strings.TrimSpace(node.Role)
+	seriesIDCol := "s.id"
+	libIDCol := "s.library_id"
+	if target == "book" {
+		seriesIDCol = "b.series_id"
+		libIDCol = "b.library_id"
+	}
+
+	switch field {
+	case "deleted":
+		switch op {
+		case "isfalse":
+			return "1", nil
+		case "istrue":
+			return "0", nil
+		default:
+			return "0", nil
+		}
+	case "oneshot":
+		var wantOneShot bool
+		switch op {
+		case "istrue":
+			wantOneShot = true
+		case "isfalse":
+			wantOneShot = false
+		default:
+			if node.BoolValue == nil {
+				return "0", nil
+			}
+			wantOneShot = *node.BoolValue
+		}
+		pred := oneShotPredicate(wantOneShot)
+		if target == "series" {
+			return "(" + pred + ")", nil
+		}
+		return "EXISTS (SELECT 1 FROM series s WHERE s.id=b.series_id AND " + pred + ")", nil
+	case "mediastatus":
+		ready := strings.EqualFold(val, "READY")
+		switch op {
+		case "is", "":
+			if ready {
+				return "1", nil
+			}
+			return "0", nil
+		case "isnot":
+			if ready {
+				return "0", nil
+			}
+			return "1", nil
+		default:
+			return "0", nil
+		}
+	case "libraryid":
+		switch op {
+		case "is", "":
+			if val == "" {
+				return "0", nil
+			}
+			return libIDCol + "=?", []any{val}
+		case "isnot":
+			if val == "" {
+				return "1", nil
+			}
+			return libIDCol + "<>?", []any{val}
+		default:
+			return "0", nil
+		}
+	case "collectionid":
+		if target != "series" {
+			return "0", nil
+		}
+		expr := "EXISTS (SELECT 1 FROM collection_series cs JOIN collections c ON c.id=cs.collection_id WHERE c.user_id=? AND cs.collection_id=? AND cs.series_id=s.id)"
+		switch op {
+		case "is", "":
+			if val == "" {
+				return "0", nil
+			}
+			return expr, []any{userID, val}
+		case "isnot":
+			if val == "" {
+				return "1", nil
+			}
+			return "NOT " + expr, []any{userID, val}
+		default:
+			return "0", nil
+		}
+	case "readlistid":
+		if target != "book" {
+			return "0", nil
+		}
+		expr := "EXISTS (SELECT 1 FROM readlist_books rb JOIN readlists r ON r.id=rb.readlist_id WHERE r.user_id=? AND rb.readlist_id=? AND rb.book_id=b.id)"
+		switch op {
+		case "is", "":
+			if val == "" {
+				return "0", nil
+			}
+			return expr, []any{userID, val}
+		case "isnot":
+			if val == "" {
+				return "1", nil
+			}
+			return "NOT " + expr, []any{userID, val}
+		default:
+			return "0", nil
+		}
+	case "seriesid":
+		if target != "book" {
+			return "0", nil
+		}
+		switch op {
+		case "is", "":
+			if val == "" {
+				return "0", nil
+			}
+			return "b.series_id=?", []any{val}
+		case "isnot":
+			if val == "" {
+				return "1", nil
+			}
+			return "b.series_id<>?", []any{val}
+		default:
+			return "0", nil
+		}
+	case "readstatus":
+		conds, condArgs := readStatusConditions([]string{val}, target, userID)
+		if len(conds) == 0 {
+			return "0", nil
+		}
+		switch op {
+		case "is", "":
+			return conds[0], condArgs
+		case "isnot":
+			return "(NOT " + conds[0] + ")", condArgs
+		default:
+			return "0", nil
+		}
+	case "status", "seriesstatus":
+		if target != "series" {
+			return "0", nil
+		}
+		upper := strings.ToUpper(val)
+		switch upper {
+		case "ONGOING", "ENDED", "HIATUS", "ABANDONED":
+		default:
+			return "0", nil
+		}
+		if upper == "ONGOING" {
+			switch op {
+			case "is", "":
+				return `COALESCE(NULLIF((SELECT sm.status FROM series_metadata sm WHERE sm.series_id=s.id),''),'ONGOING')='ONGOING'`, nil
+			case "isnot":
+				return `COALESCE(NULLIF((SELECT sm.status FROM series_metadata sm WHERE sm.series_id=s.id),''),'ONGOING')<>'ONGOING'`, nil
+			default:
+				return "0", nil
+			}
+		}
+		expr := `EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.status=?)`
+		switch op {
+		case "is", "":
+			return expr, []any{upper}
+		case "isnot":
+			return "NOT " + expr, []any{upper}
+		default:
+			return "0", nil
+		}
+	case "genre":
+		if target != "series" {
+			return "0", nil
+		}
+		if val == "" {
+			if op == "isnot" {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		sub, subArgs := buildFoldedTaxonomySeriesSubquery("sg", "series_genres", "genre", "genres_fts", []string{val}, useSeriesFTS)
+		if sub == "" {
+			if op == "isnot" {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		switch op {
+		case "is", "":
+			return "s.id IN (" + sub + ")", subArgs
+		case "isnot":
+			return "s.id NOT IN (" + sub + ")", subArgs
+		default:
+			return "0", nil
+		}
+	case "tag":
+		if val == "" {
+			if op == "isnot" {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		sub, subArgs := buildSeriesTagFilter([]string{val}, useSeriesFTS)
+		if sub == "" {
+			if op == "isnot" {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		switch op {
+		case "is", "":
+			return seriesIDCol + " IN (" + sub + ")", subArgs
+		case "isnot":
+			return seriesIDCol + " NOT IN (" + sub + ")", subArgs
+		default:
+			return "0", nil
+		}
+	case "publisher":
+		if target != "series" {
+			return "0", nil
+		}
+		if val == "" {
+			if op == "isnot" {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		sub, subArgs := buildFoldedTaxonomySeriesSubquery("sm", "series_metadata", "publisher", "publisher_fts", []string{val}, useSeriesFTS)
+		if sub == "" {
+			if op == "isnot" {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		switch op {
+		case "is", "":
+			return "s.id IN (" + sub + ")", subArgs
+		case "isnot":
+			return "s.id NOT IN (" + sub + ")", subArgs
+		default:
+			return "0", nil
+		}
+	case "author":
+		if val == "" {
+			if op == "isnot" {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		if role != "" {
+			var expr string
+			var args []any
+			if folded := cjk.SearchKey(val); folded != "" {
+				expr = "EXISTS (SELECT 1 FROM series_authors sa WHERE sa.series_id=" + seriesIDCol + " AND sa.role=? COLLATE NOCASE AND (sa.name=? COLLATE NOCASE OR cjk_key(sa.name)=?))"
+				args = []any{role, val, folded}
+			} else {
+				expr = "EXISTS (SELECT 1 FROM series_authors sa WHERE sa.series_id=" + seriesIDCol + " AND sa.role=? COLLATE NOCASE AND sa.name=? COLLATE NOCASE)"
+				args = []any{role, val}
+			}
+			switch op {
+			case "is", "":
+				return expr, args
+			case "isnot":
+				return "NOT " + expr, args
+			default:
+				return "0", nil
+			}
+		}
+		sub, subArgs := buildFoldedTaxonomySeriesSubquery("sa", "series_authors", "name", "authors_fts", []string{val}, useSeriesFTS)
+		if sub == "" {
+			if op == "isnot" {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		switch op {
+		case "is", "":
+			return seriesIDCol + " IN (" + sub + ")", subArgs
+		case "isnot":
+			return seriesIDCol + " NOT IN (" + sub + ")", subArgs
+		default:
+			return "0", nil
+		}
+	case "language":
+		if target != "series" {
+			return "0", nil
+		}
+		if val == "" {
+			if op == "isnot" {
+				return "1", nil
+			}
+			return "0", nil
+		}
+		expr := "EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.language=? COLLATE NOCASE)"
+		switch op {
+		case "is", "":
+			return expr, []any{val}
+		case "isnot":
+			return "NOT " + expr, []any{val}
+		default:
+			return "0", nil
+		}
+	case "title":
+		return compileTitleFilterLeaf(target, op, val)
+	case "releasedate":
+		return compileReleaseDateFilterLeaf(target, op, val)
+	default:
+		return "0", nil
+	}
+}
+
+func compileTitleFilterLeaf(target, op, val string) (string, []any) {
+	if op == "" {
+		op = "is"
+	}
+	negate := false
+	baseOp := op
+	switch op {
+	case "isnot":
+		negate, baseOp = true, "is"
+	case "doesnotcontain":
+		negate, baseOp = true, "contains"
+	case "doesnotbeginwith":
+		negate, baseOp = true, "beginswith"
+	case "doesnotendwith":
+		negate, baseOp = true, "endswith"
+	}
+
+	var expr string
+	var args []any
+	switch baseOp {
+	case "is":
+		if target == "series" {
+			expr = `(COALESCE(NULLIF((SELECT sm.title FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name)=? COLLATE NOCASE OR s.name=? COLLATE NOCASE)`
+		} else {
+			expr = `(COALESCE(NULLIF((SELECT bm.title FROM book_metadata bm WHERE bm.book_id=b.id),''), b.name)=? COLLATE NOCASE OR b.name=? COLLATE NOCASE)`
+		}
+		args = []any{val, val}
+	case "contains":
+		if val == "" {
+			if negate {
+				return "0", nil
+			}
+			return "1", nil
+		}
+		like := "%" + escapeLike(val) + "%"
+		folded := cjk.SearchKey(val)
+		if target == "series" {
+			if folded != "" {
+				expr = `(s.name LIKE ? ESCAPE '\' COLLATE NOCASE OR cjk_contains(s.name, ?) OR EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND (sm.title LIKE ? ESCAPE '\' COLLATE NOCASE OR cjk_contains(sm.title, ?))))`
+				args = []any{like, folded, like, folded}
+			} else {
+				expr = `(s.name LIKE ? ESCAPE '\' COLLATE NOCASE OR EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.title LIKE ? ESCAPE '\' COLLATE NOCASE))`
+				args = []any{like, like}
+			}
+		} else {
+			if folded != "" {
+				expr = `(b.name LIKE ? ESCAPE '\' COLLATE NOCASE OR cjk_contains(b.name, ?) OR EXISTS (SELECT 1 FROM book_metadata bm WHERE bm.book_id=b.id AND (bm.title LIKE ? ESCAPE '\' COLLATE NOCASE OR cjk_contains(bm.title, ?))))`
+				args = []any{like, folded, like, folded}
+			} else {
+				expr = `(b.name LIKE ? ESCAPE '\' COLLATE NOCASE OR EXISTS (SELECT 1 FROM book_metadata bm WHERE bm.book_id=b.id AND bm.title LIKE ? ESCAPE '\' COLLATE NOCASE))`
+				args = []any{like, like}
+			}
+		}
+	case "beginswith", "endswith":
+		if val == "" {
+			if negate {
+				return "0", nil
+			}
+			return "1", nil
+		}
+		like := escapeLike(val) + "%"
+		if baseOp == "endswith" {
+			like = "%" + escapeLike(val)
+		}
+		if target == "series" {
+			expr = `(s.name LIKE ? ESCAPE '\' COLLATE NOCASE OR EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.title LIKE ? ESCAPE '\' COLLATE NOCASE))`
+		} else {
+			expr = `(b.name LIKE ? ESCAPE '\' COLLATE NOCASE OR EXISTS (SELECT 1 FROM book_metadata bm WHERE bm.book_id=b.id AND bm.title LIKE ? ESCAPE '\' COLLATE NOCASE))`
+		}
+		args = []any{like, like}
+	default:
+		return "0", nil
+	}
+	if negate {
+		return "(NOT " + expr + ")", args
+	}
+	return expr, args
+}
+
+func compileReleaseDateFilterLeaf(target, op, val string) (string, []any) {
+	dateExpr := `COALESCE(NULLIF((SELECT sbm.release_date FROM series_books_metadata sbm WHERE sbm.series_id=s.id), ''), NULLIF((SELECT sm.release_date FROM series_metadata sm WHERE sm.series_id=s.id), ''))`
+	if target == "book" {
+		dateExpr = `NULLIF((SELECT bm.release_date FROM book_metadata bm WHERE bm.book_id=b.id), '')`
+	}
+	switch op {
+	case "after":
+		if val == "" {
+			return "0", nil
+		}
+		return "(" + dateExpr + " > ?)", []any{val}
+	case "before":
+		if val == "" {
+			return "0", nil
+		}
+		return "(" + dateExpr + " < ?)", []any{val}
+	case "is":
+		if val == "" {
+			return "0", nil
+		}
+		return "(" + dateExpr + " = ?)", []any{val}
+	case "isnot":
+		if val == "" {
+			return "1", nil
+		}
+		return "(COALESCE(" + dateExpr + ", '') <> ?)", []any{val}
+	case "isnull":
+		return "(" + dateExpr + " IS NULL)", nil
+	case "isnotnull":
+		return "(" + dateExpr + " IS NOT NULL)", nil
+	default:
+		return "0", nil
+	}
 }
 
 func scanSeriesRows(rows *sql.Rows) ([]Series, error) {

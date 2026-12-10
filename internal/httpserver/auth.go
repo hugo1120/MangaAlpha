@@ -118,14 +118,15 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 
-		// 1. Always public health check, static UI/reader bundles, ticket/state-authenticated callbacks, and read-only Agent discovery guide.
+		// 1. Always public health check, static UI/reader bundles, ticket/state-authenticated callbacks, read-only Agent discovery guide, and Komga global client settings.
 		if p == "/health" || p == "/favicon.ico" ||
 			strings.HasPrefix(p, "/ui/") ||
 			strings.HasPrefix(p, "/assets/") ||
 			isStaticReaderAssetPath(p) ||
 			isPublicUserscriptPath(p, r.Method) ||
 			isBangumiOAuthCallbackPath(p, r.Method) ||
-			isPublicAgentDiscoveryPath(p, r.Method) {
+			isPublicAgentDiscoveryPath(p, r.Method) ||
+			(p == "/api/v1/client-settings/global/list" && r.Method == http.MethodGet) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -185,6 +186,17 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		if (p == "/admin/api/auth/login" || p == "/admin/api/auth/logout") && r.Method == http.MethodPost {
 			if !checkSameOriginCSRF(r) {
+				writeError(w, http.StatusForbidden, "CSRF_REJECTED", "Cross-origin request rejected.")
+				return
+			}
+			if authed {
+				r = r.WithContext(withPrincipalContext(r.Context(), principal))
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		if p == "/api/logout" && (r.Method == http.MethodPost || r.Method == http.MethodGet) {
+			if !hasNonCookieAuthHeader(r) && !checkSameOriginBrowserRequest(r) {
 				writeError(w, http.StatusForbidden, "CSRF_REJECTED", "Cross-origin request rejected.")
 				return
 			}
@@ -323,7 +335,7 @@ func classifyRequestPathKind(p string) string {
 		return "userscript"
 	case p == "/opds" || strings.HasPrefix(p, "/opds/") || p == "/api/opds" || strings.HasPrefix(p, "/api/opds/"):
 		return "opds"
-	case strings.HasPrefix(p, "/api/v1/") || strings.HasPrefix(p, "/api/v2/"):
+	case strings.HasPrefix(p, "/api/v1/") || strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/sse/"):
 		return "komga"
 	default:
 		return "api"
@@ -443,10 +455,21 @@ func candidateAPIKeys(r *http.Request) []string {
 	return keys
 }
 
+func hasNonCookieAuthHeader(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return strings.TrimSpace(r.Header.Get("X-Auth-Token")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-API-Key")) != "" ||
+		strings.TrimSpace(r.Header.Get("Authorization")) != ""
+}
+
 func isAPIRequestPath(p string) bool {
 	return p == "/api" || strings.HasPrefix(p, "/api/") ||
 		p == "/admin/api" || strings.HasPrefix(p, "/admin/api/") ||
-		p == "/opds" || strings.HasPrefix(p, "/opds/") || strings.HasPrefix(p, "/kobo/")
+		p == "/opds" || strings.HasPrefix(p, "/opds/") ||
+		p == "/sse" || strings.HasPrefix(p, "/sse/") ||
+		strings.HasPrefix(p, "/kobo/")
 }
 
 func isStaticReaderAssetPath(p string) bool {
@@ -906,5 +929,105 @@ func (s *Server) komgaPatchMyPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PASSWORD", err.Error())
 		return
 	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func formatKomgaTimestamp(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return parsed.UTC().Format(time.RFC3339)
+	}
+	return raw
+}
+
+func komgaAPIKeyDTO(item database.APIKey, rawKey string) map[string]any {
+	keyVal := rawKey
+	if keyVal == "" && item.KeyPrefix != "" {
+		keyVal = item.KeyPrefix + "..."
+	}
+	created := formatKomgaTimestamp(item.CreatedAt)
+	return map[string]any{
+		"id":               item.ID,
+		"userId":           item.UserID,
+		"key":              keyVal,
+		"comment":          item.Name,
+		"createdDate":      created,
+		"lastModifiedDate": created,
+	}
+}
+
+func (s *Server) komgaListMyAPIKeys(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.currentPrincipal(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	items, err := s.store.ListAPIKeysForUser(r.Context(), principal.UserID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		out = append(out, komgaAPIKeyDTO(item, ""))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) komgaCreateMyAPIKey(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.currentPrincipal(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	if principal.Method != "session" && principal.Method != "basic" {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "API keys cannot be used to create new API keys.")
+		return
+	}
+	var req struct {
+		Comment string `json:"comment"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	comment := strings.TrimSpace(req.Comment)
+	if comment == "" || len(comment) > 80 {
+		writeError(w, http.StatusBadRequest, "INVALID_API_KEY", "API key comment must be between 1 and 80 characters.")
+		return
+	}
+	rawKey, info, err := s.store.CreateUniqueNamedAPIKeyForUserIfSession(r.Context(), principal.UserID, principal.RawSession, comment)
+	if err != nil {
+		switch {
+		case errors.Is(err, database.ErrInvalidCredentials):
+			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication is no longer valid.")
+		case errors.Is(err, database.ErrDuplicateAPIKeyName):
+			writeError(w, http.StatusBadRequest, "DUPLICATE_API_KEY", err.Error())
+		default:
+			s.writeDBError(w, r, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, komgaAPIKeyDTO(info, rawKey))
+}
+
+func (s *Server) komgaDeleteMyAPIKey(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.currentPrincipal(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	if err := s.store.DeleteAPIKeyForUser(r.Context(), principal.UserID, chi.URLParam(r, "keyID")); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "API key not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	s.clearClientConnectionThrottleForUser(principal.UserID)
 	w.WriteHeader(http.StatusNoContent)
 }

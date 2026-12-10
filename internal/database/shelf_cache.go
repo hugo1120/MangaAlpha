@@ -481,7 +481,7 @@ func (s *Store) groupedShelfIDs(ctx context.Context, q SeriesQuery, library stri
 }
 
 func groupedShelfSort(sort string) (string, bool) {
-	sort = strings.ToLower(strings.TrimSpace(sort))
+	sort = normalizeCatalogSort(sort)
 	if sort == "" {
 		return "metadata.titlesort,asc", true
 	}
@@ -528,7 +528,8 @@ func (s *Store) groupedShelfPage(ctx context.Context, q SeriesQuery, library str
 }
 
 func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
-	common := !q.IncludeHidden && q.NSFWMode == "" && !q.Empty && !q.hasSeriesFilters() && len(q.LibraryIDs) <= 1
+	q.Sort = normalizeCatalogSort(q.Sort)
+	common := !q.IncludeHidden && q.NSFWMode == "" && !q.Empty && !q.Unpaged && !q.hasSeriesFilters() && len(q.LibraryIDs) <= 1
 	library := ""
 	if common && len(q.LibraryIDs) == 1 {
 		library = q.LibraryIDs[0]
@@ -540,9 +541,9 @@ func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64,
 			return s.groupedShelfPage(ctx, q, library)
 		}
 	}
-	sort := strings.ToLower(strings.TrimSpace(q.Sort))
+	sort := q.Sort
 	commonSort := sort == "" || sort == "lastmodifieddate,desc" || sort == "createddate,desc" ||
-		sort == "bgmrank,asc" || sort == "metadata.titlesort,asc"
+		sort == "bgmrank,asc" || sort == "metadata.titlesort,asc" || sort == "metadata.titlesort,desc"
 	commonSize := q.Size >= 6 && q.Size <= 80
 	if !common || q.GroupBangumi || !commonSort || q.Page != 0 || !commonSize {
 		return s.querySeriesPage(ctx, q)
@@ -556,7 +557,8 @@ func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64,
 }
 
 func (s *Store) BooksPage(ctx context.Context, q BookQuery) ([]Book, int64, error) {
-	if !isRecentProgressQuery(q) || q.Size != 8 || q.Page != 0 || q.Unpaged ||
+	q.Sort = normalizeCatalogSort(q.Sort)
+	if !isRecentProgressQuery(q) || q.Size != 8 || q.Page != 0 || q.Unpaged || q.Filter != nil ||
 		q.Search != "" || q.SeriesID != "" || len(q.LibraryIDs)+len(q.ReadListIDs)+len(q.Tags)+len(q.Authors) != 0 || q.OneShot != nil || q.Empty {
 		return s.queryBooksPage(ctx, q)
 	}

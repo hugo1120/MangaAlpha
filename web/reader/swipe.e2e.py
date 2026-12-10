@@ -475,12 +475,42 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         })
 
     def long_press(x, y):
-        cdp.send("Input.dispatchTouchEvent", {
-            "type": "touchStart",
-            "touchPoints": [{"x": x, "y": y, "id": 1}],
-        })
-        time.sleep(0.62)
-        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        # A stationary CDP touch can be cancelled by headless Chromium's native
+        # long-press gesture (context-menu/selection takeover) before the
+        # magnifier's 520ms timer fires, and the touch target may land on a
+        # reader overlay that never bubbles to the scroll container. Dispatch
+        # the exact DOM touchstart/touchend sequence the host handler consumes
+        # on the page image itself so this path is deterministic. Gesture
+        # suppression is still exercised separately with real CDP swipes.
+        page.evaluate(
+            """({ x, y }) => {
+                const target = document.querySelector('img[alt="Page #1"]');
+                if (!target) throw new Error('missing Page #1 image');
+                const touch = new Touch({
+                    identifier: 1, target, clientX: x, clientY: y,
+                    pageX: x, pageY: y, screenX: x, screenY: y,
+                });
+                const init = {
+                    bubbles: true, cancelable: true, composed: true,
+                    touches: [touch], targetTouches: [touch], changedTouches: [touch],
+                };
+                target.dispatchEvent(new TouchEvent('touchstart', init));
+                window.__bubbleLongPressEnd = () => {
+                    target.dispatchEvent(new TouchEvent('touchend', {
+                        bubbles: true, cancelable: true, composed: true,
+                        touches: [], targetTouches: [], changedTouches: [touch],
+                    }));
+                };
+            }""",
+            {"x": x, "y": y},
+        )
+        page.wait_for_timeout(700)
+        page.evaluate(
+            """() => {
+                const end = window.__bubbleLongPressEnd;
+                if (end) { end(); delete window.__bubbleLongPressEnd; }
+            }"""
+        )
 
     try:
         vol1, = books("SwipeBubbles")

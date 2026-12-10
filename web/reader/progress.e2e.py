@@ -1483,6 +1483,8 @@ def manga_filters_moire_levels_and_per_series_scope(fixture):
         await img.decode().catch(() => {});
         const w = img.naturalWidth;
         const h = img.naturalHeight;
+        // img.decode() 让出事件循环期间，antiMoire 烘焙可能把 img.src 切到新的 blob:，尺寸会短暂归零
+        if (!img.complete || !w || !h) return null;
         const canvas = document.createElement('canvas');
         canvas.width = w;
         canvas.height = h;
@@ -1944,28 +1946,35 @@ def _bubble_client_point(page, alt, nx, ny):
 
 
 def _bub_canvas_sample(page):
-    return page.locator('canvas[aria-label="放大的气泡"]').evaluate(
-        """
+    # React commit 后 useEffect 才绘第一帧；慢 CI 上先轮询尺寸与非透明像素，避免读空画布。
+    for _ in range(60):  # ~3s at 50ms intervals
+        sample = page.locator('canvas[aria-label="放大的气泡"]').evaluate(
+            """
         (canvas) => {
+            if (!canvas.width || !canvas.height) return null;
             const ctx = canvas.getContext('2d');
+            if (!ctx) return null;
             const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
             let bright = 0;
             let dark = 0;
             let red = 0;
             let darkBackdrop = 0;
             let brightText = 0;
+            let painted = 0;
             for (let i = 0; i < data.length; i += 4) {
                 const r = data[i];
                 const g = data[i + 1];
                 const b = data[i + 2];
                 const a = data[i + 3];
                 if (a < 16) continue;
+                painted += 1;
                 if (r > 235 && g > 235 && b > 235) bright += 1;
                 if (r < 90 && g < 90 && b < 90) dark += 1;
                 if (r > 110 && r > b + 50) red += 1;
                 if (r < 45 && g < 45 && b < 45) darkBackdrop += 1;
                 if (r > 210 && g > 210 && b > 210) brightText += 1;
             }
+            if (!painted) return null;
             return {
                 width: canvas.width,
                 height: canvas.height,
@@ -1977,7 +1986,11 @@ def _bub_canvas_sample(page):
             };
         }
         """
-    )
+        )
+        if sample is not None:
+            return sample
+        page.wait_for_timeout(50)
+    raise AssertionError("bubble magnifier canvas did not paint any pixels")
 
 
 def _bub_settings_map(fixture):

@@ -240,3 +240,124 @@ test('invariant: §6.8 Android updater FileProvider path, non-wiping APK cleanup
     '40-admin-scrape-jobs-settings-users.js port-switch probe must bind routeSeq via schedulePoll'
   );
 });
+
+test('invariant: speech-bubble magnifier reuses displayed page pixels with no second image fetch', () => {
+  const hostDir = path.join(REPO_ROOT, 'web/reader/host');
+  const applyHostPath = path.join(REPO_ROOT, 'web/reader/apply-host.py');
+  const applyHost = fs.readFileSync(applyHostPath, 'utf8');
+
+  const bubbleModules = [
+    'BubbleDetectorTypes.ts',
+    'BubbleDetectorCore.ts',
+    'BubbleDetectorWorker.ts',
+    'BubbleDetectionService.ts',
+    'BubbleGeometry.ts',
+    'BubbleInteraction.ts',
+    'ReaderBubbleMagnifier.tsx',
+    'ReaderBubbleSettings.tsx',
+    'ReaderBubbleQuickControl.tsx',
+  ];
+
+  for (const name of bubbleModules) {
+    assert.equal(
+      applyHost.includes(`shutil.copy2(host_dir / "host" / "${name}"`),
+      true,
+      `${name} must be copied by apply-host.py step 1`
+    );
+
+    const source = fs.readFileSync(path.join(hostDir, name), 'utf8');
+    const forbidden = [
+      'fetch(',
+      'XMLHttpRequest',
+      'requestManager.requestImage',
+      'useReaderPageURL',
+      'URL.createObjectURL',
+    ];
+    for (const token of forbidden) {
+      assert.equal(
+        source.includes(token),
+        false,
+        `${name} must reuse the already-displayed bitmap and never load page pixels via ${token}`
+      );
+    }
+    assert.equal(
+      /['"`]\/api\/v1\/books\/[^'"`\n]*\/pages\//.test(source),
+      false,
+      `${name} must not build raw /api/v1/books/.../pages/ URLs`
+    );
+  }
+
+  const service = fs.readFileSync(path.join(hostDir, 'BubbleDetectionService.ts'), 'utf8');
+  assert.match(
+    service,
+    /new\s+Worker\(\s*new\s+URL\(\s*['"]\.\/BubbleDetectorWorker\.ts['"]\s*,\s*import\.meta\.url\s*\)\s*,\s*\{\s*type:\s*['"]module['"]\s*\}\s*\)/,
+    'BubbleDetectionService must construct the detector worker from a module URL'
+  );
+  assert.equal(
+    service.includes('?worker&inline'),
+    false,
+    'BubbleDetectionService must not inline the detector worker (?worker&inline)'
+  );
+
+  assert.match(applyHost, /APP_METADATA/, 'apply-host.py must register the APP_METADATA bubbleMagnifier entry');
+  assert.match(
+    applyHost,
+    /bubbleMagnifier:\s*\{[\s\S]{0,900}?sanitizeBubbleSettings/,
+    'APP_METADATA.bubbleMagnifier must sanitize converted metadata'
+  );
+  assert.match(
+    applyHost,
+    /convertSettingsToMetadata/,
+    'apply-host.py must keep convertSettingsToMetadata in sync'
+  );
+  assert.match(
+    applyHost,
+    /bubbleMagnifier:\s*JSON\.stringify\(\s*settings\.bubbleMagnifier/,
+    'convertSettingsToMetadata must persist bubbleMagnifier'
+  );
+  assert.match(applyHost, /consumeBubbleClick/, 'apply-host.py must route clicks through consumeBubbleClick');
+  assert.match(
+    applyHost,
+    /data-reader-page-image/,
+    'apply-host.py must mark page images with data-reader-page-image'
+  );
+
+  const globalMentions = applyHost.match(/GLOBAL_READER_SETTING_OBJECT/g) || [];
+  assert.equal(
+    globalMentions.length,
+    0,
+    'bubbleMagnifier is per-series only and must not be added to GLOBAL_READER_SETTING_OBJECT'
+  );
+  assert.match(
+    applyHost,
+    /bubbleMagnifier:\s*DEFAULT_BUBBLE_SETTINGS/,
+    'DEFAULT_READER_SETTINGS must seed bubbleMagnifier from DEFAULT_BUBBLE_SETTINGS'
+  );
+  const types = fs.readFileSync(path.join(hostDir, 'BubbleDetectorTypes.ts'), 'utf8');
+  assert.match(
+    types,
+    /DEFAULT_BUBBLE_SETTINGS[\s\S]{0,160}?enabled:\s*false/,
+    'DEFAULT_BUBBLE_SETTINGS must keep the bubble magnifier disabled by default'
+  );
+
+  const swipe = fs.readFileSync(path.join(hostDir, 'ReaderSwipeGesture.ts'), 'utf8');
+  assert.match(
+    swipe,
+    /export\s+function\s+suppressReaderSwipeFor\s*\(/,
+    'ReaderSwipeGesture must expose the suppressReaderSwipeFor hook used by long-press bubbles'
+  );
+
+  const magnifier = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+  for (const key of ["'Escape'", "'ArrowLeft'", "'ArrowRight'"]) {
+    assert.equal(
+      magnifier.includes(key),
+      true,
+      `ReaderBubbleMagnifier must handle ${key} without leaking to reader hotkeys`
+    );
+  }
+  assert.match(
+    magnifier,
+    /stopPropagation\s*\(/,
+    'ReaderBubbleMagnifier must stop propagation for popup keyboard/click events'
+  );
+});

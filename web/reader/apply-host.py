@@ -78,6 +78,7 @@ export default defineConfig(() => ({
     build: {
         outDir: 'build',
         sourcemap: false,
+        target: ['es2022', 'chrome95', 'safari15.4'],
     },
     resolve: {
         tsconfigPaths: true,
@@ -116,10 +117,12 @@ export default defineConfig(() => ({
     )
     if upstream_tab_icons not in html_text:
         raise RuntimeError(f"Expected tab icons not found in {idx_html}")
+    compat_polyfill = (host_dir / "host" / "reader-compat-polyfill.js").read_text(encoding="utf-8").strip()
     theme_script = (host_dir / "host" / "reader-theme.js").read_text(encoding="utf-8")
     html_text = html_text.replace(
         upstream_tab_icons,
         f"""<link id="app-favicon" rel="icon" type="image/png" href="/mangaalpha-icon.png" />
+        <script>{compat_polyfill}</script>
         <style>
             html {{ color-scheme: light; }}
             html[data-reader-theme="dark"] {{ color-scheme: dark; }}
@@ -2990,7 +2993,7 @@ import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';""",
         """import { useReaderAutoCropState } from '@/features/reader/services/ReaderAutoCropService.ts';
 import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
 import { computeTargetFilterSize, measureSafeAreaInsets, useReaderFilterViewport, useReaderImageFilter } from '@/host/ReaderImageFilterService.ts';
-import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilterTypes.ts';""",
+import { hasActiveAdvancedFilter, sanitizeMangaFilter, shouldBypassBakedFilterForPinchZoom } from '@/host/ReaderFilterTypes.ts';""",
     )
     replace_exact(
         reader_page,
@@ -3100,7 +3103,13 @@ import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilte
         autoCropPending,
     });
     const advancedActive = Boolean(target && filterResult.advancedActive);
-    const overrideSrc = advancedActive ? filterResult.bakedSrc : undefined;
+    const pinchZoomBypass = shouldBypassBakedFilterForPinchZoom(
+        viewport.pinchZoomed,
+        mangaFilter,
+        measuredSource?.width,
+        target?.width,
+    );
+    const overrideSrc = advancedActive && !pinchZoomBypass ? filterResult.bakedSrc : undefined;
 
     useEffect(() => {
         const image = imgElementRef.current;
@@ -3117,7 +3126,7 @@ import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilte
     }, [advancedFilterEnabled, baseSrc, isLoaded, overrideSrc, sourceSize]);
 
     const pixelated =
-        advancedActive &&
+        Boolean(overrideSrc) &&
         mangaFilter.antiMoire.dotKeep &&
         Math.abs((target?.width ?? 0) - (measuredSource?.width ?? 0)) <= 8 &&
         Math.abs((target?.height ?? 0) - (measuredSource?.height ?? 0)) <= 8;""",
@@ -3131,7 +3140,7 @@ import { hasActiveAdvancedFilter, sanitizeMangaFilter } from '@/host/ReaderFilte
     replace_exact(
         reader_page,
         "                filter: getCustomFilterString(customFilter),",
-        """                filter: filterResult.bakedSrc ? '' : getCustomFilterString(customFilter),
+        """                filter: overrideSrc ? '' : getCustomFilterString(customFilter),
                 imageRendering: pixelated ? 'pixelated' : undefined,""",
     )
 

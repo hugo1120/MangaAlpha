@@ -1589,6 +1589,84 @@ def load_status_polling_pause_and_concurrency_cap(fixture):
     print("PASS /load-status polling caps concurrency at 1 (primary viewport page), pauses on hidden, and resumes on visible")
 
 
+def legacy_chromium115_compat(fixture):
+    book, = fixture.books("Paged")
+    fixture.settings({
+        "webUI_readingMode": "0",
+        "webUI_readingDirection": "0",
+        "webUI_shouldUseAutoWebtoonMode": "false",
+        "webUI_shouldShowPageNumber": "true",
+    })
+    fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+    with reader_page(fixture) as page:
+        page.add_init_script("""(() => {
+            delete Object.groupBy;
+            delete Object.hasOwn;
+            delete AbortSignal.any;
+            delete Array.prototype.toSorted;
+            delete Array.prototype.toSpliced;
+            delete Array.prototype.toReversed;
+            delete Array.prototype.findLast;
+            window.__legacyChromium115Deleted = {
+                groupBy: typeof Object.groupBy,
+                hasOwn: typeof Object.hasOwn,
+                abortAny: typeof AbortSignal.any,
+                toSorted: typeof Array.prototype.toSorted,
+                toSpliced: typeof Array.prototype.toSpliced,
+                toReversed: typeof Array.prototype.toReversed,
+                findLast: typeof Array.prototype.findLast,
+            };
+        })();""")
+        page.goto(fixture.entry("Paged", book) + "?page=1")
+        expect_page(page, 1)
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+        turn_to(page, 1, 3)
+        expect(page.get_by_role("img", name="Page #3", exact=True)).to_be_visible()
+
+        diag = page.evaluate("""() => {
+            const emptyArrKeys = [];
+            for (const k in []) emptyArrKeys.push(k);
+            const nonEmptyArrKeys = [];
+            for (const k in [10, 20]) nonEmptyArrKeys.push(k);
+            const strKeys = [];
+            for (const k in 'ab') strKeys.push(k);
+            const grouped = Object.groupBy([1, 2, 3], (n) => (n % 2 ? 'odd' : 'even'));
+            const c = new AbortController();
+            c.abort('done');
+            const preAborted = AbortSignal.any([c.signal]);
+            return {
+                deletedBeforePolyfill: window.__legacyChromium115Deleted,
+                restored: {
+                    groupBy: typeof Object.groupBy,
+                    hasOwn: typeof Object.hasOwn,
+                    abortAny: typeof AbortSignal.any,
+                    toSorted: typeof Array.prototype.toSorted,
+                    toSpliced: typeof Array.prototype.toSpliced,
+                    toReversed: typeof Array.prototype.toReversed,
+                    findLast: typeof Array.prototype.findLast,
+                },
+                groupByNullProto: Object.getPrototypeOf(grouped) === null,
+                preAbortedOk: preAborted.aborted && preAborted.reason === 'done',
+                emptyArrKeys,
+                nonEmptyArrKeys,
+                strKeys,
+                nonEnumerableOk: ['toSorted', 'toSpliced', 'toReversed', 'findLast'].every((k) => {
+                    const desc = Object.getOwnPropertyDescriptor(Array.prototype, k);
+                    return Boolean(desc && desc.enumerable === false && desc.writable && desc.configurable);
+                }),
+            };
+        }""")
+        assert all(v == "undefined" for v in diag["deletedBeforePolyfill"].values()), diag
+        assert all(v == "function" for v in diag["restored"].values()), diag
+        assert diag["groupByNullProto"] is True, diag
+        assert diag["preAbortedOk"] is True, diag
+        assert diag["emptyArrKeys"] == [], diag
+        assert diag["nonEmptyArrKeys"] == ["0", "1"], diag
+        assert diag["strKeys"] == ["0", "1"], diag
+        assert diag["nonEnumerableOk"] is True, diag
+    print("PASS legacy Chromium 115 compat (deleted ES2023/ES2024 APIs polyfilled before module load, paged with zero pageerror and zero for..in pollution)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path, help="Go server binary embedding the freshly built reader")
@@ -1621,6 +1699,7 @@ def main():
             mobile_temp_low_bw_and_settings_clear(fixture)
             manga_filters_moire_levels_and_per_series_scope(fixture)
             load_status_polling_pause_and_concurrency_cap(fixture)
+            legacy_chromium115_compat(fixture)
             context.close()
             browser.close()
 

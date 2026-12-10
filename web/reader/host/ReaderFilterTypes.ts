@@ -113,11 +113,13 @@ export type ReaderCustomFilterLike = {
 export interface MangaFilterPreset {
     id: MangaFilterPresetId;
     label: string;
+    description?: string;
     filter: ReaderMangaFilter;
 }
 
 export type MangaFilterPresetId =
     | 'reset'
+    | 'pureAntiMoire'
     | 'antiMoire'
     | 'strongDescreen'
     | 'bwClean'
@@ -166,6 +168,45 @@ export const MANGA_FILTER_LIMITS = {
  */
 export const MAX_TARGET_DIMENSION = 8192;
 export const MAX_TARGET_PIXELS = 32_000_000;
+export const MAX_TARGET_DPR = 3;
+export const FILTER_BAKE_DEBOUNCE_MS = 75;
+export const PINCH_ZOOM_SCALE_THRESHOLD = 1.15;
+
+export interface ReaderFilterViewport {
+    width: number;
+    height: number;
+    devicePixelRatio: number;
+    pinchZoomed: boolean;
+}
+
+export function isPinchZoomedScale(scale: number | null | undefined): boolean {
+    return typeof scale === 'number' && Number.isFinite(scale) && scale >= PINCH_ZOOM_SCALE_THRESHOLD;
+}
+
+export function isReaderFilterViewportEqual(
+    a: ReaderFilterViewport | undefined,
+    b: ReaderFilterViewport,
+): boolean {
+    return (
+        a !== undefined &&
+        a.width === b.width &&
+        a.height === b.height &&
+        a.devicePixelRatio === b.devicePixelRatio &&
+        a.pinchZoomed === b.pinchZoomed
+    );
+}
+
+/**
+ * Only debounce when tweaking filter sliders on the same page; page turns and
+ * new page prefetches enqueue immediately (`0ms`).
+ */
+export function resolveFilterBakeDebounceMs(
+    prev: { src: string; signature: string } | null | undefined,
+    src: string,
+    signature: string,
+): number {
+    return prev && prev.src === src && prev.signature !== signature ? FILTER_BAKE_DEBOUNCE_MS : 0;
+}
 
 /** Numeric mirrors of the upstream reader enums (kept DOM/React free). */
 export const FILTER_PAGE_SCALE_MODE = {
@@ -284,7 +325,7 @@ export function computeTargetFilterSize(
 ): TargetFilterSizeResult {
     const sourceWidth = Math.max(1, Math.round(origWidth || 1));
     const sourceHeight = Math.max(1, Math.round(origHeight || 1));
-    const dpr = clampSize(Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1, 1, 2.5);
+    const dpr = clampSize(Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1, 1, MAX_TARGET_DPR);
     const maxDimension = clampSize(
         Math.round(options.maxDimension ?? MAX_TARGET_DIMENSION),
         512,
@@ -361,16 +402,29 @@ export function computeTargetFilterSize(
         [targetWidth, targetHeight] = capPixelBudget(sourceWidth, sourceHeight, maxDimension);
     }
 
-    let width = Math.max(1, Math.min(maxDimension, Math.round(targetWidth / 8) * 8));
-    let height = Math.max(1, Math.min(maxDimension, Math.round(targetHeight / 8) * 8));
+    let width: number;
+    let height: number;
+    if (options.antiMoireEnabled === false) {
+        width = Math.max(1, Math.min(maxDimension, Math.round(targetWidth)));
+        height = Math.max(1, Math.min(maxDimension, Math.round(targetHeight)));
+    } else {
+        // Align width to exact integer physical pixels (important on 3x mobile
+        // displays) and derive height from the source aspect ratio so neither
+        // axis drifts from the native pixel grid.
+        width = Math.max(1, Math.min(maxDimension, Math.round(targetWidth)));
+        height = Math.max(
+            1,
+            Math.min(maxDimension, Math.round((width * sourceHeight) / sourceWidth)),
+        );
+    }
     if (width * height > MAX_TARGET_PIXELS) {
         const scale = Math.sqrt(MAX_TARGET_PIXELS / (width * height));
         width = Math.max(1, Math.floor(width * scale));
         height = Math.max(1, Math.floor(height * scale));
     }
     if (clampToSource) {
-        // `roundTo8` may overshoot tiny sources (e.g. 12 -> 16); clamp after
-        // alignment so the baked bitmap is never larger than the source.
+        // Never upscale beyond source resolution when stretching is disabled or
+        // dot-keep is active.
         width = Math.max(1, Math.min(width, sourceWidth));
         height = Math.max(1, Math.min(height, sourceHeight));
     }
@@ -585,17 +639,39 @@ export function sanitizeMangaFilter(raw: unknown): ReaderMangaFilter {
     };
 }
 
-/** True only when at least one GPU/Canvas2D stage must run. */
-export function hasActiveAdvancedFilter(filter?: ReaderMangaFilter | null): boolean {
+/** True only when at least one color-changing manga filter stage is active. */
+export function hasActiveColorFilterStage(filter?: ReaderMangaFilter | null): boolean {
     if (!filter) return false;
     return Boolean(
-        filter.antiMoire?.enabled ||
-            filter.level?.enabled ||
+        filter.level?.enabled ||
             filter.monochrome?.enabled ||
             filter.colorTone?.enabled ||
             filter.hsv?.enabled ||
             filter.colorSelect?.enabled,
     );
+}
+
+/**
+ * While pinch-zoomed into a pure anti-moire page whose source is wider than the
+ * viewport-sized bake, temporarily bypass `overrideSrc` so the browser renders
+ * the full-resolution in-memory original with zero extra network traffic.
+ */
+export function shouldBypassBakedFilterForPinchZoom(
+    pinchZoomed: boolean,
+    mangaFilter: ReaderMangaFilter | null | undefined,
+    sourceWidth: number | undefined,
+    targetWidth: number | undefined,
+): boolean {
+    if (!pinchZoomed || !mangaFilter?.antiMoire?.enabled) return false;
+    if (hasActiveColorFilterStage(mangaFilter)) return false;
+    if (!sourceWidth || !targetWidth) return false;
+    return sourceWidth > targetWidth;
+}
+
+/** True only when at least one GPU/Canvas2D stage must run. */
+export function hasActiveAdvancedFilter(filter?: ReaderMangaFilter | null): boolean {
+    if (!filter) return false;
+    return Boolean(filter.antiMoire?.enabled || hasActiveColorFilterStage(filter));
 }
 
 /**
@@ -708,8 +784,11 @@ function preset(
     id: MangaFilterPresetId,
     label: string,
     partial: DeepPartial<ReaderMangaFilter>,
+    description?: string,
 ): MangaFilterPreset {
-    return { id, label, filter: mergeMangaFilter(partial) };
+    return description
+        ? { id, label, description, filter: mergeMangaFilter(partial) }
+        : { id, label, filter: mergeMangaFilter(partial) };
 }
 
 const ANTI_MOIRE_CLEAR: DeepPartial<ReaderAntiMoireFilter> = {
@@ -734,6 +813,19 @@ const LIGHT_ANTI_MOIRE: DeepPartial<ReaderAntiMoireFilter> = {
 
 export const MANGA_FILTER_PRESETS: Record<MangaFilterPresetId, MangaFilterPreset> = {
     reset: preset('reset', '原图关闭', {}),
+    pureAntiMoire: preset(
+        'pureAntiMoire',
+        '纯净抗撞网',
+        {
+            antiMoire: {
+                enabled: true,
+                interpolation: 'mitchell',
+                descreen: 0,
+                sharpenEnabled: false,
+            },
+        },
+        '面向高清数字原稿：仅做 Mitchell 抗撞网缩放，不模糊、不锐化、不改色',
+    ),
     antiMoire: preset('antiMoire', '抗撞网清晰', {
         antiMoire: ANTI_MOIRE_CLEAR,
     }),

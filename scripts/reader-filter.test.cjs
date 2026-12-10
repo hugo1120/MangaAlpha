@@ -199,7 +199,7 @@ test('reader filter: presets are valid, sanitized and expose the expected values
   } = await loadFilterTypes();
 
   const ids = MANGA_FILTER_PRESET_LIST.map((preset) => preset.id);
-  assert.deepEqual(ids, ['reset', 'antiMoire', 'strongDescreen', 'bwClean', 'warmPaper', 'nightSoft']);
+  assert.deepEqual(ids, ['reset', 'pureAntiMoire', 'antiMoire', 'strongDescreen', 'bwClean', 'warmPaper', 'nightSoft']);
   assert.deepEqual(
     MANGA_FILTER_PRESET_LIST.map((preset) => preset.id),
     Object.keys(MANGA_FILTER_PRESETS)
@@ -211,6 +211,18 @@ test('reader filter: presets are valid, sanitized and expose the expected values
   }
 
   assert.deepEqual(MANGA_FILTER_PRESETS.reset.filter, DEFAULT_MANGA_FILTER);
+
+  const pure = MANGA_FILTER_PRESETS.pureAntiMoire.filter;
+  assert.equal(MANGA_FILTER_PRESETS.pureAntiMoire.label, '纯净抗撞网');
+  assert.equal(pure.antiMoire.enabled, true);
+  assert.equal(pure.antiMoire.interpolation, 'mitchell');
+  assert.equal(pure.antiMoire.descreen, 0);
+  assert.equal(pure.antiMoire.sharpenEnabled, false);
+  assert.equal(pure.level.enabled, false);
+  assert.equal(pure.monochrome.enabled, false);
+  assert.equal(pure.colorTone.enabled, false);
+  assert.equal(pure.hsv.enabled, false);
+  assert.equal(pure.colorSelect.enabled, false);
 
   const antiMoire = MANGA_FILTER_PRESETS.antiMoire.filter;
   assert.equal(antiMoire.antiMoire.enabled, true);
@@ -258,6 +270,7 @@ test('reader filter: presets are valid, sanitized and expose the expected values
   assert.equal(night.antiMoire.enabled, true);
 
   assert.equal(matchMangaFilterPreset(DEFAULT_MANGA_FILTER), 'reset');
+  assert.equal(matchMangaFilterPreset(pure), 'pureAntiMoire');
   assert.equal(matchMangaFilterPreset(antiMoire), 'antiMoire');
   assert.equal(matchMangaFilterPreset(strong), 'strongDescreen');
   assert.equal(matchMangaFilterPreset(warm), 'warmPaper');
@@ -338,7 +351,7 @@ test('reader filter: WIDTH respects reader width without shouldStretchPage overr
     shouldStretchPage: true,
     readerWidth: { value: 50, enabled: true },
   });
-  assert.deepEqual({ width: halfWidth.width, height: halfWidth.height }, { width: 1000, height: 1504 });
+  assert.deepEqual({ width: halfWidth.width, height: halfWidth.height }, { width: 1000, height: 1500 });
 
   // Reader width is WIDTH/SCREEN-only; HEIGHT must ignore it.
   const heightIgnoringWidth = await computeSize({
@@ -351,7 +364,8 @@ test('reader filter: WIDTH respects reader width without shouldStretchPage overr
     shouldStretchPage: true,
   });
   assert.deepEqual(heightIgnoringWidth, heightPlain);
-  assert.equal(heightIgnoringWidth.height, 1600);
+  assert.equal(heightIgnoringWidth.width, 1067);
+  assert.equal(heightIgnoringWidth.height, 1601);
 });
 
 test('reader filter: HEIGHT / SCREEN / ORIGINAL follow the upstream scale modes', async () => {
@@ -359,8 +373,8 @@ test('reader filter: HEIGHT / SCREEN / ORIGINAL follow the upstream scale modes'
     pageScaleMode: PAGE_SCALE.HEIGHT,
     shouldStretchPage: true,
   });
-  assert.equal(heightStretched.height, 1600);
-  assert.equal(heightStretched.width, 1064);
+  assert.equal(heightStretched.width, 1067);
+  assert.equal(heightStretched.height, 1601);
 
   const heightShrunk = await computeSize({
     pageScaleMode: PAGE_SCALE.HEIGHT,
@@ -372,15 +386,15 @@ test('reader filter: HEIGHT / SCREEN / ORIGINAL follow the upstream scale modes'
     pageScaleMode: PAGE_SCALE.SCREEN,
     shouldStretchPage: true,
   });
-  assert.equal(screenStretched.width, 1064);
-  assert.equal(screenStretched.height, 1600);
+  assert.equal(screenStretched.width, 1067);
+  assert.equal(screenStretched.height, 1601);
 
   const screenHalf = await computeSize({
     pageScaleMode: PAGE_SCALE.SCREEN,
     shouldStretchPage: true,
     readerWidth: { value: 50, enabled: true },
   });
-  assert.deepEqual({ width: screenHalf.width, height: screenHalf.height }, { width: 1000, height: 1504 });
+  assert.deepEqual({ width: screenHalf.width, height: screenHalf.height }, { width: 1000, height: 1500 });
 
   const original = await computeSize({
     pageScaleMode: PAGE_SCALE.ORIGINAL,
@@ -390,22 +404,22 @@ test('reader filter: HEIGHT / SCREEN / ORIGINAL follow the upstream scale modes'
   // ORIGINAL returns `{}` in CSS (`naturalWidth` CSS px), so baking must stay
   // at 1:1 source pixels even on Retina screens instead of enlarging visually.
   assert.deepEqual({ width: original.width, height: original.height }, { width: 800, height: 1200 });
+  assert.equal(original.devicePixelRatio, 3);
 });
 
 test('reader filter: DOUBLE_PAGE halves the WIDTH slot and vertical modes keep pageScaleMode', async () => {
   const single = await computeSize({ shouldStretchPage: true });
   const double = await computeSize({ shouldStretchPage: true, doublePage: true });
   assert.equal(double.width * 2, single.width);
-  // roundTo8 happens per axis, so the doubled height may differ by one step.
-  assert.ok(Math.abs(double.height * 2 - single.height) <= 8);
+  assert.equal(double.height * 2, single.height);
 
   const webtoonHeight = await computeSize({
     readingMode: READING_MODE.WEBTOON,
     pageScaleMode: PAGE_SCALE.HEIGHT,
     shouldStretchPage: true,
   });
-  assert.equal(webtoonHeight.height, 1600);
-  assert.equal(webtoonHeight.width, 1064);
+  assert.equal(webtoonHeight.width, 1067);
+  assert.equal(webtoonHeight.height, 1601);
 
   const continuousOriginal = await computeSize({
     readingMode: READING_MODE.CONTINUOUS_VERTICAL,
@@ -453,7 +467,49 @@ test('reader filter: every scale mode is capped for a 1200x60000 strip with anti
   }
 });
 
-test('reader filter: dotKeep and !shouldStretchPage clamp after roundTo8', async () => {
+test('reader filter: 3x flagship phone aligns 1:1 physical pixels and preserves aspect ratio', async () => {
+  const mobile3x = await computeSize({
+    sourceWidth: 1600,
+    sourceHeight: 2264,
+    pageScaleMode: PAGE_SCALE.WIDTH,
+    viewport: { width: 390, height: 844 },
+    devicePixelRatio: 3,
+    shouldStretchPage: false,
+  });
+  assert.equal(mobile3x.devicePixelRatio, 3);
+  assert.equal(mobile3x.width, 1170);
+  assert.equal(mobile3x.height, Math.round((1170 * 2264) / 1600));
+  const sourceAspect = 1600 / 2264;
+  const targetAspect = mobile3x.width / mobile3x.height;
+  assert.ok(Math.abs(targetAspect - sourceAspect) < 0.001, `aspect drift: ${targetAspect} vs ${sourceAspect}`);
+
+  // DPR > 3 is still capped at 3.0.
+  const mobile4x = await computeSize({
+    sourceWidth: 2400,
+    sourceHeight: 3600,
+    pageScaleMode: PAGE_SCALE.WIDTH,
+    viewport: { width: 390, height: 844 },
+    devicePixelRatio: 4,
+    shouldStretchPage: false,
+  });
+  assert.equal(mobile4x.devicePixelRatio, 3);
+  assert.equal(mobile4x.width, 1170);
+  assert.equal(mobile4x.height, 1755);
+
+  // Odd-ratio pages keep exact proportional height without 8px phase distortion.
+  const oddRatio = await computeSize({
+    sourceWidth: 1417,
+    sourceHeight: 2013,
+    pageScaleMode: PAGE_SCALE.WIDTH,
+    viewport: { width: 393, height: 852 },
+    devicePixelRatio: 3,
+    shouldStretchPage: false,
+  });
+  assert.equal(oddRatio.width, 1179);
+  assert.equal(oddRatio.height, Math.round((1179 * 2013) / 1417));
+});
+
+test('reader filter: dotKeep and !shouldStretchPage never exceed source dimensions', async () => {
   const dotKeep = await computeSize({
     sourceWidth: 400,
     sourceHeight: 300,
@@ -462,7 +518,7 @@ test('reader filter: dotKeep and !shouldStretchPage clamp after roundTo8', async
     options: { dotKeep: true },
   });
   assertBudget(dotKeep, 400, 300, 'dotKeep');
-  assert.ok(dotKeep.width <= 400 && dotKeep.height <= 300);
+  assert.deepEqual({ width: dotKeep.width, height: dotKeep.height }, { width: 400, height: 300 });
 
   const tiny = await computeSize({
     sourceWidth: 12,
@@ -470,16 +526,14 @@ test('reader filter: dotKeep and !shouldStretchPage clamp after roundTo8', async
     shouldStretchPage: false,
     options: { antiMoireEnabled: false },
   });
-  assert.ok(tiny.width <= 12 && tiny.width >= 1, `tiny width ${tiny.width}`);
-  assert.ok(tiny.height <= 10 && tiny.height >= 1, `tiny height ${tiny.height}`);
+  assert.deepEqual({ width: tiny.width, height: tiny.height }, { width: 12, height: 10 });
 
   const smallerThanEight = await computeSize({
     sourceWidth: 5,
     sourceHeight: 5,
     options: { antiMoireEnabled: false },
   });
-  assert.ok(smallerThanEight.width >= 1 && smallerThanEight.width <= 5);
-  assert.ok(smallerThanEight.height >= 1 && smallerThanEight.height <= 5);
+  assert.deepEqual({ width: smallerThanEight.width, height: smallerThanEight.height }, { width: 5, height: 5 });
 });
 
 test('reader filter: anti-moire off still honours the dimension and pixel budget', async () => {
@@ -679,10 +733,702 @@ test('reader filter: visible blob URLs are pinned and the CSS filter is kept unt
   assert.match(service, /measureSafeAreaInsets/);
 
   const applyHost = fs.readFileSync(path.join(__dirname, '..', 'web/reader/apply-host.py'), 'utf8');
-  assert.match(applyHost, /filter: filterResult\.bakedSrc \? '' : getCustomFilterString/);
+  assert.match(applyHost, /filter: overrideSrc \? '' : getCustomFilterString/);
+  assert.match(applyHost, /shouldBypassBakedFilterForPinchZoom/);
   assert.match(applyHost, /scrollbar\?\.ySize/);
   assert.match(applyHost, /scrollbar\?\.xSize/);
   assert.match(applyHost, /useReaderFilterViewport/);
   assert.match(applyHost, /measureSafeAreaInsets/);
   assert.match(applyHost, /\(props\.priority \?\? 0\) \+ \(display \|\| isPrimaryPage \? 100 : 0\)/);
+  assert.match(service, /resolveFilterBakeDebounceMs/);
+  assert.match(service, /isReaderFilterViewportEqual/);
+  assert.match(service, /pinchZoomed/);
+});
+
+// ---------------------------------------------------------------------------
+// Mobile polish: debounce, pinchZoomed, Canvas release, GL recovery, 1D USM.
+// ---------------------------------------------------------------------------
+
+test('reader filter: page turns bake with 0ms delay while same-page slider tweaks debounce 75ms', async () => {
+  const { resolveFilterBakeDebounceMs, FILTER_BAKE_DEBOUNCE_MS } = await loadFilterTypes();
+  assert.equal(FILTER_BAKE_DEBOUNCE_MS, 75);
+
+  // Initial mount / prefetch -> 0ms.
+  assert.equal(resolveFilterBakeDebounceMs(null, '/pages/1', 'am:mitchell:0:0:0:45:1.2:4'), 0);
+  assert.equal(resolveFilterBakeDebounceMs(undefined, '/pages/1', 'am:mitchell:0:0:0:45:1.2:4'), 0);
+
+  // Page turn (src changes, signature same or different) -> 0ms.
+  assert.equal(
+    resolveFilterBakeDebounceMs({ src: '/pages/1', signature: 'am:lanczos3:25' }, '/pages/2', 'am:lanczos3:25'),
+    0,
+  );
+  assert.equal(
+    resolveFilterBakeDebounceMs({ src: '/pages/1', signature: 'am:lanczos3:25' }, '/pages/2', 'am:lanczos3:40'),
+    0,
+  );
+
+  // Same page, same signature (e.g. viewport resize after its own debounce) -> 0ms.
+  assert.equal(
+    resolveFilterBakeDebounceMs({ src: '/pages/1', signature: 'am:lanczos3:25' }, '/pages/1', 'am:lanczos3:25'),
+    0,
+  );
+
+  // Same page, different signature (dragging a filter slider) -> 75ms.
+  assert.equal(
+    resolveFilterBakeDebounceMs({ src: '/pages/1', signature: 'am:lanczos3:25' }, '/pages/1', 'am:lanczos3:30'),
+    75,
+  );
+});
+
+test('reader filter: pinchZoomed viewport dedup and high-res original fallback rules', async () => {
+  const {
+    isPinchZoomedScale,
+    isReaderFilterViewportEqual,
+    shouldBypassBakedFilterForPinchZoom,
+    DEFAULT_MANGA_FILTER,
+    MANGA_FILTER_PRESETS,
+    sanitizeMangaFilter,
+  } = await loadFilterTypes();
+
+  assert.equal(isPinchZoomedScale(1), false);
+  assert.equal(isPinchZoomedScale(1.14), false);
+  assert.equal(isPinchZoomedScale(1.15), true);
+  assert.equal(isPinchZoomedScale(2.5), true);
+  assert.equal(isPinchZoomedScale(undefined), false);
+  assert.equal(isPinchZoomedScale(NaN), false);
+
+  const baseVp = { width: 390, height: 844, devicePixelRatio: 3, pinchZoomed: false };
+  assert.equal(isReaderFilterViewportEqual(undefined, baseVp), false);
+  assert.equal(isReaderFilterViewportEqual(baseVp, { ...baseVp }), true);
+  assert.equal(isReaderFilterViewportEqual(baseVp, { ...baseVp, width: 391 }), false);
+  assert.equal(isReaderFilterViewportEqual(baseVp, { ...baseVp, height: 845 }), false);
+  assert.equal(isReaderFilterViewportEqual(baseVp, { ...baseVp, devicePixelRatio: 2 }), false);
+  assert.equal(isReaderFilterViewportEqual(baseVp, { ...baseVp, pinchZoomed: true }), false);
+
+  const pure = MANGA_FILTER_PRESETS.pureAntiMoire.filter;
+  assert.equal(shouldBypassBakedFilterForPinchZoom(true, pure, 1600, 1170), true);
+  assert.equal(shouldBypassBakedFilterForPinchZoom(false, pure, 1600, 1170), false);
+  assert.equal(shouldBypassBakedFilterForPinchZoom(true, pure, 1170, 1170), false);
+  assert.equal(shouldBypassBakedFilterForPinchZoom(true, pure, 800, 1170), false);
+  assert.equal(shouldBypassBakedFilterForPinchZoom(true, DEFAULT_MANGA_FILTER, 1600, 1170), false);
+
+  // Any enabled color-changing stage must keep the baked overrideSrc.
+  for (const stage of ['level', 'monochrome', 'colorTone', 'hsv', 'colorSelect']) {
+    const withColor = sanitizeMangaFilter({
+      ...pure,
+      [stage]: { ...pure[stage], enabled: true },
+    });
+    assert.equal(
+      shouldBypassBakedFilterForPinchZoom(true, withColor, 1600, 1170),
+      false,
+      `enabled ${stage} must not bypass baked image on pinch zoom`,
+    );
+  }
+});
+
+test('reader filter: releaseCanvas zeroes dimensions safely and leaves caller source untouched', async () => {
+  const { releaseCanvas, WebGLFilterRendererImpl } = await loadRenderer();
+  const { MANGA_FILTER_PRESETS } = await loadFilterTypes();
+
+  releaseCanvas(null);
+  releaseCanvas(undefined);
+  const fake = { width: 1200, height: 1800 };
+  releaseCanvas(fake);
+  assert.equal(fake.width, 0);
+  assert.equal(fake.height, 0);
+
+  const throwing = {};
+  Object.defineProperty(throwing, 'width', {
+    set() {
+      throw new Error('locked');
+    },
+  });
+  assert.doesNotThrow(() => releaseCanvas(throwing));
+
+  // Verify temporary 2D canvases (prepareSource, progressive stages, output)
+  // are released in finally while the external caller source is never touched.
+  const createdCanvases = [];
+  const originalOffscreen = globalThis.OffscreenCanvas;
+  class MockCanvas {
+    constructor(width, height) {
+      this.width = width;
+      this.height = height;
+      createdCanvases.push(this);
+    }
+    getContext(kind) {
+      if (kind === 'webgl2') return null;
+      return {
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+        drawImage() {},
+        getImageData: () => ({ data: new Uint8ClampedArray(this.width * this.height * 4) }),
+        putImageData() {},
+        createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      };
+    }
+    convertToBlob() {
+      return Promise.resolve(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/webp' }));
+    }
+  }
+  globalThis.OffscreenCanvas = MockCanvas;
+  try {
+    const renderer = new WebGLFilterRendererImpl();
+    const externalSource = { width: 4000, height: 4000 };
+    const result = await renderer.render({
+      source: externalSource,
+      sourceWidth: 4000,
+      sourceHeight: 4000,
+      targetWidth: 100,
+      targetHeight: 100,
+      mangaFilter: MANGA_FILTER_PRESETS.pureAntiMoire.filter,
+      customFilter: {},
+    });
+    assert.equal(result.renderer, 'canvas2d');
+    assert.equal(externalSource.width, 4000);
+    assert.equal(externalSource.height, 4000);
+    assert.ok(createdCanvases.length >= 3, `expected temp canvases created, got ${createdCanvases.length}`);
+    for (const canvas of createdCanvases) {
+      assert.equal(canvas.width, 0, 'temporary canvas width must be cleared');
+      assert.equal(canvas.height, 0, 'temporary canvas height must be cleared');
+    }
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreen;
+  }
+});
+
+test('reader filter: WebGL2 context loss recovers up to 6 times before permanently falling back', async () => {
+  const { WebGLFilterRendererImpl } = await loadRenderer();
+  const originalOffscreen = globalThis.OffscreenCanvas;
+  const createdContexts = [];
+  const createdCanvases = [];
+
+  class MockGLCanvas {
+    constructor(width, height) {
+      this.width = width;
+      this.height = height;
+      this.listeners = new Map();
+      createdCanvases.push(this);
+    }
+    addEventListener(type, fn) {
+      this.listeners.set(type, fn);
+    }
+    removeEventListener(type, fn) {
+      if (this.listeners.get(type) === fn) this.listeners.delete(type);
+    }
+    getContext(kind) {
+      if (kind !== 'webgl2') return null;
+      const ctx = {
+        lost: false,
+        VERTEX_SHADER: 1,
+        FRAGMENT_SHADER: 2,
+        COMPILE_STATUS: 3,
+        LINK_STATUS: 4,
+        ARRAY_BUFFER: 5,
+        STATIC_DRAW: 6,
+        UNPACK_FLIP_Y_WEBGL: 7,
+        UNPACK_PREMULTIPLY_ALPHA_WEBGL: 8,
+        BLEND: 9,
+        DEPTH_TEST: 10,
+        isContextLost() {
+          return this.lost;
+        },
+        getExtension: () => ({}),
+        createShader: () => ({}),
+        shaderSource() {},
+        compileShader() {},
+        getShaderParameter: () => true,
+        createProgram: () => ({}),
+        attachShader() {},
+        linkProgram() {},
+        deleteShader() {},
+        getProgramParameter: () => true,
+        createBuffer: () => ({}),
+        bindBuffer() {},
+        bufferData() {},
+        pixelStorei() {},
+        disable() {},
+      };
+      createdContexts.push(ctx);
+      return ctx;
+    }
+  }
+
+  globalThis.OffscreenCanvas = MockGLCanvas;
+  try {
+    const renderer = new WebGLFilterRendererImpl();
+    const initial = renderer.ensureGL();
+    assert.ok(initial, 'initial WebGL2 context should succeed');
+    assert.equal(createdContexts.length, 1);
+
+    // Recover 6 times across simulated mobile background context losses.
+    for (let cycle = 1; cycle <= 6; cycle += 1) {
+      const prevCanvas = createdCanvases[createdCanvases.length - 1];
+      const prevCtx = createdContexts[createdContexts.length - 1];
+      if (cycle % 2 === 1) {
+        prevCtx.lost = true;
+      } else {
+        const lostListener = prevCanvas.listeners.get('webglcontextlost');
+        assert.equal(typeof lostListener, 'function');
+        lostListener({ preventDefault() {} });
+      }
+      const rebuilt = renderer.ensureGL();
+      assert.ok(rebuilt && rebuilt !== prevCtx, `recovery #${cycle} must allocate a fresh WebGL2 context`);
+      assert.equal(prevCanvas.width, 0, `old GL canvas #${cycle} must be released`);
+      assert.equal(prevCanvas.height, 0, `old GL canvas #${cycle} must be released`);
+      assert.equal(prevCanvas.listeners.size, 0, `old GL canvas #${cycle} listeners must be detached`);
+    }
+
+    // 7th loss exceeds the 6-recovery ceiling and permanently disables WebGL2.
+    const lastCanvas = createdCanvases[createdCanvases.length - 1];
+    createdContexts[createdContexts.length - 1].lost = true;
+    assert.equal(renderer.ensureGL(), null, '7th context loss must disable WebGL2 permanently');
+    assert.equal(lastCanvas.width, 0);
+    assert.equal(lastCanvas.height, 0);
+    assert.equal(renderer.ensureGL(), null, 'subsequent calls remain on Canvas2D fallback');
+    assert.equal(createdContexts.length, 7);
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreen;
+  }
+});
+
+test('reader filter: separable 1D applyCpuUnsharpMask matches 2D Gaussian reference and honours AbortSignal', async () => {
+  const { applyCpuUnsharpMask } = await loadRenderer();
+
+  function reference2dUsm(source, width, height, amount, radius, threshold) {
+    const out = new Uint8ClampedArray(source);
+    const count = width * height;
+    const luma = new Float32Array(count);
+    for (let i = 0; i < count; i += 1) {
+      const o = i * 4;
+      luma[i] = (0.2126 * out[o] + 0.7152 * out[o + 1] + 0.0722 * out[o + 2]) / 255;
+    }
+    const sigma = Math.max(0.5, radius);
+    const r = Math.min(6, Math.max(1, Math.ceil(sigma * 2)));
+    const kernel = [];
+    let sumW = 0;
+    for (let dy = -r; dy <= r; dy += 1) {
+      for (let dx = -r; dx <= r; dx += 1) {
+        const w = Math.exp(-(dx * dx + dy * dy) / (2 * sigma * sigma));
+        kernel.push(w);
+        sumW += w;
+      }
+    }
+    const blurred = new Float32Array(count);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        let sum = 0;
+        let k = 0;
+        for (let dy = -r; dy <= r; dy += 1) {
+          const sy = Math.min(height - 1, Math.max(0, y + dy));
+          for (let dx = -r; dx <= r; dx += 1) {
+            const sx = Math.min(width - 1, Math.max(0, x + dx));
+            sum += luma[sy * width + sx] * kernel[k++];
+          }
+        }
+        blurred[y * width + x] = sum / sumW;
+      }
+    }
+    const gain = amount / 100;
+    const cutoff = threshold / 255;
+    for (let i = 0; i < count; i += 1) {
+      const delta = luma[i] - blurred[i];
+      if (Math.abs(delta) <= cutoff) continue;
+      const adj = delta * gain * 255;
+      const o = i * 4;
+      out[o] = out[o] + adj;
+      out[o + 1] = out[o + 1] + adj;
+      out[o + 2] = out[o + 2] + adj;
+    }
+    return out;
+  }
+
+  const width = 23;
+  const height = 19;
+  const seed = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      seed[i] = ((x * 37 + y * 19) % 256);
+      seed[i + 1] = ((x * 13 + y * 53 + ((x + y) % 2) * 120) % 256);
+      seed[i + 2] = ((x * 29 + y * 7) % 256);
+      seed[i + 3] = 255;
+    }
+  }
+
+  for (const [amount, radius, threshold] of [
+    [45, 1.2, 4],
+    [120, 3.0, 2],
+    [80, 0.5, 0],
+    [150, 2.4, 12],
+  ]) {
+    const actual = new Uint8ClampedArray(seed);
+    const expected = reference2dUsm(seed, width, height, amount, radius, threshold);
+    applyCpuUnsharpMask(actual, width, height, amount, radius, threshold, new AbortController().signal);
+    for (let i = 0; i < actual.length; i += 1) {
+      assert.ok(
+        Math.abs(actual[i] - expected[i]) <= 1,
+        `USM mismatch (amount=${amount}, radius=${radius}, threshold=${threshold}) at byte ${i}: ${actual[i]} vs ${expected[i]}`,
+      );
+    }
+  }
+
+  const aborted = new AbortController();
+  aborted.abort(new DOMException('cancelled', 'AbortError'));
+  assert.throws(
+    () => applyCpuUnsharpMask(new Uint8ClampedArray(seed), width, height, 60, 1.2, 4, aborted.signal),
+    (err) => err && err.name === 'AbortError',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Legacy Chromium 115 inline head polyfill + Vite target contract.
+// ---------------------------------------------------------------------------
+
+test('reader compat: inline polyfill is < 1.8 KB, wired in index.html <head>, and Vite targets es2022/chrome95/safari15.4', () => {
+  const fs = require('node:fs');
+  const polyfillPath = path.join(__dirname, '..', 'web/reader/host/reader-compat-polyfill.js');
+  const polyfill = fs.readFileSync(polyfillPath, 'utf8').trim();
+  const byteSize = Buffer.byteLength(polyfill, 'utf8');
+  assert.ok(byteSize < 1800, `inline polyfill must be strictly < 1800 bytes, got ${byteSize}`);
+  assert.equal(/Map\.groupBy/.test(polyfill), false, 'polyfill must not inject Map.groupBy');
+
+  const applyHost = fs.readFileSync(path.join(__dirname, '..', 'web/reader/apply-host.py'), 'utf8');
+  assert.match(applyHost, /target:\s*\['es2022',\s*'chrome95',\s*'safari15\.4'\]/);
+  assert.match(applyHost, /reader-compat-polyfill\.js/);
+  assert.match(applyHost, /<script>\{compat_polyfill\}<\/script>/);
+  assert.equal(/reader-compat-polyfill/.test(applyHost.slice(applyHost.indexOf('entry_tsx ='))), false);
+
+  const bridge = fs.readFileSync(path.join(__dirname, '..', 'web/reader/host/KomgaHostBridge.ts'), 'utf8');
+  assert.equal(/\bObject\.hasOwn\b/.test(bridge), false, 'KomgaHostBridge must not use Object.hasOwn');
+});
+
+test('reader compat: polyfill satisfies ES2023/ES2024 semantics with zero for..in pollution', async () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const polyfillSource = fs.readFileSync(
+    path.join(__dirname, '..', 'web/reader/host/reader-compat-polyfill.js'),
+    'utf8',
+  );
+
+  // Create a fresh realm and strip all polyfilled methods to simulate Chromium 115 / older WebView.
+  const sandbox = {
+    setTimeout,
+    clearTimeout,
+    DOMException: globalThis.DOMException,
+    AbortController: globalThis.AbortController,
+    AbortSignal: globalThis.AbortSignal,
+  };
+  const ctx = vm.createContext(sandbox);
+
+  // Use a clean local AbortSignal/AbortController subclass so deleting static methods
+  // in the VM does not touch the host Node realm's AbortSignal.
+  vm.runInContext(
+    `
+    globalThis.AbortController = class MockAbortController {
+      constructor() {
+        const listeners = new Map();
+        this.signal = {
+          aborted: false,
+          reason: undefined,
+          _listeners: listeners,
+          addEventListener(type, fn, opts) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push({ fn, once: Boolean(opts && opts.once) });
+          },
+          removeEventListener(type, fn) {
+            const list = listeners.get(type);
+            if (!list) return;
+            listeners.set(type, list.filter((entry) => entry.fn !== fn));
+          },
+          _dispatch(type) {
+            const list = (listeners.get(type) || []).slice();
+            for (const entry of list) {
+              if (entry.once) this.removeEventListener(type, entry.fn);
+              entry.fn({ type, target: this });
+            }
+          },
+        };
+      }
+      abort(reason) {
+        if (this.signal.aborted) return;
+        this.signal.aborted = true;
+        this.signal.reason = reason === undefined
+          ? new DOMException('Aborted', 'AbortError')
+          : reason;
+        this.signal._dispatch('abort');
+      }
+    };
+    globalThis.AbortSignal = function AbortSignal() {};
+
+    delete Object.groupBy;
+    delete Map.groupBy;
+    delete Object.hasOwn;
+    delete Promise.withResolvers;
+    for (const k of ['toSorted', 'toReversed', 'toSpliced', 'with', 'findLast', 'findLastIndex', 'at']) {
+      delete Array.prototype[k];
+    }
+    for (const k of ['at', 'replaceAll']) {
+      delete String.prototype[k];
+    }
+    `,
+    ctx,
+  );
+
+  vm.runInContext(polyfillSource, ctx);
+
+  // 1. Object.groupBy null-prototype + arbitrary iterable + special keys.
+  const groupCheck = vm.runInContext(
+    `
+    const g1 = Object.groupBy(new Set([1, 2, 3, 4]), (n, idx) => (n % 2 ? '__proto__' : 'even:' + idx));
+    const protoIsNull = Object.getPrototypeOf(g1) === null;
+    const protoValues = g1.__proto__;
+    let threwNonFn = false;
+    try { Object.groupBy([1], null); } catch (e) { threwNonFn = e instanceof TypeError; }
+    ({ protoIsNull, protoValues, even1: g1['even:1'], even3: g1['even:3'], threwNonFn, hasMapGroupBy: 'groupBy' in Map });
+    `,
+    ctx,
+  );
+  assert.equal(groupCheck.protoIsNull, true);
+  assert.deepEqual(Array.from(groupCheck.protoValues), [1, 3]);
+  assert.deepEqual(Array.from(groupCheck.even1), [2]);
+  assert.deepEqual(Array.from(groupCheck.even3), [4]);
+  assert.equal(groupCheck.threwNonFn, true);
+  assert.equal(groupCheck.hasMapGroupBy, false);
+
+  // 2. Object.hasOwn.
+  const hasOwnCheck = vm.runInContext(
+    `
+    const nullProto = Object.create(null);
+    nullProto.x = 1;
+    let nullThrew = false;
+    try { Object.hasOwn(null, 'a'); } catch (e) { nullThrew = e instanceof TypeError; }
+    ({
+      own: Object.hasOwn({ a: 1 }, 'a'),
+      inherited: Object.hasOwn({ a: 1 }, 'toString'),
+      nullProtoOwn: Object.hasOwn(nullProto, 'x'),
+      nullProtoMiss: Object.hasOwn(nullProto, 'y'),
+      nullThrew,
+    });
+    `,
+    ctx,
+  );
+  assert.deepEqual({ ...hasOwnCheck }, {
+    own: true,
+    inherited: false,
+    nullProtoOwn: true,
+    nullProtoMiss: false,
+    nullThrew: true,
+  });
+
+  // 3. Zero for..in pollution + non-enumerable descriptors.
+  const enumCheck = vm.runInContext(
+    `
+    const emptyKeys = [];
+    for (const k in []) emptyKeys.push(k);
+    const arrKeys = [];
+    for (const k in ['a', 'b']) arrKeys.push(k);
+    const strKeys = [];
+    for (const k in 'hi') strKeys.push(k);
+    const arrayMethods = ['toSorted', 'toReversed', 'toSpliced', 'with', 'findLast', 'findLastIndex', 'at'];
+    const arrayDescsOk = arrayMethods.every((k) => {
+      const d = Object.getOwnPropertyDescriptor(Array.prototype, k);
+      return d && d.writable === true && d.configurable === true && d.enumerable === false;
+    });
+    const strDescsOk = ['at', 'replaceAll'].every((k) => {
+      const d = Object.getOwnPropertyDescriptor(String.prototype, k);
+      return d && d.writable === true && d.configurable === true && d.enumerable === false;
+    });
+    ({ emptyKeys, arrKeys, strKeys, arrayDescsOk, strDescsOk });
+    `,
+    ctx,
+  );
+  assert.deepEqual(Array.from(enumCheck.emptyKeys), []);
+  assert.deepEqual(Array.from(enumCheck.arrKeys), ['0', '1']);
+  assert.deepEqual(Array.from(enumCheck.strKeys), ['0', '1']);
+  assert.equal(enumCheck.arrayDescsOk, true);
+  assert.equal(enumCheck.strDescsOk, true);
+
+  // 4. Array & String methods edge cases: toSorted TypeError, with RangeError, toSpliced, toReversed, findLast*, at, replaceAll.
+  const protoCheck = vm.runInContext(
+    `
+    const orig = [3, 1, 2];
+    const sorted = orig.toSorted((a, b) => a - b);
+    const reversed = orig.toReversed();
+    const spliced = orig.toSpliced(1, 1, 9, 8);
+    const replaced = orig.with(-1, 7);
+    let toSortedNullThrew = false;
+    try { orig.toSorted(null); } catch (e) { toSortedNullThrew = e instanceof TypeError; }
+    let toSortedNumThrew = false;
+    try { orig.toSorted(42); } catch (e) { toSortedNumThrew = e instanceof TypeError; }
+    let withHighThrew = false;
+    try { orig.with(3, 0); } catch (e) { withHighThrew = e instanceof RangeError; }
+    let withLowThrew = false;
+    try { orig.with(-4, 0); } catch (e) { withLowThrew = e instanceof RangeError; }
+    let withInfThrew = false;
+    try { orig.with(Infinity, 0); } catch (e) { withInfThrew = e instanceof RangeError; }
+    let withEmptyThrew = false;
+    try { [].with(0, 1); } catch (e) { withEmptyThrew = e instanceof RangeError; }
+    let nonGlobalReThrew = false;
+    try { 'aaa'.replaceAll(/a/, 'b'); } catch (e) { nonGlobalReThrew = e instanceof TypeError; }
+    ({
+      orig: orig.slice(),
+      sorted,
+      reversed,
+      spliced,
+      replaced,
+      toSortedNullThrew,
+      toSortedNumThrew,
+      withHighThrew,
+      withLowThrew,
+      withInfThrew,
+      withEmptyThrew,
+      findLastVal: [1, 2, 3, 2].findLast((x) => x === 2),
+      findLastIdx: [1, 2, 3, 2].findLastIndex((x) => x === 2),
+      findLastMiss: [1, 2].findLastIndex((x) => x === 9),
+      arrAtNeg: [10, 20, 30].at(-1),
+      arrAtOob: [10, 20].at(5),
+      strAtNeg: 'xyz'.at(-1),
+      strAtOob: 'xyz'.at(-4),
+      repLit: 'a.b.c'.replaceAll('.', '-'),
+      repEmpty: 'ab'.replaceAll('', '_'),
+      repDollar: 'x y x'.replaceAll('x', '$$1'),
+      repFn: 'a1a'.replaceAll('a', (m, off) => String(off)),
+      repGlobalRe: 'aba'.replaceAll(/a/g, 'z'),
+      nonGlobalReThrew,
+    });
+    `,
+    ctx,
+  );
+  assert.deepEqual(Array.from(protoCheck.orig), [3, 1, 2]);
+  assert.deepEqual(Array.from(protoCheck.sorted), [1, 2, 3]);
+  assert.deepEqual(Array.from(protoCheck.reversed), [2, 1, 3]);
+  assert.deepEqual(Array.from(protoCheck.spliced), [3, 9, 8, 2]);
+  assert.deepEqual(Array.from(protoCheck.replaced), [3, 1, 7]);
+  assert.equal(protoCheck.toSortedNullThrew, true);
+  assert.equal(protoCheck.toSortedNumThrew, true);
+  assert.equal(protoCheck.withHighThrew, true);
+  assert.equal(protoCheck.withLowThrew, true);
+  assert.equal(protoCheck.withInfThrew, true);
+  assert.equal(protoCheck.withEmptyThrew, true);
+  assert.equal(protoCheck.findLastVal, 2);
+  assert.equal(protoCheck.findLastIdx, 3);
+  assert.equal(protoCheck.findLastMiss, -1);
+  assert.equal(protoCheck.arrAtNeg, 30);
+  assert.equal(protoCheck.arrAtOob, undefined);
+  assert.equal(protoCheck.strAtNeg, 'z');
+  assert.equal(protoCheck.strAtOob, undefined);
+  assert.equal(protoCheck.repLit, 'a-b-c');
+  assert.equal(protoCheck.repEmpty, '_a_b_');
+  assert.equal(protoCheck.repDollar, '$1 y $1');
+  assert.equal(protoCheck.repFn, '012');
+  assert.equal(protoCheck.repGlobalRe, 'zbz');
+  assert.equal(protoCheck.nonGlobalReThrew, true);
+
+  // 5. AbortSignal.any: immediate pre-aborted return with 0 listeners, plus cleanup on active abort.
+  const abortAnyCheck = vm.runInContext(
+    `
+    let addCountPre = 0;
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const reason1 = new Error('already-aborted');
+    c2.abort(reason1);
+    const origAdd1 = c1.signal.addEventListener.bind(c1.signal);
+    c1.signal.addEventListener = (...args) => { addCountPre += 1; return origAdd1(...args); };
+    const pre = AbortSignal.any([c1.signal, c2.signal]);
+
+    const a1 = new AbortController();
+    const a2 = new AbortController();
+    const a3 = new AbortController();
+    const combined = AbortSignal.any(new Set([a1.signal, a2.signal, a3.signal]));
+    const beforeCounts = [
+      (a1.signal._listeners.get('abort') || []).length,
+      (a2.signal._listeners.get('abort') || []).length,
+      (a3.signal._listeners.get('abort') || []).length,
+    ];
+    const reason2 = new Error('second-fired');
+    a2.abort(reason2);
+    const afterCounts = [
+      (a1.signal._listeners.get('abort') || []).length,
+      (a2.signal._listeners.get('abort') || []).length,
+      (a3.signal._listeners.get('abort') || []).length,
+    ];
+    ({
+      preAborted: pre.aborted,
+      preReasonMatch: pre.reason === reason1,
+      addCountPre,
+      beforeCounts,
+      afterCounts,
+      combinedAborted: combined.aborted,
+      combinedReasonMatch: combined.reason === reason2,
+    });
+    `,
+    ctx,
+  );
+  assert.equal(abortAnyCheck.preAborted, true);
+  assert.equal(abortAnyCheck.preReasonMatch, true);
+  assert.equal(abortAnyCheck.addCountPre, 0);
+  assert.deepEqual(Array.from(abortAnyCheck.beforeCounts), [1, 1, 1]);
+  assert.deepEqual(Array.from(abortAnyCheck.afterCounts), [0, 0, 0]);
+  assert.equal(abortAnyCheck.combinedAborted, true);
+  assert.equal(abortAnyCheck.combinedReasonMatch, true);
+
+  // 6. AbortSignal.timeout with DOMException and with DOMException removed.
+  const timeoutNormal = await vm.runInContext(
+    `
+    new Promise((resolve) => {
+      const s = AbortSignal.timeout(10);
+      s.addEventListener('abort', () => resolve({ aborted: s.aborted, name: s.reason.name, message: s.reason.message }), { once: true });
+    });
+    `,
+    ctx,
+  );
+  assert.deepEqual({ ...timeoutNormal }, {
+    aborted: true,
+    name: 'TimeoutError',
+    message: 'Signal timed out.',
+  });
+
+  const timeoutFallback = await vm.runInContext(
+    `
+    const savedDOMException = globalThis.DOMException;
+    globalThis.DOMException = undefined;
+    new Promise((resolve) => {
+      const s = AbortSignal.timeout(10);
+      s.addEventListener('abort', () => {
+        globalThis.DOMException = savedDOMException;
+        resolve({ aborted: s.aborted, name: s.reason.name, message: s.reason.message, isError: s.reason instanceof Error });
+      }, { once: true });
+    });
+    `,
+    ctx,
+  );
+  assert.deepEqual({ ...timeoutFallback }, {
+    aborted: true,
+    name: 'TimeoutError',
+    message: 'Signal timed out.',
+    isError: true,
+  });
+
+  // 7. Promise.withResolvers + idempotence on modern environments.
+  const resolversValue = await vm.runInContext(
+    `
+    const { promise, resolve } = Promise.withResolvers();
+    resolve('ok-42');
+    promise;
+    `,
+    ctx,
+  );
+  assert.equal(resolversValue, 'ok-42');
+
+  const idempotent = vm.runInContext(
+    `
+    const prevGroupBy = Object.groupBy;
+    const prevToSorted = Array.prototype.toSorted;
+    ${polyfillSource}
+    ({ sameGroupBy: Object.groupBy === prevGroupBy, sameToSorted: Array.prototype.toSorted === prevToSorted });
+    `,
+    ctx,
+  );
+  assert.equal(idempotent.sameGroupBy, true);
+  assert.equal(idempotent.sameToSorted, true);
 });

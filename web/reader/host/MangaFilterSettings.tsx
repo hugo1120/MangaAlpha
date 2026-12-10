@@ -239,6 +239,7 @@ export const MangaFilterSettings = ({
                             key={preset.id}
                             size="small"
                             label={preset.label}
+                            title={preset.description}
                             color={activePreset === preset.id ? 'primary' : 'default'}
                             variant={activePreset === preset.id ? 'filled' : 'outlined'}
                             onClick={() => {

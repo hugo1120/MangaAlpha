@@ -13,15 +13,21 @@ import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
 import {
     getMangaFilterSignature,
     hasActiveAdvancedFilter,
+    isPinchZoomedScale,
+    isReaderFilterViewportEqual,
+    resolveFilterBakeDebounceMs,
     type ReaderCustomFilterLike,
+    type ReaderFilterViewport,
 } from '@/host/ReaderFilterTypes.ts';
 
 export {
+    FILTER_BAKE_DEBOUNCE_MS,
     MAX_TARGET_DIMENSION,
     MAX_TARGET_PIXELS,
     computeTargetFilterSize,
 } from '@/host/ReaderFilterTypes.ts';
 export type {
+    ReaderFilterViewport,
     TargetFilterSizeOptions,
     TargetFilterSizeResult,
 } from '@/host/ReaderFilterTypes.ts';
@@ -32,7 +38,6 @@ import {
 } from '@/host/WebGLFilterRenderer.ts';
 
 const FILTER_CACHE_LIMIT = 120;
-const FILTER_BAKE_DEBOUNCE_MS = 75;
 const FILTER_BAKE_RETRY_MS = 900;
 const FILTER_BAKE_MAX_RETRIES = 2;
 const VIEWPORT_REFRESH_DEBOUNCE_MS = 100;
@@ -449,6 +454,7 @@ export function useReaderImageFilter(options: UseReaderImageFilterOptions): UseR
     const [display, setDisplay] = useState<{ key: string; url: string; source: string } | undefined>();
     const [pending, setPending] = useState(false);
     const [renderer, setRenderer] = useState<FilterRendererKind | null>(null);
+    const prevRequestRef = useRef<{ src: string; signature: string } | null>(null);
 
     useEffect(() => {
         if (!active) {
@@ -464,11 +470,18 @@ export function useReaderImageFilter(options: UseReaderImageFilterOptions): UseR
     }, [active, autoCropPending, cacheKey, resolvedSrc]);
 
     useEffect(() => {
-        if (!active || autoCropPending) return;
+        if (!active) {
+            prevRequestRef.current = null;
+            return;
+        }
+        if (autoCropPending) return;
+        const debounceMs = resolveFilterBakeDebounceMs(prevRequestRef.current, resolvedSrc, signature);
+        prevRequestRef.current = { src: resolvedSrc, signature };
         if (peekFilterCache(cacheKey)) return;
         let cancelled = false;
         const controller = new AbortController();
         let retries = 0;
+        let debounceTimer: number | undefined;
         let retryTimer: number | undefined;
         setPending(true);
 
@@ -504,11 +517,15 @@ export function useReaderImageFilter(options: UseReaderImageFilterOptions): UseR
             );
         };
 
-        const timer = window.setTimeout(start, FILTER_BAKE_DEBOUNCE_MS);
+        if (debounceMs > 0) {
+            debounceTimer = window.setTimeout(start, debounceMs);
+        } else {
+            start();
+        }
 
         return () => {
             cancelled = true;
-            window.clearTimeout(timer);
+            if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
             if (retryTimer !== undefined) window.clearTimeout(retryTimer);
             controller.abort(abortError('Reader page filter re-requested'));
         };
@@ -545,12 +562,6 @@ export function useReaderImageFilter(options: UseReaderImageFilterOptions): UseR
     };
 }
 
-export interface ReaderFilterViewport {
-    width: number;
-    height: number;
-    devicePixelRatio: number;
-}
-
 let viewportMetrics: ReaderFilterViewport | undefined;
 let viewportRefreshTimer: number | undefined;
 let viewportDprQuery: MediaQueryList | undefined;
@@ -559,18 +570,21 @@ const viewportSubscribers = new Set<(metrics: ReaderFilterViewport) => void>();
 
 function readViewportMetrics(): ReaderFilterViewport {
     if (typeof window === 'undefined') {
-        return { width: 1, height: 1, devicePixelRatio: 1 };
+        return { width: 1, height: 1, devicePixelRatio: 1, pinchZoomed: false };
     }
     return {
         width: Math.max(1, window.innerWidth),
         height: Math.max(1, window.innerHeight),
         devicePixelRatio: window.devicePixelRatio || 1,
+        pinchZoomed: isPinchZoomedScale(window.visualViewport?.scale ?? 1),
     };
 }
 
 function publishViewportMetrics(): void {
-    viewportMetrics = readViewportMetrics();
-    for (const subscriber of viewportSubscribers) subscriber(viewportMetrics);
+    const next = readViewportMetrics();
+    if (isReaderFilterViewportEqual(viewportMetrics, next)) return;
+    viewportMetrics = next;
+    for (const subscriber of viewportSubscribers) subscriber(next);
 }
 
 function scheduleViewportRefresh(): void {
@@ -610,6 +624,7 @@ function stopViewportListening(): void {
     viewportDprQuery = undefined;
     window.clearTimeout(viewportRefreshTimer);
     viewportRefreshTimer = undefined;
+    viewportMetrics = undefined;
 }
 
 /**
@@ -627,7 +642,7 @@ export function useReaderFilterViewport(): ReaderFilterViewport {
         startViewportListening();
         const current = viewportMetrics ?? readViewportMetrics();
         viewportMetrics = current;
-        setMetrics(current);
+        setMetrics((prev) => (isReaderFilterViewportEqual(prev, current) ? prev : current));
         return () => {
             viewportSubscribers.delete(update);
             if (viewportSubscribers.size === 0) stopViewportListening();

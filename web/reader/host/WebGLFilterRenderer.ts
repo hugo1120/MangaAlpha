@@ -62,6 +62,17 @@ const KERNEL_SUPPORT_MAX = 3;
 const TILE_TEXTURE_CAP = 2048;
 const TILE_OVERLAP = 16;
 const MAX_TAPS = 24;
+const MAX_CONTEXT_LOST_RECOVERIES = 6;
+
+export function releaseCanvas(canvas: AnyCanvas | null | undefined): void {
+    if (!canvas) return;
+    try {
+        canvas.width = 0;
+        canvas.height = 0;
+    } catch {
+        // Ignore detached or non-writable canvas teardown errors.
+    }
+}
 
 function createCanvas(width: number, height: number): AnyCanvas {
     const Offscreen = (globalThis as unknown as { OffscreenCanvas?: typeof OffscreenCanvas }).OffscreenCanvas;
@@ -539,7 +550,9 @@ void main() {
 
 class WebGLFilterRendererImpl {
     private gl: WebGL2RenderingContext | null = null;
+    private glCanvas: AnyCanvas | null = null;
     private glInitAttempts = 0;
+    private contextLostRecoveries = 0;
     private glUnavailable = false;
     private contextLost = false;
     private hasColorBufferFloat = false;
@@ -637,31 +650,34 @@ class WebGLFilterRendererImpl {
         );
 
         try {
-            const result = await this.renderWebGL(
-                prepared.source,
-                prepared.width,
-                prepared.height,
-                targetWidth,
-                targetHeight,
-                request.mangaFilter,
-                request.customFilter,
-                signal,
-            );
-            return result;
-        } catch (error) {
-            if (isAbortError(error) || signal.aborted) throw abortError(signal.reason);
-            // Any GPU failure (lost context, unsupported texture size, shader
-            // failure) degrades to the deterministic Canvas2D implementation.
-            return this.renderCanvas2D(
-                prepared.source,
-                prepared.width,
-                prepared.height,
-                targetWidth,
-                targetHeight,
-                request.mangaFilter,
-                request.customFilter,
-                signal,
-            );
+            try {
+                return await this.renderWebGL(
+                    prepared.source,
+                    prepared.width,
+                    prepared.height,
+                    targetWidth,
+                    targetHeight,
+                    request.mangaFilter,
+                    request.customFilter,
+                    signal,
+                );
+            } catch (error) {
+                if (isAbortError(error) || signal.aborted) throw abortError(signal.reason);
+                // Any GPU failure (lost context, unsupported texture size, shader
+                // failure) degrades to the deterministic Canvas2D implementation.
+                return await this.renderCanvas2D(
+                    prepared.source,
+                    prepared.width,
+                    prepared.height,
+                    targetWidth,
+                    targetHeight,
+                    request.mangaFilter,
+                    request.customFilter,
+                    signal,
+                );
+            }
+        } finally {
+            releaseCanvas(prepared.ownedCanvas);
         }
     }
 
@@ -671,24 +687,39 @@ class WebGLFilterRendererImpl {
         height: number,
         targetWidth: number,
         targetHeight: number,
-    ): { source: CanvasImageSource; width: number; height: number } {
+    ): { source: CanvasImageSource; width: number; height: number; ownedCanvas?: AnyCanvas } {
         const ratio = Math.max(width / targetWidth, height / targetHeight);
         if (ratio <= 8) return { source, width, height };
         const scale = 8 / ratio;
         const nextWidth = Math.max(1, Math.round(width * scale));
         const nextHeight = Math.max(1, Math.round(height * scale));
         if (nextWidth >= width || nextHeight >= height) return { source, width, height };
+        let canvas: AnyCanvas | null = null;
         try {
-            const canvas = createCanvas(nextWidth, nextHeight);
+            canvas = createCanvas(nextWidth, nextHeight);
             const ctx = get2dContext(canvas);
-            if (!ctx) return { source, width, height };
+            if (!ctx) {
+                releaseCanvas(canvas);
+                return { source, width, height };
+            }
             ctx.imageSmoothingEnabled = true;
             ctx.imageSmoothingQuality = 'high';
             ctx.drawImage(source, 0, 0, width, height, 0, 0, nextWidth, nextHeight);
-            return { source: canvas, width: nextWidth, height: nextHeight };
+            return { source: canvas, width: nextWidth, height: nextHeight, ownedCanvas: canvas };
         } catch {
+            releaseCanvas(canvas);
             return { source, width, height };
         }
+    }
+
+    private disposeGLCanvas(): void {
+        const canvas = this.glCanvas;
+        this.glCanvas = null;
+        if (!canvas) return;
+        const eventTarget = canvas as unknown as EventTarget;
+        eventTarget.removeEventListener?.('webglcontextlost', this.handleContextLost as EventListener, false);
+        eventTarget.removeEventListener?.('webglcontextrestored', this.handleContextRestored, false);
+        releaseCanvas(canvas);
     }
 
     private handleContextLost = (event: Event): void => {
@@ -706,14 +737,27 @@ class WebGLFilterRendererImpl {
             try {
                 this.initGLResources(this.gl);
             } catch {
+                this.disposeGLCanvas();
                 this.gl = null;
             }
         }
     };
 
     private ensureGL(): WebGL2RenderingContext | null {
-        if (this.gl && !this.contextLost) return this.gl;
-        if (this.contextLost || this.glUnavailable) return null;
+        if (this.contextLost || this.gl?.isContextLost()) {
+            this.disposeGLCanvas();
+            this.gl = null;
+            this.programs.clear();
+            this.quadBuffer = null;
+            this.contextLost = false;
+            this.contextLostRecoveries += 1;
+            if (this.contextLostRecoveries > MAX_CONTEXT_LOST_RECOVERIES) {
+                this.glUnavailable = true;
+                return null;
+            }
+        }
+        if (this.gl) return this.gl;
+        if (this.glUnavailable) return null;
         // Allow two retries (three attempts total) for transient shader/FBO
         // failures before permanently falling back to Canvas2D.
         if (this.glInitAttempts >= 3) {
@@ -721,8 +765,9 @@ class WebGLFilterRendererImpl {
             return null;
         }
         this.glInitAttempts += 1;
+        let canvas: AnyCanvas | null = null;
         try {
-            const canvas = createCanvas(1, 1);
+            canvas = createCanvas(1, 1);
             const gl = canvas.getContext('webgl2', {
                 alpha: true,
                 antialias: false,
@@ -732,7 +777,11 @@ class WebGLFilterRendererImpl {
                 preserveDrawingBuffer: false,
                 desynchronized: true,
             }) as WebGL2RenderingContext | null;
-            if (!gl) return null;
+            if (!gl) {
+                releaseCanvas(canvas);
+                if (this.glInitAttempts >= 3) this.glUnavailable = true;
+                return null;
+            }
             const eventTarget = canvas as unknown as EventTarget;
             eventTarget.addEventListener?.('webglcontextlost', this.handleContextLost as EventListener, false);
             eventTarget.addEventListener?.('webglcontextrestored', this.handleContextRestored, false);
@@ -743,10 +792,22 @@ class WebGLFilterRendererImpl {
             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
             gl.disable(gl.BLEND);
             gl.disable(gl.DEPTH_TEST);
+            this.glCanvas = canvas;
             this.gl = gl;
             this.glInitAttempts = 0;
             return gl;
         } catch {
+            if (canvas) {
+                const eventTarget = canvas as unknown as EventTarget;
+                eventTarget.removeEventListener?.(
+                    'webglcontextlost',
+                    this.handleContextLost as EventListener,
+                    false,
+                );
+                eventTarget.removeEventListener?.('webglcontextrestored', this.handleContextRestored, false);
+                releaseCanvas(canvas);
+            }
+            this.glCanvas = null;
             this.programs.clear();
             this.quadBuffer = null;
             this.gl = null;
@@ -857,20 +918,28 @@ class WebGLFilterRendererImpl {
         const texture = gl.createTexture();
         if (!texture) throw new Error('Failed to create source texture');
         let upload: TexImageSource = source as TexImageSource;
-        if (sx !== 0 || sy !== 0 || sw !== sourceWidth || sh !== sourceHeight) {
-            const canvas = createCanvas(sw, sh);
-            const ctx = get2dContext(canvas);
-            if (!ctx) throw new Error('Failed to create crop canvas');
-            ctx.drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh);
-            upload = canvas as unknown as TexImageSource;
+        let cropCanvas: AnyCanvas | null = null;
+        try {
+            if (sx !== 0 || sy !== 0 || sw !== sourceWidth || sh !== sourceHeight) {
+                cropCanvas = createCanvas(sw, sh);
+                const ctx = get2dContext(cropCanvas);
+                if (!ctx) throw new Error('Failed to create crop canvas');
+                ctx.drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh);
+                upload = cropCanvas as unknown as TexImageSource;
+            }
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, upload);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            return texture;
+        } catch (error) {
+            gl.deleteTexture(texture);
+            throw error;
+        } finally {
+            releaseCanvas(cropCanvas);
         }
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, upload);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        return texture;
     }
 
     private drawPass(
@@ -1192,13 +1261,17 @@ class WebGLFilterRendererImpl {
         renderer: FilterRendererKind,
     ): Promise<MangaFilterRenderResult> {
         const canvas = createCanvas(width, height);
-        const ctx = get2dContext(canvas);
-        if (!ctx) throw new Error('Failed to create output canvas');
-        const imageData = ctx.createImageData(width, height);
-        imageData.data.set(pixels);
-        ctx.putImageData(imageData, 0, 0);
-        const blob = await encodeCanvas(canvas);
-        return { blob, width, height, renderer };
+        try {
+            const ctx = get2dContext(canvas);
+            if (!ctx) throw new Error('Failed to create output canvas');
+            const imageData = ctx.createImageData(width, height);
+            imageData.data.set(pixels);
+            ctx.putImageData(imageData, 0, 0);
+            const blob = await encodeCanvas(canvas);
+            return { blob, width, height, renderer };
+        } finally {
+            releaseCanvas(canvas);
+        }
     }
 
     private async renderCanvas2D(
@@ -1212,74 +1285,92 @@ class WebGLFilterRendererImpl {
         signal: AbortSignal,
     ): Promise<MangaFilterRenderResult> {
         const canvas = createCanvas(targetWidth, targetHeight);
-        const ctx = get2dContext(canvas);
-        if (!ctx) throw new Error('Canvas2D rendering is unavailable');
+        let ownedStage: AnyCanvas | null = null;
+        try {
+            const ctx = get2dContext(canvas);
+            if (!ctx) throw new Error('Canvas2D rendering is unavailable');
 
-        let current: CanvasImageSource = source;
-        let currentWidth = sourceWidth;
-        let currentHeight = sourceHeight;
-        while (currentWidth > targetWidth * 2 || currentHeight > targetHeight * 2) {
-            const nextWidth = Math.max(targetWidth, Math.floor(currentWidth / 2));
-            const nextHeight = Math.max(targetHeight, Math.floor(currentHeight / 2));
-            if (nextWidth >= currentWidth && nextHeight >= currentHeight) break;
-            const stage = createCanvas(nextWidth, nextHeight);
-            const stageContext = get2dContext(stage);
-            if (!stageContext) break;
-            stageContext.imageSmoothingEnabled = true;
-            stageContext.imageSmoothingQuality = 'high';
-            stageContext.drawImage(
-                current,
-                0,
-                0,
-                currentWidth,
-                currentHeight,
-                0,
-                0,
-                nextWidth,
-                nextHeight,
-            );
-            current = stage;
-            currentWidth = nextWidth;
-            currentHeight = nextHeight;
+            let current: CanvasImageSource = source;
+            let currentWidth = sourceWidth;
+            let currentHeight = sourceHeight;
+            while (currentWidth > targetWidth * 2 || currentHeight > targetHeight * 2) {
+                const nextWidth = Math.max(targetWidth, Math.floor(currentWidth / 2));
+                const nextHeight = Math.max(targetHeight, Math.floor(currentHeight / 2));
+                if (nextWidth >= currentWidth && nextHeight >= currentHeight) break;
+                const stage = createCanvas(nextWidth, nextHeight);
+                const stageContext = get2dContext(stage);
+                if (!stageContext) {
+                    releaseCanvas(stage);
+                    break;
+                }
+                try {
+                    stageContext.imageSmoothingEnabled = true;
+                    stageContext.imageSmoothingQuality = 'high';
+                    stageContext.drawImage(
+                        current,
+                        0,
+                        0,
+                        currentWidth,
+                        currentHeight,
+                        0,
+                        0,
+                        nextWidth,
+                        nextHeight,
+                    );
+                } catch (error) {
+                    releaseCanvas(stage);
+                    throw error;
+                }
+                releaseCanvas(ownedStage);
+                ownedStage = stage;
+                current = stage;
+                currentWidth = nextWidth;
+                currentHeight = nextHeight;
+                throwIfAborted(signal);
+            }
+
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(current, 0, 0, currentWidth, currentHeight, 0, 0, targetWidth, targetHeight);
+            releaseCanvas(ownedStage);
+            ownedStage = null;
             throwIfAborted(signal);
-        }
 
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(current, 0, 0, currentWidth, currentHeight, 0, 0, targetWidth, targetHeight);
-        throwIfAborted(signal);
+            const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
+            const antiMoire = mangaFilter.antiMoire;
+            if (antiMoire.enabled && antiMoire.descreen > 0) {
+                // Canvas2D fallback mirrors the GPU's separable Gaussian low-pass.
+                // Applying it after the final scale keeps the temporary buffers at
+                // the (already capped) target resolution.
+                applyCpuDescreen(
+                    imageData.data,
+                    targetWidth,
+                    targetHeight,
+                    0.3 + (antiMoire.descreen / 100) * 2.4,
+                    signal,
+                );
+            }
+            if (antiMoire.enabled && antiMoire.sharpenEnabled) {
+                applyCpuUnsharpMask(
+                    imageData.data,
+                    targetWidth,
+                    targetHeight,
+                    antiMoire.sharpenAmount,
+                    antiMoire.sharpenRadius,
+                    antiMoire.sharpenThreshold,
+                    signal,
+                );
+            }
+            throwIfAborted(signal);
+            applyCpuColorFilters(imageData.data, mangaFilter, customFilter, signal);
+            ctx.putImageData(imageData, 0, 0);
 
-        const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
-        const antiMoire = mangaFilter.antiMoire;
-        if (antiMoire.enabled && antiMoire.descreen > 0) {
-            // Canvas2D fallback mirrors the GPU's separable Gaussian low-pass.
-            // Applying it after the final scale keeps the temporary buffers at
-            // the (already capped) target resolution.
-            applyCpuDescreen(
-                imageData.data,
-                targetWidth,
-                targetHeight,
-                0.3 + (antiMoire.descreen / 100) * 2.4,
-                signal,
-            );
+            const blob = await encodeCanvas(canvas);
+            return { blob, width: targetWidth, height: targetHeight, renderer: 'canvas2d' };
+        } finally {
+            releaseCanvas(ownedStage);
+            releaseCanvas(canvas);
         }
-        if (antiMoire.enabled && antiMoire.sharpenEnabled) {
-            applyCpuUnsharpMask(
-                imageData.data,
-                targetWidth,
-                targetHeight,
-                antiMoire.sharpenAmount,
-                antiMoire.sharpenRadius,
-                antiMoire.sharpenThreshold,
-                signal,
-            );
-        }
-        throwIfAborted(signal);
-        applyCpuColorFilters(imageData.data, mangaFilter, customFilter, signal);
-        ctx.putImageData(imageData, 0, 0);
-
-        const blob = await encodeCanvas(canvas);
-        return { blob, width: targetWidth, height: targetHeight, renderer: 'canvas2d' };
     }
 }
 
@@ -1429,14 +1520,14 @@ function applyCpuDescreen(
     }
 }
 
-function applyCpuUnsharpMask(
+export function applyCpuUnsharpMask(
     data: Uint8ClampedArray,
     width: number,
     height: number,
     amount: number,
     radius: number,
     threshold: number,
-    signal: AbortSignal,
+    signal?: AbortSignal,
 ): void {
     if (amount <= 0 || width <= 0 || height <= 0) return;
     const count = width * height;
@@ -1450,31 +1541,46 @@ function applyCpuUnsharpMask(
 
     const sigma = Math.max(0.5, radius);
     const kernelRadius = Math.min(6, Math.max(1, Math.ceil(sigma * 2)));
-    const kernel: number[] = [];
+    const kernelLength = kernelRadius * 2 + 1;
+    const kernel = new Float32Array(kernelLength);
     let kernelSum = 0;
-    for (let dy = -kernelRadius; dy <= kernelRadius; dy += 1) {
-        for (let dx = -kernelRadius; dx <= kernelRadius; dx += 1) {
-            const weight = Math.exp(-(dx * dx + dy * dy) / (2 * sigma * sigma));
-            kernel.push(weight);
-            kernelSum += weight;
+    for (let offset = -kernelRadius; offset <= kernelRadius; offset += 1) {
+        const weight = Math.exp(-(offset * offset) / (2 * sigma * sigma));
+        kernel[offset + kernelRadius] = weight;
+        kernelSum += weight;
+    }
+    for (let index = 0; index < kernelLength; index += 1) {
+        kernel[index] /= kernelSum;
+    }
+
+    // Separable horizontal + vertical 1D Gaussian (reduces R=6 cost by 6.5x).
+    const horizontal = new Float32Array(count);
+    const maxX = width - 1;
+    for (let y = 0; y < height; y += 1) {
+        throwIfAborted(signal);
+        const rowStart = y * width;
+        for (let x = 0; x < width; x += 1) {
+            let sum = 0;
+            for (let dx = -kernelRadius; dx <= kernelRadius; dx += 1) {
+                const sampleX = x + dx < 0 ? 0 : x + dx > maxX ? maxX : x + dx;
+                sum += luma[rowStart + sampleX] * kernel[dx + kernelRadius];
+            }
+            horizontal[rowStart + x] = sum;
         }
     }
 
     const blurred = new Float32Array(count);
+    const maxY = height - 1;
     for (let y = 0; y < height; y += 1) {
         throwIfAborted(signal);
+        const rowStart = y * width;
         for (let x = 0; x < width; x += 1) {
             let sum = 0;
-            let cursor = 0;
             for (let dy = -kernelRadius; dy <= kernelRadius; dy += 1) {
-                const sampleY = Math.min(height - 1, Math.max(0, y + dy));
-                for (let dx = -kernelRadius; dx <= kernelRadius; dx += 1) {
-                    const sampleX = Math.min(width - 1, Math.max(0, x + dx));
-                    sum += luma[sampleY * width + sampleX] * kernel[cursor];
-                    cursor += 1;
-                }
+                const sampleY = y + dy < 0 ? 0 : y + dy > maxY ? maxY : y + dy;
+                sum += horizontal[sampleY * width + x] * kernel[dy + kernelRadius];
             }
-            blurred[y * width + x] = sum / kernelSum;
+            blurred[rowStart + x] = sum;
         }
     }
 

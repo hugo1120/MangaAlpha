@@ -1582,7 +1582,11 @@ class KomgaBridgeImpl {
 
     public getGlobalMetadata(key: string) {
         const meta = this.readGlobalMeta();
-        return { meta: Object.hasOwn(meta, key) ? { __typename: 'GlobalMetaType', key, value: meta[key] } : null };
+        return {
+            meta: Object.prototype.hasOwnProperty.call(meta, key)
+                ? { __typename: 'GlobalMetaType', key, value: meta[key] }
+                : null,
+        };
     }
 
     public getGlobalMetadatas() {

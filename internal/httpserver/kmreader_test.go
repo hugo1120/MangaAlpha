@@ -340,18 +340,31 @@ func TestKMReaderLogoutAndGETCSRFProtection(t *testing.T) {
 		return tok
 	}
 
-	// 1. Cross-site GET /api/logout via browser Cookie MUST be rejected (403) and keep session alive!
+	// 1. Cross-site and same-site (sibling subdomain) GET /api/logout via browser Cookie MUST be rejected (403) and keep session alive!
 	browserTok := mintSession()
-	reqCrossGet := httptest.NewRequest(http.MethodGet, "http://komga.local/api/logout", nil)
-	reqCrossGet.AddCookie(&http.Cookie{Name: sessionCookieName, Value: browserTok})
-	reqCrossGet.Header.Set("Sec-Fetch-Site", "cross-site")
-	wCrossGet := httptest.NewRecorder()
-	handler.ServeHTTP(wCrossGet, reqCrossGet)
-	if wCrossGet.Code != http.StatusForbidden {
-		t.Fatalf("cross-site GET /api/logout status=%d body=%s, want 403", wCrossGet.Code, wCrossGet.Body.String())
+	for _, sfs := range []string{"cross-site", "same-site"} {
+		reqBlockedGet := httptest.NewRequest(http.MethodGet, "http://komga.local/api/logout", nil)
+		reqBlockedGet.AddCookie(&http.Cookie{Name: sessionCookieName, Value: browserTok})
+		reqBlockedGet.Header.Set("Sec-Fetch-Site", sfs)
+		wBlockedGet := httptest.NewRecorder()
+		handler.ServeHTTP(wBlockedGet, reqBlockedGet)
+		if wBlockedGet.Code != http.StatusForbidden {
+			t.Fatalf("Sec-Fetch-Site=%s GET /api/logout status=%d body=%s, want 403", sfs, wBlockedGet.Code, wBlockedGet.Body.String())
+		}
+		if _, ok, err := store.ValidateSession(ctx, browserTok); err != nil || !ok {
+			t.Fatalf("session was revoked despite Sec-Fetch-Site=%s GET CSRF rejection: ok=%v err=%v", sfs, ok, err)
+		}
+	}
+	reqSameSitePost := httptest.NewRequest(http.MethodPost, "http://komga.local/api/logout", nil)
+	reqSameSitePost.AddCookie(&http.Cookie{Name: sessionCookieName, Value: browserTok})
+	reqSameSitePost.Header.Set("Sec-Fetch-Site", "same-site")
+	wSameSitePost := httptest.NewRecorder()
+	handler.ServeHTTP(wSameSitePost, reqSameSitePost)
+	if wSameSitePost.Code != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site=same-site POST /api/logout status=%d body=%s, want 403", wSameSitePost.Code, wSameSitePost.Body.String())
 	}
 	if _, ok, err := store.ValidateSession(ctx, browserTok); err != nil || !ok {
-		t.Fatalf("session was revoked despite cross-site GET CSRF rejection: ok=%v err=%v", ok, err)
+		t.Fatalf("session was revoked despite Sec-Fetch-Site=same-site POST CSRF rejection: ok=%v err=%v", ok, err)
 	}
 
 	// 2. Cross-origin Referer GET /api/logout (plain LAN HTTP without Sec-Fetch-Site) MUST also be rejected (403).
@@ -386,6 +399,20 @@ func TestKMReaderLogoutAndGETCSRFProtection(t *testing.T) {
 	}
 	if _, ok, _ := store.ValidateSession(ctx, browserTok); ok {
 		t.Fatal("same-origin GET /api/logout failed to revoke session")
+	}
+
+	// 4b. Direct user-initiated navigation (Sec-Fetch-Site: none) is also allowed.
+	directTok := mintSession()
+	reqDirectGet := httptest.NewRequest(http.MethodGet, "http://komga.local/api/logout", nil)
+	reqDirectGet.AddCookie(&http.Cookie{Name: sessionCookieName, Value: directTok})
+	reqDirectGet.Header.Set("Sec-Fetch-Site", "none")
+	wDirectGet := httptest.NewRecorder()
+	handler.ServeHTTP(wDirectGet, reqDirectGet)
+	if wDirectGet.Code != http.StatusNoContent {
+		t.Fatalf("Sec-Fetch-Site=none GET /api/logout status=%d body=%s, want 204", wDirectGet.Code, wDirectGet.Body.String())
+	}
+	if _, ok, _ := store.ValidateSession(ctx, directTok); ok {
+		t.Fatal("Sec-Fetch-Site=none GET /api/logout failed to revoke session")
 	}
 
 	// 5. Native KMReader POST /api/logout revokes BOTH Cookie and X-Auth-Token tokens simultaneously.

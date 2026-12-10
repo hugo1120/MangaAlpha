@@ -204,8 +204,9 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 		authorizedLibs = append(authorizedLibs, entry)
 	}
 	origin := s.requestOrigin(r)
-	localURL := localServiceURL(s.runtime.Host, s.runtime.Port)
-	lanURLs := mihonAddresses(s.runtime.Host, s.runtime.Port)
+	rt := s.RuntimeInfo()
+	localURL := localServiceURL(rt.Host, rt.Port)
+	lanURLs := mihonAddresses(rt.Host, rt.Port)
 	baseURL := origin
 	if baseURL == "" {
 		baseURL = localURL

@@ -700,11 +700,13 @@ func (a *App) Shutdown(ctx context.Context) error {
 		errs = append(errs, lanErr)
 	}
 	for _, target := range targets {
-		target.cancelBase()
 		wg.Add(1)
 		go func(inst *activeHTTPServer) {
 			defer wg.Done()
+			// Drain active HTTP requests gracefully before canceling BaseContext;
+			// SSE streams were already closed via a.cancelWork() -> CloseSSE().
 			err := inst.srv.Shutdown(ctx)
+			inst.cancelBase()
 			if err != nil {
 				_ = inst.srv.Close()
 			}

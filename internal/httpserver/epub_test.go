@@ -642,21 +642,36 @@ func TestBookFileEndpointAuthRBACNSFWHeadRangeAndKoboPassthrough(t *testing.T) {
 		dls := meta["DownloadUrls"].([]any)
 		formats[id] = dls[0].(map[string]any)["Format"].(string)
 	}
-	if formats["comic:"+pubBook.ID] != "EPUB3" || formats["comic:"+kepubBook.ID] != "KEPUB" {
-		t.Fatalf("unexpected Kobo DownloadUrls formats: %+v", formats)
+	pubAlias := database.KoboAliasID("comic", pubBook.ID)
+	kepubAlias := database.KoboAliasID("comic", kepubBook.ID)
+	for _, alias := range []string{pubAlias, kepubAlias} {
+		if len(alias) != 32 || strings.Contains(alias, ":") {
+			t.Fatalf("expected 32-char colon-free Kobo short alias ID, got %q", alias)
+		}
 	}
-	if titles["comic:"+pubBook.ID] != "测试轻小说" || titles["comic:"+kepubBook.ID] != "测试漫画" {
+	if formats[pubAlias] != "EPUB3" || formats[kepubAlias] != "KEPUB" {
+		t.Fatalf("unexpected Kobo DownloadUrls formats: %+v (want %s=EPUB3, %s=KEPUB)", formats, pubAlias, kepubAlias)
+	}
+	if titles[pubAlias] != "测试轻小说" || titles[kepubAlias] != "测试漫画" {
 		t.Fatalf("unexpected Kobo stripped titles: %+v", titles)
 	}
 
-	// Passthrough downloads return byte-identical original .epub and .kepub.epub bytes (0 EPUB unpacking!).
-	dlEPUB := f.req("", http.MethodGet, koboBase+"/v1/books/comic:"+pubBook.ID+"/download", "", nil)
-	if dlEPUB.Code != http.StatusOK || !bytes.Equal(dlEPUB.Body.Bytes(), epubRaw) {
-		t.Fatalf("Kobo EPUB passthrough mismatch: status=%d len=%d want %d", dlEPUB.Code, dlEPUB.Body.Len(), len(epubRaw))
-	}
-	dlKEPUB := f.req("", http.MethodGet, koboBase+"/v1/books/comic:"+kepubBook.ID+"/download", "", nil)
-	if dlKEPUB.Code != http.StatusOK || !bytes.Equal(dlKEPUB.Body.Bytes(), kepubRaw) {
-		t.Fatalf("Kobo KEPUB passthrough mismatch: status=%d len=%d want %d", dlKEPUB.Code, dlKEPUB.Body.Len(), len(kepubRaw))
+	// Passthrough downloads return byte-identical original .epub and .kepub.epub bytes (0 EPUB unpacking!)
+	// for both v2 32-char short alias IDs and backward-compatible legacy "comic:<id>" paths.
+	for _, tc := range []struct {
+		name string
+		id   string
+		want []byte
+	}{
+		{"EPUB short alias", pubAlias, epubRaw},
+		{"KEPUB short alias", kepubAlias, kepubRaw},
+		{"EPUB legacy comic: ID", "comic:" + pubBook.ID, epubRaw},
+		{"KEPUB legacy comic: ID", "comic:" + kepubBook.ID, kepubRaw},
+	} {
+		dl := f.req("", http.MethodGet, koboBase+"/v1/books/"+tc.id+"/download", "", nil)
+		if dl.Code != http.StatusOK || !bytes.Equal(dl.Body.Bytes(), tc.want) {
+			t.Fatalf("Kobo %s passthrough mismatch: status=%d len=%d want %d", tc.name, dl.Code, dl.Body.Len(), len(tc.want))
+		}
 	}
 	if f.opens.Load() != 0 {
 		t.Fatalf("Kobo passthrough download must not unpack EPUB, epub opens=%d", f.opens.Load())

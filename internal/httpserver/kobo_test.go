@@ -1294,6 +1294,8 @@ func TestKoboBaseURLPortRestorationAndProxySafety(t *testing.T) {
 		{"X-Forwarded-Host suppresses port append", "10.0.0.10", lan25600, map[string]string{"X-Forwarded-Host": "10.0.0.10"}, "http://10.0.0.10"},
 		{"X-Forwarded-Port suppresses port append", "10.0.0.10", lan25600, map[string]string{"X-Forwarded-Port": "80"}, "http://10.0.0.10"},
 		{"X-Forwarded-Proto suppresses port append", "10.0.0.10", lan25600, map[string]string{"X-Forwarded-Proto": "https"}, "https://10.0.0.10"},
+		{"X-Forwarded-For suppresses port append", "10.0.0.10", lan25600, map[string]string{"X-Forwarded-For": "203.0.113.5"}, "http://10.0.0.10"},
+		{"X-Real-IP suppresses port append", "10.0.0.10", lan25600, map[string]string{"X-Real-IP": "203.0.113.5"}, "http://10.0.0.10"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

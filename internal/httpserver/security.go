@@ -540,7 +540,7 @@ func checkSameOriginBrowserRequest(r *http.Request) bool {
 		return true
 	}
 	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
-		if strings.EqualFold(sfs, "cross-site") {
+		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
 			return false
 		}
 	}

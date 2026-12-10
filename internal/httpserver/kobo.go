@@ -359,7 +359,9 @@ func hasKoboProxyForwardHeaders(r *http.Request) bool {
 	return strings.TrimSpace(r.Header.Get("Forwarded")) != "" ||
 		strings.TrimSpace(r.Header.Get("X-Forwarded-Host")) != "" ||
 		strings.TrimSpace(r.Header.Get("X-Forwarded-Port")) != "" ||
-		strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")) != ""
+		strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Real-IP")) != ""
 }
 
 func splitKoboHostWithoutPort(rawHost string) (hostname string, hasPort bool) {

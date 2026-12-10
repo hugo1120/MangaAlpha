@@ -256,7 +256,7 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// 9. Status on portB reflects new port and errCh still hasn't fired.
+	// 9. Status and /admin/api/me on portB reflect new port and errCh still hasn't fired.
 	stResp2, stRaw2 := doBasicJSON(t, http.MethodGet, baseB+"/admin/api/status", nil)
 	if stResp2.StatusCode != http.StatusOK {
 		t.Fatalf("status on portB=%d body=%s", stResp2.StatusCode, stRaw2)
@@ -267,6 +267,25 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 	}
 	if int(stBody2["port"].(float64)) != portB || stBody2["adminUrl"] != baseB {
 		t.Fatalf("unexpected status on portB: %+v", stBody2)
+	}
+	meResp, meRaw := doBasicJSON(t, http.MethodGet, baseB+"/admin/api/me", nil)
+	if meResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin/api/me on portB=%d body=%s", meResp.StatusCode, meRaw)
+	}
+	var meBody struct {
+		Clients struct {
+			LocalURL string   `json:"localUrl"`
+			LANURLs  []string `json:"lanUrls"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal(meRaw, &meBody); err != nil {
+		t.Fatal(err)
+	}
+	if meBody.Clients.LocalURL != baseB {
+		t.Fatalf("/admin/api/me clients.localUrl = %q, want %q", meBody.Clients.LocalURL, baseB)
+	}
+	if len(meBody.Clients.LANURLs) == 0 || meBody.Clients.LANURLs[0] != baseB {
+		t.Fatalf("/admin/api/me clients.lanUrls = %v, want [%q]", meBody.Clients.LANURLs, baseB)
 	}
 	select {
 	case err, ok := <-errCh:
@@ -457,5 +476,145 @@ func TestPortHotSwapConcurrentWithShutdownNoListenerLeak(t *testing.T) {
 			}
 			_ = ln.Close()
 		}
+	}
+}
+
+func TestShutdownDrainsInFlightRequestGracefully(t *testing.T) {
+	disableDockerDetectForTest(t, false)
+	port := pickFreePort(t)
+	a, err := New(context.Background(), Options{
+		Host:                 "127.0.0.1",
+		Port:                 port,
+		DataDir:              t.TempDir(),
+		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+		InitialAdminUsername: "admin",
+		InitialAdminPassword: "test-password-123",
+		StartupStagger:       &StartupStagger{},
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var reqCtxCanceled atomic.Bool
+
+	origRoutes := a.routes
+	a.routes = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/__test/slow-write" {
+			close(entered)
+			select {
+			case <-release:
+				if r.Context().Err() != nil {
+					reqCtxCanceled.Store(true)
+					http.Error(w, "context canceled", http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("saved"))
+			case <-r.Context().Done():
+				reqCtxCanceled.Store(true)
+				http.Error(w, "context canceled", http.StatusServiceUnavailable)
+			}
+			return
+		}
+		origRoutes.ServeHTTP(w, r)
+	})
+
+	if _, err := a.Start(); err != nil {
+		t.Fatalf("app.Start: %v", err)
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+
+	// Open an active SSE stream to verify CloseSSE() still disconnects it without blocking Shutdown.
+	sseReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/sse/v1/events", nil)
+	sseReq.SetBasicAuth("admin", "test-password-123")
+	sseResp, err := (&http.Client{}).Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	sseReader := bufio.NewReader(sseResp.Body)
+	if line, err := sseReader.ReadString('\n'); err != nil || !strings.Contains(line, "connected") {
+		t.Fatalf("SSE initial line=%q err=%v", line, err)
+	}
+	sseClosed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, sseReader)
+		close(sseClosed)
+	}()
+
+	// Launch a slow in-flight HTTP request and wait until the handler is active.
+	type slowResult struct {
+		status int
+		body   string
+		err    error
+	}
+	slowResCh := make(chan slowResult, 1)
+	go func() {
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Post(baseURL+"/__test/slow-write", "application/json", strings.NewReader(`{"page":42}`))
+		if err != nil {
+			slowResCh <- slowResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		raw, rErr := io.ReadAll(resp.Body)
+		slowResCh <- slowResult{status: resp.StatusCode, body: string(raw), err: rErr}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow request did not reach handler")
+	}
+
+	// Start graceful Shutdown while the slow write is in flight.
+	shutDone := make(chan error, 1)
+	go func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutDone <- a.Shutdown(shutCtx)
+	}()
+
+	// SSE stream must disconnect promptly via CloseSSE().
+	select {
+	case <-sseClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("active SSE stream did not disconnect during App.Shutdown")
+	}
+
+	// Shutdown must wait for the slow in-flight request without prematurely canceling its context.
+	select {
+	case err := <-shutDone:
+		t.Fatalf("App.Shutdown returned before in-flight request completed: err=%v", err)
+	case res := <-slowResCh:
+		t.Fatalf("in-flight request terminated prematurely during Shutdown: %+v (ctxCanceled=%v)", res, reqCtxCanceled.Load())
+	case <-time.After(150 * time.Millisecond):
+	}
+	if reqCtxCanceled.Load() {
+		t.Fatal("in-flight request context was canceled before srv.Shutdown finished")
+	}
+
+	// Allow the in-flight request to finish and verify 200 OK + clean Shutdown.
+	close(release)
+	select {
+	case res := <-slowResCh:
+		if res.err != nil || res.status != http.StatusOK || res.body != "saved" {
+			t.Fatalf("slow in-flight response = %+v, want 200 'saved'", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow in-flight request did not finish after release")
+	}
+	if reqCtxCanceled.Load() {
+		t.Fatal("in-flight request context was canceled during graceful Shutdown")
+	}
+	select {
+	case err := <-shutDone:
+		if err != nil {
+			t.Fatalf("App.Shutdown returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("App.Shutdown did not complete after in-flight request finished")
 	}
 }

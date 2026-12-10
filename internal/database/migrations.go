@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -1674,33 +1675,48 @@ SELECT 'admin',bgm_subject_id,series_id,series_title,status,remote_type,remote_v
 		}
 	}
 	if len(pending) > 0 {
-		ctx := context.Background()
-		conn, err := db.Conn(ctx)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
+		// Scope the dedicated connection so PRAGMA foreign_keys=ON and conn.Close()
+		// run BEFORE subsequent db.* / beginDBTx calls under MaxOpenConns(1).
+		if err := func() (retErr error) {
+			ctx := context.Background()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() {
+				if closeErr := conn.Close(); closeErr != nil && retErr == nil {
+					retErr = closeErr
+				}
+			}()
 
-		if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
-			return err
-		}
-		defer conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
+			if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+				return err
+			}
+			defer func() {
+				if _, fkErr := conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`); fkErr != nil {
+					_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+					if retErr == nil {
+						retErr = fkErr
+					}
+				}
+			}()
 
-		mtx, err := beginConnTx(ctx, conn)
-		if err != nil {
-			return err
-		}
-		defer mtx.Rollback()
-		tx := mtx.tx
+			mtx, err := beginConnTx(ctx, conn)
+			if err != nil {
+				return err
+			}
+			defer mtx.Rollback()
+			tx := mtx.tx
 
-		for _, rb := range pending {
-			for _, stmt := range rb.sql {
-				if _, err := tx.ExecContext(ctx, stmt); err != nil {
-					return fmt.Errorf("migrate %s to multi-user: %w", rb.name, err)
+			for _, rb := range pending {
+				for _, stmt := range rb.sql {
+					if _, err := tx.ExecContext(ctx, stmt); err != nil {
+						return fmt.Errorf("migrate %s to multi-user: %w", rb.name, err)
+					}
 				}
 			}
-		}
-		if err := mtx.Commit(); err != nil {
+			return mtx.Commit()
+		}(); err != nil {
 			return err
 		}
 	}

@@ -96,10 +96,12 @@ func TestRecorderEinkProbeRotationExportAndClear(t *testing.T) {
 		}
 	}
 
-	// Large multi-device snapshots must remain strictly <= 64 KiB on disk.
-	bigLine := strings.Repeat("eink-hw-capability-line=0123456789abcdef\n", 1000) // ~41 KiB
+	// 40+ KiB multi-device snapshots (up to 56 KiB per device) must preserve trailing
+	// [BINARY_SYMBOLS] intact across save and export while staying strictly <= 192 KiB on disk.
+	body45KiB := strings.Repeat("eink-hw-capability-line=0123456789abcdef\n", 1100) // ~45 KiB
 	for i := 1; i <= 3; i++ {
-		if err := rec.SaveEinkProbe(fmt.Sprintf("big-%d", i), "Big", bigLine); err != nil {
+		tail := fmt.Sprintf("[BINARY_SYMBOLS]\nsym_device_%d_epd_refresh_full\nsym_device_%d_epd_regal_mode\n", i, i)
+		if err := rec.SaveEinkProbe(fmt.Sprintf("big-%d", i), fmt.Sprintf("Big %d", i), body45KiB+tail); err != nil {
 			t.Fatalf("SaveEinkProbe big-%d: %v", i, err)
 		}
 	}
@@ -109,6 +111,33 @@ func TestRecorderEinkProbeRotationExportAndClear(t *testing.T) {
 	}
 	if info.Size() > MaxEinkProbeBytes {
 		t.Fatalf("eink-probe.txt size = %d, exceeds %d byte cap", info.Size(), MaxEinkProbeBytes)
+	}
+	exportedBig := rec.ExportText(100)
+	for i := 1; i <= 3; i++ {
+		for _, want := range []string{
+			"[BINARY_SYMBOLS]",
+			fmt.Sprintf("sym_device_%d_epd_refresh_full", i),
+			fmt.Sprintf("sym_device_%d_epd_regal_mode", i),
+		} {
+			if !strings.Contains(exportedBig, want) {
+				t.Fatalf("45+ KiB export truncated %q for big-%d", want, i)
+			}
+		}
+	}
+
+	// Oversized reports beyond 56 KiB / 192 KiB total remain strictly bounded <= MaxEinkProbeBytes on disk.
+	hugeReport := strings.Repeat("oversized-probe-line=0123456789abcdef\n", 2000) // ~76 KiB
+	for i := 1; i <= 3; i++ {
+		if err := rec.SaveEinkProbe(fmt.Sprintf("huge-%d", i), "Huge", hugeReport); err != nil {
+			t.Fatalf("SaveEinkProbe huge-%d: %v", i, err)
+		}
+	}
+	infoHuge, err := os.Stat(rec.einkProbePath)
+	if err != nil {
+		t.Fatalf("stat eink-probe.txt (huge): %v", err)
+	}
+	if infoHuge.Size() > MaxEinkProbeBytes {
+		t.Fatalf("eink-probe.txt huge size = %d, exceeds %d byte cap", infoHuge.Size(), MaxEinkProbeBytes)
 	}
 
 	// Clear must remove eink-probe.txt and reset HasEinkProbe.

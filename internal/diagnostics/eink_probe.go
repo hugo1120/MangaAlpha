@@ -12,9 +12,9 @@ import (
 
 const (
 	einkProbeFileName    = "eink-probe.txt"
-	MaxEinkProbeBytes    = 64 << 10 // 64 KiB total cap on eink-probe.txt
+	MaxEinkProbeBytes    = 192 << 10 // 192 KiB total cap on eink-probe.txt (3 devices * 56 KiB + JSON overhead)
 	maxEinkProbeDevices  = 3
-	maxEinkProbePerEntry = 20 << 10 // ~20 KiB per device so 3 devices fit under 64 KiB
+	maxEinkProbePerEntry = 56 << 10 // 56 KiB per device, aligned with client probe cap & 64 KiB HTTP limit
 )
 
 // ErrInvalidEinkProbe indicates missing or invalid fields in an E-Ink hardware probe submission.
@@ -63,7 +63,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 // SaveEinkProbe stores or replaces the sanitized hardware probe snapshot for deviceID,
-// retaining at most the 3 most recently updated devices within the 64 KiB file budget.
+// retaining at most the 3 most recently updated devices within the 192 KiB file budget.
 func (r *Recorder) SaveEinkProbe(deviceID, label, report string) error {
 	if r == nil {
 		return nil

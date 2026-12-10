@@ -6,12 +6,13 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
-import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -19,8 +20,11 @@ import java.lang.reflect.Modifier
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.TreeMap
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.zip.ZipInputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 
 /**
  * Pure read-only, no-ADB / no-Root e-ink hardware probe with strict privacy double-filtering,
@@ -43,7 +47,16 @@ object EinkDeviceProbe {
     private const val MAX_VALUE_LEN = 160
     private const val MAX_SYMBOL_LEN = 128
     private const val MIN_SYMBOL_LEN = 6
+    private const val GETPROP_MAX_TIMEOUT_MS = 1_500L
     private const val TRUNCATION_SUFFIX = "\n...[truncated]\n"
+
+    private val processWatchdog: ScheduledExecutorService by lazy {
+        ScheduledThreadPoolExecutor(1) { runnable ->
+            Thread(runnable, "eink-probe-watchdog").apply { isDaemon = true }
+        }.apply {
+            removeOnCancelPolicy = true
+        }
+    }
 
     internal data class Snapshot(
         val capturedAtMs: Long,
@@ -62,10 +75,12 @@ object EinkDeviceProbe {
     internal sealed class ScanOutcome {
         data object Missing : ScanOutcome()
         data object SkippedPerm : ScanOutcome()
+        data class SkippedErr(val reason: String = "error") : ScanOutcome()
         data class Scanned(
             val matches: List<String>,
             val bytesScanned: Long,
             val timedOut: Boolean,
+            val entryErrors: Int = 0,
         ) : ScanOutcome()
     }
 
@@ -289,7 +304,9 @@ object EinkDeviceProbe {
                 sb.append("target ").append(label).append(": skipped_size_budget\n")
                 break
             }
-            when (val outcome = scanFileStreaming(file, deadlineNs)) {
+            val outcome = runCatching { scanFileStreaming(file, deadlineNs) }
+                .getOrElse { err -> ScanOutcome.SkippedErr(err.javaClass.simpleName) }
+            when (outcome) {
                 ScanOutcome.Missing -> {
                     if (label in PRIMARY_REPORT_MISSING_PATHS) {
                         sb.append("target ").append(label).append(": missing\n")
@@ -298,11 +315,15 @@ object EinkDeviceProbe {
                 ScanOutcome.SkippedPerm -> {
                     sb.append("target ").append(label).append(": skipped_perm\n")
                 }
+                is ScanOutcome.SkippedErr -> {
+                    sb.append("target ").append(label).append(": skipped_err\n")
+                }
                 is ScanOutcome.Scanned -> {
                     sb.append("target ").append(label)
                         .append(" (bytes=").append(outcome.bytesScanned)
                         .append(", hits=").append(outcome.matches.size)
                         .append(if (outcome.timedOut) ", partial_timeout" else "")
+                        .append(if (outcome.entryErrors > 0) ", skipped_err=${outcome.entryErrors}" else "")
                         .append(")\n")
                     for (sym in outcome.matches) {
                         sb.append("  ").append(sanitizeValue(sym)).append('\n')
@@ -577,7 +598,11 @@ object EinkDeviceProbe {
         var line: String?
         while (true) {
             if (System.nanoTime() >= deadlineNs || out.size >= maxProps) break
-            line = reader.readLine() ?: break
+            line = try {
+                reader.readLine()
+            } catch (_: IOException) {
+                break
+            } ?: break
             val match = RE_GETPROP_LINE.matchEntire(line.trim()) ?: continue
             val key = match.groupValues[1].trim()
             if (!isAllowedKey(key)) continue
@@ -587,42 +612,112 @@ object EinkDeviceProbe {
         return out
     }
 
+    internal fun runPropsProcess(
+        command: List<String>,
+        timeoutMs: Long,
+        maxProps: Int = MAX_PROPS_COUNT,
+    ): Map<String, String> {
+        val boundedMs = timeoutMs.coerceAtMost(GETPROP_MAX_TIMEOUT_MS)
+        if (boundedMs <= 0L) return emptyMap()
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedMs)
+        return runCatching {
+            val process = ProcessBuilder(command).redirectErrorStream(true).start()
+            val killedByWatchdog = AtomicBoolean(false)
+            val watchdogTask = processWatchdog.schedule(
+                {
+                    killedByWatchdog.set(true)
+                    runCatching { process.destroyForcibly() }
+                    runCatching { process.inputStream.close() }
+                },
+                boundedMs,
+                TimeUnit.MILLISECONDS,
+            )
+            try {
+                val reader = BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8))
+                val parsed = parseFilteredProps(reader, deadlineNs, maxProps)
+                val waitLeftMs = TimeUnit.NANOSECONDS.toMillis((deadlineNs - System.nanoTime()).coerceAtLeast(0L))
+                    .coerceAtMost(200L)
+                if (waitLeftMs > 0L && !killedByWatchdog.get()) {
+                    runCatching { process.waitFor(waitLeftMs, TimeUnit.MILLISECONDS) }
+                }
+                parsed
+            } finally {
+                watchdogTask.cancel(false)
+                runCatching { process.inputStream.close() }
+                runCatching { process.outputStream.close() }
+                runCatching { process.errorStream.close() }
+                runCatching { process.destroyForcibly() }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
     internal fun scanFileStreaming(
         file: File,
         deadlineNs: Long,
         maxFileBytes: Long = MAX_SCAN_FILE_BYTES,
         maxMatches: Int = MAX_MATCHES_PER_TARGET,
     ): ScanOutcome {
-        if (!file.exists()) return ScanOutcome.Missing
-        if (!file.isFile) return ScanOutcome.SkippedPerm
+        if (System.nanoTime() >= deadlineNs) {
+            return ScanOutcome.Scanned(emptyList(), 0L, timedOut = true)
+        }
+        val exists = runCatching { file.exists() }.getOrElse { err ->
+            return if (err is SecurityException) ScanOutcome.SkippedPerm else ScanOutcome.SkippedErr(err.javaClass.simpleName)
+        }
+        if (!exists) return ScanOutcome.Missing
+        val isRegular = runCatching { file.isFile }.getOrElse { err ->
+            return if (err is SecurityException) ScanOutcome.SkippedPerm else ScanOutcome.SkippedErr(err.javaClass.simpleName)
+        }
+        if (!isRegular) return ScanOutcome.SkippedPerm
         val lowerName = file.name.lowercase(Locale.ROOT)
         val matches = LinkedHashSet<String>()
         var totalBytes = 0L
         var timedOut = false
-        try {
+        var entryErrors = 0
+        val scanResult = runCatching {
             if (lowerName.endsWith(".jar") || lowerName.endsWith(".apk")) {
-                ZipInputStream(BufferedInputStream(FileInputStream(file), STREAM_BUFFER_BYTES)).use { zis ->
+                ZipFile(file).use { zipFile ->
+                    val entries = zipFile.entries()
                     while (totalBytes < maxFileBytes && matches.size < maxMatches) {
                         if (System.nanoTime() >= deadlineNs) {
                             timedOut = true
                             break
                         }
-                        val entry = zis.nextEntry ?: break
-                        val entryName = entry.name.lowercase(Locale.ROOT)
-                        val interesting = !entry.isDirectory && (
-                            (entryName.startsWith("classes") && entryName.endsWith(".dex")) ||
-                                (entryName.startsWith("lib/") && entryName.endsWith(".so") && isInterestingLibName(entryName))
-                            )
-                        if (interesting) {
-                            val remaining = maxFileBytes - totalBytes
-                            val (read, hitTimeout) = scanStreamWindow(zis, remaining, matches, maxMatches, deadlineNs)
-                            totalBytes += read
-                            if (hitTimeout) {
-                                timedOut = true
-                                break
-                            }
+                        val hasNextResult = runCatching { entries.hasMoreElements() }
+                        if (hasNextResult.isFailure) {
+                            entryErrors++
+                            break
                         }
-                        zis.closeEntry()
+                        if (hasNextResult.getOrNull() != true) break
+                        val entryResult = runCatching { entries.nextElement() }
+                        val entry = entryResult.getOrNull()
+                        if (entryResult.isFailure || entry == null) {
+                            entryErrors++
+                            break
+                        }
+                        val interesting = runCatching {
+                            !entry.isDirectory && isInterestingZipEntry(entry.name)
+                        }.getOrElse {
+                            entryErrors++
+                            false
+                        }
+                        if (!interesting) continue
+                        if (System.nanoTime() >= deadlineNs) {
+                            timedOut = true
+                            break
+                        }
+                        val remaining = maxFileBytes - totalBytes
+                        if (remaining <= 0L) break
+                        runCatching {
+                            zipFile.getInputStream(entry).use { entryStream ->
+                                scanStreamWindow(entryStream, remaining, matches, maxMatches, deadlineNs)
+                            }
+                        }.onSuccess { (read, hitTimeout) ->
+                            totalBytes += read
+                            if (hitTimeout) timedOut = true
+                        }.onFailure {
+                            entryErrors++
+                        }
+                        if (timedOut) break
                     }
                 }
             } else {
@@ -632,12 +727,28 @@ object EinkDeviceProbe {
                     timedOut = hitTimeout
                 }
             }
-        } catch (_: SecurityException) {
-            return ScanOutcome.SkippedPerm
-        } catch (_: IOException) {
-            return ScanOutcome.SkippedPerm
         }
-        return ScanOutcome.Scanned(matches.toList(), totalBytes, timedOut)
+        scanResult.onFailure { err ->
+            return when {
+                err is SecurityException -> ScanOutcome.SkippedPerm
+                err is FileNotFoundException && file.exists() && !file.canRead() -> ScanOutcome.SkippedPerm
+                err is IOException && !file.canRead() -> ScanOutcome.SkippedPerm
+                else -> ScanOutcome.SkippedErr(err.javaClass.simpleName)
+            }
+        }
+        if (entryErrors > 0 && matches.isEmpty() && totalBytes == 0L && !timedOut) {
+            return ScanOutcome.SkippedErr("zip_entry_error")
+        }
+        return ScanOutcome.Scanned(matches.toList(), totalBytes, timedOut, entryErrors)
+    }
+
+    private fun isInterestingZipEntry(entryName: String?): Boolean {
+        if (entryName.isNullOrEmpty()) return false
+        val lower = entryName.lowercase(Locale.ROOT)
+        if (lower.startsWith("classes") && lower.endsWith(".dex")) return true
+        if (lower == "androidmanifest.xml") return true
+        if (lower.startsWith("lib/") && lower.endsWith(".so") && isInterestingLibName(lower)) return true
+        return false
     }
 
     internal fun scanStreamWindow(
@@ -710,12 +821,15 @@ object EinkDeviceProbe {
         serviceName: String,
         service: Any,
         maxPerService: Int = MAX_SERVICE_GETTERS_PER_SERVICE,
+        deadlineMs: Long = Long.MAX_VALUE,
     ): Map<String, String> {
         val result = TreeMap<String, String>()
+        if (SystemClock.elapsedRealtime() >= deadlineMs) return result
         val methods = runCatching { service.javaClass.methods }.getOrNull() ?: return result
         val sorted = methods.sortedBy { it.name }
         for (method in sorted) {
             if (result.size >= maxPerService) break
+            if (SystemClock.elapsedRealtime() >= deadlineMs) break
             if (method.declaringClass == Any::class.java) continue
             if (Modifier.isStatic(method.modifiers)) continue
             if (method.parameterCount != 0) continue
@@ -727,6 +841,7 @@ object EinkDeviceProbe {
                 name.startsWith("query")
             if (!readOnlyPrefix) continue
             if (isSensitiveKey(name)) continue
+            if (SystemClock.elapsedRealtime() >= deadlineMs) break
             val value = runCatching { method.invoke(service) }.fold(
                 onSuccess = { formatGetterResult(it) },
                 onFailure = { err ->
@@ -768,18 +883,7 @@ object EinkDeviceProbe {
             val out = TreeMap<String, String>()
             val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
             if (remainingMs > 100L) {
-                runCatching {
-                    val process = ProcessBuilder("/system/bin/getprop").redirectErrorStream(true).start()
-                    try {
-                        val reader = BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8))
-                        out.putAll(parseFilteredProps(reader, minOf(deadlineNs, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_500L))))
-                        process.waitFor(200L, TimeUnit.MILLISECONDS)
-                    } finally {
-                        runCatching { process.inputStream.close() }
-                        runCatching { process.outputStream.close() }
-                        process.destroyForcibly()
-                    }
-                }
+                out.putAll(runPropsProcess(listOf("/system/bin/getprop"), minOf(remainingMs, GETPROP_MAX_TIMEOUT_MS)))
             }
             if (out.isEmpty()) {
                 val getMethod = runCatching {
@@ -853,11 +957,17 @@ object EinkDeviceProbe {
             }
             val summaries = mutableListOf<String>()
             val getters = TreeMap<String, String>()
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis((deadlineNs - System.nanoTime()).coerceAtLeast(0L))
+            val deadlineMs = SystemClock.elapsedRealtime() + remainingMs
             for (name in candidateNames) {
-                if (System.nanoTime() >= deadlineNs || getters.size >= MAX_SERVICE_GETTERS_TOTAL) break
+                if (System.nanoTime() >= deadlineNs || SystemClock.elapsedRealtime() >= deadlineMs ||
+                    getters.size >= MAX_SERVICE_GETTERS_TOTAL
+                ) {
+                    break
+                }
                 val svc = runCatching { context.getSystemService(name) }.getOrNull() ?: continue
                 summaries.add("$name -> ${svc.javaClass.name}")
-                val found = collectServiceGetters(name, svc)
+                val found = collectServiceGetters(name, svc, MAX_SERVICE_GETTERS_PER_SERVICE, deadlineMs)
                 for ((k, v) in found) {
                     if (getters.size >= MAX_SERVICE_GETTERS_TOTAL) break
                     getters[k] = v

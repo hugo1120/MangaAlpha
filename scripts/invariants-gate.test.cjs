@@ -189,3 +189,54 @@ test('invariant: SPA and e-ink sources forbid unpolyfilled Object.hasOwn, Object
     );
   }
 });
+
+test('invariant: §6.8 Android updater FileProvider path, non-wiping APK cleanup, ZipFile probe, and §6.2 port-switch schedulePoll', () => {
+  const filePathsXml = fs.readFileSync(
+    path.join(REPO_ROOT, 'android/app/src/main/res/xml/file_paths.xml'),
+    'utf8'
+  );
+  assert.match(
+    filePathsXml,
+    /<cache-path\s+name="updates"\s+path="updates\/"\s*\/>/,
+    'file_paths.xml must retain updates/ cache-path for FileProvider APK installs'
+  );
+
+  for (const rel of [
+    'android/app/src/main/java/io/github/xjogger/fakekomga115/updater/GitHubApkUpdater.java',
+    'android/app/src/main/java/io/github/xjogger/fakekomga115/ReaderService.java',
+  ]) {
+    const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    assert.equal(
+      /cleanupStaleApks\([^;]*,\s*0L\s*\)/.test(src),
+      false,
+      `${rel} must NOT wipe cache/updates with maxAge=0L before download`
+    );
+  }
+
+  const probeSrc = fs.readFileSync(
+    path.join(REPO_ROOT, 'android/app/src/main/java/io/github/xjogger/fakekomga115/shell/EinkDeviceProbe.kt'),
+    'utf8'
+  );
+  assert.match(probeSrc, /\bZipFile\s*\(/, 'EinkDeviceProbe.kt must use ZipFile random access for APK/JAR scanning');
+  assert.equal(/\bZipInputStream\b/.test(probeSrc), false, 'EinkDeviceProbe.kt must not use sequential ZipInputStream');
+  assert.match(
+    probeSrc,
+    /SystemClock\.elapsedRealtime\(\)\s*>=\s*deadlineMs/,
+    'EinkDeviceProbe.kt collectServiceGetters must check SystemClock.elapsedRealtime() >= deadlineMs'
+  );
+
+  const settingsModule = fs.readFileSync(
+    path.join(UI_SRC_DIR, '40-admin-scrape-jobs-settings-users.js'),
+    'utf8'
+  );
+  assert.equal(
+    /const\s+fallbackTimer\s*=\s*setTimeout\(/.test(settingsModule),
+    false,
+    '40-admin-scrape-jobs-settings-users.js must route port-switch probe through schedulePoll/routeSeq without bare fallbackTimer'
+  );
+  assert.match(
+    settingsModule,
+    /schedulePoll\(fn,\s*ms,\s*probeRouteSeq\)/,
+    '40-admin-scrape-jobs-settings-users.js port-switch probe must bind routeSeq via schedulePoll'
+  );
+});

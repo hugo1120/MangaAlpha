@@ -1673,6 +1673,9 @@ test('W2B #11 & #23: admin settings handles port locking, hot-swap direct redire
       get(k) { const f = this._pairs.find(([n]) => n === k); return f ? f[1] : null; }
     }
 
+    const pollCalls = [];
+    const stopPollCalls = [];
+    let activePollTimer = null;
     const ctx = vm.createContext({
       Object,
       Array,
@@ -1696,6 +1699,31 @@ test('W2B #11 & #23: admin settings handles port locking, hot-swap direct redire
         return entry;
       },
       clearTimeout: (entry) => { if (entry) entry.cleared = true; },
+      schedulePoll: (fn, ms, expectedSeq = null) => {
+        pollCalls.push({ fn, ms, expectedSeq });
+        if (expectedSeq !== null && expectedSeq !== ctx.routeSeq) return;
+        if (activePollTimer) activePollTimer.cleared = true;
+        const entry = {
+          fn: () => {
+            if (entry.cleared) return;
+            if (expectedSeq !== null && expectedSeq !== ctx.routeSeq) return;
+            return fn();
+          },
+          ms,
+          cleared: false,
+          expectedSeq,
+        };
+        activePollTimer = entry;
+        timers.push(entry);
+      },
+      stopPolling: (expectedSeq = null) => {
+        stopPollCalls.push(expectedSeq);
+        if (expectedSeq !== null && expectedSeq !== ctx.routeSeq) return;
+        if (activePollTimer) {
+          activePollTimer.cleared = true;
+          activePollTimer = null;
+        }
+      },
       fetch: async (url, opts) => {
         fetchCalls.push({ url, opts });
         return fetchHandler ? fetchHandler(url, opts) : { ok: true };
@@ -1729,7 +1757,7 @@ test('W2B #11 & #23: admin settings handles port locking, hot-swap direct redire
       },
     });
     vm.runInContext(settingsSlice, ctx);
-    return { ctx, body, byId, apiCalls, toasts, timers, fetchCalls, locationObj };
+    return { ctx, body, byId, apiCalls, toasts, timers, pollCalls, stopPollCalls, fetchCalls, locationObj };
   }
 
   // 1. Managed modes (cli / env / docker / android) lock input & submit with tailored hints
@@ -1775,12 +1803,58 @@ test('W2B #11 & #23: admin settings handles port locking, hot-swap direct redire
   assert.match(hDirect.byId.get('admin-listen-port-status').textContent, /25688.*自动跳转/);
   const probeTimer = hDirect.timers.find((t) => t.ms === 600);
   assert.ok(probeTimer, 'expected 600ms delay before health probe');
-  probeTimer.fn();
+  assert.equal(hDirect.pollCalls.length, 1, 'port probe must be scheduled via schedulePoll');
+  assert.equal(hDirect.pollCalls[0].ms, 600);
+  assert.equal(hDirect.pollCalls[0].expectedSeq, 1, 'port probe must bind current routeSeq');
+  await probeTimer.fn();
   await new Promise((r) => setImmediate(r));
   assert.equal(hDirect.fetchCalls.length, 1);
   assert.equal(hDirect.fetchCalls[0].url, 'http://127.0.0.1:25688/health');
   assert.equal(hDirect.fetchCalls[0].opts.mode, 'no-cors');
   assert.equal(hDirect.locationObj.href, 'http://127.0.0.1:25688/admin?tab=settings');
+  assert.ok(hDirect.stopPollCalls.includes(1), 'redirect must stop polling for bound routeSeq');
+
+  // 3b. Navigating away (routeSeq change / stopPolling) cancels pending & in-flight port probes without hijacking location
+  let resolveSlowFetch;
+  const hNavAway = makeSettingsHarness({
+    settingsResp: { listenPort: '25600', portManagedBy: '', portEditable: 'true' },
+    loc: { protocol: 'http:', hostname: '127.0.0.1', port: '25600', href: 'http://127.0.0.1:25600/admin?tab=settings' },
+    fetchHandler: () => new Promise((resolve) => { resolveSlowFetch = resolve; }),
+  });
+  await hNavAway.ctx.renderAdminSettings(hNavAway.body);
+  hNavAway.byId.get('admin-listen-port-input').value = '25689';
+  await hNavAway.body.querySelector('#admin-listen-port-form').onsubmit({ preventDefault() {} });
+  assert.equal(hNavAway.pollCalls.length, 1);
+  assert.equal(hNavAway.pollCalls[0].expectedSeq, 1);
+  // Start in-flight health fetch, then simulate route navigation before fetch settles.
+  const inflightPromise = hNavAway.timers[0].fn();
+  hNavAway.ctx.routeSeq = 2;
+  hNavAway.ctx.stopPolling();
+  resolveSlowFetch({ ok: true });
+  await inflightPromise;
+  assert.equal(hNavAway.locationObj.href, 'http://127.0.0.1:25600/admin?tab=settings',
+    'stale in-flight port probe must NOT redirect after routeSeq changes');
+  assert.equal(hNavAway.pollCalls.length, 1, 'stale probe must NOT reschedule');
+
+  // 3c. Fetch retry schedules 400ms via schedulePoll bound to routeSeq and stops cleanly if routeSeq advances
+  const hRetry = makeSettingsHarness({
+    settingsResp: { listenPort: '25600', portManagedBy: '', portEditable: 'true' },
+    loc: { protocol: 'http:', hostname: '127.0.0.1', port: '25600', href: 'http://127.0.0.1:25600/admin?tab=settings' },
+    fetchHandler: async () => { throw new Error('ECONNREFUSED'); },
+  });
+  await hRetry.ctx.renderAdminSettings(hRetry.body);
+  hRetry.byId.get('admin-listen-port-input').value = '25690';
+  await hRetry.body.querySelector('#admin-listen-port-form').onsubmit({ preventDefault() {} });
+  await hRetry.timers[0].fn();
+  assert.equal(hRetry.pollCalls.length, 2, 'failed health probe must reschedule via schedulePoll');
+  assert.equal(hRetry.pollCalls[1].ms, 400);
+  assert.equal(hRetry.pollCalls[1].expectedSeq, 1);
+  // Simulate route change cancelling the scheduled 400ms retry.
+  hRetry.ctx.stopPolling();
+  hRetry.ctx.routeSeq = 2;
+  await hRetry.timers[1].fn();
+  assert.equal(hRetry.fetchCalls.length, 1, 'cancelled retry timer must NOT fire another fetch');
+  assert.equal(hRetry.locationObj.href, 'http://127.0.0.1:25600/admin?tab=settings');
 
   // 4. Editable reverse-proxy mode (https default port 443 != 25600): shows proxy guidance, no redirect
   const hProxy = makeSettingsHarness({

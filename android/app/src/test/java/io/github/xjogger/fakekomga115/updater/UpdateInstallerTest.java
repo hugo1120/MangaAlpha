@@ -58,6 +58,7 @@ public class UpdateInstallerTest {
     public void setUp() throws Exception {
         app = RuntimeEnvironment.getApplication();
         resetFileProviderCache();
+        UpdateInstaller.clearProtectedApk(app);
         updatesDir = new File(app.getCacheDir(), UpdateInstaller.UPDATES_DIR_NAME);
         deleteRecursively(updatesDir);
         assertTrue(updatesDir.mkdirs() || updatesDir.isDirectory());
@@ -300,6 +301,286 @@ public class UpdateInstallerTest {
         assertTrue(nonApkNote.exists());
     }
 
+    @Test
+    public void persistedProtectedApkSurvivesActivityRecreationAndRepeatClicksWithinWindow() throws Exception {
+        long now = 1_700_000_000_000L;
+        long maxAge = UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS;
+
+        File handedOffApk = writeApk(new File(updatesDir, "v4.1.0-mangaalpha-arm64.apk"), "handed-off-apk");
+        File staleUnrelated = writeApk(new File(updatesDir, "v3.9.0-mangaalpha-arm64.apk"), "old-apk");
+        assertTrue(handedOffApk.setLastModified(now - maxAge - 60_000L));
+        assertTrue(staleUnrelated.setLastModified(now - maxAge - 60_000L));
+
+        UpdateInstaller.markProtectedApk(app, handedOffApk, now - 10_000L);
+        assertEquals(handedOffApk.getCanonicalPath(), UpdateInstaller.getProtectedApk(app, now).getCanonicalPath());
+
+        // Even a maxAge=0 sweep with keepFile=null must NOT delete the persisted protected APK.
+        int removed = UpdateInstaller.cleanupStaleApks(app, null, 0L, now);
+        assertEquals(2, removed); // staleUnrelated + sampleApk
+        assertTrue("Protected in-flight APK must survive cleanup within 6h window", handedOffApk.exists());
+        assertFalse(staleUnrelated.exists());
+
+        // After the 6-hour safety window expires, the old APK can finally be cleaned up.
+        long afterWindow = now + maxAge + 1_000L;
+        assertNull(UpdateInstaller.getProtectedApk(app, afterWindow));
+        int expiredRemoved = UpdateInstaller.cleanupStaleApks(app, null, maxAge, afterWindow);
+        assertEquals(1, expiredRemoved);
+        assertFalse("Protected APK should be eligible for cleanup after 6h window", handedOffApk.exists());
+    }
+
+    @Test
+    public void reenteringSettingsActivityDoesNotDeleteHandedOffExternalInstallApk() throws Exception {
+        ComponentName installerX = new ComponentName(
+                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
+        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 200);
+        setSystemDefaultResolver(installerX, "InstallerX", 0);
+
+        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
+        prefs.useRemote("https://manga.example.com");
+
+        File handedOffApk = writeApk(new File(updatesDir, "v4.1.1-mangaalpha-arm64.apk"), "verified-apk-bytes");
+        setSystemDefaultResolver(installerX, "InstallerX", 0, sampleApk, handedOffApk);
+
+        try (ActivityController<SettingsActivity> first = Robolectric.buildActivity(SettingsActivity.class).setup()) {
+            SettingsActivity activity = first.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
+            launchMethod.setAccessible(true);
+            launchMethod.invoke(activity, handedOffApk);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNotNull(shadowOf(activity).getNextStartedActivity());
+        }
+
+        // Age the file mtime past 6h so only persisted protection keeps it alive across Activity recreation.
+        assertTrue(handedOffApk.setLastModified(System.currentTimeMillis() - UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS - 60_000L));
+
+        // Re-enter SettingsActivity (new instance where in-memory activeInstallApk is null) and run cleanup.
+        try (ActivityController<SettingsActivity> second = Robolectric.buildActivity(SettingsActivity.class).setup()) {
+            SettingsActivity secondActivity = second.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            // Also directly run the exact startup cleanup call on the new Activity context.
+            UpdateInstaller.cleanupStaleApks(secondActivity.getApplicationContext(), null);
+            assertTrue("Re-entering SettingsActivity must NOT delete APK handed to external installer", handedOffApk.isFile());
+        }
+    }
+
+    @Test
+    public void preDownloadCleanupPreservesVerifiedSameNameApkForSha256Reuse() throws Exception {
+        long now = 1_700_000_000_000L;
+        long maxAge = UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS;
+
+        File targetApk = UpdateInstaller.expectedCachedApkFile(app, "v4.1.0", "mangaalpha-arm64.apk");
+        assertNotNull(targetApk);
+        assertEquals("v4.1.0-mangaalpha-arm64.apk", targetApk.getName());
+        writeApk(targetApk, "verified-v4.1.0-payload");
+        File staleOld = writeApk(new File(updatesDir, "v4.0.0-mangaalpha-arm64.apk"), "old-v4.0.0");
+        File freshOther = writeApk(new File(updatesDir, "v4.1.0-beta-mangaalpha-arm64.apk"), "fresh-beta");
+
+        // Even if the verified target APK is older than 6h, passing it as keepFile preserves it for SHA256 reuse.
+        assertTrue(targetApk.setLastModified(now - maxAge - 120_000L));
+        assertTrue(staleOld.setLastModified(now - maxAge - 120_000L));
+        assertTrue(freshOther.setLastModified(now - 30_000L));
+        assertTrue(sampleApk.setLastModified(now - 30_000L));
+
+        int removed = UpdateInstaller.cleanupStaleApks(app, targetApk, maxAge, now);
+        assertEquals(1, removed);
+        assertTrue("Verified same-name target APK must NOT be wiped before download", targetApk.isFile());
+        assertTrue("Fresh APKs under 6h must remain intact", freshOther.isFile());
+        assertFalse("Stale unrelated APK older than 6h must be removed", staleOld.exists());
+
+        // Verify GitHubApkUpdater SHA-256 reuse helper recognizes the preserved file.
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest("verified-v4.1.0-payload".getBytes(StandardCharsets.UTF_8));
+        StringBuilder hex = new StringBuilder();
+        for (byte b : digest) hex.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xff));
+        assertTrue(GitHubApkUpdater.matchesSha256(targetApk, hex.toString()));
+        assertFalse(GitHubApkUpdater.matchesSha256(targetApk, "0000000000000000000000000000000000000000000000000000000000000000"));
+    }
+
+    @Test
+    public void settingsActivityDefersDirectInstallerLaunchWhilePausedAndResumesOnForeground() throws Exception {
+        ComponentName installerX = new ComponentName(
+                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
+        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 200);
+        setSystemDefaultResolver(installerX, "InstallerX", 0);
+
+        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
+        prefs.useRemote("https://manga.example.com");
+
+        try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
+            SettingsActivity activity = controller.get();
+            shadowOf(Looper.getMainLooper()).idle();
+
+            // Simulate user switching to background while APK download is running.
+            controller.pause();
+            shadowOf(Looper.getMainLooper()).idle();
+
+            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
+            launchMethod.setAccessible(true);
+            launchMethod.invoke(activity, sampleApk);
+            shadowOf(Looper.getMainLooper()).idle();
+
+            assertNull("Must NOT call startActivity while Activity is backgrounded",
+                    shadowOf(activity).getNextStartedActivity());
+            assertNull("Must NOT show chooser dialog while Activity is backgrounded",
+                    ShadowAlertDialog.getLatestAlertDialog());
+
+            Field progressTextField = SettingsActivity.class.getDeclaredField("updateProgressText");
+            progressTextField.setAccessible(true);
+            TextView progressText = (TextView) progressTextField.get(activity);
+            assertEquals("更新包已就绪，回到前台继续安装", progressText.getText().toString());
+
+            Field pendingField = SettingsActivity.class.getDeclaredField("pendingInstallApk");
+            pendingField.setAccessible(true);
+            assertEquals(sampleApk, pendingField.get(activity));
+
+            // User returns to foreground -> onResume automatically launches InstallerX.
+            controller.resume();
+            shadowOf(Looper.getMainLooper()).idle();
+
+            Intent started = shadowOf(activity).getNextStartedActivity();
+            assertNotNull("Returning to foreground must automatically launch deferred installer", started);
+            assertEquals(installerX, started.getComponent());
+            assertViewIntentHasClipDataAndReadGrant(started, UpdateInstaller.createApkContentUri(app, sampleApk));
+            assertNull("pendingInstallApk should be cleared once resumed and launched", pendingField.get(activity));
+            assertTrue(sampleApk.isFile());
+        }
+    }
+
+    @Test
+    public void settingsActivityDefersChooserDialogWhilePausedAndShowsOnResume() throws Exception {
+        ComponentName oemInstaller = new ComponentName(
+                "com.miui.packageinstaller", "com.miui.packageinstaller.InstallActivity");
+        ComponentName installerX = new ComponentName(
+                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
+        registerInstaller(oemInstaller.getPackageName(), oemInstaller.getClassName(),
+                "OEM 安装器", ApplicationInfo.FLAG_SYSTEM, 300);
+        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 100);
+        setSystemDefaultResolver(oemInstaller, "OEM 安装器", ApplicationInfo.FLAG_SYSTEM);
+
+        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
+        prefs.useRemote("https://manga.example.com");
+
+        try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
+            SettingsActivity activity = controller.get();
+            shadowOf(Looper.getMainLooper()).idle();
+
+            controller.pause();
+            shadowOf(Looper.getMainLooper()).idle();
+
+            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
+            launchMethod.setAccessible(true);
+            launchMethod.invoke(activity, sampleApk);
+            shadowOf(Looper.getMainLooper()).idle();
+
+            assertNull("Chooser dialog must be deferred while paused", ShadowAlertDialog.getLatestAlertDialog());
+
+            controller.resume();
+            shadowOf(Looper.getMainLooper()).idle();
+
+            AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+            assertNotNull("Chooser dialog must appear automatically when resumed", dialog);
+            assertTrue(dialog.isShowing());
+        }
+    }
+
+    @Test
+    public void distinguishesDedicatedInstallersFromGenericFileManagersForRecommendationAndPrecheck() throws Exception {
+        // Direct classification checks.
+        assertTrue(UpdateInstaller.isDedicatedInstaller("com.rosan.installer.x", "InstallerX"));
+        assertTrue(UpdateInstaller.isDedicatedInstaller("moe.shizuku.installer", "Shizuku 安装器"));
+        assertTrue(UpdateInstaller.isDedicatedInstaller("com.rosan.dhizuku", "Dhizuku"));
+        assertTrue(UpdateInstaller.isDedicatedInstaller("com.aefyr.sai", "SAI"));
+        assertTrue(UpdateInstaller.isDedicatedInstaller("dev.zwander.installwithoptions", "Install with Options"));
+        assertTrue(UpdateInstaller.isDedicatedInstaller("com.example.apkinstaller", "APK Installer"));
+        assertTrue(UpdateInstaller.isDedicatedInstaller("com.rosan.rinstall", "RInstall"));
+
+        assertFalse(UpdateInstaller.isDedicatedInstaller("bin.mt.plus", "MT 管理器"));
+        assertFalse(UpdateInstaller.isDedicatedInstaller("ru.zdevs.zarchiver", "ZArchiver"));
+        assertFalse(UpdateInstaller.isDedicatedInstaller("com.bonsai.files", "Bonsai Files"));
+        assertFalse(UpdateInstaller.isDedicatedInstaller("me.zhanghai.android.files", "Material Files"));
+
+        // Scenario 1: Only generic file managers + OEM system default -> keep unknown-sources precheck & neutral labels.
+        ComponentName oemInstaller = new ComponentName(
+                "com.miui.packageinstaller", "com.miui.packageinstaller.InstallActivity");
+        ComponentName mtManager = new ComponentName("bin.mt.plus", "bin.mt.plus.ApkInstallActivity");
+        ComponentName zArchiver = new ComponentName("ru.zdevs.zarchiver", "ru.zdevs.zarchiver.ZArchiver");
+        registerInstaller(oemInstaller.getPackageName(), oemInstaller.getClassName(),
+                "OEM 安装器", ApplicationInfo.FLAG_SYSTEM, 300);
+        registerInstaller(mtManager.getPackageName(), mtManager.getClassName(), "MT 管理器", 0, 120);
+        registerInstaller(zArchiver.getPackageName(), zArchiver.getClassName(), "ZArchiver", 0, 100);
+        setSystemDefaultResolver(oemInstaller, "OEM 安装器", ApplicationInfo.FLAG_SYSTEM);
+
+        assertFalse("Generic file managers must NOT skip unknown-sources precheck when not system default",
+                UpdateInstaller.shouldSkipUnknownSourcesPrecheck(app));
+
+        UpdateInstaller.RoutePlan genericPlan = UpdateInstaller.resolveRoute(app, sampleApk);
+        assertEquals(UpdateInstaller.RouteAction.CHOOSE_INSTALLER, genericPlan.action);
+        assertEquals(2, genericPlan.thirdPartyCandidates.size());
+        for (UpdateInstaller.InstallerCandidate candidate : genericPlan.thirdPartyCandidates) {
+            assertFalse(candidate.dedicatedInstaller);
+            String formatted = UpdateInstaller.formatCandidateChoiceLabel(candidate);
+            assertFalse("Generic file manager must NOT be labeled recommended: " + formatted,
+                    formatted.contains("推荐"));
+        }
+
+        // Verify SettingsActivity chooser lists generic file managers neutrally.
+        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
+        prefs.useRemote("https://manga.example.com");
+        try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
+            SettingsActivity activity = controller.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
+            launchMethod.setAccessible(true);
+            launchMethod.invoke(activity, sampleApk);
+            shadowOf(Looper.getMainLooper()).idle();
+
+            AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+            assertNotNull(dialog);
+            ListView lv = dialog.getListView();
+            assertEquals(3, lv.getCount());
+            assertEquals("MT 管理器", lv.getAdapter().getItem(0).toString());
+            assertEquals("ZArchiver", lv.getAdapter().getItem(1).toString());
+            assertEquals("系统默认安装器", lv.getAdapter().getItem(2).toString());
+        }
+
+        // Scenario 2: Adding a known dedicated installer (InstallerX) enables skipping precheck and ranks it first with (推荐).
+        ComponentName installerX = new ComponentName(
+                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
+        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 50);
+
+        assertTrue("Dedicated installer should allow skipping unknown-sources precheck",
+                UpdateInstaller.shouldSkipUnknownSourcesPrecheck(app));
+
+        UpdateInstaller.RoutePlan mixedPlan = UpdateInstaller.resolveRoute(app, sampleApk);
+        assertEquals(UpdateInstaller.RouteAction.CHOOSE_INSTALLER, mixedPlan.action);
+        assertEquals(3, mixedPlan.thirdPartyCandidates.size());
+        assertEquals(installerX, mixedPlan.thirdPartyCandidates.get(0).component);
+        assertTrue(mixedPlan.thirdPartyCandidates.get(0).dedicatedInstaller);
+        assertEquals("InstallerX（推荐）", UpdateInstaller.formatCandidateChoiceLabel(mixedPlan.thirdPartyCandidates.get(0)));
+        assertEquals("MT 管理器", UpdateInstaller.formatCandidateChoiceLabel(mixedPlan.thirdPartyCandidates.get(1)));
+        assertEquals("ZArchiver", UpdateInstaller.formatCandidateChoiceLabel(mixedPlan.thirdPartyCandidates.get(2)));
+    }
+
+    @Test
+    public void userChosenSystemDefaultThirdPartyAppSkipsPrecheckEvenIfGenericHandler() {
+        ComponentName mtManager = new ComponentName("bin.mt.plus", "bin.mt.plus.ApkInstallActivity");
+        ComponentName oemInstaller = new ComponentName(
+                "com.miui.packageinstaller", "com.miui.packageinstaller.InstallActivity");
+        registerInstaller(mtManager.getPackageName(), mtManager.getClassName(), "MT 管理器", 0, 400);
+        registerInstaller(oemInstaller.getPackageName(), oemInstaller.getClassName(),
+                "OEM 安装器", ApplicationInfo.FLAG_SYSTEM, 100);
+        setSystemDefaultResolver(mtManager, "MT 管理器", 0);
+
+        assertTrue("System-default third-party handler should skip unknown-sources precheck",
+                UpdateInstaller.shouldSkipUnknownSourcesPrecheck(app));
+        UpdateInstaller.RoutePlan plan = UpdateInstaller.resolveRoute(app, sampleApk);
+        assertEquals(UpdateInstaller.RouteAction.DIRECT_THIRD_PARTY, plan.action);
+        assertNotNull(plan.defaultThirdParty);
+        assertEquals(mtManager, plan.defaultThirdParty.component);
+        assertEquals("MT 管理器（推荐）", UpdateInstaller.formatCandidateChoiceLabel(plan.defaultThirdParty, true));
+    }
+
     private void assertViewIntentHasClipDataAndReadGrant(Intent intent, Uri expectedUri) {
         assertNotNull(intent);
         assertEquals(Intent.ACTION_VIEW, intent.getAction());
@@ -343,11 +624,8 @@ public class UpdateInstallerTest {
         shadowPm.addIntentFilterForActivity(cn, filter);
     }
 
-    private void setSystemDefaultResolver(ComponentName component, String label, int appFlags) {
+    private void setSystemDefaultResolver(ComponentName component, String label, int appFlags, File... files) {
         ShadowPackageManager shadowPm = shadowOf(app.getPackageManager());
-        Uri uri = UpdateInstaller.createApkContentUri(app, sampleApk);
-        Intent queryIntent = UpdateInstaller.createViewIntent(uri);
-
         ResolveInfo ri = new ResolveInfo();
         ActivityInfo ai = new ActivityInfo();
         ai.packageName = component.getPackageName();
@@ -362,7 +640,14 @@ public class UpdateInstallerTest {
         ri.nonLocalizedLabel = label;
         ri.isDefault = true;
 
-        shadowPm.addResolveInfoForIntent(queryIntent, ri);
+        File[] targets = (files != null && files.length > 0) ? files : new File[]{sampleApk};
+        for (File target : targets) {
+            Uri uri = UpdateInstaller.createApkContentUri(app, target);
+            shadowPm.addResolveInfoForIntent(UpdateInstaller.createViewIntent(uri), ri);
+        }
+        Uri probeUri = Uri.parse("content://" + app.getPackageName()
+                + ".fileprovider/" + UpdateInstaller.UPDATES_DIR_NAME + "/probe.apk");
+        shadowPm.addResolveInfoForIntent(UpdateInstaller.createViewIntent(probeUri), ri);
     }
 
     private static File writeApk(File target, String content) throws Exception {

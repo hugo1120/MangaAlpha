@@ -201,6 +201,11 @@ public final class ReaderService extends Service {
 
         void downloadVerifiedUpdate(boolean meteredApproved, UpdateProgressListener onProgress,
                 UpdateDownloadCallback callback) {
+            downloadVerifiedUpdate(meteredApproved, null, null, onProgress, callback);
+        }
+
+        void downloadVerifiedUpdate(boolean meteredApproved, String targetVersion, String targetAssetName,
+                UpdateProgressListener onProgress, UpdateDownloadCallback callback) {
             if (callback == null) return;
             UPDATE_IO.execute(() -> {
                 Instance s = server;
@@ -215,8 +220,12 @@ public final class ReaderService extends Service {
                         main.post(() -> callback.onResult(null, "网络已切换，请重新确认下载"));
                         return;
                     }
-                    File dir = new File(getCacheDir(), "updates");
-                    UpdateInstaller.cleanupStaleApks(ReaderService.this, null, 0L);
+                    File dir = new File(getCacheDir(), UpdateInstaller.UPDATES_DIR_NAME);
+                    File targetHint = UpdateInstaller.expectedCachedApkFile(dir, targetVersion, targetAssetName);
+                    // Only clean stale unrelated APKs older than 6h so Go downloadVerifiedUpdate can reuse
+                    // already-verified same-name APKs via SHA-256 and never delete in-flight external installs.
+                    UpdateInstaller.cleanupStaleApks(
+                            ReaderService.this, targetHint, UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS);
                     final long[] lastEmit = {0L};
                     UpdateProgressCallback bridgeCb = (done, total) -> {
                         if (onProgress == null) return;

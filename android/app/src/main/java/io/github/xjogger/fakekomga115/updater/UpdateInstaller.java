@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInstaller;
@@ -36,6 +37,21 @@ public final class UpdateInstaller {
     public static final String APK_MIME_TYPE = "application/vnd.android.package-archive";
     public static final String UPDATES_DIR_NAME = "updates";
     public static final long DEFAULT_STALE_APK_MAX_AGE_MS = 6L * 60L * 60L * 1000L;
+    public static final long PROTECTED_APK_WINDOW_MS = DEFAULT_STALE_APK_MAX_AGE_MS;
+
+    private static final String PREFS_NAME = "update_installer_state";
+    private static final String KEY_PROTECTED_APK_PATH = "protected_apk_path";
+    private static final String KEY_PROTECTED_APK_AT_MS = "protected_apk_at_ms";
+    private static final String[] DEDICATED_INSTALLER_SUBSTRINGS = {
+            "installer",
+            "shizuku",
+            "dhizuku",
+            "installwithoptions",
+            "install with options",
+            "apkinstaller",
+            "rinstall",
+            "安装器",
+    };
 
     public enum RouteAction {
         /** Branch 0: No third-party installer found; use PackageInstaller.Session. */
@@ -50,11 +66,17 @@ public final class UpdateInstaller {
         public final ComponentName component;
         public final String packageName;
         public final String label;
+        public final boolean dedicatedInstaller;
 
         public InstallerCandidate(ComponentName component, String label) {
+            this(component, label, isDedicatedInstaller(component != null ? component.getPackageName() : null, label));
+        }
+
+        public InstallerCandidate(ComponentName component, String label, boolean dedicatedInstaller) {
             this.component = component;
             this.packageName = component.getPackageName();
             this.label = label;
+            this.dedicatedInstaller = dedicatedInstaller;
         }
     }
 
@@ -122,6 +144,24 @@ public final class UpdateInstaller {
         return explicit;
     }
 
+    public static boolean isDedicatedInstaller(String packageName, String label) {
+        return matchesDedicatedInstallerText(packageName) || matchesDedicatedInstallerText(label);
+    }
+
+    private static boolean matchesDedicatedInstallerText(String raw) {
+        if (raw == null) return false;
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        if (lower.isEmpty()) return false;
+        for (String keyword : DEDICATED_INSTALLER_SUBSTRINGS) {
+            if (lower.contains(keyword)) return true;
+        }
+        String[] tokens = lower.split("[^a-z0-9]+");
+        for (String token : tokens) {
+            if ("sai".equals(token)) return true;
+        }
+        return false;
+    }
+
     public static boolean hasThirdPartyInstaller(Context context) {
         if (context == null) return false;
         try {
@@ -133,6 +173,34 @@ public final class UpdateInstaller {
         }
     }
 
+    /**
+     * Returns true only when the user has explicitly set a third-party app as system default for APK
+     * viewing OR at least one known dedicated/Shizuku installer is installed. Generic file managers
+     * (e.g. MT Manager, ZArchiver) do NOT bypass unknown-sources permission precheck unless set as default.
+     */
+    public static boolean shouldSkipUnknownSourcesPrecheck(Context context) {
+        if (context == null) return false;
+        try {
+            Uri probeUri = Uri.parse("content://" + context.getPackageName()
+                    + ".fileprovider/" + UPDATES_DIR_NAME + "/probe.apk");
+            return shouldSkipUnknownSourcesPrecheck(context, createViewIntent(probeUri));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean shouldSkipUnknownSourcesPrecheck(Context context, Intent viewIntent) {
+        if (context == null || viewIntent == null) return false;
+        List<InstallerCandidate> thirdParty = queryThirdPartyInstallers(context, viewIntent);
+        if (thirdParty.isEmpty()) return false;
+        for (InstallerCandidate candidate : thirdParty) {
+            if (candidate.dedicatedInstaller) return true;
+        }
+        PackageManager pm = context.getPackageManager();
+        ResolveInfo defaultInfo = pm != null ? resolveDefaultActivity(pm, viewIntent) : null;
+        return findDefaultMatch(defaultInfo, thirdParty) != null;
+    }
+
     public static List<InstallerCandidate> queryThirdPartyInstallers(Context context, Intent viewIntent) {
         if (context == null || viewIntent == null) return Collections.emptyList();
         PackageManager pm = context.getPackageManager();
@@ -141,7 +209,8 @@ public final class UpdateInstaller {
         if (resolved == null || resolved.isEmpty()) return Collections.emptyList();
 
         String selfPkg = context.getPackageName();
-        List<InstallerCandidate> thirdParty = new ArrayList<>();
+        List<InstallerCandidate> dedicated = new ArrayList<>();
+        List<InstallerCandidate> generic = new ArrayList<>();
         Set<ComponentName> seen = new LinkedHashSet<>();
         for (ResolveInfo info : resolved) {
             if (info == null || info.activityInfo == null) continue;
@@ -165,9 +234,15 @@ public final class UpdateInstaller {
             ComponentName component = new ComponentName(pkg, cls);
             if (!seen.add(component)) continue;
             String label = resolveLabel(pm, info, appInfo, pkg);
-            thirdParty.add(new InstallerCandidate(component, label));
+            InstallerCandidate candidate = new InstallerCandidate(component, label);
+            if (candidate.dedicatedInstaller) {
+                dedicated.add(candidate);
+            } else {
+                generic.add(candidate);
+            }
         }
-        return thirdParty;
+        dedicated.addAll(generic);
+        return dedicated;
     }
 
     public static RoutePlan resolveRoute(Context context, File apkFile) {
@@ -224,32 +299,145 @@ public final class UpdateInstaller {
     }
 
     public static String formatCandidateChoiceLabel(InstallerCandidate candidate) {
+        return formatCandidateChoiceLabel(candidate, candidate != null && candidate.dedicatedInstaller);
+    }
+
+    public static String formatCandidateChoiceLabel(InstallerCandidate candidate, boolean recommended) {
         String base = candidate != null && candidate.label != null && !candidate.label.isEmpty()
                 ? candidate.label
                 : (candidate != null ? candidate.packageName : "第三方安装器");
+        if (!recommended) return base;
         return base.contains("推荐") ? base : base + "（推荐）";
     }
 
-    public static int cleanupStaleApks(Context context, File activeApk) {
-        return cleanupStaleApks(context, activeApk, DEFAULT_STALE_APK_MAX_AGE_MS);
+    public static File expectedCachedApkFile(Context context, String version, String assetName) {
+        if (context == null) return null;
+        return expectedCachedApkFile(new File(context.getCacheDir(), UPDATES_DIR_NAME), version, assetName);
     }
 
-    public static int cleanupStaleApks(Context context, File activeApk, long maxAgeMs) {
+    public static File expectedCachedApkFile(File updatesDir, String version, String assetName) {
+        if (updatesDir == null || version == null || version.trim().isEmpty()) return null;
+        String baseName = extractApkBaseName(assetName);
+        if (baseName == null) return null;
+        return new File(updatesDir, sanitizePathToken(version) + "-" + baseName);
+    }
+
+    static String sanitizePathToken(String raw) {
+        if (raw == null) return "unknown";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "unknown";
+        StringBuilder sb = new StringBuilder(trimmed.length());
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || c == '.' || c == '-' || c == '_') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        String s = sb.toString();
+        if (s.isEmpty() || ".".equals(s) || "..".equals(s)) return "unknown";
+        return s;
+    }
+
+    static String extractApkBaseName(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        int queryIdx = trimmed.indexOf('?');
+        if (queryIdx >= 0) trimmed = trimmed.substring(0, queryIdx);
+        int fragIdx = trimmed.indexOf('#');
+        if (fragIdx >= 0) trimmed = trimmed.substring(0, fragIdx);
+        int slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+        String base = slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
+        if (base.isEmpty() || ".".equals(base) || "..".equals(base)) return null;
+        if (!base.toLowerCase(Locale.ROOT).endsWith(".apk")) return null;
+        return base;
+    }
+
+    private static SharedPreferences installerPrefs(Context context) {
+        Context appCtx = context.getApplicationContext();
+        Context target = appCtx != null ? appCtx : context;
+        return target.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static void markProtectedApk(Context context, File apkFile) {
+        markProtectedApk(context, apkFile, System.currentTimeMillis());
+    }
+
+    static void markProtectedApk(Context context, File apkFile, long nowMs) {
+        if (context == null || apkFile == null) return;
+        String path = canonicalOrAbsolutePath(apkFile);
+        if (path == null || path.isEmpty()) return;
+        installerPrefs(context).edit()
+                .putString(KEY_PROTECTED_APK_PATH, path)
+                .putLong(KEY_PROTECTED_APK_AT_MS, nowMs)
+                .apply();
+    }
+
+    public static File getProtectedApk(Context context) {
+        return getProtectedApk(context, System.currentTimeMillis());
+    }
+
+    static File getProtectedApk(Context context, long nowMs) {
+        if (context == null) return null;
+        SharedPreferences sp = installerPrefs(context);
+        String path = sp.getString(KEY_PROTECTED_APK_PATH, null);
+        long markedAt = sp.getLong(KEY_PROTECTED_APK_AT_MS, 0L);
+        if (path == null || path.isEmpty() || markedAt <= 0L) return null;
+        if ((nowMs - markedAt) >= PROTECTED_APK_WINDOW_MS) {
+            return null;
+        }
+        return new File(path);
+    }
+
+    static void clearProtectedApk(Context context) {
+        if (context == null) return;
+        installerPrefs(context).edit()
+                .remove(KEY_PROTECTED_APK_PATH)
+                .remove(KEY_PROTECTED_APK_AT_MS)
+                .apply();
+    }
+
+    public static int cleanupStaleApks(Context context, File keepFile) {
+        return cleanupStaleApks(context, keepFile, DEFAULT_STALE_APK_MAX_AGE_MS);
+    }
+
+    public static int cleanupStaleApks(Context context, File keepFile, long maxAgeMs) {
+        return cleanupStaleApks(context, keepFile, maxAgeMs, System.currentTimeMillis());
+    }
+
+    public static int cleanupStaleApks(Context context, File keepFile, long maxAgeMs, long nowMs) {
         if (context == null) return 0;
         File updatesDir = new File(context.getCacheDir(), UPDATES_DIR_NAME);
-        return cleanupStaleApks(updatesDir, activeApk, maxAgeMs, System.currentTimeMillis());
+        File protectedApk = getProtectedApk(context, nowMs);
+        return cleanupStaleApks(updatesDir, keepFile, protectedApk, maxAgeMs, nowMs);
     }
 
-    public static int cleanupStaleApks(File updatesDir, File activeApk, long maxAgeMs, long nowMs) {
+    public static int cleanupStaleApks(File updatesDir, File keepFile, long maxAgeMs, long nowMs) {
+        return cleanupStaleApks(updatesDir, keepFile, null, maxAgeMs, nowMs);
+    }
+
+    public static int cleanupStaleApks(
+            File updatesDir,
+            File keepFile,
+            File protectedApk,
+            long maxAgeMs,
+            long nowMs
+    ) {
         if (updatesDir == null || !updatesDir.isDirectory()) return 0;
         File[] files = updatesDir.listFiles();
         if (files == null || files.length == 0) return 0;
-        String activeKey = canonicalOrAbsolutePath(activeApk);
+        String keepKey = canonicalOrAbsolutePath(keepFile);
+        String protectedKey = canonicalOrAbsolutePath(protectedApk);
         int deleted = 0;
         for (File file : files) {
             if (file == null || !file.isFile()) continue;
             if (!file.getName().toLowerCase(Locale.ROOT).endsWith(".apk")) continue;
-            if (activeKey != null && activeKey.equals(canonicalOrAbsolutePath(file))) continue;
+            String candidateKey = canonicalOrAbsolutePath(file);
+            if (keepKey != null && keepKey.equals(candidateKey)) continue;
+            if (protectedKey != null && protectedKey.equals(candidateKey)) continue;
             long ageMs = nowMs - file.lastModified();
             if (maxAgeMs <= 0L || ageMs >= maxAgeMs) {
                 if (file.delete()) deleted++;

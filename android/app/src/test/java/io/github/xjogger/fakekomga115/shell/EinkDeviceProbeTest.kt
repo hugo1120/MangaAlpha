@@ -2,6 +2,7 @@ package io.github.xjogger.fakekomga115.shell
 
 import android.content.Context
 import android.os.Looper
+import android.os.SystemClock
 import android.webkit.CookieManager
 import okhttp3.OkHttpClient
 import org.json.JSONObject
@@ -19,11 +20,14 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.StringReader
 import java.nio.charset.StandardCharsets
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
@@ -284,6 +288,205 @@ class EinkDeviceProbeTest {
         assertEquals("true", getters["eink.hasHardwareDither()"])
         assertFalse(getters.containsKey("eink.getDeviceId()"))
         assertFalse(getters.containsKey("eink.getUserName()"))
+    }
+
+    @Test
+    fun zipFileRandomAccessSkipsLargeUnrelatedEntriesWithoutBurningBudgetAndScansManifestAndDex() {
+        val apkFile = tempFolder.newFile("vendor-reader.apk")
+        ZipOutputStream(FileOutputStream(apkFile)).use { zos ->
+            // Write large unrelated entries totaling > 2 MiB that must NOT be decompressed or counted.
+            zos.putNextEntry(ZipEntry("assets/huge_font_blob.bin"))
+            val chunk = ByteArray(64 * 1024) { 0x41 }
+            repeat(24) { zos.write(chunk) } // 1.5 MiB
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("res/raw/big_resource.bin"))
+            repeat(16) { zos.write(chunk) } // 1.0 MiB
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write(ByteArray(8))
+            zos.write("hanvon_epdc_manifest_feature".toByteArray(StandardCharsets.US_ASCII))
+            zos.write(0)
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write(ByteArray(16))
+            zos.write("android.eink.HanvonRippleController".toByteArray(StandardCharsets.US_ASCII))
+            zos.write(0)
+            zos.closeEntry()
+        }
+
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        // Use a tiny 64 KiB budget: ZipInputStream would have blown past it on the 2.5 MiB skipped entries.
+        val outcome = EinkDeviceProbe.scanFileStreaming(apkFile, deadline, maxFileBytes = 64 * 1024L)
+        assertTrue(outcome is EinkDeviceProbe.ScanOutcome.Scanned)
+        val scanned = outcome as EinkDeviceProbe.ScanOutcome.Scanned
+        assertTrue(
+            "Only target .dex / AndroidManifest.xml bytes should be scanned, got ${scanned.bytesScanned}",
+            scanned.bytesScanned < 4096L,
+        )
+        assertTrue(scanned.matches.contains("hanvon_epdc_manifest_feature"))
+        assertTrue(scanned.matches.contains("android.eink.HanvonRippleController"))
+        assertFalse(scanned.timedOut)
+
+        // Already-expired deadline exits immediately without scanning bytes.
+        val expiredOutcome = EinkDeviceProbe.scanFileStreaming(apkFile, System.nanoTime() - 1L)
+        assertTrue(expiredOutcome is EinkDeviceProbe.ScanOutcome.Scanned)
+        val expired = expiredOutcome as EinkDeviceProbe.ScanOutcome.Scanned
+        assertTrue(expired.timedOut)
+        assertEquals(0L, expired.bytesScanned)
+    }
+
+    @Test
+    fun malformedNonUtf8ZipEntryAndCorruptDexEntryRecordSkippedErrWithoutFailingReport() {
+        // 1. APK with non-UTF-8 raw bytes (0xFF 0xFE) in entry name -> ZipFile UTF-8 decode throws IllegalArgumentException/ZipException.
+        val nonUtf8Apk = tempFolder.newFile("malformed-non-utf8.apk")
+        val rawZip = ByteArrayOutputStream()
+        ZipOutputStream(rawZip, StandardCharsets.ISO_8859_1).use { zos ->
+            zos.putNextEntry(ZipEntry("bad_\u00FF\u00FE.dex"))
+            zos.write("eink_bad_entry_symbol".toByteArray(StandardCharsets.US_ASCII))
+            zos.closeEntry()
+        }
+        nonUtf8Apk.writeBytes(rawZip.toByteArray())
+
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        val nonUtf8Outcome = EinkDeviceProbe.scanFileStreaming(nonUtf8Apk, deadline)
+        assertTrue(
+            "Non-UTF-8 malformed ZIP must be reported as SkippedErr instead of throwing, got $nonUtf8Outcome",
+            nonUtf8Outcome is EinkDeviceProbe.ScanOutcome.SkippedErr,
+        )
+
+        // 2. APK with one valid classes.dex and one corrupted deflate entry classes2.dex.
+        val partialCorruptApk = tempFolder.newFile("partial-corrupt.apk")
+        val partialBytes = ByteArrayOutputStream()
+        ZipOutputStream(partialBytes).use { zos ->
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write("hanvon_epdc_valid_symbol".toByteArray(StandardCharsets.US_ASCII))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("classes2.dex"))
+            val markerPayload = "CORRUPT_TARGET_PAYLOAD_".repeat(40).toByteArray(StandardCharsets.US_ASCII)
+            zos.write(markerPayload)
+            zos.closeEntry()
+        }
+        val corruptedArr = partialBytes.toByteArray()
+        // Corrupt the compressed data of the second local file entry (classes2.dex) without corrupting the central directory.
+        val classes2Marker = "classes2.dex".toByteArray(StandardCharsets.US_ASCII)
+        var firstIdx = -1
+        for (i in 0..(corruptedArr.size - classes2Marker.size)) {
+            var match = true
+            for (j in classes2Marker.indices) {
+                if (corruptedArr[i + j] != classes2Marker[j]) {
+                    match = false
+                    break
+                }
+            }
+            if (match) {
+                firstIdx = i
+                break
+            }
+        }
+        assertTrue("Expected classes2.dex local header in zip", firstIdx > 0)
+        val dataStart = firstIdx + classes2Marker.size
+        for (k in 0 until 16) {
+            if (dataStart + k < corruptedArr.size) {
+                corruptedArr[dataStart + k] = (corruptedArr[dataStart + k].toInt() xor 0xFF).toByte()
+            }
+        }
+        partialCorruptApk.writeBytes(corruptedArr)
+
+        val partialOutcome = EinkDeviceProbe.scanFileStreaming(partialCorruptApk, deadline)
+        assertTrue("Partial corrupt APK should still scan valid entries, got $partialOutcome", partialOutcome is EinkDeviceProbe.ScanOutcome.Scanned)
+        val partialScanned = partialOutcome as EinkDeviceProbe.ScanOutcome.Scanned
+        assertTrue(partialScanned.matches.contains("hanvon_epdc_valid_symbol"))
+        assertTrue("Corrupt classes2.dex should increment entryErrors", partialScanned.entryErrors >= 1)
+
+        // 3. Full buildReport with malformed ZIP + valid JAR succeeds and includes both skipped_err and valid symbols.
+        val healthyJar = tempFolder.newFile("healthy-framework.jar")
+        ZipOutputStream(FileOutputStream(healthyJar)).use { zos ->
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write("ireader_epdc_healthy_symbol".toByteArray(StandardCharsets.US_ASCII))
+            zos.closeEntry()
+        }
+        val env = FakeProbeEnvironment(
+            binaries = listOf(nonUtf8Apk, partialCorruptApk, healthyJar),
+        )
+        val report = EinkDeviceProbe.buildReport(app, env)
+        assertTrue("Report must record skipped_err for malformed APK:\n$report", report.contains(": skipped_err"))
+        assertTrue("Report must record per-entry skipped_err count:\n$report", report.contains("skipped_err=1"))
+        assertTrue("Report must still preserve valid symbols from healthy targets:\n$report", report.contains("ireader_epdc_healthy_symbol"))
+        assertTrue("Report must preserve valid symbols from partial APK:\n$report", report.contains("hanvon_epdc_valid_symbol"))
+    }
+
+    @Test
+    fun collectServiceGettersEnforcesElapsedRealtimeDeadlineBeforeEachInvocation() {
+        class SlowFakeEinkService {
+            var alphaCalled = false
+            var betaCalled = false
+            var gammaCalled = false
+
+            fun getAlphaMode(): String {
+                alphaCalled = true
+                ShadowSystemClock.advanceBy(Duration.ofMillis(500))
+                return "ALPHA"
+            }
+
+            fun getBetaMode(): String {
+                betaCalled = true
+                return "BETA"
+            }
+
+            fun getGammaMode(): String {
+                gammaCalled = true
+                return "GAMMA"
+            }
+        }
+
+        val service = SlowFakeEinkService()
+        val deadlineMs = SystemClock.elapsedRealtime() + 100L
+        val getters = EinkDeviceProbe.collectServiceGetters("eink", service, deadlineMs = deadlineMs)
+        assertTrue("First getter before deadline should run", service.alphaCalled)
+        assertFalse("Subsequent getter after deadline must be skipped", service.betaCalled)
+        assertFalse("Remaining getters after deadline must be skipped", service.gammaCalled)
+        assertEquals("ALPHA", getters["eink.getAlphaMode()"])
+        assertFalse(getters.containsKey("eink.getBetaMode()"))
+        assertFalse(getters.containsKey("eink.getGammaMode()"))
+
+        // Already-expired deadline invokes zero getters.
+        val secondService = SlowFakeEinkService()
+        val empty = EinkDeviceProbe.collectServiceGetters("eink", secondService, deadlineMs = SystemClock.elapsedRealtime())
+        assertTrue(empty.isEmpty())
+        assertFalse(secondService.alphaCalled)
+    }
+
+    @Test
+    fun runPropsProcessWatchdogForciblyTerminatesHangingProcessToUnblockReadLine() {
+        // 1. Normal fast command parses allowed props and filters sensitive keys.
+        val fast = EinkDeviceProbe.runPropsProcess(
+            listOf("/bin/sh", "-c", "printf '[sys.eink.mode]: [3]\\n[device_name]: [Private]\\n'"),
+            timeoutMs = 1_000L,
+        )
+        assertEquals(mapOf("sys.eink.mode" to "3"), fast)
+
+        // 2. Hanging process after partial output is forcibly terminated by watchdog without waiting for sleep.
+        val startPartialNs = System.nanoTime()
+        val partial = EinkDeviceProbe.runPropsProcess(
+            listOf("/bin/sh", "-c", "printf '[sys.eink.mode]: [2]\\n'; exec sleep 10"),
+            timeoutMs = 150L,
+        )
+        val partialElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startPartialNs)
+        assertTrue("Watchdog must unblock partial hanging process quickly, took ${partialElapsedMs}ms", partialElapsedMs < 2_000L)
+        assertEquals("2", partial["sys.eink.mode"])
+
+        // 3. Silent hanging process is forcibly terminated by watchdog.
+        val startSilentNs = System.nanoTime()
+        val silent = EinkDeviceProbe.runPropsProcess(
+            listOf("/bin/sh", "-c", "exec sleep 10"),
+            timeoutMs = 120L,
+        )
+        val silentElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startSilentNs)
+        assertTrue("Watchdog must unblock silent hanging process quickly, took ${silentElapsedMs}ms", silentElapsedMs < 2_000L)
+        assertTrue(silent.isEmpty())
     }
 
     @Test

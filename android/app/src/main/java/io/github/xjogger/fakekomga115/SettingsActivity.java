@@ -116,9 +116,12 @@ public final class SettingsActivity extends Activity {
     private boolean updateCheckedOnConnect;
     private boolean updateHasNew;
     private String updateLatestVersion = "";
+    private String updateAssetName = "";
     private String updateAssetUrl = "";
     private File pendingInstallApk;
+    private boolean pendingSystemSessionOnly;
     private File activeInstallApk;
+    private boolean activityResumed;
     private boolean pendingDownloadAfterPerm;
     private boolean probeBusy;
 
@@ -908,16 +911,31 @@ public final class SettingsActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
+    @Override protected void onPause() {
+        activityResumed = false;
+        super.onPause();
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        activityResumed = true;
         applyMode();
         refreshEinkProbeUi();
         if (isLocal()) connectLocal();
         if (preferenceSession != null && !preferenceSession.current()) refreshReaderPreference(true);
-        if (pendingInstallApk != null && UpdateInstaller.canInstallPackages(this)) {
-            File apk = pendingInstallApk;
-            pendingInstallApk = null;
-            installWithSystemSession(apk);
+        if (pendingInstallApk != null) {
+            if (!pendingSystemSessionOnly) {
+                File apk = pendingInstallApk;
+                pendingInstallApk = null;
+                if (apk.isFile()) {
+                    launchApkInstaller(apk);
+                }
+            } else if (UpdateInstaller.canInstallPackages(this)) {
+                File apk = pendingInstallApk;
+                pendingInstallApk = null;
+                pendingSystemSessionOnly = false;
+                installWithSystemSession(apk);
+            }
         } else if (pendingDownloadAfterPerm && UpdateInstaller.canInstallPackages(this)) {
             pendingDownloadAfterPerm = false;
             startDownloadAndInstallUpdate();
@@ -930,11 +948,12 @@ public final class SettingsActivity extends Activity {
         updateCheckedOnConnect = false;
         updateHasNew = false;
         updateLatestVersion = "";
+        updateAssetName = "";
         updateAssetUrl = "";
         remoteRelease = null;
         pendingDownloadAfterPerm = false;
-        if (pendingInstallApk != null) pendingInstallApk.delete();
         pendingInstallApk = null;
+        pendingSystemSessionOnly = false;
         checkUpdateBtn.setEnabled(true);
         installUpdateBtn.setEnabled(true);
         installUpdateBtn.setVisibility(View.GONE);
@@ -1032,6 +1051,7 @@ public final class SettingsActivity extends Activity {
             if (cur.isEmpty() && service != null) cur = service.getAppVersionName();
             String latest = obj.optString("latestVersion", "");
             boolean hasUpdate = obj.optBoolean("hasUpdate", false);
+            String assetName = obj.optString("assetName", "");
             String assetUrl = obj.optString("assetUrl", "");
             long assetSize = obj.optLong("assetSize", 0L);
             String notes = obj.optString("releaseNotes", "").trim();
@@ -1040,6 +1060,7 @@ public final class SettingsActivity extends Activity {
 
             updateHasNew = hasUpdate;
             updateLatestVersion = latest;
+            updateAssetName = !assetName.isEmpty() ? assetName : assetUrl;
             updateAssetUrl = assetUrl;
 
             if (!lastErr.isEmpty() && manual) {
@@ -1086,7 +1107,7 @@ public final class SettingsActivity extends Activity {
             Toast.makeText(this, "请先启动本机书库服务", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!UpdateInstaller.hasThirdPartyInstaller(this) && !UpdateInstaller.canInstallPackages(this)) {
+        if (!UpdateInstaller.shouldSkipUnknownSourcesPrecheck(this) && !UpdateInstaller.canInstallPackages(this)) {
             pendingDownloadAfterPerm = true;
             Toast.makeText(this, "请先开启「允许安装未知应用」，返回后将自动继续下载更新", Toast.LENGTH_LONG).show();
             try {
@@ -1133,7 +1154,6 @@ public final class SettingsActivity extends Activity {
         };
         ReaderService.UpdateDownloadCallback onComplete = (apkFile, error) -> {
             if (!updateIsCurrent(sequence)) {
-                if (apkFile != null) apkFile.delete();
                 return;
             }
             updateBusy = false;
@@ -1151,7 +1171,7 @@ public final class SettingsActivity extends Activity {
             launchApkInstaller(apkFile);
         };
         if (local) {
-            service.downloadVerifiedUpdate(meteredApproved, onProgress, onComplete);
+            service.downloadVerifiedUpdate(meteredApproved, updateLatestVersion, updateAssetName, onProgress, onComplete);
         } else {
             updateExecutor.execute(() -> {
                 try {
@@ -1173,9 +1193,25 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void deferInstallUntilForeground(File apkFile) {
+        pendingInstallApk = apkFile;
+        pendingSystemSessionOnly = false;
+        UpdateInstaller.markProtectedApk(this, apkFile);
+        updateProgressBar.setVisibility(View.VISIBLE);
+        updateProgressBar.setIndeterminate(false);
+        updateProgressBar.setProgress(100);
+        updateProgressText.setVisibility(View.VISIBLE);
+        updateProgressText.setText("更新包已就绪，回到前台继续安装");
+    }
+
     private void launchApkInstaller(File apkFile) {
         if (apkFile == null || !apkFile.isFile() || isFinishing() || isDestroyed()) return;
         activeInstallApk = apkFile;
+        UpdateInstaller.markProtectedApk(this, apkFile);
+        if (!activityResumed) {
+            deferInstallUntilForeground(apkFile);
+            return;
+        }
         UpdateInstaller.RoutePlan plan = UpdateInstaller.resolveRoute(this, apkFile);
         if (plan.action == UpdateInstaller.RouteAction.DIRECT_THIRD_PARTY && plan.defaultThirdParty != null) {
             updateProgressText.setText("正在调用安装器…");
@@ -1196,6 +1232,10 @@ public final class SettingsActivity extends Activity {
 
     private void showInstallerChooserDialog(File apkFile, UpdateInstaller.RoutePlan plan) {
         if (isFinishing() || isDestroyed()) return;
+        if (!activityResumed) {
+            deferInstallUntilForeground(apkFile);
+            return;
+        }
         List<UpdateInstaller.InstallerCandidate> candidates = plan.thirdPartyCandidates;
         CharSequence[] items = new CharSequence[candidates.size() + 1];
         for (int i = 0; i < candidates.size(); i++) {
@@ -1206,8 +1246,13 @@ public final class SettingsActivity extends Activity {
                 .setTitle("选择安装方式")
                 .setItems(items, (dialog, which) -> {
                     if (isFinishing() || isDestroyed()) return;
+                    if (!activityResumed) {
+                        deferInstallUntilForeground(apkFile);
+                        return;
+                    }
                     if (which >= 0 && which < candidates.size()) {
                         UpdateInstaller.InstallerCandidate chosen = candidates.get(which);
+                        UpdateInstaller.markProtectedApk(SettingsActivity.this, apkFile);
                         updateProgressText.setText("正在调用安装器…");
                         if (!UpdateInstaller.launchExplicitInstaller(
                                 SettingsActivity.this, plan.viewIntent, plan.contentUri, chosen.component)) {
@@ -1224,8 +1269,10 @@ public final class SettingsActivity extends Activity {
 
     private void installWithSystemSession(File apkFile) {
         if (apkFile == null || !apkFile.isFile() || isFinishing() || isDestroyed()) return;
+        UpdateInstaller.markProtectedApk(this, apkFile);
         if (!UpdateInstaller.canInstallPackages(this)) {
             pendingInstallApk = apkFile;
+            pendingSystemSessionOnly = true;
             Toast.makeText(this, "请授予安装未知应用权限后返回继续安装", Toast.LENGTH_LONG).show();
             try { UpdateInstaller.openInstallPermissionSettings(this); } catch (Throwable ignored) {}
             return;
@@ -1353,7 +1400,8 @@ public final class SettingsActivity extends Activity {
         updateExecutor.shutdownNow();
         preferenceExecutor.shutdownNow();
         probeExecutor.shutdownNow();
-        if (pendingInstallApk != null) pendingInstallApk.delete();
+        pendingInstallApk = null;
+        pendingSystemSessionOnly = false;
         disconnectLocal();
         super.onDestroy();
     }

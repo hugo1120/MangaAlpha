@@ -9,6 +9,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -111,15 +112,25 @@ public final class GitHubApkUpdater {
         }
         String expected = checksum(sums);
 
-        File dir = new File(context.getCacheDir(), "updates");
+        File dir = new File(context.getCacheDir(), UpdateInstaller.UPDATES_DIR_NAME);
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法创建更新缓存目录");
-        UpdateInstaller.cleanupStaleApks(context, null, 0L);
-        File apk = File.createTempFile("mangaalpha-update-", ".apk", dir);
-        boolean verified = false;
+        File targetApk = UpdateInstaller.expectedCachedApkFile(dir, release.version, APK);
+        if (targetApk == null) {
+            targetApk = new File(dir, "mangaalpha-update.apk");
+        }
+        // Only sweep stale unrelated APKs older than 6h while preserving targetApk and any active install APK.
+        UpdateInstaller.cleanupStaleApks(context, targetApk, UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS);
+        if (matchesSha256(targetApk, expected)) {
+            long size = targetApk.length();
+            if (progress != null) progress.update(size, size);
+            return targetApk;
+        }
+        File tmp = File.createTempFile("mangaalpha-update-", ".part", dir);
+        boolean moved = false;
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             HttpURLConnection conn = assetRequest(release.apk);
-            try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(apk)) {
+            try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(tmp)) {
                 long downloaded = 0;
                 long total = conn.getContentLengthLong();
                 if (total <= 0) total = release.apkSize;
@@ -134,7 +145,7 @@ public final class GitHubApkUpdater {
                     digest.update(buffer, 0, read);
                     out.write(buffer, 0, read);
                     long now = android.os.SystemClock.elapsedRealtime();
-                    if (now - lastReport >= 120 || downloaded == total) {
+                    if (progress != null && (now - lastReport >= 120 || downloaded == total)) {
                         lastReport = now;
                         progress.update(downloaded, total);
                     }
@@ -149,10 +160,36 @@ public final class GitHubApkUpdater {
                     hash.toString().getBytes(StandardCharsets.US_ASCII))) {
                 throw new IOException("安装包 SHA-256 校验失败");
             }
-            verified = true;
-            return apk;
+            if (tmp.renameTo(targetApk)) {
+                moved = true;
+                return targetApk;
+            }
+            File fallbackApk = File.createTempFile("mangaalpha-update-", ".apk", dir);
+            if (fallbackApk.delete() && tmp.renameTo(fallbackApk)) {
+                moved = true;
+                return fallbackApk;
+            }
+            throw new IOException("无法落盘已校验的安装包");
         } finally {
-            if (!verified) apk.delete();
+            if (!moved) tmp.delete();
+        }
+    }
+
+    static boolean matchesSha256(File file, String expectedHex) {
+        if (file == null || !file.isFile() || file.length() <= 0 || expectedHex == null) return false;
+        try (InputStream in = new FileInputStream(file)) {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+            }
+            StringBuilder hash = new StringBuilder(64);
+            for (byte value : digest.digest()) hash.append(String.format(Locale.ROOT, "%02x", value & 0xff));
+            return MessageDigest.isEqual(expectedHex.getBytes(StandardCharsets.US_ASCII),
+                    hash.toString().getBytes(StandardCharsets.US_ASCII));
+        } catch (Exception ignored) {
+            return false;
         }
     }
 

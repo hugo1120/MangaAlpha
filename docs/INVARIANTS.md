@@ -58,11 +58,11 @@
 - **破坏后果**：数十万册联合库编辑期间长期独占 SQLite 写锁，拖垮全局阅读进度保存、登录与扫库。
 - **守卫单测**：`TestUnionLargeIncrementalRefreshMatchesSingleTransaction`、`TestUpdateUnionLibraryRenameOnlySkipsRefresh`（`internal/database/union_test.go`）。
 
-### 2.5 启动期单连接迁移 `PRAGMA cache_size` 隔离恢复与异步缩略图 `cleanupOrphans` TOCTOU 防护
-- **隐藏假设**：数据库初始化期的大规模迁移在单连接上临时调大 `PRAGMA cache_size` 加速，完成后必须在放开连接池前将该连接及全池恢复至默认 `defaultSQLiteCacheSizeKB`，防止常规连接长期持有大页缓存；缩略图服务后台异步执行 `cleanupOrphans` 时跳过 `.` 前缀在途临时文件及未满 `orphanMinAge` 的新文件，并与原子写回路径互斥协作避免删掉并发写入中的新封面。
-- **易冲突改动**：在连接池全局 DSN 固化大 `cache_size` 或迁移后忘记恢复原连接 `PRAGMA cache_size`；或在 `cleanupOrphans` 中无年龄门槛/无临时文件豁免地全量清扫缩略图目录。
-- **破坏后果**：低内存 NAS/Android 设备池内连接常驻数百 MB SQLite 页缓存触发 OOM；并发生成封面期间刚落盘或原子重命名前的临时缩略图被异步清理误删引发裂图或 `-race` 竞态。
-- **守卫单测**：`TestOpenSingleConnMigrationCacheSizePoolRestored`（`internal/database/migrations_test.go`）、`TestAsyncCleanupOrphansTOCTOUConcurrency`、`TestMigrateLegacyBangumiCoversConcurrentReadAndAtomicity`（`internal/thumbnail/pillar1_test.go`）。
+### 2.5 启动期单连接迁移 `PRAGMA cache_size` 隔离恢复、防嵌套借连接死锁与异步缩略图 `cleanupOrphans` TOCTOU 防护
+- **隐藏假设**：数据库初始化期的大规模迁移在固定单连接（`SetMaxOpenConns(1)`）上临时调大 `PRAGMA cache_size` 加速，完成后必须在放开连接池前将该连接及全池恢复至默认 `defaultSQLiteCacheSizeKB`，防止常规连接长期持有大页缓存；同时在单连接迁移阶段**严禁**在已持有 `db.Conn` 或未关闭 `*sql.Rows` 时嵌套调用 `db.*` / `beginDBTx`（须先完整读取并关闭 `*sql.Rows` 或复用当前连接/事务）。缩略图服务后台异步执行 `cleanupOrphans` 时跳过 `.` 前缀在途临时文件及未满 `orphanMinAge` 的新文件，并与原子写回路径互斥协作避免删掉并发写入中的新封面。
+- **易冲突改动**：在连接池全局 DSN 固化大 `cache_size` 或迁移后忘记恢复原连接 `PRAGMA cache_size`；在 `SetMaxOpenConns(1)` 迁移期间持有 `db.Conn` 或未关闭 `*sql.Rows` 时嵌套发起 `db.Query`/`db.Exec`/`beginDBTx`；或在 `cleanupOrphans` 中无年龄门槛/无临时文件豁免地全量清扫缩略图目录。
+- **破坏后果**：低内存 NAS/Android 设备池内连接常驻数百 MB SQLite 页缓存触发 OOM；老库升级迁移在启动期因单连接池耗尽直接死锁卡死；并发生成封面期间刚落盘或原子重命名前的临时缩略图被异步清理误删引发裂图或 `-race` 竞态。
+- **守卫单测**：`TestOpenSingleConnMigrationCacheSizePoolRestored`（`internal/database/migrations_test.go`）、`TestV30LegacyUpgradePreservesAllAdminData`（`internal/database/v30_multiuser_test.go`）、`TestAsyncCleanupOrphansTOCTOUConcurrency`、`TestMigrateLegacyBangumiCoversConcurrentReadAndAtomicity`（`internal/thumbnail/pillar1_test.go`）。
 
 ---
 
@@ -147,9 +147,10 @@
   - 新建与升级后的 Kobo 设备使用 FAT32 安全的无冒号 32 位十六进制短 ID（存入 `kobo_item_aliases` 按需分配，重置设备或全量同步时**严禁清空 `kobo_item_aliases`**），且 `koboLookup` 永久向后兼容旧版 `comic:*` / `upload:*` ID。
   - `v4.0 -> v4.1` 幂等迁移通过标记键一次性将 `kobo_offline_compat_enabled` 升级为默认 `"true"`（保留管理员升级后的显式 `"false"` 选择），并为存量设备保留 `id_format_version = 1`（迁移期零急切全表扫描，按需分配别名并在增量同步遇到旧版游标时平滑降级为墓碑迁移/全量重同步）。
   - `DownloadUrls.Size` 仅 `os.Stat` 已缓存 KePub 文件零隐式拆包；`koboThumbnail` 三分支（缓存封面、按需读取、回退图）必须统一输出合法 JPEG 且走 40M 像素炸弹守卫；HTTP 访问日志对 `/kobo/{token}/*` 路径中的设备令牌实施强制脱敏。
-- **易冲突改动**：在设备重置时 `DELETE FROM kobo_item_aliases`、移除 `koboLookup` 对 `comic:/upload:` 的兼容、每次启动无条件重置 `kobo_offline_compat_enabled`、`koboThumbnail` 透传 WebP/PNG 原字节，或在中间件日志直接打印原始 `/kobo/{token}` URL。
-- **破坏后果**：Kobo 机身 FAT32 分区拒绝含冒号文件名、既有书架丢失阅读进度映射或出现重复条目、非 JPEG 封面在 Kobo 固件显示空白、或日志泄露个人 Kobo 同步凭据。
-- **守卫单测**：`TestKoboShortAliasIDsAndLegacyV1ToV2Migration`、`TestKoboSyncDegradesIncompatibleTokensToFullSync`、`TestKoboMetadataFieldsCachedKepubSizeZeroImplicitUnpackAndSecondTimestamps`、`TestKoboThumbnailAllBranchesOutputJPEG`（`internal/httpserver/kobo_test.go`）、`TestKoboV41MigrationOfflineCompatDefaultOnOnce`、`TestKoboV41MigrationDeviceFormatVersionAndAliases`（`internal/database/kobo_v41_migration_test.go`）、`TestRequestLoggerRedactsKoboToken`（`internal/httpserver/access_log_test.go`）、`TestW2AKoboSyncZeroImplicitUnpackAndHeadNoConvert`（`internal/httpserver/v40_w2a_test.go`）。
+  - `koboBaseURL` 在本地/私网直连补齐监听端口前必须先做反向代理转发头检测，涵盖 `Forwarded`、`X-Forwarded-*`（含 `X-Forwarded-Host`、`X-Forwarded-Port`、`X-Forwarded-Proto`、`X-Forwarded-For`）与 `X-Real-IP`，避免经端口转发反代访问时被误补后端监听端口。
+- **易冲突改动**：在设备重置时 `DELETE FROM kobo_item_aliases`、移除 `koboLookup` 对 `comic:/upload:` 的兼容、每次启动无条件重置 `kobo_offline_compat_enabled`、`koboThumbnail` 透传 WebP/PNG 原字节、在 `hasKoboProxyForwardHeaders` 中漏判 `X-Forwarded-For` / `X-Real-IP` 导致反代被误补后端端口，或在中间件日志直接打印原始 `/kobo/{token}` URL。
+- **破坏后果**：Kobo 机身 FAT32 分区拒绝含冒号文件名、既有书架丢失阅读进度映射或出现重复条目、非 JPEG 封面在 Kobo 固件显示空白、端口转发反代下生成的 Kobo 同步地址混入不可达后端端口导致同步失败，或日志泄露个人 Kobo 同步凭据。
+- **守卫单测**：`TestKoboShortAliasIDsAndLegacyV1ToV2Migration`、`TestKoboSyncDegradesIncompatibleTokensToFullSync`、`TestKoboMetadataFieldsCachedKepubSizeZeroImplicitUnpackAndSecondTimestamps`、`TestKoboThumbnailAllBranchesOutputJPEG`、`TestKoboBaseURLPortRestorationAndProxySafety`（`internal/httpserver/kobo_test.go`）、`TestKoboV41MigrationOfflineCompatDefaultOnOnce`、`TestKoboV41MigrationDeviceFormatVersionAndAliases`（`internal/database/kobo_v41_migration_test.go`）、`TestRequestLoggerRedactsKoboToken`（`internal/httpserver/access_log_test.go`）、`TestW2AKoboSyncZeroImplicitUnpackAndHeadNoConvert`（`internal/httpserver/v40_w2a_test.go`）。
 
 ---
 
@@ -162,7 +163,7 @@
 - **守卫单测**：`TestInvariantSourceChokePoints`（`internal/httpserver/invariants_gate_test.go`）、`scripts/ui-bundle.cjs --check`、`scripts/v40-w2b-ui.test.cjs`、`scripts/invariants-gate.test.cjs`。
 
 ### 6.2 后台轮询必须统一绑定 `routeSeq` 与 `pollInFlight`
-- **隐藏假设**：所有定时轮询（任务进度、更新横幅、Agent 授权、自更新）均通过 `schedulePoll` / `stopPolling` 统一管理，携带当前 `routeSeq` 与 `pollInFlight` 互斥标记，且只在存在活跃任务与页面前台可见时触发。
+- **隐藏假设**：所有定时轮询（任务进度、更新横幅、Agent 授权、自更新、监听端口热切换跳转探测）均通过 `schedulePoll` / `stopPolling` 统一管理，携带当前 `routeSeq` 与 `pollInFlight` 互斥标记，且只在存在活跃任务与页面前台可见时触发。
 - **易冲突改动**：在具体页面直接写裸 `setInterval` / `setTimeout`，或在 `visibilitychange` 回调里不检查 `pollInFlight` 与 `routeSeq` 直接发请求。
 - **破坏后果**：快速切换路由或息屏亮屏后产生僵尸轮询、并发请求叠加，旧路由响应晚到把新页面状态覆写错乱。
 - **守卫单测**：`scripts/v40-w2b-ui.test.cjs`（`P1-C1` 轮询用例）。
@@ -204,3 +205,12 @@
 - **易冲突改动**：把 `rgba` 或未启用参数放入缓存键导致无意义重烘焙/命中错误缓存；为每页/每次渲染新建 WebGL 上下文；分块渲染不做重叠裁切；遗漏 `releaseCanvas` 归零、将 `contextLost` 重试改回 1~2 次或退回 O(r²) 2D USM；把翻页烘焙纳入滑块防抖或在双指放大后仍展示低分辨率去网图；滤镜取图直接 `fetch(originalSrc)` 绕过 `useReaderPageURL`/`ImageSingleflight`；省流切换后只换 URL 而不清缓存与在途请求；在仍有 `<img>` 展示时直接 `revokeObjectURL`；将阅读器兼容垫片移出 `<head>`、突破 `1.8 KB` 或使用可枚举赋值污染原型。
 - **破坏后果**：拖动滑块产生缓存风暴或显示旧滤镜像素；GPU 上下文耗尽或被短暂回收后永久回退 CPU；3x 旗舰屏二次缩放发虚或双指放大糊图；临时 Canvas 堆积 OOM；分块接缝出现亮线/错位；翻页卡顿或双倍流量、`low_bw=1` 后仍显示高流量旧图；长条漫滚动时当前页 blob 被吊销成裂图；旧版 Chromium 115 / WebView 启动即白屏。
 - **守卫单测**：`scripts/reader-filter.test.cjs`（Level 公式、`sanitizeMangaFilter` 边界、`hasActiveAdvancedFilter` 快路径、签名稳定性、预设合法性、`computeTargetFilterSize` 全模式矩阵与 3x DPR/8192/32M 预算、HSV/ColorSelect/色相矩阵对拍、GLSL 预乘与锐化 overlap 静态门禁、0ms 翻页 vs 75ms 滑块防抖、双指缩放 `>= 1.15` 原图回切、`releaseCanvas` 归零、WebGL2 `contextLost` 6 次自愈、1D 可分离 USM 与 `AbortSignal`、`< 1.8 KB` 内联 `<head>` Polyfill 与无 `for..in` 污染校验）、`scripts/invariants-gate.test.cjs`（静态校验 `ReaderImageFilterService.ts` 复用 `requestManager.requestImage` 与 `subscribeLowBandwidthInvalidation`，禁止绕过页图 URL 的裸 `fetch('/api/v1/books/`，以及禁止 SPA/`eink.js` 直调未降级 ES2022+ 静态 API）、`web/reader/progress.e2e.py`（`manga_filters_moire_levels_and_per_series_scope`）。
+
+### 6.8 Android Shizuku 外部更新安装器、掌阅水波纹加固与墨水屏硬件探测三端契约
+- **隐藏假设**：
+  - **Shizuku / 第三方外部更新安装器**：`android/app/src/main/res/xml/file_paths.xml` 必须保留 `<cache-path name="updates" path="updates/" />` 供 `FileProvider` 授权 `ACTION_VIEW` + `ClipData` + `FLAG_GRANT_READ_URI_PERMISSION`；最近移交给外部安装器的活跃 APK 路径与时间戳经 `UpdateInstaller` 持久化在 6 小时安全窗口内，启动与下载前仅清理早于 6 小时的陈旧无关 `.apk` 且**严禁提前删除活跃安装 APK 或同名已校验 APK**（保护外部安装器异步读取与 Go 端 `downloadVerifiedUpdate` / `GitHubApkUpdater` SHA-256 零重下复用）；下载完成处于后台（`!activityResumed`）时暂存 `pendingInstallApk` 并在 `onResume()` 自动延后拉起，避免 Android 10+ 拦截后台 `startActivity` 卡死；非系统处理器区分已知专用/Shizuku 安装器（如 `installer`/`shizuku`/`dhizuku`/`sai`/`installwithoptions`/`apkinstaller`/`rinstall`）与通用文件管理器（如 MT 管理器、ZArchiver），仅在设为系统默认或命中已知专用安装器时标「（推荐）」并跳过未知来源权限预检。
+  - **掌阅 SmartOS 水波纹翻页加固**：`SmartOsWaterRipple.send` 发送主命令 `next-effect-type ...` 后追加 `epdc-force-next-post-mode 1000063` 防止连续翻页退化，且该补强命令必须包裹在**独立 `runCatching`** 中容错，绝不影响主命令成功或旧固件兼容。
+  - **墨水屏硬件探测上报（免 ADB / 免 Root）**：Android 侧 `EinkDeviceProbe` 实行真白名单 + 敏感黑名单双过滤（拦截 `device_name`/`android_id`/`bluetooth_name`/`http_proxy`/`wifi_*`/`serial*` 等隐私键与 `/data/app/` 路径），4 段固件版本号转义加 `v` 防止误脱敏，同时确保 `uid=`/`token=`/`session=`/`cookie=` 等凭据键值严格脱敏；扫描系统 APK/JAR 统一采用 `ZipFile` 随机访问（仅打开匹配 `.dex` / `AndroidManifest.xml` / 关联 `lib/*.so` 条目，不顺带解压跳过条目，受 `16 MiB` 单文件与 `8s` 总预算约束），逐文件与逐条目包裹 `runCatching` 捕获 `Throwable`，遇畸形/非 UTF-8 条目仅记 `skipped_err` 绝不令整份报告失败；`collectServiceGetters` 每次反射调用前检查 `SystemClock.elapsedRealtime() >= deadlineMs`，`getprop` 进程挂异步 watchdog（`<= 1500ms` 或剩余预算）强制 `destroyForcibly()` 解除 `readLine()` 阻塞；三端容量严格对齐——**客户端上报体 `<= 56 KiB` UTF-8、HTTP `POST /api/v1/eink/probe` 请求体 `<= 64 KiB`、服务端持久化单条 `<= 56 KiB`・总文件 `<= 192 KiB`（最多保留 3 台设备）**。
+- **易冲突改动**：删除 `file_paths.xml` 的 `updates/` 条目；在下载前调用 `cleanupStaleApks(..., 0L)` 清空更新目录或重进 Activity 时删掉在途 APK；后台下载完成后不检 `activityResumed` 直接 `startActivity` / `AlertDialog.show()`；把文件管理器误标「（推荐）」并绕过未知来源预检；将 `epdc-force-next-post-mode 1000063` 与主命令合并进同一异常块；在 `EinkDeviceProbe` 放宽白名单、退回 `ZipInputStream` 顺序解压、移除逐条目 `runCatching` / `deadlineMs` / `getprop` watchdog，或破坏客户端 `56 KiB` / HTTP `64 KiB` / 服务端 `56 KiB` 单条・`192 KiB` 总容量三端对齐。
+- **破坏后果**：`FileProvider.getUriForFile` 抛异常退化至系统会话；InstallerX 异步读包失败或取消重试时整包重复耗流下载；切后台下载完卡死在「正在调用安装器…」；无专用安装器用户被文件管理器绕过未知来源权限预检；掌阅旧固件水波纹失效；探测报告泄露隐私、大 APK/畸形 ZIP/卡死 `getprop` 触发 OOM/崩溃/阻塞，或高价值二进制符号被服务端单条上限腰斩。
+- **守卫单测**：`UpdateInstallerTest`（`android/app/src/test/java/io/github/xjogger/fakekomga115/updater/UpdateInstallerTest.java`）、`SmartOsWaterRippleTest`、`EinkWaterRippleTest`（`android/app/src/test/java/io/github/xjogger/fakekomga115/reader/ui/`）、`EinkDeviceProbeTest`（`android/app/src/test/java/io/github/xjogger/fakekomga115/shell/EinkDeviceProbeTest.kt`）、`TestSanitizeMultilineTextRedactsAndPreservesNewlines`、`TestRecorderEinkProbeRotationExportAndClear`（`internal/diagnostics/eink_probe_test.go`）、`TestPostEinkProbeAuthCSRFSizeLimitAndExport`（`internal/httpserver/eink_probe_test.go`）、`scripts/invariants-gate.test.cjs`。

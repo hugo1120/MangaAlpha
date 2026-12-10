@@ -2161,10 +2161,15 @@
       }
       portInput.disabled = true;
       if (portSubmit) portSubmit.disabled = true;
+      const probeRouteSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+      const isProbeCurrent = () => {
+        const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+        return nowSeq === probeRouteSeq && listenPortForm.isConnected !== false;
+      };
       let redirecting = false;
       try {
         const res = await api('/admin/api/system/port', { method: 'POST', body: { port: nextPort } });
-        if (listenPortForm.isConnected === false) return;
+        if (!isProbeCurrent()) return;
         const appliedPort = Number(res && res.port) || nextPort;
         const prevPort = Number(res && res.previousPort) || currentListenPort;
         currentListenPort = appliedPort;
@@ -2185,26 +2190,64 @@
           }
           toast(msg);
           let redirected = false;
+          const deadline = Date.now() + 2500;
+          const schedulePortProbe = (fn, ms) => {
+            if (redirected || !isProbeCurrent()) return;
+            if (typeof schedulePoll === 'function') {
+              schedulePoll(fn, ms, probeRouteSeq);
+              return;
+            }
+            setTimeout(() => {
+              if (!redirected && isProbeCurrent()) fn();
+            }, ms);
+          };
+          const stopPortProbe = () => {
+            if (typeof stopPolling === 'function') {
+              stopPolling(probeRouteSeq);
+            }
+          };
           const go = () => {
-            if (redirected) return;
+            if (redirected || !isProbeCurrent()) return;
             redirected = true;
-            clearTimeout(fallbackTimer);
+            stopPortProbe();
             location.href = targetURL;
           };
-          const fallbackTimer = setTimeout(go, 2500);
-          const probe = () => {
-            if (redirected) return;
+          const probe = async () => {
+            if (redirected || !isProbeCurrent()) {
+              stopPortProbe();
+              return;
+            }
             if (typeof fetch !== 'function') {
               go();
               return;
             }
-            Promise.resolve(fetch(healthURL, { mode: 'no-cors', cache: 'no-store' }))
-              .then(() => go())
-              .catch(() => {
-                if (!redirected) setTimeout(probe, 400);
-              });
+            let fetchTimer = null;
+            const fetchOpts = { mode: 'no-cors', cache: 'no-store' };
+            if (typeof AbortController === 'function') {
+              const ctrl = new AbortController();
+              fetchOpts.signal = ctrl.signal;
+              fetchTimer = setTimeout(() => {
+                try { ctrl.abort(); } catch (_) {}
+              }, Math.max(200, deadline - Date.now()));
+            }
+            try {
+              await Promise.resolve(fetch(healthURL, fetchOpts));
+              go();
+            } catch (_) {
+              if (redirected || !isProbeCurrent()) {
+                stopPortProbe();
+                return;
+              }
+              if (Date.now() >= deadline) {
+                go();
+                return;
+              }
+              schedulePortProbe(probe, 400);
+            } finally {
+              if (fetchTimer) clearTimeout(fetchTimer);
+            }
           };
-          setTimeout(probe, 600);
+          schedulePortProbe(probe, 600);
         } else {
           const proxyMsg = `服务已在 ${appliedPort} 监听生效，请同步更新反向代理上游转发端口。`;
           if (portStatus) {

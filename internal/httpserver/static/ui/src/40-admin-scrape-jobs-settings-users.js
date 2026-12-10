@@ -1745,6 +1745,41 @@
     const koboCache = cache.koboCache;
     const diagStatus = (diagData && diagData.status) || {};
     const diagEvents = (diagData && diagData.events) || [];
+    const listenPortRaw = settings.listenPort || settings.listen_port || settings.port || '';
+    let currentListenPort = Number.parseInt(listenPortRaw, 10) || 25600;
+    const portManagedBy = String(settings.portManagedBy || '').trim().toLowerCase();
+    const portEditable = settings.portEditable === true || settings.portEditable === 'true';
+    const portManagedLabels = {
+      cli: '命令行 --port',
+      env: '环境变量 FK115_PORT',
+      docker: 'Docker 容器',
+      android: 'Android 客户端',
+    };
+    const portManagedNotice = (managedBy) => {
+      if (managedBy === 'cli') return '当前监听端口由命令行参数 --port 指定，管理后台已锁定。如需修改，请调整启动参数后重启服务。';
+      if (managedBy === 'env') return '当前监听端口由环境变量 FK115_PORT 指定，管理后台已锁定。如需修改，请更新环境变量配置后重启服务。';
+      if (managedBy === 'docker') return '当前运行在 Docker 容器中，端口由容器映射托管（-p / FK115_PORT），管理后台已锁定。如需修改，请调整容器端口映射或环境变量后重建容器。';
+      if (managedBy === 'android') return '当前运行在 Android 本机内置模式，管理后台已锁定。如需修改局域网服务端口，请前往「手机端设置」调整。';
+      return '当前监听端口由运行环境托管，不支持在管理后台在线修改。';
+    };
+    const effectiveLocationPort = (loc) => {
+      if (!loc) return 0;
+      const raw = String(loc.port || '').trim();
+      if (raw) {
+        const parsed = Number.parseInt(raw, 10);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      const proto = String(loc.protocol || '').toLowerCase();
+      if (proto === 'https:') return 443;
+      if (proto === 'http:') return 80;
+      return 0;
+    };
+    const buildPortTargetURL = (loc, nextPort, targetPath = '/admin?tab=settings') => {
+      const proto = String((loc && loc.protocol) || 'http:');
+      const host = String((loc && loc.hostname) || '127.0.0.1');
+      const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+      return `${proto}//${bracketed}:${nextPort}${targetPath}`;
+    };
     const formatDiagLines = (events) => {
       if (!events || events.length === 0) return '（暂无诊断事件记录）';
       return events.slice().reverse().map((ev) => {
@@ -1868,10 +1903,29 @@
           <label class="field">Kobo 服务基础地址<input name="kobo_base_url" type="url" placeholder="留空自动识别" value="${esc(settings.kobo_base_url)}"></label>
           <label class="field">单本 EPUB 上限（MiB）<input name="kobo_upload_max_book_mib" type="number" min="1" required value="${esc(settings.kobo_upload_max_book_mib)}"></label>
           <label class="field">每位用户的上传配额（GiB）<input name="kobo_upload_user_quota_gib" type="number" min="1" required value="${esc(settings.kobo_upload_user_quota_gib)}"></label>
+          <label class="field">外部兼容主机（可选）<input name="kobo_compat_host" type="url" placeholder="留空使用本机自给自足桩，或填 https://kb.malpha.cc" value="${esc(settings.kobo_compat_host)}"></label>
         </div>
-        <label class="check-row"><input name="kobo_offline_compat_enabled" type="checkbox" ${settings.kobo_offline_compat_enabled === 'true' ? 'checked' : ''}> 启用 Kobo 离线兼容（实验）</label>
+        <label class="check-row"><input name="kobo_offline_compat_enabled" type="checkbox" ${settings.kobo_offline_compat_enabled !== 'false' ? 'checked' : ''}> 启用 Kobo 离线兼容模式（默认开启，推荐）</label>
         <div><button type="submit" class="btn btn-primary">保存 Kobo 设置</button></div>
       </form>
+
+      <div class="card" id="admin-listen-port-card">
+        <div class="section-head" style="flex-wrap:wrap;gap:8px;margin-bottom:6px">
+          <h3 style="margin:0">服务监听端口</h3>
+          <span class="badge ${portEditable ? 'badge-success' : ''}" id="admin-port-mode-badge">${esc(portEditable ? '可在线热切换' : `由${portManagedLabels[portManagedBy] || '运行环境'}托管`)}</span>
+        </div>
+        <p class="field-hint" style="margin-top:0">${esc(portEditable
+          ? '支持在线热切换 HTTP 监听端口（1024 ~ 65535），生效后无需重启进程；直连访问将自动跳转并重连，反向代理部署需同步更新上游转发端口。'
+          : portManagedNotice(portManagedBy))}</p>
+        <form class="inline-action-bar" id="admin-listen-port-form">
+          <label class="field">
+            <span class="visually-hidden">服务监听端口</span>
+            <input type="number" id="admin-listen-port-input" name="port" min="1024" max="65535" step="1" required value="${esc(String(currentListenPort))}" ${portEditable ? '' : 'disabled'}>
+          </label>
+          <button type="submit" class="btn btn-primary btn-sm" id="admin-listen-port-submit" ${portEditable ? '' : 'disabled'}>应用新端口</button>
+        </form>
+        <div id="admin-listen-port-status" class="field-hint" style="margin-top:8px" hidden></div>
+      </div>
 
       <form class="card" id="sys-settings-form">
         <h3>运行参数与缓存策略</h3>
@@ -2081,11 +2135,92 @@
       const form = event.currentTarget;
       const payload = Object.fromEntries(new FormData(form));
       payload.kobo_offline_compat_enabled = form.elements.kobo_offline_compat_enabled.checked;
+      if (form.elements.kobo_compat_host) {
+        payload.kobo_compat_host = String(form.elements.kobo_compat_host.value || '').trim();
+      }
       try {
         await api('/admin/api/settings', { method: 'PUT', body: payload });
         toast('Kobo 设置已保存');
         if (form.isConnected) await renderAdminSettings(body);
       } catch (err) { toast(err.message, 'error'); }
+    };
+
+    const listenPortForm = body.querySelector('#admin-listen-port-form');
+    if (listenPortForm) listenPortForm.onsubmit = async (event) => {
+      event.preventDefault();
+      if (!portEditable) return;
+      const portInput = listenPortForm.querySelector('#admin-listen-port-input') || (listenPortForm.elements && listenPortForm.elements.port);
+      const portSubmit = listenPortForm.querySelector('#admin-listen-port-submit') || listenPortForm.querySelector('button[type="submit"]');
+      const portStatus = body.querySelector('#admin-listen-port-status');
+      if (!portInput || (portSubmit && portSubmit.disabled)) return;
+      const rawText = String(portInput.value || '').trim();
+      const nextPort = Number.parseInt(rawText, 10);
+      if (!/^\d+$/.test(rawText) || !Number.isFinite(nextPort) || nextPort < 1024 || nextPort > 65535) {
+        toast('监听端口必须在 1024 到 65535 之间', 'error');
+        return;
+      }
+      portInput.disabled = true;
+      if (portSubmit) portSubmit.disabled = true;
+      let redirecting = false;
+      try {
+        const res = await api('/admin/api/system/port', { method: 'POST', body: { port: nextPort } });
+        if (listenPortForm.isConnected === false) return;
+        const appliedPort = Number(res && res.port) || nextPort;
+        const prevPort = Number(res && res.previousPort) || currentListenPort;
+        currentListenPort = appliedPort;
+        portInput.value = String(appliedPort);
+        if (appliedPort === prevPort) {
+          toast(`监听端口保持为 ${appliedPort}`);
+          return;
+        }
+        const browserPort = effectiveLocationPort(typeof location !== 'undefined' ? location : null);
+        if (browserPort === prevPort && typeof location !== 'undefined') {
+          redirecting = true;
+          const targetURL = buildPortTargetURL(location, appliedPort, '/admin?tab=settings');
+          const healthURL = buildPortTargetURL(location, appliedPort, '/health');
+          const msg = `端口已热切换至 ${appliedPort}，正在自动跳转并重连…`;
+          if (portStatus) {
+            portStatus.hidden = false;
+            portStatus.textContent = msg;
+          }
+          toast(msg);
+          let redirected = false;
+          const go = () => {
+            if (redirected) return;
+            redirected = true;
+            clearTimeout(fallbackTimer);
+            location.href = targetURL;
+          };
+          const fallbackTimer = setTimeout(go, 2500);
+          const probe = () => {
+            if (redirected) return;
+            if (typeof fetch !== 'function') {
+              go();
+              return;
+            }
+            Promise.resolve(fetch(healthURL, { mode: 'no-cors', cache: 'no-store' }))
+              .then(() => go())
+              .catch(() => {
+                if (!redirected) setTimeout(probe, 400);
+              });
+          };
+          setTimeout(probe, 600);
+        } else {
+          const proxyMsg = `服务已在 ${appliedPort} 监听生效，请同步更新反向代理上游转发端口。`;
+          if (portStatus) {
+            portStatus.hidden = false;
+            portStatus.textContent = proxyMsg;
+          }
+          toast(proxyMsg);
+        }
+      } catch (err) {
+        if (listenPortForm.isConnected !== false) toast(err.message, 'error');
+      } finally {
+        if (!redirecting) {
+          portInput.disabled = !portEditable;
+          if (portSubmit) portSubmit.disabled = !portEditable;
+        }
+      }
     };
 
     document.getElementById('sys-settings-form').onsubmit = async (e) => {

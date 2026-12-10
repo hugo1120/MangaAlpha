@@ -987,7 +987,7 @@ img.cover-warming {
   border-radius: 7px;
   object-fit: cover;
   flex-shrink: 0;
-  background: #141821;
+  background: var(--bg-input);
 }
 
 .continue-info {
@@ -1450,14 +1450,14 @@ img.cover-warming {
   aspect-ratio: 2 / 3;
   border-radius: var(--radius);
   overflow: hidden;
-  background: #141821;
+  background: var(--bg-input);
   border: 1px solid var(--border);
 }
 
 .detail-cover-frame img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 
@@ -2167,7 +2167,7 @@ table.data-table .btn {
   height: 102px;
   object-fit: cover;
   border-radius: 6px;
-  background: #141821;
+  background: var(--bg-input);
   flex-shrink: 0;
 }
 
@@ -2234,7 +2234,7 @@ table.data-table .btn {
   aspect-ratio: 2 / 3;
   border-radius: var(--radius-sm);
   overflow: hidden;
-  background: #141821;
+  background: var(--bg-input);
   border: 1px solid var(--border);
 }
 
@@ -3549,7 +3549,7 @@ table.data-table .btn {
   flex: 0 0 52px;
   border-radius: 7px;
   overflow: hidden;
-  background: #141821;
+  background: var(--bg-input);
   border: 1px solid var(--border);
   display: block;
 }
@@ -4783,5 +4783,74 @@ html:has(.jobs-subnav) {
   .org-header-cover:has(img.cover-warming) {
     background: var(--bg-hover);
     animation: none;
+  }
+}
+
+/* Cover contain preference (webui.ui.coverFit = contain) */
+html[data-cover-fit="contain"] .poster-thumb img,
+html[data-cover-fit="contain"] .bgm-candidate img,
+html[data-cover-fit="contain"] .book-bangumi-candidate img,
+html[data-cover-fit="contain"] .continue-card img,
+html[data-cover-fit="contain"] .org-header-cover img,
+html[data-cover-fit="contain"] .history-cover img {
+  object-fit: contain;
+}
+
+/* Shelf card size tiers (local browser preference: compact / standard / large) */
+.filter-field-size {
+  flex: 0 0 108px;
+}
+
+html[data-card-size="compact"] .poster-grid {
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+}
+
+html[data-card-size="large"] .poster-grid {
+  grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
+}
+
+html[data-card-size="compact"] .book-poster-actions {
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
+}
+
+html[data-card-size="compact"] .book-poster-actions .btn {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+@media (max-width: 780px) {
+  .filter-field-size {
+    order: 4;
+    flex: 0 0 auto;
+    min-width: 92px;
+  }
+  .filter-field-size select {
+    height: 34px;
+  }
+  .filter-adv-toggle {
+    order: 5;
+  }
+  .filter-panel .pref-toggle-inline.filter-merge-toggle {
+    order: 6;
+  }
+  html[data-card-size="compact"] .poster-grid {
+    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+    gap: 10px;
+  }
+  html[data-card-size="large"] .poster-grid {
+    grid-template-columns: repeat(auto-fill, minmax(164px, 1fr));
+  }
+  html[data-card-size="compact"] .book-poster-actions {
+    flex-direction: column;
+    gap: 4px;
+  }
+  html[data-card-size="compact"] .book-poster-actions .btn {
+    width: 100%;
+    flex: 0 0 auto;
   }
 }

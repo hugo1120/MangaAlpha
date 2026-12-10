@@ -500,7 +500,7 @@ test('renderHome skips skeletons and API calls for sections set to 0 and renders
   assert.ok(!calls1.some((u) => u.includes('sort=lastModifiedDate,desc')));
   assert.deepEqual(
     calls1.filter((u) => u.startsWith('/api/v1/series')),
-    ['/api/v1/series?sort=createdDate,desc&size=20'],
+    ['/api/v1/series?sort=createdDate,desc&size=22'],
   );
   assert.equal(hPartial.doc.getElementById('home-libs').innerHTML, '');
   assert.match(hPartial.doc.getElementById('home-added').innerHTML, /Added Only/);

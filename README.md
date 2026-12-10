@@ -20,7 +20,7 @@
 
 **MangaAlpha**（原名 `fake-komga-115`）是一个 **100% 纯 Go（`CGO_ENABLED=0`）单文件自包含**的 Komga 兼容漫画书库与阅读服务端，并提供支持**远端连接与本机独立运行**的**官方 Android 客户端**，内置原生阅读器。
 
-它把 **115 网盘**、**服务器本地 / SMB 挂载目录** 与 **WebDAV（CloudDrive2 / OpenList / NAS）** 统一汇入同一个书库（支持多源分层叠加联合库），内置 **响应式网页书架与阅读历史时间线**、**零滚动电纸书分页壳（`/eink`）**、**支持自动裁切白边的简体中文双页网页阅读器**、**Kobo 书库同步与发送到 Kobo（`/kobo-send`）**、**多源元数据刮削中心（内置 Bangumi 中文简介增强镜像与声明式元数据市场）**、**跨平台更新检测** 与 **AI Agent 书库治理接口**，并完整兼容 **Mihon（Komga 扩展）**、**Koharia** 与 **KOReader（OPDS v1.2 + OPDS-PSE）** 客户端。
+它把 **115 网盘**、**服务器本地 / SMB 挂载目录** 与 **WebDAV（CloudDrive2 / OpenList / NAS）** 统一汇入同一个书库（支持多源分层叠加联合库），内置 **响应式网页书架与阅读历史时间线**、**零滚动电纸书分页壳（`/eink`）**、**支持自动裁切白边的简体中文双页网页阅读器**、**Kobo 书库同步与发送到 Kobo（`/kobo-send`）**、**多源元数据刮削中心（内置 Bangumi 中文简介增强镜像与声明式元数据市场）**、**跨平台更新检测** 与 **AI Agent 书库治理接口**，并完整兼容 **Koharia（Android）**、**Mihon（Android，Komga 扩展）**、**KMReader（iOS / macOS）** 与 **KOReader（OPDS v1.2 + OPDS-PSE）** 客户端。
 
 <p align="center">
   <picture>
@@ -61,7 +61,7 @@
 - **Kobo 书库同步与发送到 Kobo（`/kobo-send`）**：按账号管理 Kobo 设备（内置 19 款黑白/彩墨 KCC 预设机型及自定义分辨率，支持根据请求头自动识别型号一键采用），按收藏夹与阅读列表勾选「同步到 Kobo（`koboSync`）」；库内 `.epub` / `.kepub.epub` 默认原样流式直传 Kobo，漫画归档（ZIP/RAR/PDF）与上传的文字 `.epub`/`.kepub.epub` 由纯 Go 转换为 KePub 推送至 Kobo 原生书架并双向同步阅读进度与未读重置；从「账号设置（`/account`）」页头或「Kobo 书库同步」卡片打开独立的 `/kobo-send` 页面，按配额上传电子书至个人全部或指定 Kobo 设备。
 - **多版本切换与 Bangumi 油猴脚本**。网页书架（含官方 Android 客户端内的书架）支持按 Bangumi 排名排序及「合并相同 Bangumi ID」。无论是从全部书库、单书库入口还是遗留多版本书签进入，作品页均统一展示当前账号有权限访问的全部书库版本并支持一键切换与继续最近阅读；跨库卡片和详情页标注书库及文件来源。可从个人账号页（`/account`）安装 Bangumi 油猴脚本，在浏览 `bgm.tv` 时查询本库收录状态，并通过 `/bgm/{subjectID}` 打开作品。
 - **系列分卷元数据与单篇（One-shot）详情**。Komga `booksMetadata` 汇总各卷标签、作者、最早有效发行日和按卷序首个非空简介。系列简介为空时，书架使用该分卷简介。单册单篇（One-shot）固定显示「单篇」标识，在原有 `/series/{id}` 地址提供系列与单卷一体化详情。管理员可在同一窗口编辑系列与单卷元数据，并在同一事务内保存。
-- **Android 手机和平板首选官方 Android 客户端**。远端连接模式无需手机常驻本机服务，首次启动提供电纸书模式（远程）、阅读器模式（远程）与服务器 + 阅读器模式（本机内嵌服务）三选一引导，内置 Mihon 经典默认浅/深色配色原生阅读器；在移动蜂窝网络下下载 APK 或通过内嵌服务拉取离线元数据包均提供确认/跳过保护。服务端继续兼容 **Koharia** 与 **Mihon（Komga 扩展）**，提供联合检索、`relevance` 排序、90 天进度重置墓碑、Komga SSE、分页作者接口与 HTTP `gzip`。
+- **Android 手机和平板首选官方 Android 客户端**。远端连接模式无需手机常驻本机服务，首次启动提供电纸书模式（远程）、阅读器模式（远程）与服务器 + 阅读器模式（本机内嵌服务）三选一引导，内置 Mihon 经典默认浅/深色配色原生阅读器；在移动蜂窝网络下下载 APK 或通过内嵌服务拉取离线元数据包均提供确认/跳过保护。服务端继续兼容 **Koharia（Android）**、**Mihon（Android，Komga 扩展）** 与 **KMReader（iOS / macOS）**，提供联合检索、`relevance` 排序、90 天进度重置墓碑、Komga SSE、分页作者接口与 HTTP `gzip`。
 - **墨水屏与 OPDS**。开放式 Android 墨水屏可在官方 Android 客户端选择「电纸书模式」，优先打开 `/eink`（连接旧版服务端 404 时平滑回退标准书架）并默认使用原生阅读器，支持零动画纯黑白界面、运行时反射硬件 EPD 全刷（失败回退 `250ms` 白黑双闪消残影）、`PageUp`/`PageDown`/方向键/音量键翻页及条漫 `85%` 视口按屏步进；也可使用 Koharia 的无动画模式。支持安装 KOReader 的封闭式墨水屏推荐使用 KOReader 搭配漫画 OPDS 插件，从 `/api/opds/v1.2` 逐章阅读并同步进度。标准 Komga OPDS v1.2（`/opds/v1.2/catalog`）支持 OPDS-PSE 和 `?convert=jpeg` 按需转码。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
 
 ### 3. 多存储源共存、分层联合库与自动化流水线
@@ -197,7 +197,7 @@ make build
 ### 连接客户端与 AI Agent
 
 1. **官方 Android 客户端（Android 手机、平板及墨水屏首选）**。下载 `mangaalpha-arm64.apk`，首次打开按设备选择「电纸书模式（连接远程服务器）」或「阅读器模式（连接远程服务器）」，填入服务器地址后登录，即可使用 `/eink` 或完整书架与内置原生阅读器。[Releases](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
-2. **Koharia 与 Mihon（第三方 Komga 客户端）**。Koharia 新增 Komga 服务器时填入 `http://<服务器IP>:25600` 与账号密码，或使用个人 API Key。Mihon 安装 Komga 扩展后填入同一地址与账号密码。[Koharia](https://github.com/Mister-album/Koharia) · [Mihon](https://mihon.app/)
+2. **Koharia（Android）、Mihon（Android）与 KMReader（iOS / macOS）（第三方 Komga 客户端）**。Koharia（Android）与 KMReader（iOS / macOS）新增 Komga 服务器时填入 `http://<服务器IP>:25600` 与账号密码，或使用个人 API Key；Mihon（Android）安装 Komga 扩展后填入同一地址与账号密码。[Koharia](https://github.com/Mister-album/Koharia) · [Mihon](https://mihon.app/)
 3. **Kobo 阅读器（无线书库同步与 `/kobo-send`）**。在网页「账号设置（`/account#kobo`）」添加 Kobo 设备并选择机型或自定义分辨率，将生成的同步链接填入 Kobo 配置文件的 `[OneStoreServices]` `api_endpoint`，即可无线同步勾选了「同步到 Kobo」的收藏夹/阅读列表及 `/kobo-send` 上传的 EPUB。
 4. **KOReader（封闭式墨水屏推荐）**。安装漫画 OPDS 插件后，在 `OPDS catalog (Comic)` 填入 `http://<服务器IP>:25600/api/opds/v1.2` 与账号密码，支持章节直读、前后章节导航、章末切换下一章和双向进度同步。其他标准 OPDS 客户端可接入 `http://<服务器IP>:25600/opds/v1.2/catalog`，使用 OPDS-PSE 在线页流与 OpenSearch 搜索。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
 5. **AI Agent 治理与反馈契约**。携带 `Authorization: Bearer <API_KEY>` 请求 `GET /api/agent/v1/manifest` 可发现管理能力；`manifest`、`guide?format=json` 与 `playbooks/bangumi-match?format=json` 统一返回 `feedback` 契约与脱敏引导规范，遇到能力缺口或疑似 Bug 时仅输出配套模板（[`bug_report.yml`](.github/ISSUE_TEMPLATE/bug_report.yml) / [`feature_request.yml`](.github/ISSUE_TEMPLATE/feature_request.yml)）链接与可复制脱敏 Markdown 草稿交由用户审阅发布（严禁代发或泄露私密信息），疑似安全漏洞遵循 [SECURITY.md](SECURITY.md) 私下报告。[Agent API 参考手册](docs/AGENT_API.md)

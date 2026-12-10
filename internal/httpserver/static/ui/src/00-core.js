@@ -19,12 +19,58 @@
   // stored as "0"/"1"; `type: 'enum'` entries validate against `values`.
   const DISPLAY_PREFS = {
     shelfPageSize: { key: 'webui.shelf.pageSize', type: 'int', def: 36, min: 12, max: 120 },
-    shelfInfiniteScroll: { key: 'webui.shelf.infiniteScroll', type: 'bool', def: false },
+    shelfInfiniteScroll: {
+      key: 'webui.shelf.infiniteScroll',
+      type: 'bool',
+      def: false,
+      toastOn: '已开启无限滚动浏览',
+      toastOff: '已切换为分页浏览',
+    },
+    shelfExpandAdvanced: {
+      key: 'webui.shelf.expandAdvanced',
+      type: 'bool',
+      def: false,
+      toastOn: '已开启宽屏默认展开书架高级筛选',
+      toastOff: '已关闭宽屏默认展开书架高级筛选',
+    },
     homeContinueSize: { key: 'webui.home.continueSize', type: 'int', def: 8, min: 4, max: 24, allowZero: true },
     homeUpdatedSize: { key: 'webui.home.updatedSize', type: 'int', def: 18, min: 4, max: 36, allowZero: true },
     homeAddedSize: { key: 'webui.home.addedSize', type: 'int', def: 12, min: 4, max: 36, allowZero: true },
     seriesBooksView: { key: 'webui.series.booksView', type: 'enum', values: ['list', 'cover'], def: 'list' },
+    coverFit: { key: 'webui.ui.coverFit', type: 'enum', values: ['cover', 'contain'], def: 'cover' },
   };
+
+  const CARD_SIZE_KEY = 'fk115_card_size';
+  const CARD_SIZE_VALUES = ['compact', 'standard', 'large'];
+  const CARD_SIZE_LABELS = { compact: '紧凑', standard: '标准', large: '宽松' };
+
+  function normalizeCardSize(raw) {
+    const text = String(raw == null ? '' : raw).trim().toLowerCase();
+    return CARD_SIZE_VALUES.includes(text) ? text : 'standard';
+  }
+
+  function readStoredCardSize() {
+    try {
+      return normalizeCardSize(localStorage.getItem(CARD_SIZE_KEY));
+    } catch (_) {
+      return 'standard';
+    }
+  }
+
+  function applyCoverFit(mode) {
+    const effective = mode === 'contain' ? 'contain' : 'cover';
+    const root = typeof document !== 'undefined' ? document.documentElement : null;
+    if (!root) return effective;
+    if (effective === 'contain') {
+      if (root.dataset) root.dataset.coverFit = 'contain';
+      else if (typeof root.setAttribute === 'function') root.setAttribute('data-cover-fit', 'contain');
+    } else if (root.dataset) {
+      delete root.dataset.coverFit;
+    } else if (typeof root.removeAttribute === 'function') {
+      root.removeAttribute('data-cover-fit');
+    }
+    return effective;
+  }
 
   function normalizeDisplayPref(spec, raw) {
     if (spec.type === 'bool') {
@@ -90,6 +136,7 @@
     },
     themeMode: localStorage.getItem(THEME_MODE_KEY) || 'auto',
     theme: 'dark',
+    cardSize: readStoredCardSize(),
     displayPrefs: defaultDisplayPrefs(),
     displayPrefsUserId: '',
     seriesBooksViewOverride: { seriesId: '', mode: '' },
@@ -131,6 +178,51 @@
     state.displayPrefs = defaultDisplayPrefs();
     state.displayPrefsUserId = '';
     state.seriesBooksViewOverride = { seriesId: '', mode: '' };
+    applyCoverFit('cover');
+  }
+
+  function getCardSize() {
+    return normalizeCardSize(state && state.cardSize ? state.cardSize : readStoredCardSize());
+  }
+
+  function applyCardSize(size = getCardSize()) {
+    const next = normalizeCardSize(size);
+    if (state) state.cardSize = next;
+    const root = typeof document !== 'undefined' ? document.documentElement : null;
+    if (root) {
+      if (next === 'standard') {
+        if (root.dataset) delete root.dataset.cardSize;
+        else if (typeof root.removeAttribute === 'function') root.removeAttribute('data-card-size');
+      } else if (root.dataset) {
+        root.dataset.cardSize = next;
+      } else if (typeof root.setAttribute === 'function') {
+        root.setAttribute('data-card-size', next);
+      }
+    }
+    return next;
+  }
+
+  function syncCardSizeControls() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const current = getCardSize();
+    document.querySelectorAll('[data-card-size-select]').forEach((el) => {
+      if (el.value !== current) el.value = current;
+    });
+  }
+
+  function setCardSize(raw, { persist = true, silent = false } = {}) {
+    const next = applyCardSize(raw);
+    if (persist) {
+      try { localStorage.setItem(CARD_SIZE_KEY, next); } catch (_) {}
+    }
+    syncCardSizeControls();
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function' && typeof alignHomeGridElement === 'function') {
+      document.querySelectorAll('[data-home-grid="poster"]').forEach((grid) => alignHomeGridElement(grid));
+    }
+    if (!silent && typeof toast === 'function') {
+      toast(`封面卡片大小已切换为：${CARD_SIZE_LABELS[next] || next}`);
+    }
+    return next;
   }
 
   // Tear down both the infinite-scroll observer and any in-flight shelf request.
@@ -183,6 +275,7 @@
     const initial = { ...local };
     state.displayPrefs = local;
     state.displayPrefsUserId = uid;
+    applyCoverFit(displayPref('coverFit'));
     try {
       const res = await api('/api/v1/client-settings/user/list', {
         headers: { 'X-FK115-User-Id': uid },
@@ -206,10 +299,11 @@
       }
       state.displayPrefs = next;
       const changed = (name) => next[name] !== local[name];
+      if (changed('coverFit')) applyCoverFit(next.coverFit);
       if (changed('seriesBooksView')) state.seriesBooks?.refreshDisplayPrefs?.();
       const path = location.pathname;
       if ((path === '/' && ['homeContinueSize', 'homeUpdatedSize', 'homeAddedSize'].some(changed)) ||
-          ((path === '/libraries' || path.startsWith('/libraries/')) && ['shelfPageSize', 'shelfInfiniteScroll'].some(changed))) {
+          ((path === '/libraries' || path.startsWith('/libraries/')) && ['shelfPageSize', 'shelfInfiniteScroll', 'shelfExpandAdvanced'].some(changed))) {
         void route({ reuseAuth: true });
       }
       if (path === '/account' || path === '/account/') {
@@ -235,6 +329,7 @@
     });
     if (((state.auth && state.auth.userId) || '') === uid) {
       state.displayPrefs[name] = value;
+      if (name === 'coverFit') applyCoverFit(value);
       if (uid) {
         try { localStorage.setItem(displayPrefStorageKey(uid, name), serializeDisplayPref(spec, value)); } catch (_) {}
       }
@@ -244,6 +339,7 @@
 
   const DISPLAY_PREF_ENUM_LABELS = {
     seriesBooksView: { list: '列表模式', cover: '封面模式' },
+    coverFit: { cover: '裁剪铺满', contain: '完整显示不裁切' },
   };
 
   function displayPrefSelectHTML(name, label, values, unit = '项') {
@@ -303,7 +399,7 @@
         try {
           const saved = await saveDisplayPref(name, raw);
           if (spec.type === 'bool') {
-            toast(saved ? '已开启无限滚动浏览' : '已切换为分页浏览');
+            toast(saved ? (spec.toastOn || '已开启该显示偏好') : (spec.toastOff || '已关闭该显示偏好'));
           } else if (spec.type === 'enum') {
             const labelsMap = DISPLAY_PREF_ENUM_LABELS[name] || {};
             toast(`已保存显示偏好：${labelsMap[saved] || saved}`);
@@ -321,9 +417,15 @@
         }
       };
     });
+    root.querySelectorAll('[data-card-size-select]').forEach((control) => {
+      control.onchange = () => {
+        setCardSize(control.value);
+      };
+    });
   }
 
   function displayPrefCardHTML() {
+    const currentCardSize = getCardSize();
     return `<div class="card">
       <h3>网页显示偏好（仅当前账号）</h3>
       <p class="card-hint" style="margin-top:0">
@@ -338,8 +440,19 @@
           { value: 'list', label: '列表模式' },
           { value: 'cover', label: '封面模式' },
         ])}
+        ${displayPrefSelectHTML('coverFit', '书架封面显示', [
+          { value: 'cover', label: '裁剪铺满' },
+          { value: 'contain', label: '完整显示不裁切' },
+        ])}
+        <div class="pref-field">
+          <label for="disp-pref-cardSize">封面卡片大小（仅当前浏览器）</label>
+          <select id="disp-pref-cardSize" data-card-size-select>
+            ${CARD_SIZE_VALUES.map((val) => `<option value="${esc(val)}" ${val === currentCardSize ? 'selected' : ''}>${esc(CARD_SIZE_LABELS[val])}</option>`).join('')}
+          </select>
+        </div>
       </div>
       ${displayPrefSwitchHTML('shelfInfiniteScroll', '书架无限滚动', '不显示分页按钮，滚动到列表底部时自动加载下一页；仅影响网页端的书架与浏览书库。')}
+      ${displayPrefSwitchHTML('shelfExpandAdvanced', '宽屏默认展开书架高级筛选', '桌面/平板宽屏（> 780px）默认展开书架高级筛选面板，手机竖屏仍自动折叠。')}
     </div>`;
   }
 
@@ -449,6 +562,13 @@
       syncBrandIcons();
       syncAndroidSystemBars();
     }
+    if (!ev.key || ev.key === CARD_SIZE_KEY) {
+      applyCardSize(readStoredCardSize());
+      syncCardSizeControls();
+      if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function' && typeof alignHomeGridElement === 'function') {
+        document.querySelectorAll('[data-home-grid="poster"]').forEach((grid) => alignHomeGridElement(grid));
+      }
+    }
     if (!ev.key || ev.key.startsWith('fk115_reader_pending_progress_v1:')) {
       if (typeof syncPendingProgressBadgesInDom === 'function') syncPendingProgressBadgesInDom();
       if (typeof replayPendingProgressQueue === 'function') void replayPendingProgressQueue();
@@ -458,6 +578,7 @@
     if (typeof replayPendingProgressQueue === 'function') void replayPendingProgressQueue();
   });
   setThemeMode(state.themeMode);
+  applyCardSize(state.cardSize);
 
   // Sync visualViewport height into --vvh and track mobile keyboard focus to prevent
   // Android WebView (e.g. Mihon) vertical layout oscillations while typing.

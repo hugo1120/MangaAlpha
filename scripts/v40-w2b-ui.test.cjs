@@ -980,3 +980,851 @@ test('P1-C4: history "load more" incrementally appends new entries while keeping
   assert.equal(toggle3.getAttribute('aria-expanded'), 'true');
   assert.equal(list3.hasAttribute('hidden'), false);
 });
+
+// ---------------------------------------------------------------------------
+// Wave 2B Closure Tests (#9, #10, #11, #16, #20, #21, #23)
+// ---------------------------------------------------------------------------
+
+function makePrefsSandbox({ storageInit = {}, pathname = '/account', apiHandler } = {}) {
+  const storeMap = new Map(Object.entries(storageInit));
+  const localStorage = {
+    getItem: (k) => (storeMap.has(k) ? String(storeMap.get(k)) : null),
+    setItem: (k, v) => storeMap.set(String(k), String(v)),
+    removeItem: (k) => storeMap.delete(String(k)),
+  };
+  const dataset = {};
+  const controls = new Map();
+  const toasts = [];
+  const routeCalls = [];
+  const apiCalls = [];
+
+  function parseControlsFromHTML(html) {
+    controls.clear();
+    for (const m of html.matchAll(/<select\b([^>]*?\sid="([^"]+)"[^>]*)>([\s\S]*?)<\/select>/gi)) {
+      const attrs = m[1];
+      const id = m[2];
+      const body = m[3];
+      const prefMatch = attrs.match(/data-display-pref="([^"]+)"/);
+      const isCardSize = /data-card-size-select/.test(attrs);
+      const selMatch = body.match(/<option\b[^>]*value="([^"]*)"[^>]*selected/i);
+      controls.set(id, {
+        id,
+        type: 'select-one',
+        value: selMatch ? selMatch[1] : '',
+        disabled: false,
+        innerHTML: body,
+        isCardSize,
+        prefName: prefMatch ? prefMatch[1] : null,
+        getAttribute: (k) => (k === 'data-display-pref' ? (prefMatch ? prefMatch[1] : null) : null),
+        onchange: null,
+      });
+    }
+    for (const m of html.matchAll(/<input\b([^>]*?\sid="([^"]+)"[^>]*)>/gi)) {
+      const attrs = m[1];
+      const id = m[2];
+      const prefMatch = attrs.match(/data-display-pref="([^"]+)"/);
+      controls.set(id, {
+        id,
+        type: /type="checkbox"/i.test(attrs) ? 'checkbox' : 'text',
+        checked: /\bchecked\b/i.test(attrs),
+        value: '',
+        disabled: false,
+        prefName: prefMatch ? prefMatch[1] : null,
+        getAttribute: (k) => (k === 'data-display-pref' ? (prefMatch ? prefMatch[1] : null) : null),
+        onchange: null,
+      });
+    }
+  }
+
+  const root = {
+    querySelectorAll(sel) {
+      if (sel === '[data-display-pref]') return Array.from(controls.values()).filter((c) => c.prefName);
+      if (sel === '[data-card-size-select]') return Array.from(controls.values()).filter((c) => c.isCardSize);
+      return [];
+    },
+  };
+
+  const doc = {
+    documentElement: { dataset },
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+    getElementById: (id) => controls.get(id) || null,
+  };
+
+  const ctx = vm.createContext({
+    Object,
+    Array,
+    Map,
+    Set,
+    Number,
+    String,
+    Boolean,
+    Math,
+    Promise,
+    THEME_MODE_KEY: 'fk115_theme_mode',
+    localStorage,
+    document: doc,
+    location: { pathname },
+    esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+    route: async (opts) => { routeCalls.push(opts); },
+    api: async (url, opts = {}) => {
+      apiCalls.push({ url, method: (opts.method || 'GET').toUpperCase(), body: opts.body });
+      if (apiHandler) return apiHandler(url, opts);
+      return {};
+    },
+  });
+
+  const prefsSlice = extractSlice('  const DISPLAY_PREFS = {', '  async function copyTextSafeGlobal(');
+  vm.runInContext(prefsSlice + '\nthis.state = state; this.DISPLAY_PREFS = DISPLAY_PREFS;', ctx);
+  ctx.state.auth.authenticated = true;
+  ctx.state.auth.userId = 'u-w2b';
+
+  return { ctx, storeMap, dataset, controls, toasts, routeCalls, apiCalls, root, parseControlsFromHTML };
+}
+
+test('W2B #9: bookshelf sort dropdown exposes 标题 Z-A (metadata.titleSort,desc) right after 标题 A-Z', async () => {
+  const chipsSlice = extractSlice('  function posterSkeletonHTML(', '  // --- Setup & Login Views ---');
+  const shelfSlice = extractSlice('  function renderHome(', '  // --- Series Detail View (/series/:id) ---');
+  const elements = new Map();
+  const navigated = [];
+  const apiCalls = [];
+
+  function makeEl(id = '', tag = 'div') {
+    let html = '';
+    const attrs = new Map();
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      value: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      textContent: '',
+      className: '',
+      clientWidth: 1200,
+      isConnected: true,
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      get innerHTML() { return html; },
+      set innerHTML(val) {
+        html = String(val || '');
+        const tagRe = /<([a-z0-9-]+)\b([^>]*?\sid="([^"]+)"[^>]*)>/gi;
+        for (const m of html.matchAll(tagRe)) {
+          const cid = m[3];
+          const child = makeEl(cid, m[1]);
+          if (/\bhidden\b/i.test(m[2])) child.hidden = true;
+          const valMatch = m[2].match(/\bvalue="([^"]*)"/i);
+          if (valMatch) child.value = valMatch[1];
+          elements.set(cid, child);
+        }
+        const sortSel = html.match(/<select\b[^>]*id="f-sort"[^>]*>([\s\S]*?)<\/select>/i);
+        if (sortSel && elements.has('f-sort')) {
+          elements.get('f-sort').innerHTML = sortSel[1];
+          const selOpt = sortSel[1].match(/<option\b[^>]*value="([^"]*)"[^>]*selected/i);
+          if (selOpt) elements.get('f-sort').value = selOpt[1];
+        }
+      },
+    };
+    if (id) elements.set(id, el);
+    return el;
+  }
+  const pageContent = makeEl('page-content', 'main');
+  const ctx = vm.createContext({
+    URLSearchParams,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    window: { innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0, scrollTo() {}, addEventListener() {}, removeEventListener() {} },
+    document: { title: '', documentElement: { dataset: {} }, getElementById: (id) => elements.get(id) || null },
+    location: { pathname: '/libraries', search: '?sort=metadata.titleSort,desc' },
+    history: { state: null, replaceState() {} },
+    localStorage: { getItem: () => null, setItem() {} },
+    routeSeq: 1,
+    state: {
+      auth: { authenticated: true, userId: 'u1', showNsfw: false, authorizedLibrariesCount: 1, hasHiddenLibraries: false },
+      libraries: [],
+      librariesScopeKey: '',
+      taxonomies: { loaded: false, key: '', genres: [], tags: [], publishers: [] },
+      coverVer: 1,
+    },
+    isAbortError: (e) => Boolean(e && e.name === 'AbortError'),
+    teardownShelfObserver() {},
+    displayPref: (name) => (name === 'shelfPageSize' ? 36 : false),
+    mergedWorks: () => false,
+    providerLabel: () => 'local',
+    seriesCardHTML: (s) => `<a class="poster-card" data-series-id="${s.id}">${s.name}</a>`,
+    renderShell: (_nav, html) => { pageContent.innerHTML = html; },
+    navigate: (url) => navigated.push(url),
+    esc: (v) => String(v ?? ''),
+    api: async (url) => {
+      apiCalls.push(url);
+      if (url === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      if (url.startsWith('/api/v1/series?')) return { content: [{ id: 's1', name: 'Z作品' }], totalElements: 1, totalPages: 1 };
+      return [];
+    },
+  });
+  vm.runInContext(chipsSlice + '\n' + shelfSlice, ctx);
+  await ctx.renderLibraries('');
+
+  const sortHTML = elements.get('f-sort').innerHTML;
+  const idxAsc = sortHTML.indexOf('value="metadata.titleSort,asc"');
+  const idxDesc = sortHTML.indexOf('value="metadata.titleSort,desc"');
+  assert.ok(idxAsc >= 0 && idxDesc > idxAsc, '标题 Z-A must follow 标题 A-Z in #f-sort');
+  assert.match(sortHTML, /<option value="metadata\.titleSort,desc"\s+selected>标题 Z-A<\/option>/);
+  assert.ok(apiCalls.some((u) => u.includes('sort=metadata.titleSort%2Cdesc')), 'API request must pass metadata.titleSort,desc');
+
+  elements.get('f-sort').value = 'metadata.titleSort,desc';
+  elements.get('f-sort').onchange();
+  assert.ok(navigated.at(-1).includes('sort=metadata.titleSort%2Cdesc'));
+});
+
+test('W2B #16: detail cover uses contain with var(--bg-input) and webui.ui.coverFit controls data-cover-fit', async () => {
+  // CSS checks: detail cover contain, zero #141821 in cover frames, contain preference selectors
+  assert.match(cssSource, /\.detail-cover-frame\s*\{[^}]*background:\s*var\(--bg-input\)/);
+  assert.match(cssSource, /\.detail-cover-frame img\s*\{[^}]*object-fit:\s*contain;/);
+  assert.doesNotMatch(cssSource, /#141821\b/, 'legacy #141821 cover frame backgrounds must be replaced with var(--bg-input)');
+  for (const sel of [
+    'html[data-cover-fit="contain"] .poster-thumb img',
+    'html[data-cover-fit="contain"] .bgm-candidate img',
+    'html[data-cover-fit="contain"] .book-bangumi-candidate img',
+    'html[data-cover-fit="contain"] .continue-card img',
+    'html[data-cover-fit="contain"] .org-header-cover img',
+    'html[data-cover-fit="contain"] .history-cover img',
+  ]) {
+    assert.ok(cssSource.includes(sel), `app.css must contain selector ${sel}`);
+  }
+
+  // JS displayPref & /account integration
+  const h = makePrefsSandbox({
+    pathname: '/account',
+    apiHandler: async (url) => {
+      if (url === '/api/v1/client-settings/user/list') {
+        return { 'webui.ui.coverFit': { value: 'contain' } };
+      }
+      return null;
+    },
+  });
+
+  assert.equal(h.ctx.DISPLAY_PREFS.coverFit.key, 'webui.ui.coverFit');
+  assert.equal(h.ctx.displayPref('coverFit'), 'cover');
+  assert.equal(h.dataset.coverFit, undefined);
+
+  const html = h.ctx.displayPrefCardHTML();
+  h.parseControlsFromHTML(html);
+  h.ctx.bindDisplayPrefControls(h.root);
+  const coverSelect = h.controls.get('disp-pref-coverFit');
+  assert.ok(coverSelect, '#disp-pref-coverFit must render in displayPrefCardHTML');
+
+  // Remote sync applies contain immediately and updates /account select
+  await h.ctx.ensureDisplayPrefs();
+  assert.equal(h.ctx.displayPref('coverFit'), 'contain');
+  assert.equal(h.dataset.coverFit, 'contain');
+  assert.equal(coverSelect.value, 'contain');
+
+  // Changing back to cover persists PATCH, removes data-cover-fit, and emits label toast
+  coverSelect.value = 'cover';
+  await coverSelect.onchange();
+  const patch = h.apiCalls.filter((c) => c.method === 'PATCH').at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(patch.body)), { 'webui.ui.coverFit': { value: 'cover' } });
+  assert.equal(h.dataset.coverFit, undefined);
+  assert.equal(h.toasts.at(-1).msg, '已保存显示偏好：裁剪铺满');
+
+  // Saving contain sets dataset.coverFit and emits label toast
+  coverSelect.value = 'contain';
+  await coverSelect.onchange();
+  assert.equal(h.dataset.coverFit, 'contain');
+  assert.equal(h.toasts.at(-1).msg, '已保存显示偏好：完整显示不裁切');
+
+  // resetDisplayPrefs clears dataset.coverFit
+  h.ctx.resetDisplayPrefs();
+  assert.equal(h.dataset.coverFit, undefined);
+});
+
+test('W2B #20: shelfExpandAdvanced uses per-pref toast and expands only on wide screens (>780px) with strict === true', async () => {
+  // 1. Account toggles emit dedicated toast messages (no infinite-scroll toast leak!)
+  const hPrefs = makePrefsSandbox({
+    pathname: '/libraries',
+    apiHandler: async (url) => {
+      if (url === '/api/v1/client-settings/user/list') {
+        return { 'webui.shelf.expandAdvanced': { value: '1' } };
+      }
+      return null;
+    },
+  });
+  const html = hPrefs.ctx.displayPrefCardHTML();
+  hPrefs.parseControlsFromHTML(html);
+  hPrefs.ctx.bindDisplayPrefControls(hPrefs.root);
+
+  const advToggle = hPrefs.controls.get('disp-pref-shelfExpandAdvanced');
+  const infToggle = hPrefs.controls.get('disp-pref-shelfInfiniteScroll');
+  assert.ok(advToggle && infToggle);
+
+  advToggle.checked = true;
+  await advToggle.onchange();
+  assert.match(hPrefs.toasts.at(-1).msg, /高级筛选/);
+  assert.doesNotMatch(hPrefs.toasts.at(-1).msg, /无限滚动|分页浏览/);
+
+  advToggle.checked = false;
+  await advToggle.onchange();
+  assert.match(hPrefs.toasts.at(-1).msg, /高级筛选/);
+  assert.doesNotMatch(hPrefs.toasts.at(-1).msg, /无限滚动|分页浏览/);
+
+  infToggle.checked = true;
+  await infToggle.onchange();
+  assert.equal(hPrefs.toasts.at(-1).msg, '已开启无限滚动浏览');
+
+  // Remote sync on /libraries changing shelfExpandAdvanced triggers route({ reuseAuth: true })
+  hPrefs.ctx.resetDisplayPrefs();
+  await hPrefs.ctx.ensureDisplayPrefs();
+  assert.equal(hPrefs.ctx.displayPref('shelfExpandAdvanced'), true);
+  assert.equal(hPrefs.routeCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(hPrefs.routeCalls[0])), { reuseAuth: true });
+
+  // 2. renderLibraries behavior across wide/narrow/default/non-boolean truthy mock
+  const chipsSlice = extractSlice('  function posterSkeletonHTML(', '  // --- Setup & Login Views ---');
+  const shelfSlice = extractSlice('  function renderHome(', '  // --- Series Detail View (/series/:id) ---');
+
+  async function runShelfCase({ prefVal, innerWidth }) {
+    const elements = new Map();
+    const apiCalls = [];
+    function makeEl(id = '', tag = 'div') {
+      let inner = '';
+      const attrs = new Map();
+      const el = {
+        id,
+        tagName: tag.toUpperCase(),
+        value: '',
+        hidden: false,
+        disabled: false,
+        textContent: '',
+        className: '',
+        clientWidth: Math.max(320, innerWidth - 40),
+        isConnected: true,
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        querySelectorAll: () => [],
+        querySelector: () => null,
+        get innerHTML() { return inner; },
+        set innerHTML(val) {
+          inner = String(val || '');
+          for (const m of inner.matchAll(/<([a-z0-9-]+)\b([^>]*?\sid="([^"]+)"[^>]*)>/gi)) {
+            const child = makeEl(m[3], m[1]);
+            if (/\bhidden\b/i.test(m[2])) child.hidden = true;
+            const ariaExp = m[2].match(/aria-expanded="([^"]+)"/i);
+            if (ariaExp) child.setAttribute('aria-expanded', ariaExp[1]);
+            elements.set(m[3], child);
+          }
+        },
+      };
+      if (id) elements.set(id, el);
+      return el;
+    }
+    const pageContent = makeEl('page-content', 'main');
+    const ctx = vm.createContext({
+      URLSearchParams,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      window: { innerWidth, innerHeight: 800, scrollX: 0, scrollY: 0, scrollTo() {}, addEventListener() {}, removeEventListener() {} },
+      document: { title: '', documentElement: { dataset: {} }, getElementById: (id) => elements.get(id) || null },
+      location: { pathname: '/libraries', search: '' },
+      history: { state: null, replaceState() {} },
+      localStorage: { getItem: () => null, setItem() {} },
+      routeSeq: 1,
+      state: {
+        auth: { authenticated: true, userId: 'u1', showNsfw: false, authorizedLibrariesCount: 1, hasHiddenLibraries: false },
+        libraries: [],
+        librariesScopeKey: '',
+        taxonomies: { loaded: false, key: '', genres: [], tags: [], publishers: [] },
+        coverVer: 1,
+      },
+      isAbortError: (e) => Boolean(e && e.name === 'AbortError'),
+      teardownShelfObserver() {},
+      displayPref: (name) => (name === 'shelfExpandAdvanced' ? prefVal : (name === 'shelfPageSize' ? 36 : false)),
+      mergedWorks: () => false,
+      providerLabel: () => 'local',
+      seriesCardHTML: (s) => `<a class="poster-card" data-series-id="${s.id}">${s.name}</a>`,
+      renderShell: (_nav, bodyHTML) => { pageContent.innerHTML = bodyHTML; },
+      navigate() {},
+      esc: (v) => String(v ?? ''),
+      api: async (url) => {
+        apiCalls.push(url);
+        if (url === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+        if (url === '/api/v1/genres') return ['科幻'];
+        if (url === '/api/v1/tags') return ['经典'];
+        if (url === '/api/v1/publishers') return ['讲谈社'];
+        if (url.startsWith('/api/v1/series?')) return { content: [{ id: 's1', name: '作品1' }], totalElements: 1, totalPages: 1 };
+        return [];
+      },
+    });
+    vm.runInContext(chipsSlice + '\n' + shelfSlice, ctx);
+    await ctx.renderLibraries('');
+    await new Promise((r) => setImmediate(r));
+    return {
+      panelHidden: elements.get('filter-advanced-panel').hidden,
+      ariaExpanded: elements.get('f-adv-toggle').getAttribute('aria-expanded'),
+      taxCalls: apiCalls.filter((u) => /^\/api\/v1\/(genres|tags|publishers)$/.test(u)).length,
+    };
+  }
+
+  // Default false on desktop -> collapsed & 0 taxonomy calls
+  const defDesktop = await runShelfCase({ prefVal: false, innerWidth: 1280 });
+  assert.equal(defDesktop.panelHidden, true);
+  assert.equal(defDesktop.ariaExpanded, 'false');
+  assert.equal(defDesktop.taxCalls, 0);
+
+  // Enabled true on wide screen (>780px) -> auto-expanded & 3 taxonomy calls
+  const onDesktop = await runShelfCase({ prefVal: true, innerWidth: 1280 });
+  assert.equal(onDesktop.panelHidden, false);
+  assert.equal(onDesktop.ariaExpanded, 'true');
+  assert.equal(onDesktop.taxCalls, 3);
+
+  // Enabled true on narrow screen (<=780px) -> collapsed & 0 taxonomy calls
+  for (const narrowWidth of [780, 390]) {
+    const onNarrow = await runShelfCase({ prefVal: true, innerWidth: narrowWidth });
+    assert.equal(onNarrow.panelHidden, true, `width ${narrowWidth} must stay collapsed`);
+    assert.equal(onNarrow.ariaExpanded, 'false');
+    assert.equal(onNarrow.taxCalls, 0);
+  }
+
+  // Non-boolean truthy mock (36) -> strict === true rejects it -> collapsed & 0 taxonomy calls
+  const nonBool = await runShelfCase({ prefVal: 36, innerWidth: 1280 });
+  assert.equal(nonBool.panelHidden, true);
+  assert.equal(nonBool.taxCalls, 0);
+});
+
+test('W2B #21: 3-tier card size persists in localStorage, drives measureGridColumns/homePosterFetchSize, and updates shelf inline', async () => {
+  // CSS checks: default rule preserved + compact/large overrides + compact mobile button stack
+  assert.match(cssSource, /html\[data-card-size="compact"\] \.poster-grid\s*\{\s*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(132px,\s*1fr\)\);/);
+  assert.match(cssSource, /html\[data-card-size="large"\] \.poster-grid\s*\{\s*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(212px,\s*1fr\)\);/);
+  assert.match(cssSource, /html\[data-card-size="compact"\] \.poster-grid\s*\{\s*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(104px,\s*1fr\)\);/);
+  assert.match(cssSource, /html\[data-card-size="large"\] \.poster-grid\s*\{\s*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(164px,\s*1fr\)\);/);
+  assert.match(cssSource, /html\[data-card-size="compact"\] \.book-poster-actions\s*\{[^}]*flex-direction:\s*column;/);
+
+  // 1. Account card size control saves only to localStorage (zero client-settings PATCH)
+  const h = makePrefsSandbox({ storageInit: { fk115_card_size: 'invalid-val' } });
+  assert.equal(h.ctx.getCardSize(), 'standard');
+  const html = h.ctx.displayPrefCardHTML();
+  h.parseControlsFromHTML(html);
+  h.ctx.bindDisplayPrefControls(h.root);
+  const accCardSelect = h.controls.get('disp-pref-cardSize');
+  assert.ok(accCardSelect, '#disp-pref-cardSize must render on /account');
+  assert.equal(accCardSelect.value, 'standard');
+
+  accCardSelect.value = 'compact';
+  accCardSelect.onchange();
+  assert.equal(h.storeMap.get('fk115_card_size'), 'compact');
+  assert.equal(h.dataset.cardSize, 'compact');
+  assert.equal(h.apiCalls.length, 0, 'card size must remain local-only without server PATCH');
+
+  accCardSelect.value = 'large';
+  accCardSelect.onchange();
+  assert.equal(h.storeMap.get('fk115_card_size'), 'large');
+  assert.equal(h.dataset.cardSize, 'large');
+
+  accCardSelect.value = 'standard';
+  accCardSelect.onchange();
+  assert.equal(h.storeMap.get('fk115_card_size'), 'standard');
+  assert.equal(h.dataset.cardSize, undefined, 'standard size must remove data-card-size to use default CSS rule');
+
+  // 2. measureGridColumns & homePosterFetchSize + bookshelf inline #f-card-size switch
+  const prefsSlice = extractSlice('  const DISPLAY_PREFS = {', '  async function copyTextSafeGlobal(');
+  const chipsSlice = extractSlice('  function posterSkeletonHTML(', '  // --- Setup & Login Views ---');
+  const shelfSlice = extractSlice('  function renderHome(', '  // --- Series Detail View (/series/:id) ---');
+
+  const elements = new Map();
+  let formCreates = 0;
+  function makeEl(id = '', tag = 'div') {
+    let inner = '';
+    const attrs = new Map();
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      value: '',
+      hidden: false,
+      disabled: false,
+      textContent: '',
+      className: '',
+      clientWidth: 1404,
+      isConnected: true,
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      get innerHTML() { return inner; },
+      set innerHTML(val) {
+        inner = String(val || '');
+        for (const m of inner.matchAll(/<([a-z0-9-]+)\b([^>]*?\sid="([^"]+)"[^>]*)>/gi)) {
+          if (m[3] === 'filter-form') formCreates += 1;
+          const child = makeEl(m[3], m[1]);
+          if (/\bhidden\b/i.test(m[2])) child.hidden = true;
+          elements.set(m[3], child);
+        }
+      },
+    };
+    if (id) elements.set(id, el);
+    return el;
+  }
+  const pageContent = makeEl('page-content', 'main');
+  const storeMap = new Map();
+  const dataset = {};
+  const requestedSizes = [];
+  const win = { innerWidth: 1440, innerHeight: 900, scrollX: 0, scrollY: 0, scrollTo() {}, addEventListener() {}, removeEventListener() {} };
+  const ctx = vm.createContext({
+    Object,
+    Array,
+    Map,
+    Set,
+    Number,
+    String,
+    Boolean,
+    Math,
+    Promise,
+    URLSearchParams,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    THEME_MODE_KEY: 'fk115_theme_mode',
+    window: win,
+    document: {
+      title: '',
+      documentElement: { dataset },
+      getElementById: (id) => elements.get(id) || null,
+      querySelectorAll: () => [],
+    },
+    location: { pathname: '/libraries', search: '' },
+    history: { state: null, replaceState() {} },
+    localStorage: {
+      getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+      setItem: (k, v) => storeMap.set(k, String(v)),
+      removeItem: (k) => storeMap.delete(k),
+    },
+    routeSeq: 1,
+    mergedWorks: () => false,
+    providerLabel: () => 'local',
+    seriesCardHTML: (s) => `<a class="poster-card" data-series-id="${s.id}">${s.name}</a>`,
+    renderShell: (_nav, bodyHTML) => { pageContent.innerHTML = bodyHTML; },
+    navigate() {},
+    toast() {},
+    esc: (v) => String(v ?? ''),
+    api: async (url) => {
+      if (url === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      if (url.startsWith('/api/v1/series?')) {
+        const u = new URL(url, 'http://test.invalid');
+        requestedSizes.push(Number(u.searchParams.get('size')));
+        return { content: [{ id: 's1', name: '作品1' }], totalElements: 100, totalPages: 3 };
+      }
+      return [];
+    },
+  });
+  vm.runInContext(prefsSlice + '\n' + chipsSlice + '\n' + shelfSlice + '\nthis.state = state;', ctx);
+  ctx.state.auth.authenticated = true;
+  ctx.state.auth.userId = 'u1';
+
+  // Verify homePosterFetchSize formula
+  assert.equal(ctx.homePosterFetchSize(0), 0);
+  assert.equal(ctx.homePosterFetchSize(1), 12);
+  assert.equal(ctx.homePosterFetchSize(12), 22);
+  assert.equal(ctx.homePosterFetchSize(18), 28);
+  assert.equal(ctx.homePosterFetchSize(36), 46);
+  assert.equal(ctx.homePosterFetchSize(60), 60);
+
+  // Verify measureGridColumns for all 3 sizes across desktop (1404px) & mobile (336px = 360px viewport)
+  ctx.setCardSize('compact', { silent: true });
+  win.innerWidth = 1440;
+  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 1404 }, 'poster'), Math.floor((1404 + 16) / (132 + 16))); // 9
+  win.innerWidth = 360;
+  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 336 }, 'poster'), 3); // 3 cols on 360px!
+
+  ctx.setCardSize('standard', { silent: true });
+  win.innerWidth = 1440;
+  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 1404 }, 'poster'), 7);
+  win.innerWidth = 360;
+  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 336 }, 'poster'), 2);
+
+  ctx.setCardSize('large', { silent: true });
+  win.innerWidth = 1440;
+  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 1404 }, 'poster'), 6);
+  win.innerWidth = 390;
+  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 366 }, 'poster'), 2);
+
+  // Render shelf at standard (7 cols -> 35/page), switch inline to compact (9 cols -> 36/page) then large (6 cols -> 36, then test 1260px -> 5 cols -> 35/page)
+  ctx.setCardSize('standard', { silent: true });
+  win.innerWidth = 1440;
+  await ctx.renderLibraries('');
+  assert.equal(formCreates, 1);
+  assert.equal(requestedSizes.at(-1), 35); // round(36/7)*7 = 35
+
+  const shelfSizeSelect = elements.get('f-card-size');
+  assert.ok(shelfSizeSelect, '#f-card-size must render in bookshelf filter bar');
+  shelfSizeSelect.onchange({ target: { value: 'compact' } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(dataset.cardSize, 'compact');
+  assert.equal(storeMap.get('fk115_card_size'), 'compact');
+  assert.equal(requestedSizes.at(-1), 36); // round(36/9)*9 = 36
+  assert.equal(formCreates, 1, 'inline card size switch must partially update grid without recreating #filter-form');
+
+  // Switch a second time to large on 1200px container (5 cols -> round(36/5)*5 = 35)
+  elements.get('library-cards').clientWidth = 1200;
+  shelfSizeSelect.onchange({ target: { value: 'large' } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(dataset.cardSize, 'large');
+  assert.equal(requestedSizes.at(-1), 35);
+  assert.equal(formCreates, 1, 'second consecutive inline switch must still preserve #filter-form');
+});
+
+test('W2B #11 & #23: admin settings handles port locking, hot-swap direct redirect vs proxy notice, and Kobo offline compat + compat host', async () => {
+  const settingsSlice = extractSlice('  // --- Admin Cache & Settings Tab ---', '  // --- Admin Security & API Keys Tab ---');
+
+  function makeSettingsHarness({ settingsResp = {}, loc = { protocol: 'http:', hostname: '127.0.0.1', port: '25600', href: 'http://127.0.0.1:25600/admin?tab=settings' }, portPostHandler, fetchHandler } = {}) {
+    const byId = new Map();
+    const apiCalls = [];
+    const toasts = [];
+    const timers = [];
+    const fetchCalls = [];
+    const locationObj = { ...loc };
+
+    function parseFormControls(formHTML) {
+      const formElements = {};
+      const bySel = new Map();
+      for (const m of formHTML.matchAll(/<input\b([^>]*)>/gi)) {
+        const attrs = m[1];
+        const idMatch = attrs.match(/\bid="([^"]+)"/i);
+        const nameMatch = attrs.match(/\bname="([^"]+)"/i);
+        const valMatch = attrs.match(/\bvalue="([^"]*)"/i);
+        const typeMatch = attrs.match(/\btype="([^"]+)"/i);
+        const ctrl = {
+          id: idMatch ? idMatch[1] : '',
+          name: nameMatch ? nameMatch[1] : '',
+          type: typeMatch ? typeMatch[1] : 'text',
+          value: valMatch ? valMatch[1] : '',
+          checked: /\bchecked\b/i.test(attrs),
+          disabled: /\bdisabled\b/i.test(attrs),
+        };
+        if (ctrl.name) formElements[ctrl.name] = ctrl;
+        if (ctrl.id) {
+          byId.set(ctrl.id, ctrl);
+          bySel.set(`#${ctrl.id}`, ctrl);
+        }
+      }
+      for (const m of formHTML.matchAll(/<button\b([^>]*)>/gi)) {
+        const attrs = m[1];
+        const idMatch = attrs.match(/\bid="([^"]+)"/i);
+        const btn = {
+          id: idMatch ? idMatch[1] : '',
+          disabled: /\bdisabled\b/i.test(attrs),
+          type: /type="submit"/i.test(attrs) ? 'submit' : 'button',
+        };
+        if (btn.id) {
+          byId.set(btn.id, btn);
+          bySel.set(`#${btn.id}`, btn);
+        }
+        if (btn.type === 'submit' && !bySel.has('button[type="submit"]')) {
+          bySel.set('button[type="submit"]', btn);
+        }
+      }
+      return { formElements, bySel };
+    }
+
+    const body = {
+      isConnected: true,
+      _html: '',
+      _forms: new Map(),
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        this._forms.clear();
+        byId.clear();
+        for (const m of this._html.matchAll(/<form\b[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/form>/gi)) {
+          const fid = m[1];
+          const { formElements, bySel } = parseFormControls(m[2]);
+          const form = {
+            id: fid,
+            isConnected: true,
+            elements: formElements,
+            querySelector: (s) => bySel.get(s) || null,
+            onsubmit: null,
+          };
+          this._forms.set(`#${fid}`, form);
+          byId.set(fid, form);
+        }
+        for (const m of this._html.matchAll(/<div\b([^>]*?\sid="([^"]+)"[^>]*)>/gi)) {
+          const el = { id: m[2], hidden: /\bhidden\b/i.test(m[1]), textContent: '' };
+          byId.set(m[2], el);
+        }
+      },
+      querySelector(sel) {
+        if (this._forms.has(sel)) return this._forms.get(sel);
+        if (sel.startsWith('#')) return byId.get(sel.slice(1)) || null;
+        return null;
+      },
+      querySelectorAll: () => [],
+    };
+
+    class FakeFormData {
+      constructor(form) {
+        this._pairs = Object.entries(form.elements || {})
+          .filter(([, el]) => el.type !== 'checkbox' || el.checked)
+          .map(([k, el]) => [k, el.type === 'checkbox' ? 'on' : el.value]);
+      }
+      [Symbol.iterator]() { return this._pairs[Symbol.iterator](); }
+      get(k) { const f = this._pairs.find(([n]) => n === k); return f ? f[1] : null; }
+    }
+
+    const ctx = vm.createContext({
+      Object,
+      Array,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Promise,
+      URLSearchParams,
+      FormData: FakeFormData,
+      navigator: { userAgent: 'Mozilla/5.0' },
+      location: locationObj,
+      document: {
+        getElementById: (id) => byId.get(id) || null,
+      },
+      setTimeout: (fn, ms) => {
+        const entry = { fn, ms, cleared: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimeout: (entry) => { if (entry) entry.cleared = true; },
+      fetch: async (url, opts) => {
+        fetchCalls.push({ url, opts });
+        return fetchHandler ? fetchHandler(url, opts) : { ok: true };
+      },
+      routeSeq: 1,
+      state: { auth: { userId: 'u-admin', isAdmin: true }, taxonomies: { loaded: true } },
+      paintAdminUpdateBanner() {},
+      selfUpdateLayoutLabel: (v) => v,
+      selfUpdateProgressHTML: () => '',
+      isSelfUpdateBusyState: () => false,
+      bytesToMiBInput: (v, d) => String(v ? Number(v) / 1048576 : d),
+      mibInputToBytes: (v) => String(Math.round(Number(v) * 1048576)),
+      fmtMiB: () => '0 MiB',
+      fmtBytes: () => '0 B',
+      fmtTime: () => '-',
+      jumpToSection() {},
+      toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+      esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+      api: async (url, opts = {}) => {
+        apiCalls.push({ url, method: (opts.method || 'GET').toUpperCase(), body: opts.body });
+        if (url === '/admin/api/cache') return { entries: {}, seriesThumbnails: {}, bangumiCovers: {} };
+        if (url === '/admin/api/settings' && !opts.method) return { ...settingsResp };
+        if (url === '/admin/api/diagnostics?limit=80') return { status: {}, events: [] };
+        if (url === '/admin/api/update/status') return { currentVersion: 'v4.1.0' };
+        if (url === '/admin/api/archive-passwords') return { groups: [], totalBindings: 0 };
+        if (url === '/admin/api/system/port' && opts.method === 'POST') {
+          if (portPostHandler) return portPostHandler(opts.body);
+          return { port: opts.body.port, previousPort: Number(settingsResp.listenPort || 25600), restarted: false };
+        }
+        return {};
+      },
+    });
+    vm.runInContext(settingsSlice, ctx);
+    return { ctx, body, byId, apiCalls, toasts, timers, fetchCalls, locationObj };
+  }
+
+  // 1. Managed modes (cli / env / docker / android) lock input & submit with tailored hints
+  for (const [managedBy, expectPattern] of [
+    ['cli', /--port/],
+    ['env', /FK115_PORT/],
+    ['docker', /Docker/],
+    ['android', /手机端设置/],
+  ]) {
+    const h = makeSettingsHarness({
+      settingsResp: { listenPort: '25600', portManagedBy: managedBy, portEditable: 'false' },
+    });
+    await h.ctx.renderAdminSettings(h.body);
+    assert.equal(h.byId.get('admin-listen-port-input').disabled, true, `${managedBy} input must be disabled`);
+    assert.equal(h.byId.get('admin-listen-port-submit').disabled, true, `${managedBy} submit must be disabled`);
+    assert.match(h.body.innerHTML, expectPattern);
+  }
+
+  // 2. Editable mode: 409 PORT_IN_USE surfaces backend message and does NOT redirect
+  const hConflict = makeSettingsHarness({
+    settingsResp: { listenPort: '25600', portManagedBy: '', portEditable: 'true' },
+    portPostHandler: async () => { throw new Error('端口 25601 已被占用，请更换其他端口。'); },
+  });
+  await hConflict.ctx.renderAdminSettings(hConflict.body);
+  hConflict.byId.get('admin-listen-port-input').value = '25601';
+  await hConflict.body.querySelector('#admin-listen-port-form').onsubmit({ preventDefault() {} });
+  assert.equal(hConflict.toasts.at(-1).kind, 'error');
+  assert.match(hConflict.toasts.at(-1).msg, /已被占用/);
+  assert.equal(hConflict.locationObj.href, 'http://127.0.0.1:25600/admin?tab=settings');
+  assert.equal(hConflict.byId.get('admin-listen-port-input').disabled, false);
+
+  // 3. Editable direct mode: probes /health (no-cors) and redirects to new port /admin?tab=settings
+  const hDirect = makeSettingsHarness({
+    settingsResp: { listenPort: '25600', portManagedBy: '', portEditable: 'true' },
+    loc: { protocol: 'http:', hostname: '127.0.0.1', port: '25600', href: 'http://127.0.0.1:25600/admin?tab=settings' },
+  });
+  await hDirect.ctx.renderAdminSettings(hDirect.body);
+  hDirect.byId.get('admin-listen-port-input').value = '25688';
+  await hDirect.body.querySelector('#admin-listen-port-form').onsubmit({ preventDefault() {} });
+  const postCall = hDirect.apiCalls.find((c) => c.url === '/admin/api/system/port');
+  assert.deepEqual(JSON.parse(JSON.stringify(postCall.body)), { port: 25688 });
+  assert.equal(hDirect.byId.get('admin-listen-port-status').hidden, false);
+  assert.match(hDirect.byId.get('admin-listen-port-status').textContent, /25688.*自动跳转/);
+  const probeTimer = hDirect.timers.find((t) => t.ms === 600);
+  assert.ok(probeTimer, 'expected 600ms delay before health probe');
+  probeTimer.fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hDirect.fetchCalls.length, 1);
+  assert.equal(hDirect.fetchCalls[0].url, 'http://127.0.0.1:25688/health');
+  assert.equal(hDirect.fetchCalls[0].opts.mode, 'no-cors');
+  assert.equal(hDirect.locationObj.href, 'http://127.0.0.1:25688/admin?tab=settings');
+
+  // 4. Editable reverse-proxy mode (https default port 443 != 25600): shows proxy guidance, no redirect
+  const hProxy = makeSettingsHarness({
+    settingsResp: { listenPort: '25600', portManagedBy: '', portEditable: 'true' },
+    loc: { protocol: 'https:', hostname: 'manga.example.com', port: '', href: 'https://manga.example.com/admin?tab=settings' },
+  });
+  await hProxy.ctx.renderAdminSettings(hProxy.body);
+  hProxy.byId.get('admin-listen-port-input').value = '25688';
+  await hProxy.body.querySelector('#admin-listen-port-form').onsubmit({ preventDefault() {} });
+  assert.equal(hProxy.locationObj.href, 'https://manga.example.com/admin?tab=settings');
+  assert.match(hProxy.byId.get('admin-listen-port-status').textContent, /25688.*反向代理/);
+  assert.equal(hProxy.byId.get('admin-listen-port-input').disabled, false);
+
+  // 5. #23 Kobo settings: offline compat defaults checked unless 'false', removes (实验), saves kobo_compat_host
+  const hKoboDefault = makeSettingsHarness({
+    settingsResp: { kobo_convert_qps: '1', kobo_cache_max_gib: '5', kobo_upload_max_book_mib: '200', kobo_upload_user_quota_gib: '5' },
+  });
+  await hKoboDefault.ctx.renderAdminSettings(hKoboDefault.body);
+  const koboFormDef = hKoboDefault.body.querySelector('#kobo-settings');
+  assert.equal(koboFormDef.elements.kobo_offline_compat_enabled.checked, true, 'offline compat must default checked when unset');
+  assert.match(hKoboDefault.body.innerHTML, /启用 Kobo 离线兼容模式（默认开启，推荐）/);
+  assert.doesNotMatch(hKoboDefault.body.innerHTML, /启用 Kobo 离线兼容（实验）/);
+  assert.ok(koboFormDef.elements.kobo_compat_host, 'kobo_compat_host input must exist');
+
+  koboFormDef.elements.kobo_compat_host.value = ' https://kb.malpha.cc ';
+  koboFormDef.elements.kobo_offline_compat_enabled.checked = true;
+  await koboFormDef.onsubmit({ preventDefault() {}, currentTarget: koboFormDef });
+  const koboPut = hKoboDefault.apiCalls.find((c) => c.url === '/admin/api/settings' && c.method === 'PUT');
+  assert.equal(koboPut.body.kobo_offline_compat_enabled, true);
+  assert.equal(koboPut.body.kobo_compat_host, 'https://kb.malpha.cc');
+
+  const hKoboFalse = makeSettingsHarness({
+    settingsResp: { kobo_offline_compat_enabled: 'false', kobo_compat_host: 'https://kb.malpha.cc' },
+  });
+  await hKoboFalse.ctx.renderAdminSettings(hKoboFalse.body);
+  const koboFormFalse = hKoboFalse.body.querySelector('#kobo-settings');
+  assert.equal(koboFormFalse.elements.kobo_offline_compat_enabled.checked, false, 'explicit false must remain unchecked');
+  assert.equal(koboFormFalse.elements.kobo_compat_host.value, 'https://kb.malpha.cc');
+});
+
+test('W2B #10: README.md and UI client lists include Koharia (Android), Mihon (Android), and KMReader (iOS / macOS)', () => {
+  const readme = fs.readFileSync(path.join(__dirname, '../README.md'), 'utf8');
+  assert.match(readme, /Koharia（Android）/);
+  assert.match(readme, /Mihon（Android/);
+  assert.match(readme, /KMReader（iOS \/ macOS）/);
+  assert.match(appSource, /Koharia（Android）[\s\S]*Mihon（Android）[\s\S]*KMReader（iOS \/ macOS）/);
+});

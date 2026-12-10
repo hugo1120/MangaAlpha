@@ -214,12 +214,13 @@ function createHomeDOMHarness({
 test('#12 calcHomePosterVisibleCount aligns to full rows across cols 2,3,5,7,8 and N 8,12,18,24 in all three library size regimes', () => {
   const { ctx } = createHomeDOMHarness();
 
-  // Pre-fetch caps
+  // Pre-fetch caps (Math.min(60, Math.max(n + 10, 12)))
   assert.equal(ctx.homePosterFetchSize(0), 0);
-  assert.equal(ctx.homePosterFetchSize(12), 20);
-  assert.equal(ctx.homePosterFetchSize(18), 26);
-  assert.equal(ctx.homePosterFetchSize(36), 44);
-  assert.equal(ctx.homePosterFetchSize(44), 48);
+  assert.equal(ctx.homePosterFetchSize(1), 12);
+  assert.equal(ctx.homePosterFetchSize(12), 22);
+  assert.equal(ctx.homePosterFetchSize(18), 28);
+  assert.equal(ctx.homePosterFetchSize(36), 46);
+  assert.equal(ctx.homePosterFetchSize(55), 60);
   assert.equal(ctx.homeContinueFetchSize(0), 0);
   assert.equal(ctx.homeContinueFetchSize(8), 12);
   assert.equal(ctx.homeContinueFetchSize(30), 32);
@@ -392,10 +393,10 @@ test('#12 renderHome pre-fetches candidates, toggles hidden via ResizeObserver w
         return { content: mkContinue(12), totalElements: 15 };
       }
       if (url.includes('sort=lastModifiedDate,desc')) {
-        return { content: mkSeries(26, 'upd') };
+        return { content: mkSeries(28, 'upd') };
       }
       if (url.includes('sort=createdDate,desc')) {
-        return { content: mkSeries(20, 'add') };
+        return { content: mkSeries(22, 'add') };
       }
       return { content: [] };
     },
@@ -409,20 +410,20 @@ test('#12 renderHome pre-fetches candidates, toggles hidden via ResizeObserver w
 
   await flushMicrotasks();
 
-  // Pre-fetch sizes verified (H2A)
+  // Pre-fetch sizes verified (H2A + #21 card-size headroom)
   assert.ok(h.apiCalls.includes('/admin/api/bookshelf/continue-reading?size=12&merge_bangumi=0'));
-  assert.ok(h.apiCalls.includes('/api/v1/series?sort=lastModifiedDate,desc&size=26'));
-  assert.ok(h.apiCalls.includes('/api/v1/series?sort=createdDate,desc&size=20'));
+  assert.ok(h.apiCalls.includes('/api/v1/series?sort=lastModifiedDate,desc&size=28'));
+  assert.ok(h.apiCalls.includes('/api/v1/series?sort=createdDate,desc&size=22'));
   const initialCallCount = h.apiCalls.length;
 
   const visibleOf = (slotId) => h.doc.getElementById(slotId)._grid.children.filter((c) => !c.hidden).length;
   const hiddenOf = (slotId) => h.doc.getElementById(slotId)._grid.children.filter((c) => c.hidden).length;
 
-  // Initial alignment: poster cols=7 -> updated=21/26, added=14/20; continue cols=3 (truncated 15>8) -> 9/12
+  // Initial alignment: poster cols=7 -> updated=21/28, added=14/22; continue cols=3 (truncated 15>8) -> 9/12
   assert.equal(visibleOf('home-updated'), 21);
-  assert.equal(hiddenOf('home-updated'), 5);
+  assert.equal(hiddenOf('home-updated'), 7);
   assert.equal(visibleOf('home-added'), 14);
-  assert.equal(hiddenOf('home-added'), 6);
+  assert.equal(hiddenOf('home-added'), 8);
   assert.equal(visibleOf('home-continue'), 9);
   assert.equal(hiddenOf('home-continue'), 3);
 

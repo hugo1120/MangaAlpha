@@ -1969,7 +1969,7 @@
                   <a href="https://github.com/xJogger/MangaAlpha/releases/latest" target="_blank" rel="noopener noreferrer" style="color:var(--accent)"><strong>MangaAlpha 官方 Android 客户端 ↗</strong></a>（Android 首选）
                   ${isAndroidUA ? '<span class="badge badge-success">当前客户端</span>' : ''}
                   <div>首次启动时，选「电纸书模式（连接远程服务器）」或「阅读器模式（连接远程服务器）」，填入下方地址并登录，阅读进度、收藏夹和阅读列表随账号同步。要在 Android 设备上运行自己的书库，请选「服务器 + 阅读器模式（本机内嵌服务）」。</div>
-                  <div>第三方 Komga 客户端共用此地址，包括 <a href="https://github.com/Mister-album/Koharia" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Koharia ↗</a> 和装有 Komga 扩展的 <a href="https://mihon.app/" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Mihon ↗</a>。</div>
+                  <div>第三方 Komga 客户端共用此地址，包括 <a href="https://github.com/Mister-album/Koharia" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Koharia（Android）↗</a>、<a href="https://mihon.app/" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Mihon（Android）↗</a>（装有 Komga 扩展）与 KMReader（iOS / macOS）。</div>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center">
                   <div class="code-box" style="flex:1;min-width:0;margin:0">${esc(komgaURL)}</div>

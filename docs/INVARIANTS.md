@@ -58,6 +58,12 @@
 - **破坏后果**：数十万册联合库编辑期间长期独占 SQLite 写锁，拖垮全局阅读进度保存、登录与扫库。
 - **守卫单测**：`TestUnionLargeIncrementalRefreshMatchesSingleTransaction`、`TestUpdateUnionLibraryRenameOnlySkipsRefresh`（`internal/database/union_test.go`）。
 
+### 2.5 启动期单连接迁移 `PRAGMA cache_size` 隔离恢复与异步缩略图 `cleanupOrphans` TOCTOU 防护
+- **隐藏假设**：数据库初始化期的大规模迁移在单连接上临时调大 `PRAGMA cache_size` 加速，完成后必须在放开连接池前将该连接及全池恢复至默认 `defaultSQLiteCacheSizeKB`，防止常规连接长期持有大页缓存；缩略图服务后台异步执行 `cleanupOrphans` 时跳过 `.` 前缀在途临时文件及未满 `orphanMinAge` 的新文件，并与原子写回路径互斥协作避免删掉并发写入中的新封面。
+- **易冲突改动**：在连接池全局 DSN 固化大 `cache_size` 或迁移后忘记恢复原连接 `PRAGMA cache_size`；或在 `cleanupOrphans` 中无年龄门槛/无临时文件豁免地全量清扫缩略图目录。
+- **破坏后果**：低内存 NAS/Android 设备池内连接常驻数百 MB SQLite 页缓存触发 OOM；并发生成封面期间刚落盘或原子重命名前的临时缩略图被异步清理误删引发裂图或 `-race` 竞态。
+- **守卫单测**：`TestOpenSingleConnMigrationCacheSizePoolRestored`（`internal/database/migrations_test.go`）、`TestAsyncCleanupOrphansTOCTOUConcurrency`、`TestMigrateLegacyBangumiCoversConcurrentReadAndAtomicity`（`internal/thumbnail/pillar1_test.go`）。
+
 ---
 
 ## 3. HTTP 缓存键规范化与连接池预算
@@ -86,6 +92,12 @@
 - **破坏后果**：高并发翻页与补封面时出现端口/TLS 握手风暴、双栈网络卡死 20 秒、取消或双组竞态时泄漏协程与连接 FD，或失效凭据在数秒内触发上游风控封禁。
 - **守卫单测**：`TestSafeHTTPClientTransportPoolDefaults`、`TestSafeDialHappyEyeballsBlackholeIPv6FallsBackToIPv4`、`TestDialHappyEyeballsNoGoroutineOrConnLeakOnRaceAndCancel`（`internal/extmeta/pillar2_test.go`）、`TestShared115RangeTransportPoolDefaults`、`TestRemoteReader115DownURLSingleflightReuseNegCacheAndDrain`（`internal/archive/pillar3_test.go`）、`TestBangumiOAuthRefreshFailureCooldownAndPerUserIsolation`（`internal/bangumi/tracker_oauth_test.go`）、`TestManagerEphemeralTestConnectionDoesNotLeakClientsAndUsesExpandedPool`（`internal/webdav/client_test.go`）、`TestPublicBangumiCoverFetcherSharesLiveClientTransportPool`（`internal/app/public_cover_test.go`）。
 
+### 3.5 在线监听端口热切换禁止封死全局 SSE Hub、与 `Shutdown` 互斥且 `RuntimeInfo` 并发安全
+- **隐藏假设**：`POST /admin/api/system/port` 热切换 HTTP 监听器时先试绑新端口并持久化，再优雅关闭旧 `http.Server`；切换过程**严禁调用 `sse.DisconnectAll()`**（否则永久关闭全局 SSE Hub 令新端口无法接收实时事件），整个切换过程必须与 `App.Shutdown()` 共享互斥锁以防监听 FD 泄漏，且 `Server.RuntimeInfo()` 必须线程安全可读。受 `--port`/`FK115_PORT`/Docker/Android 托管的部署模式必须拒绝热切换。
+- **易冲突改动**：复用 `Shutdown` 路径直接调用 `sse.DisconnectAll()`，跳过 `Shutdown` 互斥锁，或在 `httpserver` 读写 `RuntimeInfo` 字段时不加同步保护。
+- **破坏后果**：热切新端口后所有新旧 SSE 客户端永久断联；热切换与退出并发竞态时残留监听端口或触发 `-race` 数据竞争；托管模式误改监听端口导致容器或外部映射失联。
+- **守卫单测**：`TestPortHotSwapSuccessSSEAndPersistence`、`TestPortHotSwapPortInUseAndInvalidPort`、`TestPortHotSwapManagedLocking`、`TestPortHotSwapConcurrentWithShutdownNoListenerLeak`（`internal/app/port_hotswap_test.go`）。
+
 ---
 
 ## 4. 联合库（OverlayFS）状态一致性
@@ -113,10 +125,10 @@
 ## 5. 零隐式拆包与归档容错语义
 
 ### 5.1 扫库、刮削、浏览、Kobo `library/sync` 与 `HEAD /download` 严禁拆包或转码
-- **隐藏假设**：Kobo 同步清单（`kobo_sync.go`）与 `HEAD /kobo/{token}/v1/books/{id}/download` 只返回已缓存元数据/页映射或按需头信息，绝不调用 `EnqueueComics` 隐式触发整包 KePub 转码；标准/KOReader OPDS 冷书详情同样不得同步阻塞拆包。
-- **易冲突改动**：在 `koboSync` 中自动 `EnqueueComics` 预热整批书单，或在 `HEAD` 探测请求里复用 `GET` 转换逻辑。
+- **隐藏假设**：Kobo 同步清单（`kobo_sync.go`）与 `HEAD /kobo/{token}/v1/books/{id}/download` 只返回已缓存元数据/页映射或按需头信息，`DownloadUrls.Size` 仅通过 `os.Stat` 读取已落盘的本地缓存文件（未缓存时填 `0` 或已知原文件大小），绝不调用 `EnqueueComics` 隐式触发整包 KePub 转码；标准/KOReader OPDS 冷书详情同样不得同步阻塞拆包。
+- **易冲突改动**：在 `koboSync` 中自动 `EnqueueComics` 预热整批书单，在构造 `DownloadUrls.Size` 时触发归档转码或远程 `Range` 读取，或在 `HEAD` 探测请求里复用 `GET` 转换逻辑。
 - **破坏后果**：用户勾选一个百本收藏夹同步 Kobo 或客户端批量 `HEAD` 时，瞬间打爆 115 / WebDAV 限速并耗尽磁盘与 CPU。
-- **守卫单测**：`TestInvariantReadOnlyEndpointsNeverBumpShelfCatalog`、`TestInvariantSourceChokePoints`（`internal/httpserver/invariants_gate_test.go`）、`TestW2AKoboSyncZeroImplicitUnpackAndHeadNoConvert`、`TestW2AOPDSRemoteColdDetailAndBoundedDetachedIndex`（`internal/httpserver/v40_w2a_test.go`）。
+- **守卫单测**：`TestInvariantReadOnlyEndpointsNeverBumpShelfCatalog`、`TestInvariantSourceChokePoints`（`internal/httpserver/invariants_gate_test.go`）、`TestW2AKoboSyncZeroImplicitUnpackAndHeadNoConvert`、`TestW2AOPDSRemoteColdDetailAndBoundedDetachedIndex`（`internal/httpserver/v40_w2a_test.go`）、`TestKoboMetadataFieldsCachedKepubSizeZeroImplicitUnpackAndSecondTimestamps`（`internal/httpserver/kobo_test.go`）。
 
 ### 5.2 OPDS `?convert=jpeg` 必须校验 40M 像素上限与并发信号量
 - **隐藏假设**：`convertImageToJPEG`（`internal/httpserver/opds.go`）在解码整图前先用 `image.DecodeConfig` 拦截超过 `maxResamplePixels`（`40,000,000` 像素，16-bit PNG 减半）或宽高 `> 65535` 的像素炸弹，并复用 `lowBandwidthWorkers` 限制并发解码，同时将透明 PNG 合成到白底。
@@ -130,15 +142,24 @@
 - **破坏后果**：网络抖动或快速滑页取消请求时，前端误弹窗提示“压缩包损坏/密码错误”、缓存脏占位图，或持续刷爆诊断 `ERROR` 日志。
 - **守卫单测**：`TestArchiveTransportAndCancelErrorsPreserved`、`TestIsTransportOrContextErrorRecognizesWebDAVAndRemoteIO`（`internal/archive/pillar3_test.go`）、`TestW2AArchiveErrorCancelAndTimeoutPrecedence`、`TestW2AThumbnailCanceledContextNoPlaceholderNoErrorLog`（`internal/httpserver/v40_w2a_test.go`）、`TestWebDAVCanceledContextSuppressesErrorDiagnostic`（`internal/webdav/client_test.go`）。
 
+### 5.4 Kobo FAT32 短 ID、`v4.0 -> v4.1` 迁移、缩略图 JPEG 规范与 Token 日志脱敏
+- **隐藏假设**：
+  - 新建与升级后的 Kobo 设备使用 FAT32 安全的无冒号 32 位十六进制短 ID（存入 `kobo_item_aliases` 按需分配，重置设备或全量同步时**严禁清空 `kobo_item_aliases`**），且 `koboLookup` 永久向后兼容旧版 `comic:*` / `upload:*` ID。
+  - `v4.0 -> v4.1` 幂等迁移通过标记键一次性将 `kobo_offline_compat_enabled` 升级为默认 `"true"`（保留管理员升级后的显式 `"false"` 选择），并为存量设备保留 `id_format_version = 1`（迁移期零急切全表扫描，按需分配别名并在增量同步遇到旧版游标时平滑降级为墓碑迁移/全量重同步）。
+  - `DownloadUrls.Size` 仅 `os.Stat` 已缓存 KePub 文件零隐式拆包；`koboThumbnail` 三分支（缓存封面、按需读取、回退图）必须统一输出合法 JPEG 且走 40M 像素炸弹守卫；HTTP 访问日志对 `/kobo/{token}/*` 路径中的设备令牌实施强制脱敏。
+- **易冲突改动**：在设备重置时 `DELETE FROM kobo_item_aliases`、移除 `koboLookup` 对 `comic:/upload:` 的兼容、每次启动无条件重置 `kobo_offline_compat_enabled`、`koboThumbnail` 透传 WebP/PNG 原字节，或在中间件日志直接打印原始 `/kobo/{token}` URL。
+- **破坏后果**：Kobo 机身 FAT32 分区拒绝含冒号文件名、既有书架丢失阅读进度映射或出现重复条目、非 JPEG 封面在 Kobo 固件显示空白、或日志泄露个人 Kobo 同步凭据。
+- **守卫单测**：`TestKoboShortAliasIDsAndLegacyV1ToV2Migration`、`TestKoboSyncDegradesIncompatibleTokensToFullSync`、`TestKoboMetadataFieldsCachedKepubSizeZeroImplicitUnpackAndSecondTimestamps`、`TestKoboThumbnailAllBranchesOutputJPEG`（`internal/httpserver/kobo_test.go`）、`TestKoboV41MigrationOfflineCompatDefaultOnOnce`、`TestKoboV41MigrationDeviceFormatVersionAndAliases`（`internal/database/kobo_v41_migration_test.go`）、`TestRequestLoggerRedactsKoboToken`（`internal/httpserver/access_log_test.go`）、`TestW2AKoboSyncZeroImplicitUnpackAndHeadNoConvert`（`internal/httpserver/v40_w2a_test.go`）。
+
 ---
 
 ## 6. 前端模块化、阅读器与 Android 桥接契约
 
-### 6.1 模块化 `static/ui/src/*.js` 单文件上限 `<= 3500` 行且禁止恢复单体 `app.js`
-- **隐藏假设**：书架与管理后台 SPA 拆分为按字典序拼接的 `internal/httpserver/static/ui/src/*.js` 模块（服务端仅在 `src/` 缺失时保留旧回退逻辑），每个模块严格不超过 `3500` 行，且仓库内不允许重新提交单体 `static/ui/app.js`。
-- **易冲突改动**：把新页面全部堆进单个模块突破 `3500` 行，或直接生成并提交 `internal/httpserver/static/ui/app.js`。
-- **破坏后果**：恢复巨型单体文件导致审查困难、上下文退化与打包一致性漂移。
-- **守卫单测**：`TestInvariantSourceChokePoints`（`internal/httpserver/invariants_gate_test.go`）、`scripts/ui-bundle.cjs --check`、`scripts/v40-w2b-ui.test.cjs`。
+### 6.1 模块化 `static/ui/src/*.js` 双层行数契约与前端 ES 兼容禁令
+- **隐藏假设**：书架与管理后台 SPA 拆分为按字典序拼接的 6~8 个 `internal/httpserver/static/ui/src/*.js` 模块（服务端仅在 `src/` 缺失时保留旧回退逻辑），实行双层行数契约——架构硬上限单文件 `<= 3500` 行，模块均衡门禁单文件严格保持 `1200..3000` 行，且仓库内不允许重新提交单体 `static/ui/app.js`。此外，SPA（`static/ui/src/*.js`）与电纸书壳（`static/eink/eink.js`）源码**严禁直接调用未降级的 `Object.hasOwn`、`Object.groupBy` 与 `AbortSignal.any`**，确保老旧浏览器、电纸书与 Android WebView 零运行时崩溃。
+- **易冲突改动**：把新页面/设置项无节制堆进单个已接近 3000 行的模块（如 `50-*`）突破均衡门禁或 `3500` 行硬上限，直接生成并提交 `internal/httpserver/static/ui/app.js`，或在 SPA / `/eink` 中随手使用 `Object.hasOwn` / `Object.groupBy` / `AbortSignal.any`。
+- **破坏后果**：恢复巨型单体文件导致审查困难、上下文退化与打包一致性漂移；在 Chromium 115 / 旧版 Safari / 墨水屏 WebView 上触发 `TypeError` 白屏。
+- **守卫单测**：`TestInvariantSourceChokePoints`（`internal/httpserver/invariants_gate_test.go`）、`scripts/ui-bundle.cjs --check`、`scripts/v40-w2b-ui.test.cjs`、`scripts/invariants-gate.test.cjs`。
 
 ### 6.2 后台轮询必须统一绑定 `routeSeq` 与 `pollInFlight`
 - **隐藏假设**：所有定时轮询（任务进度、更新横幅、Agent 授权、自更新）均通过 `schedulePoll` / `stopPolling` 统一管理，携带当前 `routeSeq` 与 `pollInFlight` 互斥标记，且只在存在活跃任务与页面前台可见时触发。
@@ -170,15 +191,16 @@
 - **破坏后果**：从 Android 原生阅读器返回书架首页时，原生脚本与 SPA 同步钩子双跑发两遍请求甚至互相覆盖 DOM。
 - **守卫单测**：`ReaderReturnScriptTest`（`android/app/src/test/.../ReaderReturnScriptTest.java`）、`scripts/invariants-gate.test.cjs`。
 
-### 6.7 漫画滤镜烘焙缓存键、单 WebGL2 上下文与省流缓存失效
+### 6.7 漫画滤镜烘焙缓存键、单 WebGL2 上下文、移动兼容与省流缓存失效
 - **隐藏假设**：
   - 页图滤镜烘焙结果的浏览器缓存键严格为 `(inputSrc, filterSignature, targetWidth, targetHeight)`；`filterSignature` 只包含会改变像素的 `mangaFilter` 子模块与基础 CSS（`brightness/contrast/saturate/hue/sepia/grayscale/invert`）**启用值**，`rgba` 仅是 DOM 覆盖层，必须排除，禁用中的子模块也不得进入签名。LRU 上限为 `120`，淘汰/清空时必须释放未被 pin 的 `URL.revokeObjectURL`（pinned 项延迟到 `unpinUrl` 归零且不再缓存）。
-  - 进程内只允许存在一个离屏 WebGL2 上下文（`web/reader/host/WebGLFilterRenderer.ts`），所有烘焙请求进入串行优先级队列；超过 `MAX_TEXTURE_SIZE` 安全上限（`min(max, 2048)`）时按目标空间分块，源侧保留 `16px` 重叠 + 插值核支撑后精确裁回，禁止出现拼缝；启用 USM 锐化时目标侧重叠必须至少为 `sharpenRadius + 1`（半径可达 6px），否则跨 tile 卷积边缘会丢失。上下文丢失/恢复与任何 GPU 失败必须降级到 Canvas2D 渐进缩放路径，不得让页面空图；Canvas2D 降级必须实现与 GPU 同 sigma 的可分离高斯去网、按 alpha 加权的透明边缘保护，且 `ensureGL` 允许最多 2 次瞬态重试后再永久降级。GLSL 空间卷积（缩放、去网、锐化）统一使用预乘 alpha 采样并安全反预乘，不透明像素必须与旧实现逐通道一致；WebP 编码质量固定 `0.96`。
+  - 进程内只允许存在一个离屏 WebGL2 上下文（`web/reader/host/WebGLFilterRenderer.ts`），所有烘焙请求进入串行优先级队列；超过 `MAX_TEXTURE_SIZE` 安全上限（`min(max, 2048)`）时按目标空间分块，源侧保留 `16px` 重叠 + 插值核支撑后精确裁回，禁止出现拼缝；启用 USM 锐化时目标侧重叠必须至少为 `sharpenRadius + 1`（半径可达 6px），否则跨 tile 卷积边缘会丢失。临时 2D Canvas 释放必须通过 `releaseCanvas` 将宽高归零并及时解除引用；WebGL2 `contextLost` 最多允许 **6 次** 瞬态恢复重试后再永久降级到 Canvas2D，避免浏览器短暂回收上下文导致整场阅读永久失去 GPU 加速；Canvas2D 降级必须实现与 GPU 同 sigma 的可分离高斯去网、**1D 可分离 USM（`applyCpuUnsharpMask`，响应 `AbortSignal`）** 与按 alpha 加权的透明边缘保护。GLSL 空间卷积（缩放、去网、锐化）统一使用预乘 alpha 采样并安全反预乘，不透明像素必须与旧实现逐通道一致；WebP 编码质量固定 `0.96`。
   - 取图必须复用 `requestManager.requestImage`（`ImageSingleflight`），最终 URL 必须经 `useReaderPageURL`；`blob:`/`data:` 源仅允许本地 `Image` 解码，严禁绕过省流与 `?u=<userId>` 缓存隔离。`KomgaHostBridge.subscribeLowBandwidthInvalidation` 触发时必须同时清空全部烘焙缓存并中止在途烘焙。
-  - 烘焙目标尺寸一律受 `MAX_TARGET_DIMENSION = 8192` 与 `MAX_TARGET_PIXELS = 32_000_000` 约束：即使 `antiMoire.enabled === false` 也先以 `sourceWidth × sourceHeight` 为起点再套用维度/像素上限（防止 1200×60000 长条仅开色阶时 OOM）。CSS 布局严格对齐上游 `getReaderImageStyling` / `shouldApplyReaderWidth`：`readerWidth` 仅在 `enabled && (WIDTH || SCREEN)` 时生效且不被 `shouldStretchPage` 覆盖，双页槽位宽度减半，纵向连续模式同样遵守 `WIDTH/HEIGHT/SCREEN/ORIGINAL`。`!shouldStretchPage` 或 `dotKeep` 时目标尺寸经 `roundTo8` 后必须再次夹紧到 `sourceWidth/sourceHeight` 以内（源小于 8px 时保留 `max(1, source)`）。
-  - 烘焙 blob URL 使用 `pinnedUrls` 引用计数：当前 `<img>` 正在展示的 `blob:` 计入 pin，LRU 淘汰必须跳过 pinned 项；`clearReaderImageFilterCache`（省流切换）只标记逐出，待组件切换 `src` 并 `unpinUrl` 归零后才 `URL.revokeObjectURL`，避免长条漫滚动时吊销屏幕内图像。首次烘焙未就绪或失败期间必须保留基础 CSS `brightness/contrast/saturate/hue/sepia/grayscale/invert`，仅当 `bakedSrc` 真实存在时才关闭 CSS filter；失败路径最多短退避重试 2 次。
+  - 烘焙目标尺寸一律受 `MAX_TARGET_DIMENSION = 8192` 与 `MAX_TARGET_PIXELS = 32_000_000` 约束，DPR 上限提升至 **`3.0`** 并保持精确整数纵横比（防止 3x 旗舰手机二次缩放发虚）：即使 `antiMoire.enabled === false` 也先以 `sourceWidth × sourceHeight` 为起点再套用维度/像素上限（防止 1200×60000 长条仅开色阶时 OOM）。CSS 布局严格对齐上游 `getReaderImageStyling` / `shouldApplyReaderWidth`：`readerWidth` 仅在 `enabled && (WIDTH || SCREEN)` 时生效且不被 `shouldStretchPage` 覆盖，双页槽位宽度减半，纵向连续模式同样遵守 `WIDTH/HEIGHT/SCREEN/ORIGINAL`。`!shouldStretchPage` 或 `dotKeep` 时目标尺寸经 `roundTo8` 后必须再次夹紧到 `sourceWidth/sourceHeight` 以内（源小于 8px 时保留 `max(1, source)`）。
+  - 烘焙 blob URL 使用 `pinnedUrls` 引用计数：当前 `<img>` 正在展示的 `blob:` 计入 pin，LRU 淘汰必须跳过 pinned 项；`clearReaderImageFilterCache`（省流切换）只标记逐出，待组件切换 `src` 并 `unpinUrl` 归零后才 `URL.revokeObjectURL`，避免长条漫滚动时吊销屏幕内图像。首次烘焙未就绪或失败期间必须保留基础 CSS `brightness/contrast/saturate/hue/sepia/grayscale/invert`，仅当 `bakedSrc` 真实存在时才关闭 CSS filter；失败路径最多短退避重试 2 次。翻页切换新图时以 **`0ms`** 立即进入烘焙（同页拖动滑块保留 `75ms` 防抖）；双指缩放 **`>= 1.15`** 且处于无变色滤镜阶段时自动回切高分辨率原图并避免重复视口触发。
   - 色彩公式必须与 NeeView `HsvEffect.fx` / `ColorSelectEffect.fx` 在 GPU 与 CPU 两端逐通道一致：HSV 正向调节为 `hsv.y + (1-hsv.y)*saturation*hsv.y` 与 `hsv.z + (1-hsv.z)*value*hsv.z`（负值仍 `hsv*(1+s)`）；`colorSelect.curve` 持久化为 `1..20`（默认 10）表示 `0.01..0.20`，两端必须除以 `100.0`；GLSL 的色相旋转必须按 CPU 行向量做 `dot(c, row)`，禁止直接以行主序填充 `mat3`（那会变成 `M^T`）。
   - `customFilter`（含 `mangaFilter`）已迁入 `IReaderSettingsManga` 的按系列作用域：窗口快速开关与滤镜面板默认写当前系列，只有显式「设为全局默认」才写全局元数据，「恢复跟随全局」删除系列键后回落到全局默认；全局设置页只是默认值编辑器，不得把系列改动隐式提升为全局。
-- **易冲突改动**：把 `rgba` 或未启用参数放入缓存键导致无意义重烘焙/命中错误缓存；为每页/每次渲染新建 WebGL 上下文；分块渲染不做重叠裁切；滤镜取图直接 `fetch(originalSrc)` 绕过 `useReaderPageURL`/`ImageSingleflight`；省流切换后只换 URL 而不清缓存与在途请求；在仍有 `<img>` 展示时直接 `revokeObjectURL`。
-- **破坏后果**：拖动滑块产生缓存风暴或显示旧滤镜像素；GPU 上下文耗尽导致阅读器崩溃；分块接缝出现亮线/错位；翻页双倍流量或 `low_bw=1` 后仍显示高流量旧图；去网关闭时仍强行放大造成模糊与内存膨胀；长条漫滚动时当前页 blob 被吊销成裂图。
-- **守卫单测**：`scripts/reader-filter.test.cjs`（Level 公式、`sanitizeMangaFilter` 边界、`hasActiveAdvancedFilter` 快路径、签名稳定性、预设合法性、`computeTargetFilterSize` 全模式矩阵与 8192/32M 预算、HSV/ColorSelect/色相矩阵对拍、GLSL 预乘与锐化 overlap 静态门禁）、`scripts/invariants-gate.test.cjs`（静态校验 `ReaderImageFilterService.ts` 复用 `requestManager.requestImage` 与 `subscribeLowBandwidthInvalidation`，且禁止绕过页图 URL 的裸 `fetch('/api/v1/books/`）、`web/reader/progress.e2e.py`（`manga_filters_moire_levels_and_per_series_scope`）。
+  - 网页阅读器兼容契约：`web/reader/host/reader-compat-polyfill.js` 必须保持严格 **`< 1.8 KB`**，由 `apply-host.py` 同步内联至 `index.html` `<head>` 先于任何 ES 模块执行，所有挂载到原型/构造函数上的 ES2023/ES2024 垫片均须不可枚举（零 `for..in` 污染，不注入 `Map.groupBy`）；Vite 构建目标固定为 `['es2022', 'chrome95', 'safari15.4']`，且 `KomgaHostBridge.ts` 禁止直调 `Object.hasOwn`。
+- **易冲突改动**：把 `rgba` 或未启用参数放入缓存键导致无意义重烘焙/命中错误缓存；为每页/每次渲染新建 WebGL 上下文；分块渲染不做重叠裁切；遗漏 `releaseCanvas` 归零、将 `contextLost` 重试改回 1~2 次或退回 O(r²) 2D USM；把翻页烘焙纳入滑块防抖或在双指放大后仍展示低分辨率去网图；滤镜取图直接 `fetch(originalSrc)` 绕过 `useReaderPageURL`/`ImageSingleflight`；省流切换后只换 URL 而不清缓存与在途请求；在仍有 `<img>` 展示时直接 `revokeObjectURL`；将阅读器兼容垫片移出 `<head>`、突破 `1.8 KB` 或使用可枚举赋值污染原型。
+- **破坏后果**：拖动滑块产生缓存风暴或显示旧滤镜像素；GPU 上下文耗尽或被短暂回收后永久回退 CPU；3x 旗舰屏二次缩放发虚或双指放大糊图；临时 Canvas 堆积 OOM；分块接缝出现亮线/错位；翻页卡顿或双倍流量、`low_bw=1` 后仍显示高流量旧图；长条漫滚动时当前页 blob 被吊销成裂图；旧版 Chromium 115 / WebView 启动即白屏。
+- **守卫单测**：`scripts/reader-filter.test.cjs`（Level 公式、`sanitizeMangaFilter` 边界、`hasActiveAdvancedFilter` 快路径、签名稳定性、预设合法性、`computeTargetFilterSize` 全模式矩阵与 3x DPR/8192/32M 预算、HSV/ColorSelect/色相矩阵对拍、GLSL 预乘与锐化 overlap 静态门禁、0ms 翻页 vs 75ms 滑块防抖、双指缩放 `>= 1.15` 原图回切、`releaseCanvas` 归零、WebGL2 `contextLost` 6 次自愈、1D 可分离 USM 与 `AbortSignal`、`< 1.8 KB` 内联 `<head>` Polyfill 与无 `for..in` 污染校验）、`scripts/invariants-gate.test.cjs`（静态校验 `ReaderImageFilterService.ts` 复用 `requestManager.requestImage` 与 `subscribeLowBandwidthInvalidation`，禁止绕过页图 URL 的裸 `fetch('/api/v1/books/`，以及禁止 SPA/`eink.js` 直调未降级 ES2022+ 静态 API）、`web/reader/progress.e2e.py`（`manga_filters_moire_levels_and_per_series_scope`）。

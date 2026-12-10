@@ -997,7 +997,7 @@
                 : coverThumbURL('books', bookID);
             }
             if (!active()) return;
-            if (Object.hasOwn(res, 'customCoverUrl')) urlInput.value = rawBookMeta.customCoverUrl || '';
+            if (Object.prototype.hasOwnProperty.call(res, 'customCoverUrl')) urlInput.value = rawBookMeta.customCoverUrl || '';
             paint();
             toast(message);
           } catch (err) {

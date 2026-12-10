@@ -163,3 +163,29 @@ test('invariant: reader image filter bakes reuse page singleflight and low-bandw
     );
   }
 });
+
+test('invariant: SPA and e-ink sources forbid unpolyfilled Object.hasOwn, Object.groupBy, and AbortSignal.any', () => {
+  const forbiddenPatterns = [
+    /\bObject\.hasOwn\b/,
+    /\bObject\.groupBy\b/,
+    /\bAbortSignal\.any\b/,
+  ];
+  const modules = readUIModules();
+  for (const mod of modules) {
+    for (const pattern of forbiddenPatterns) {
+      assert.equal(
+        pattern.test(mod.content),
+        false,
+        `${mod.name} must not call unpolyfilled ${pattern}`
+      );
+    }
+  }
+  const einkContent = fs.readFileSync(EINK_JS, 'utf8');
+  for (const pattern of forbiddenPatterns) {
+    assert.equal(
+      pattern.test(einkContent),
+      false,
+      `eink.js must not call unpolyfilled ${pattern}`
+    );
+  }
+});

@@ -215,7 +215,7 @@
   function homePosterFetchSize(targetSize) {
     const n = Math.max(0, Math.floor(Number(targetSize) || 0));
     if (n <= 0) return 0;
-    return Math.min(48, n + 8);
+    return Math.min(60, Math.max(n + 10, 12));
   }
 
   function homeContinueFetchSize(targetSize) {
@@ -255,8 +255,14 @@
       if (narrow) return 1;
       return Math.max(1, Math.floor((width + 14) / (290 + 14)));
     }
-    const minCol = narrow ? 132 : 164;
-    const gap = narrow ? 12 : 16;
+    const rawCardSize = typeof getCardSize === 'function'
+      ? getCardSize()
+      : ((typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset && document.documentElement.dataset.cardSize) || 'standard');
+    const cardSize = rawCardSize === 'compact' || rawCardSize === 'large' ? rawCardSize : 'standard';
+    const minCol = cardSize === 'compact'
+      ? (narrow ? 104 : 132)
+      : (cardSize === 'large' ? (narrow ? 164 : 212) : (narrow ? 132 : 164));
+    const gap = narrow ? (cardSize === 'compact' ? 10 : 12) : 16;
     return Math.max(1, Math.floor((width + gap) / (minCol + gap)));
   }
 
@@ -473,6 +479,11 @@
       && ((state.auth && state.auth.userId) || '') === shelfUserId
       && (!silent || ((location.pathname || '') === startPathname && (location.search || '') === startSearch));
     const prevAdvOpen = silent ? Boolean(document.getElementById('filter-advanced-panel') && !document.getElementById('filter-advanced-panel').hidden) : false;
+    const autoExpandAdv = !silent
+      && displayPref('shelfExpandAdvanced') === true
+      && (typeof window !== 'undefined' && Number(window.innerWidth || 0) > 780);
+    const shouldOpenAdv = prevAdvOpen || autoExpandAdv;
+    const currentCardSize = typeof getCardSize === 'function' ? getCardSize() : 'standard';
     const prevSelectSnapshots = silent ? new Map() : null;
     if (silent) {
       ['f-genre', 'f-tag', 'f-pub'].forEach((id) => {
@@ -791,12 +802,21 @@
                   <option value="lastModifiedDate,desc" ${sort === 'lastModifiedDate,desc' ? 'selected' : ''}>最近更新</option>
                   <option value="createdDate,desc" ${sort === 'createdDate,desc' ? 'selected' : ''}>最新入库</option>
                   <option value="metadata.titleSort,asc" ${sort === 'metadata.titleSort,asc' ? 'selected' : ''}>标题 A-Z</option>
+                  <option value="metadata.titleSort,desc" ${sort === 'metadata.titleSort,desc' ? 'selected' : ''}>标题 Z-A</option>
                   <option value="bgmRank,asc" ${sort === 'bgmRank,asc' ? 'selected' : ''}>Bangumi 排名</option>
                   <option value="bgmScore,desc" ${sort === 'bgmScore,desc' ? 'selected' : ''}>Bangumi 评分</option>
                   <option value="random" ${isRandomSort ? 'selected' : ''}>随机漫游</option>
                 </select>
               </label>
-              <button type="button" class="btn filter-adv-toggle${advActiveCount > 0 ? ' filter-adv-active' : ''}" id="f-adv-toggle" aria-expanded="false" aria-controls="filter-advanced-panel">${advActiveCount > 0 ? `高级筛选 (${advActiveCount}) ▾` : '高级筛选 ▾'}</button>
+              <label class="filter-field filter-field-size">
+                <span class="visually-hidden">卡片大小</span>
+                <select id="f-card-size" aria-label="封面卡片大小" data-card-size-select title="封面卡片大小（仅当前浏览器）">
+                  <option value="compact" ${currentCardSize === 'compact' ? 'selected' : ''}>紧凑卡片</option>
+                  <option value="standard" ${currentCardSize === 'standard' ? 'selected' : ''}>标准卡片</option>
+                  <option value="large" ${currentCardSize === 'large' ? 'selected' : ''}>宽松卡片</option>
+                </select>
+              </label>
+              <button type="button" class="btn filter-adv-toggle${advActiveCount > 0 ? ' filter-adv-active' : ''}" id="f-adv-toggle" aria-expanded="${shouldOpenAdv ? 'true' : 'false'}" aria-controls="filter-advanced-panel">${advActiveCount > 0 ? `高级筛选 (${advActiveCount}) ${shouldOpenAdv ? '▴' : '▾'}` : `高级筛选 ${shouldOpenAdv ? '▴' : '▾'}`}</button>
               <div class="filter-actions">
                 <button type="submit" class="btn btn-primary" id="f-apply">筛选</button>
                 <button type="button" class="btn" id="f-reset">重置</button>
@@ -812,7 +832,7 @@
                 </span>
               </label>
             </div>
-            <div class="filter-advanced" id="filter-advanced-panel" hidden>
+            <div class="filter-advanced" id="filter-advanced-panel"${shouldOpenAdv ? '' : ' hidden'}>
               <div class="filter-grid">
                 <label class="filter-field">
                   <span class="filter-label">阅读</span>
@@ -966,7 +986,7 @@
         const advToggle = document.getElementById('f-adv-toggle');
         const advPanel = document.getElementById('filter-advanced-panel');
         if (advToggle && advPanel) {
-          if (prevAdvOpen) {
+          if (shouldOpenAdv) {
             advPanel.hidden = false;
             advToggle.setAttribute('aria-expanded', 'true');
             advToggle.textContent = advActiveCount > 0 ? `高级筛选 (${advActiveCount}) ▴` : '高级筛选 ▴';
@@ -994,6 +1014,28 @@
           const select = document.getElementById(id);
           if (select) select.onchange = applyFilters;
         });
+        const cardSizeSelect = document.getElementById('f-card-size');
+        if (cardSizeSelect) {
+          cardSizeSelect.onchange = (e) => {
+            const nextSize = e.target.value;
+            if (typeof setCardSize === 'function') {
+              setCardSize(nextSize);
+            } else {
+              try { localStorage.setItem('fk115_card_size', nextSize); } catch (_) {}
+              const root = typeof document !== 'undefined' ? document.documentElement : null;
+              if (root && root.dataset) {
+                if (nextSize === 'standard') delete root.dataset.cardSize;
+                else root.dataset.cardSize = nextSize;
+              }
+            }
+            if (seq === routeSeq && state.shelfView) {
+              const nextAligned = alignedGridPageSize(displayPref('shelfPageSize'), gridColumns());
+              if (nextAligned !== state.shelfView.size) {
+                void renderLibraries(libraryID, { silent: true, resize: true });
+              }
+            }
+          };
+        }
         const mergeToggle = document.getElementById('f-merge-bgm');
         if (mergeToggle) {
           mergeToggle.onchange = (e) => {
@@ -1001,7 +1043,7 @@
             navigate(buildURL({}), true);
           };
         }
-        if (hasCachedTaxonomies() || prevAdvOpen || Boolean(genre || tag || publisher)) {
+        if (hasCachedTaxonomies() || shouldOpenAdv || Boolean(genre || tag || publisher)) {
           void loadTaxonomies();
         }
         content.querySelectorAll('[data-filter-clear]').forEach((button) => {

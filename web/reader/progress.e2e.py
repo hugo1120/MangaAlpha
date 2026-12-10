@@ -2561,6 +2561,21 @@ def bubble_magnifier_interactions_and_modes(fixture):
                 "webUI_pageScaleMode": None,
                 "webUI_shouldUseAutoWebtoonMode": "false",
             })
+            # The webtoon segment leaves page 3 dirty; its pagehide keepalive
+            # progress PATCH can land after the explicit page 4 write below and
+            # win the resume race. Leave the reader first, wait for that flush to
+            # settle on the server, then write page 4 deterministically.
+            page.goto("about:blank")
+            deadline = time.monotonic() + 5
+            settled_page = None
+            stable = 0
+            while time.monotonic() < deadline:
+                current_page = fixture.call("GET", fixture.progress(book))["page"]
+                stable = stable + 1 if current_page == settled_page else 0
+                settled_page = current_page
+                if stable >= 2:
+                    break
+                page.wait_for_timeout(100)
             fixture.call("PATCH", fixture.progress(book), {"page": 4, "completed": False})
             page.set_viewport_size({"width": 360, "height": 640})
             page.emulate_media(reduced_motion="reduce")

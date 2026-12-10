@@ -30,9 +30,10 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
+import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
+import io.github.xjogger.fakekomga115.shell.EinkDeviceProbe;
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
 import io.github.xjogger.fakekomga115.updater.GitHubApkUpdater;
@@ -73,6 +74,10 @@ public final class SettingsActivity extends Activity {
     private EditText remoteInput;
     private LinearLayout serviceCard;
     private LinearLayout lanCard;
+    private LinearLayout einkProbeCard;
+    private TextView einkProbeStatusView;
+    private Button markEinkBaselineBtn;
+    private Button reportEinkProbeBtn;
     private Switch webReaderSwitch;
     private TextView readerStatus;
     private ReaderPreferences.Session preferenceSession;
@@ -99,6 +104,7 @@ public final class SettingsActivity extends Activity {
     private final AtomicInteger diagSeq = new AtomicInteger();
     private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService preferenceExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService probeExecutor = Executors.newSingleThreadExecutor();
     private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> applyMode();
 
     private ReaderService.LocalBinder service;
@@ -112,7 +118,9 @@ public final class SettingsActivity extends Activity {
     private String updateLatestVersion = "";
     private String updateAssetUrl = "";
     private File pendingInstallApk;
+    private File activeInstallApk;
     private boolean pendingDownloadAfterPerm;
+    private boolean probeBusy;
 
     private final ReaderService.Observer observer = (instance, message) -> {
         refreshUi();
@@ -208,6 +216,38 @@ public final class SettingsActivity extends Activity {
         readerStatus.setPadding(0, dp(6), 0, 0);
         preferenceCard.addView(readerStatus);
         container.addView(preferenceCard);
+
+        // Card 1.25: E-Ink Hardware Probe (no ADB / no Root, visible only in e-ink mode)
+        einkProbeCard = makeCard(cardColor);
+        einkProbeCard.addView(makeSectionTitle("墨水屏硬件探测（免 ADB）", textColor));
+        TextView einkProbeDesc = new TextView(this);
+        einkProbeDesc.setText("用于排查或适配水波纹翻页与硬件全刷。可先点击「记录基线」，切到系统内置阅读器开启水波纹翻页后再切回上报；严格过滤设备名、序列号、账号等隐私。");
+        einkProbeDesc.setTextSize(12.5f);
+        einkProbeDesc.setTextColor(mutedColor);
+        einkProbeDesc.setPadding(0, dp(4), 0, dp(8));
+        einkProbeCard.addView(einkProbeDesc);
+
+        einkProbeStatusView = new TextView(this);
+        einkProbeStatusView.setTextSize(12.5f);
+        einkProbeStatusView.setTextColor(mutedColor);
+        einkProbeStatusView.setPadding(0, 0, 0, dp(8));
+        einkProbeCard.addView(einkProbeStatusView);
+
+        markEinkBaselineBtn = makeRowButton("记录基线（翻页前点）");
+        markEinkBaselineBtn.setSingleLine(false);
+        markEinkBaselineBtn.setOnClickListener(v -> markEinkProbeBaseline());
+        LinearLayout.LayoutParams baselineLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        baselineLp.bottomMargin = dp(6);
+        einkProbeCard.addView(markEinkBaselineBtn, baselineLp);
+
+        reportEinkProbeBtn = makeRowButton("探测并上报硬件信息");
+        reportEinkProbeBtn.setSingleLine(false);
+        reportEinkProbeBtn.setOnClickListener(v -> reportEinkProbe());
+        einkProbeCard.addView(reportEinkProbeBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        einkProbeCard.setVisibility(View.GONE);
+        container.addView(einkProbeCard);
 
         serviceCard = makeCard(cardColor);
         serviceCard.addView(makeSectionTitle("本机服务状态", textColor));
@@ -425,6 +465,8 @@ public final class SettingsActivity extends Activity {
         setContentView(rootScroll);
         applySystemBars(bgColor, !dark);
         bootstrap.listen(bootstrapListener);
+        final Context appCtx = getApplicationContext();
+        updateExecutor.execute(() -> UpdateInstaller.cleanupStaleApks(appCtx, activeInstallApk));
         applyMode();
     }
 
@@ -477,6 +519,8 @@ public final class SettingsActivity extends Activity {
         serviceCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
         lanCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
         verboseSwitch.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
+        einkProbeCard.setVisibility(einkMode ? View.VISIBLE : View.GONE);
+        refreshEinkProbeUi();
         resetUpdateStatus();
         if (isLocal()) connectLocal();
         refreshUi();
@@ -867,12 +911,13 @@ public final class SettingsActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         applyMode();
+        refreshEinkProbeUi();
         if (isLocal()) connectLocal();
         if (preferenceSession != null && !preferenceSession.current()) refreshReaderPreference(true);
         if (pendingInstallApk != null && UpdateInstaller.canInstallPackages(this)) {
             File apk = pendingInstallApk;
             pendingInstallApk = null;
-            launchApkInstaller(apk);
+            installWithSystemSession(apk);
         } else if (pendingDownloadAfterPerm && UpdateInstaller.canInstallPackages(this)) {
             pendingDownloadAfterPerm = false;
             startDownloadAndInstallUpdate();
@@ -1041,7 +1086,7 @@ public final class SettingsActivity extends Activity {
             Toast.makeText(this, "请先启动本机书库服务", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!UpdateInstaller.canInstallPackages(this)) {
+        if (!UpdateInstaller.hasThirdPartyInstaller(this) && !UpdateInstaller.canInstallPackages(this)) {
             pendingDownloadAfterPerm = true;
             Toast.makeText(this, "请先开启「允许安装未知应用」，返回后将自动继续下载更新", Toast.LENGTH_LONG).show();
             try {
@@ -1102,7 +1147,7 @@ public final class SettingsActivity extends Activity {
             }
             updateProgressBar.setIndeterminate(false);
             updateProgressBar.setProgress(100);
-            updateProgressText.setText("SHA256 校验通过，正在拉起系统安装界面…");
+            updateProgressText.setText("SHA256 校验通过，正在调用安装器…");
             launchApkInstaller(apkFile);
         };
         if (local) {
@@ -1129,6 +1174,56 @@ public final class SettingsActivity extends Activity {
     }
 
     private void launchApkInstaller(File apkFile) {
+        if (apkFile == null || !apkFile.isFile() || isFinishing() || isDestroyed()) return;
+        activeInstallApk = apkFile;
+        UpdateInstaller.RoutePlan plan = UpdateInstaller.resolveRoute(this, apkFile);
+        if (plan.action == UpdateInstaller.RouteAction.DIRECT_THIRD_PARTY && plan.defaultThirdParty != null) {
+            updateProgressText.setText("正在调用安装器…");
+            if (UpdateInstaller.launchExplicitInstaller(
+                    this, plan.viewIntent, plan.contentUri, plan.defaultThirdParty.component)) {
+                return;
+            }
+            // Silent fallback to PackageInstaller.Session when explicit launch fails.
+            installWithSystemSession(apkFile);
+            return;
+        }
+        if (plan.action == UpdateInstaller.RouteAction.CHOOSE_INSTALLER && !plan.thirdPartyCandidates.isEmpty()) {
+            showInstallerChooserDialog(apkFile, plan);
+            return;
+        }
+        installWithSystemSession(apkFile);
+    }
+
+    private void showInstallerChooserDialog(File apkFile, UpdateInstaller.RoutePlan plan) {
+        if (isFinishing() || isDestroyed()) return;
+        List<UpdateInstaller.InstallerCandidate> candidates = plan.thirdPartyCandidates;
+        CharSequence[] items = new CharSequence[candidates.size() + 1];
+        for (int i = 0; i < candidates.size(); i++) {
+            items[i] = UpdateInstaller.formatCandidateChoiceLabel(candidates.get(i));
+        }
+        items[candidates.size()] = "系统默认安装器";
+        new AlertDialog.Builder(this)
+                .setTitle("选择安装方式")
+                .setItems(items, (dialog, which) -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (which >= 0 && which < candidates.size()) {
+                        UpdateInstaller.InstallerCandidate chosen = candidates.get(which);
+                        updateProgressText.setText("正在调用安装器…");
+                        if (!UpdateInstaller.launchExplicitInstaller(
+                                SettingsActivity.this, plan.viewIntent, plan.contentUri, chosen.component)) {
+                            installWithSystemSession(apkFile);
+                        }
+                    } else {
+                        installWithSystemSession(apkFile);
+                    }
+                })
+                .setNegativeButton("取消", (dialog, which) -> updateProgressText.setText("已取消选择安装器"))
+                .setOnCancelListener(dialog -> updateProgressText.setText("已取消选择安装器"))
+                .show();
+    }
+
+    private void installWithSystemSession(File apkFile) {
+        if (apkFile == null || !apkFile.isFile() || isFinishing() || isDestroyed()) return;
         if (!UpdateInstaller.canInstallPackages(this)) {
             pendingInstallApk = apkFile;
             Toast.makeText(this, "请授予安装未知应用权限后返回继续安装", Toast.LENGTH_LONG).show();
@@ -1139,6 +1234,7 @@ public final class SettingsActivity extends Activity {
         updateBusy = true;
         checkUpdateBtn.setEnabled(false);
         installUpdateBtn.setEnabled(false);
+        updateProgressText.setText("正在调用安装器…");
         updateExecutor.execute(() -> {
             String error = null;
             try {
@@ -1147,9 +1243,9 @@ public final class SettingsActivity extends Activity {
                 error = DiagnosticsLog.sanitize(e.getMessage());
                 DiagnosticsLog.append(this, "error", "android_update", "commit_session",
                         e.getClass().getSimpleName(), error);
-            } finally {
-                apkFile.delete();
             }
+            // Do NOT delete apkFile immediately here; stale APKs under <cacheDir>/updates/ are
+            // cleaned on app/settings startup and before the next download so installers can read safely.
             String failure = error;
             runOnUiThread(() -> {
                 if (!updateIsCurrent(sequence)) return;
@@ -1159,6 +1255,89 @@ public final class SettingsActivity extends Activity {
                 if (failure != null) updateProgressText.setText("启动系统安装失败：" + failure);
             });
         });
+    }
+
+    private void refreshEinkProbeUi() {
+        if (einkProbeStatusView == null || markEinkBaselineBtn == null || reportEinkProbeBtn == null) return;
+        markEinkBaselineBtn.setEnabled(!probeBusy);
+        reportEinkProbeBtn.setEnabled(!probeBusy);
+        if (probeBusy) return;
+        if (EinkDeviceProbe.hasBaseline()) {
+            einkProbeStatusView.setText("基线状态：已记录，请切到系统内置阅读器翻页后切回点击上报");
+        } else {
+            einkProbeStatusView.setText("基线状态：未记录（可先记录基线对比变化，或直接上报）");
+        }
+    }
+
+    private void markEinkProbeBaseline() {
+        if (!einkMode || probeBusy || probeExecutor.isShutdown()) return;
+        probeBusy = true;
+        refreshEinkProbeUi();
+        einkProbeStatusView.setText("正在记录硬件基线…");
+        final Context appCtx = getApplicationContext();
+        try {
+            probeExecutor.execute(() -> {
+                boolean ok = false;
+                try {
+                    ok = EinkDeviceProbe.markBaseline(appCtx);
+                } catch (Throwable t) {
+                    DiagnosticsLog.append(appCtx, "warn", "android_eink_probe", "baseline",
+                            t.getClass().getSimpleName(), t.getMessage());
+                }
+                final boolean succeeded = ok;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    probeBusy = false;
+                    refreshEinkProbeUi();
+                    Toast.makeText(
+                            this,
+                            succeeded ? "已记录硬件基线，请切到系统阅读器翻页后切回上报" : "记录硬件基线失败，请重试",
+                            Toast.LENGTH_LONG
+                    ).show();
+                });
+            });
+        } catch (RuntimeException ignored) {
+            probeBusy = false;
+            refreshEinkProbeUi();
+        }
+    }
+
+    private void reportEinkProbe() {
+        if (!einkMode || probeBusy || probeExecutor.isShutdown()) return;
+        probeBusy = true;
+        refreshEinkProbeUi();
+        einkProbeStatusView.setText("正在探测并上报硬件信息…");
+        final Context appCtx = getApplicationContext();
+        final ReaderPreferences.Session session = readerSession();
+        final String knownUid = preferenceUserId;
+        final String appDeviceId = bootstrap.deviceId();
+        try {
+            probeExecutor.execute(() -> {
+                ReaderPreferences.ProbeUploadResult result;
+                try {
+                    result = EinkDeviceProbe.probeAndUpload(appCtx, session, knownUid, appDeviceId);
+                } catch (Throwable t) {
+                    DiagnosticsLog.append(appCtx, "error", "android_eink_probe", "upload",
+                            t.getClass().getSimpleName(), t.getMessage());
+                    result = new ReaderPreferences.ProbeUploadResult(false, 0, "硬件探测上报失败，请重试");
+                }
+                final ReaderPreferences.ProbeUploadResult finalResult = result;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    probeBusy = false;
+                    refreshEinkProbeUi();
+                    einkProbeStatusView.setText(finalResult.message);
+                    Toast.makeText(
+                            this,
+                            finalResult.message,
+                            finalResult.ok ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG
+                    ).show();
+                });
+            });
+        } catch (RuntimeException ignored) {
+            probeBusy = false;
+            refreshEinkProbeUi();
+        }
     }
 
     private static String formatMiB(long bytes) {
@@ -1173,6 +1352,7 @@ public final class SettingsActivity extends Activity {
         diagExecutor.shutdownNow();
         updateExecutor.shutdownNow();
         preferenceExecutor.shutdownNow();
+        probeExecutor.shutdownNow();
         if (pendingInstallApk != null) pendingInstallApk.delete();
         disconnectLocal();
         super.onDestroy();

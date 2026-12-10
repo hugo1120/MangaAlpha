@@ -25,8 +25,10 @@ import okhttp3.ResponseBody;
 /** Native requests share the WebView session and pin writes to the user shown in Settings. */
 public final class ReaderPreferences {
     private static final String REGISTER_DEVICE = "/admin/api/me/devices/register";
+    private static final String EINK_PROBE = "/api/v1/eink/probe";
     private static final String SETTINGS = "/api/v1/client-settings/user";
     private static final String LIST = SETTINGS + "/list";
+    private static final int MAX_EINK_PROBE_JSON_BYTES = 64 * 1024;
     private static final String KEY = "android.reader.global";
     private static final int MAX_CACHED_SESSIONS = 32;
     private static final MediaType JSON_MEDIA_TYPE = MediaType.get("application/json");
@@ -194,6 +196,114 @@ public final class ReaderPreferences {
         synchronized (sessionValues) {
             sessionValues.put(session.key, new CachedPreference(value, fallback));
         }
+    }
+
+    public static final class ProbeUploadResult {
+        public final boolean ok;
+        public final int statusCode;
+        public final String message;
+
+        public ProbeUploadResult(boolean ok, int statusCode, String message) {
+            this.ok = ok;
+            this.statusCode = statusCode;
+            this.message = message;
+        }
+    }
+
+    public static ProbeUploadResult uploadEinkProbe(
+            Session session,
+            String knownUserId,
+            String appDeviceId,
+            String probeDeviceId,
+            String label,
+            String report
+    ) {
+        if (session == null || session.origin == null) {
+            return new ProbeUploadResult(false, 0, "服务器尚未连接，请先连接服务器后重试");
+        }
+        String address = session.origin.url + EINK_PROBE;
+        if (!session.origin.contains(address)) {
+            return new ProbeUploadResult(false, 0, "服务器地址与当前连接不一致");
+        }
+        String cookie = session.cookie(EINK_PROBE);
+        if (cookie.isEmpty() || !session.current()) {
+            return new ProbeUploadResult(false, 401, "未登录或会话已失效，请返回书架登录后重试");
+        }
+        String userId = knownUserId != null ? knownUserId.trim() : "";
+        if (userId.isEmpty()) {
+            try {
+                userId = userId(session);
+            } catch (Exception e) {
+                return new ProbeUploadResult(false, 401, "未登录或无法确认当前账号，请返回书架登录后重试");
+            }
+        }
+        byte[] payloadBytes;
+        try {
+            payloadBytes = buildEinkProbePayload(probeDeviceId, label, report);
+        } catch (Exception e) {
+            return new ProbeUploadResult(false, 0, "构造硬件探测报告失败");
+        }
+        Request.Builder builder = new Request.Builder()
+                .url(address)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Cookie", cookie)
+                .header("Accept", "application/json")
+                .header("Origin", session.origin.url)
+                .header("X-FK115-UI", "1")
+                .header("X-FK115-User-Id", userId);
+        if (appDeviceId != null && !appDeviceId.isEmpty()) {
+            builder.header(ServerHttp.DEVICE_ID_HEADER, appDeviceId);
+        }
+        builder.post(RequestBody.create(payloadBytes, JSON_MEDIA_TYPE));
+        try (Response response = httpClient().newCall(builder.build()).execute()) {
+            int status = response.code();
+            if (status == 401 || status == 403) {
+                evictUserId(session.key);
+                return new ProbeUploadResult(false, status, "未登录或当前会话已失效，请返回书架重新登录后重试");
+            }
+            if (status == 409) {
+                evictUserId(session.key);
+                return new ProbeUploadResult(false, status, "登录账号已变更，请返回书架刷新后重试");
+            }
+            if (status >= 200 && status < 300) {
+                return new ProbeUploadResult(true, status, "已上报服务端，请在网页后台导出诊断日志");
+            }
+            if (status == 404 || status == 405 || status == 501) {
+                return new ProbeUploadResult(false, status, "当前服务端版本暂不支持硬件探测上报，请升级服务端");
+            }
+            if (status == 413) {
+                return new ProbeUploadResult(false, status, "探测报告体积超出服务端限制");
+            }
+            return new ProbeUploadResult(false, status, "上报失败（HTTP " + status + "），请稍后重试");
+        } catch (IOException e) {
+            return new ProbeUploadResult(false, 0, "网络异常，无法上报到服务端，请检查连接后重试");
+        }
+    }
+
+    private static byte[] buildEinkProbePayload(String deviceId, String label, String report) throws Exception {
+        String safeDeviceId = deviceId == null ? "" : deviceId;
+        String safeLabel = label == null ? "" : label;
+        String safeReport = report == null ? "" : report;
+        byte[] encoded = serializeEinkProbeJson(safeDeviceId, safeLabel, safeReport);
+        if (encoded.length <= MAX_EINK_PROBE_JSON_BYTES) return encoded;
+        // Trim report cleanly if JSON escaping expanded UTF-8 size past the 64 KiB server cap.
+        String trimmed = EinkDeviceProbe.truncateUtf8(safeReport, Math.max(4096, MAX_EINK_PROBE_JSON_BYTES - 8192));
+        encoded = serializeEinkProbeJson(safeDeviceId, safeLabel, trimmed);
+        int limitBytes = trimmed.getBytes(StandardCharsets.UTF_8).length;
+        while (encoded.length > MAX_EINK_PROBE_JSON_BYTES && limitBytes > 256) {
+            limitBytes = Math.max(256, limitBytes - Math.max(512, (encoded.length - MAX_EINK_PROBE_JSON_BYTES) + 256));
+            trimmed = EinkDeviceProbe.truncateUtf8(trimmed, limitBytes);
+            encoded = serializeEinkProbeJson(safeDeviceId, safeLabel, trimmed);
+        }
+        return encoded;
+    }
+
+    private static byte[] serializeEinkProbeJson(String deviceId, String label, String report) throws Exception {
+        JSONObject obj = new JSONObject()
+                .put("deviceId", deviceId)
+                .put("label", label)
+                .put("report", report);
+        return obj.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     public static boolean registerDevice(Session session, String deviceId, String label, boolean einkMode) {

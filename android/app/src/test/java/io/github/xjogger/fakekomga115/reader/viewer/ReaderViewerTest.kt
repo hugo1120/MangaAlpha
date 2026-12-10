@@ -35,6 +35,7 @@ import io.github.xjogger.fakekomga115.reader.model.TapAction
 import io.github.xjogger.fakekomga115.reader.model.TapInvert
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
+import io.github.xjogger.fakekomga115.reader.ui.EinkWaterRipple
 import io.github.xjogger.fakekomga115.reader.ui.SmartOsWaterRipple
 import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import java.io.ByteArrayOutputStream
@@ -272,15 +273,25 @@ class ReaderViewerTest {
 
             swipe(viewer.view, right = false, settle = false)
             assertEquals(ReaderPosition(1, PageHalf.RIGHT), viewer.position)
-            assertEquals(listOf("next-effect-type 65 at 1"), effects)
+            assertEquals(
+                listOf("next-effect-type 65 at 1", "${SmartOsWaterRipple.FORCE_POST_MODE_COMMAND} at 1"),
+                effects,
+            )
             viewer.move(true)
             assertEquals(ReaderPosition(2), viewer.position)
-            assertEquals(listOf("next-effect-type 65 at 1", "refresh at 3"), effects)
+            assertEquals(
+                listOf(
+                    "next-effect-type 65 at 1",
+                    "${SmartOsWaterRipple.FORCE_POST_MODE_COMMAND} at 1",
+                    "refresh at 3",
+                ),
+                effects,
+            )
             viewer.move(true)
             viewer.move(false)
             viewer.seek(1)
             assertEquals(2, events.validTurns)
-            assertEquals(2, effects.size)
+            assertEquals(3, effects.size)
             assertEquals(ViewPager2.SCROLL_STATE_IDLE, pager.scrollState)
         }
     }
@@ -1000,7 +1011,7 @@ class ReaderViewerTest {
         pages: List<ReaderPage> = listOf(page),
         pageTransitions: Boolean = !einkMode,
         configure: (ViewerSpec) -> ViewerSpec = { it },
-        ripple: SmartOsWaterRipple = SmartOsWaterRipple.process,
+        ripple: EinkWaterRipple = EinkWaterRipple.process,
         fetchImage: (suspend (Int) -> ByteArray)? = null,
         start: ReaderPosition = ReaderPosition(1),
         renderBase: ((InputStream, Rect?, Boolean, Int, Int, DownsampleFilter, Int) -> Bitmap?)? = null,

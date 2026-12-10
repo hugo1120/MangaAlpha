@@ -1,0 +1,391 @@
+package io.github.xjogger.fakekomga115.shell
+
+import android.content.Context
+import android.os.Looper
+import android.webkit.CookieManager
+import okhttp3.OkHttpClient
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.StringReader
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class EinkDeviceProbeTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val app get() = RuntimeEnvironment.getApplication()
+
+    @Before
+    fun setUp() {
+        EinkDeviceProbe.clearBaseline()
+        ReaderPreferences.resetCachesForTest()
+        CookieManager.getInstance().removeAllCookies(null)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @After
+    fun tearDown() {
+        EinkDeviceProbe.clearBaseline()
+        ReaderPreferences.setHttpClientForTest(null)
+        ReaderPreferences.resetCachesForTest()
+        CookieManager.getInstance().removeAllCookies(null)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun privacyDoubleFilterBlocksAllSensitiveKeysAndKeepsWhitelistedEinkKeys() {
+        val blocked = listOf(
+            "device_name",
+            "android_id",
+            "bluetooth_name",
+            "http_proxy",
+            "wifi_on",
+            "wifi_display_on",
+            "wifi_screen_cast",
+            "persist.eink.serial",
+            "persist.eink.serialno",
+            "eink_user_id",
+            "display_device_name",
+            "screen_bt_mac",
+            "epd_account_email",
+            "boox_phone_number",
+            "hanvon_auth_token",
+            "eink_passphrase",
+            "screen_loc_provider",
+            "bluetooth_a2dp_sink",
+            "ro.build.display.id",
+            "epd_imei_slot0",
+            "epd_imsi_info",
+            "unrelated_random_key",
+            "ro.build.version.release",
+        )
+        for (key in blocked) {
+            assertFalse("Sensitive or non-whitelisted key must be blocked: $key", EinkDeviceProbe.isAllowedKey(key))
+        }
+
+        val allowed = listOf(
+            "sys.eink.mode",
+            "eink_refresh_mode",
+            "persist.vendor.epd.waveform",
+            "ro.hanvon.epdc.ripple",
+            "persist.sys.ebc.dither",
+            "persist.boox.a2_mode",
+            "water_ripple_speed",
+            "hvpen_pressure",
+            "screen_contrast_level",
+            "ro.ireader.smartos.version",
+            "persist.onyx.regal.mode",
+            "ro.meebook.refresh_rate",
+            "ro.bigme.wave_mode",
+            "ro.viwoods.stylus_mode",
+            "eink_override_mode",
+        )
+        for (key in allowed) {
+            assertTrue("Whitelisted e-ink key must be retained: $key", EinkDeviceProbe.isAllowedKey(key))
+        }
+    }
+
+    @Test
+    fun parseFilteredPropsDropsSensitiveKeysImmediately() {
+        val raw = """
+            [device_name]: [My Private Tablet]
+            [android_id]: [deadbeef12345678]
+            [bluetooth_name]: [Alice BT]
+            [http_proxy]: [10.20.30.40:8080]
+            [wifi_display_on]: [1]
+            [sys.eink.mode]: [3]
+            [persist.hanvon.waveform]: [4.2.1.0]
+            [ro.ireader.ripple]: [enabled]
+        """.trimIndent()
+        val parsed = EinkDeviceProbe.parseFilteredProps(BufferedReader(StringReader(raw)))
+        assertEquals(
+            mapOf(
+                "persist.hanvon.waveform" to "v4.2.1.0",
+                "ro.ireader.ripple" to "enabled",
+                "sys.eink.mode" to "3",
+            ),
+            parsed,
+        )
+    }
+
+    @Test
+    fun baselineDiffIsPlacedAtTopAndNeverIncludesSensitiveKeysOrSecrets() {
+        val env = FakeProbeEnvironment(
+            fingerprint = linkedMapOf(
+                "MANUFACTURER" to "Hanvon",
+                "BRAND" to "Hanvon",
+                "MODEL" to "N10 Pro",
+                "RELEASE" to "11",
+                "FINGERPRINT" to "Hanvon/N10Pro/N10Pro:11/4.2.1.0/20250101:user/release-keys",
+            ),
+            props = mutableMapOf(
+                "sys.eink.mode" to "0",
+                "device_name" to "SecretTabletName",
+                "wifi_on" to "1",
+            ),
+            settings = mutableMapOf(
+                "system:eink_ripple" to "0",
+                "secure:android_id" to "secret-android-id-999",
+                "global:http_proxy" to "172.16.0.5:8888",
+                "global:bluetooth_name" to "MyBT",
+            ),
+            serviceGetters = mutableMapOf(
+                "eink.getRefreshMode()" to "GC16",
+            ),
+        )
+
+        assertFalse(EinkDeviceProbe.hasBaseline())
+        assertTrue(EinkDeviceProbe.markBaseline(app, env))
+        assertTrue(EinkDeviceProbe.hasBaseline())
+
+        // Simulate switching to vendor reader and turning pages with water ripple.
+        env.props["sys.eink.mode"] = "2"
+        env.props["persist.hanvon.water_ripple"] = "1"
+        env.props["device_name"] = "ChangedSecretTabletName"
+        env.settings["system:eink_ripple"] = "1"
+        env.settings["global:http_proxy"] = "10.0.0.8:3128"
+        env.serviceGetters["eink.getRefreshMode()"] = "WATER_RIPPLE"
+        // Inject forbidden tokens into a whitelisted prop value to ensure sanitization strips them.
+        env.props["persist.eink.debug"] = "uid=999 token=abc123 session=xyz cookie=sid123 path=/data/app/secret.apk"
+
+        val report = EinkDeviceProbe.buildReport(app, env)
+        val diffPos = report.indexOf("[DIFF_A_TO_B]")
+        val fpPos = report.indexOf("[DEVICE_FINGERPRINT]")
+        assertTrue("DIFF section must appear at the top before DEVICE_FINGERPRINT", diffPos in 0 until fpPos)
+        assertTrue(report.contains("baseline_marked=true"))
+        assertTrue(report.contains("prop sys.eink.mode: 0 -> 2"))
+        assertTrue(report.contains("prop persist.hanvon.water_ripple: <absent> -> 1"))
+        assertTrue(report.contains("setting system:eink_ripple: 0 -> 1"))
+        assertTrue(report.contains("service eink.getRefreshMode(): GC16 -> WATER_RIPPLE"))
+
+        // 4-segment version in FINGERPRINT is escaped with 'v' so server reIPv4 won't redact it.
+        assertTrue(report.contains("v4.2.1.0"))
+
+        // Zero privacy leakage assertions.
+        for (forbidden in listOf(
+            "SecretTabletName", "ChangedSecretTabletName", "secret-android-id-999",
+            "MyBT", "http_proxy", "wifi_on", "device_name", "android_id", "bluetooth_name",
+            "uid=", "token=", "session=", "cookie=", "/data/app/", "172.16.0.5", "10.0.0.8",
+        )) {
+            assertFalse("Report must not contain '$forbidden'", report.contains(forbidden))
+        }
+        assertTrue(report.toByteArray(StandardCharsets.UTF_8).size <= EinkDeviceProbe.MAX_REPORT_BYTES)
+    }
+
+    @Test
+    fun reportIsStrictlyTruncatedAtOrBelow56KiBUtf8EvenWithHeavyPayload() {
+        val env = FakeProbeEnvironment(
+            props = (1..180).associate { i ->
+                "persist.hanvon.eink_prop_$i" to ("墨水屏波形参数_" + "A".repeat(120) + "_$i")
+            }.toMutableMap(),
+            vendorClasses = (1..900).map { i ->
+                "class com.hanvon.eink.GeneratedClass$i method setWaterRippleWaveformMode$i(int,String):boolean"
+            },
+        )
+        val report = EinkDeviceProbe.buildReport(app, env)
+        val utf8Bytes = report.toByteArray(StandardCharsets.UTF_8)
+        assertTrue(
+            "Report UTF-8 size (${utf8Bytes.size}) must be <= ${EinkDeviceProbe.MAX_REPORT_BYTES}",
+            utf8Bytes.size <= EinkDeviceProbe.MAX_REPORT_BYTES,
+        )
+        assertTrue(report.endsWith("...[truncated]\n"))
+        assertTrue(report.contains("[DIFF_A_TO_B]"))
+    }
+
+    @Test
+    fun streamingScannerExtractsSymbolsAcross64KiBBoundaryCapsAt80AndHandlesZipApk() {
+        // 1. Raw binary file with a keyword straddling the exact 64 KiB boundary.
+        val rawBin = tempFolder.newFile("libeink.so")
+        FileOutputStream(rawBin).use { fos ->
+            val prefixLen = EinkDeviceProbe.STREAM_BUFFER_BYTES - 10
+            fos.write(ByteArray(prefixLen)) // zeros
+            fos.write("hanvon_epdc_water_ripple_v2".toByteArray(StandardCharsets.US_ASCII))
+            fos.write(0)
+            // Write 120 distinct matching symbols to verify 80-item cap.
+            for (i in 1..120) {
+                fos.write("eink_waveform_symbol_$i".toByteArray(StandardCharsets.US_ASCII))
+                fos.write(0)
+            }
+        }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        val rawOutcome = EinkDeviceProbe.scanFileStreaming(rawBin, deadline)
+        assertTrue(rawOutcome is EinkDeviceProbe.ScanOutcome.Scanned)
+        val scannedRaw = rawOutcome as EinkDeviceProbe.ScanOutcome.Scanned
+        assertTrue(
+            "Symbol straddling 64 KiB boundary must be extracted intact",
+            scannedRaw.matches.contains("hanvon_epdc_water_ripple_v2"),
+        )
+        assertEquals(EinkDeviceProbe.MAX_MATCHES_PER_TARGET, scannedRaw.matches.size)
+
+        // 2. System APK/JAR zip with classes.dex entry.
+        val jarFile = tempFolder.newFile("framework.jar")
+        ZipOutputStream(FileOutputStream(jarFile)).use { zos ->
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write(ByteArray(32))
+            zos.write("android.eink.HanvonRippleController".toByteArray(StandardCharsets.US_ASCII))
+            zos.write(0)
+            zos.write("epdc-force-next-post-mode".toByteArray(StandardCharsets.US_ASCII))
+            zos.write(0)
+            zos.closeEntry()
+        }
+        val jarOutcome = EinkDeviceProbe.scanFileStreaming(jarFile, deadline)
+        assertTrue(jarOutcome is EinkDeviceProbe.ScanOutcome.Scanned)
+        val scannedJar = jarOutcome as EinkDeviceProbe.ScanOutcome.Scanned
+        assertTrue(scannedJar.matches.contains("android.eink.HanvonRippleController"))
+        assertTrue(scannedJar.matches.contains("epdc-force-next-post-mode"))
+
+        // 3. System path whitelist rejects /data/app and accepts /system, /product, /vendor.
+        assertFalse(EinkDeviceProbe.isAllowedSystemPath("/data/app/~~abc/hanvon.apk"))
+        assertTrue(EinkDeviceProbe.isAllowedSystemPath("/system/app/HvReader/HvReader.apk"))
+        assertTrue(EinkDeviceProbe.isAllowedSystemPath("/product/priv-app/EinkSettings/EinkSettings.apk"))
+        assertTrue(EinkDeviceProbe.isAllowedSystemPath("/vendor/lib64/libeink.so"))
+    }
+
+    @Test
+    fun collectServiceGettersInvokesOnlyReadOnlyZeroArgNonSensitiveMethods() {
+        class FakeEinkService {
+            var mutatorCalled = false
+            fun getRefreshMode(): String = "REGAL"
+            fun isRippleEnabled(): Boolean = true
+            fun hasHardwareDither(): Boolean = true
+            fun getDeviceId(): String = "SECRET_SERIAL_123"
+            fun getUserName(): String = "Alice"
+            fun setRefreshMode(mode: Int) { mutatorCalled = true }
+            fun resetDisplay() { mutatorCalled = true }
+        }
+
+        val service = FakeEinkService()
+        val getters = EinkDeviceProbe.collectServiceGetters("eink", service)
+        assertFalse("Mutator/non-getter methods must never be invoked", service.mutatorCalled)
+        assertEquals("REGAL", getters["eink.getRefreshMode()"])
+        assertEquals("true", getters["eink.isRippleEnabled()"])
+        assertEquals("true", getters["eink.hasHardwareDither()"])
+        assertFalse(getters.containsKey("eink.getDeviceId()"))
+        assertFalse(getters.containsKey("eink.getUserName()"))
+    }
+
+    @Test
+    fun buildDesensitizedDeviceIdAndLabelExcludeSerialAndCleanCharacters() {
+        assertEquals("hanvon-n10-pro", EinkDeviceProbe.buildDesensitizedDeviceId("Hanvon", "N10 Pro"))
+        assertEquals("ireader-ocean-4-turbo", EinkDeviceProbe.buildDesensitizedDeviceId("iReader", "iReader Ocean 4 Turbo"))
+        assertEquals("Hanvon N10 Pro", EinkDeviceProbe.buildDeviceLabel("Hanvon", "N10 Pro"))
+    }
+
+    @Test
+    fun uploadEinkProbePostsJsonWithSessionCookieCsrfHeadersAndHandlesServerStatuses() {
+        ReaderPreferences.setHttpClientForTest(
+            OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build(),
+        )
+        val capturedMethod = AtomicReference<String>()
+        val capturedOrigin = AtomicReference<String>()
+        val capturedUiHeader = AtomicReference<String>()
+        val capturedUserId = AtomicReference<String>()
+        val capturedDeviceHeader = AtomicReference<String>()
+        val capturedBody = AtomicReference<String>()
+        var nextProbeStatus = 200
+
+        val server = LocalTestHttpServer { req ->
+            when (req.path) {
+                "/api/v1/users/me" -> LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"id":"u-eink","roles":["USER"]}""")
+                "/api/v1/eink/probe" -> {
+                    capturedMethod.set(req.method)
+                    capturedOrigin.set(req.header("Origin"))
+                    capturedUiHeader.set(req.header("X-FK115-UI"))
+                    capturedUserId.set(req.header("X-FK115-User-Id"))
+                    capturedDeviceHeader.set(req.header(ServerHttp.DEVICE_ID_HEADER))
+                    capturedBody.set(String(req.body, StandardCharsets.UTF_8))
+                    LocalTestHttpServer.Response(nextProbeStatus, "Status")
+                        .setHeader("Content-Type", "application/json")
+                        .body("{}")
+                }
+                else -> LocalTestHttpServer.Response(404, "Not Found")
+            }
+        }
+        try {
+            val origin = ServerOrigin.parse(server.url())
+            CookieManager.getInstance().setCookie(origin.url, "fk115_session=eink-session-1; Path=/")
+            shadowOf(Looper.getMainLooper()).idle()
+            val session = ReaderPreferences.Session(origin, false)
+
+            val ok = ReaderPreferences.uploadEinkProbe(
+                session, null, "app-dev-1", "hanvon-n10", "Hanvon N10", "probe-report-body",
+            )
+            assertTrue(ok.ok)
+            assertEquals("已上报服务端，请在网页后台导出诊断日志", ok.message)
+            assertEquals("POST", capturedMethod.get())
+            assertEquals(origin.url, capturedOrigin.get())
+            assertEquals("1", capturedUiHeader.get())
+            assertEquals("u-eink", capturedUserId.get())
+            assertEquals("app-dev-1", capturedDeviceHeader.get())
+            val json = JSONObject(checkNotNull(capturedBody.get()))
+            assertEquals("hanvon-n10", json.getString("deviceId"))
+            assertEquals("Hanvon N10", json.getString("label"))
+            assertEquals("probe-report-body", json.getString("report"))
+            assertTrue(capturedBody.get()!!.toByteArray(StandardCharsets.UTF_8).size <= 64 * 1024)
+
+            nextProbeStatus = 404
+            val oldServer = ReaderPreferences.uploadEinkProbe(
+                session, "u-eink", "app-dev-1", "hanvon-n10", "Hanvon N10", "body",
+            )
+            assertFalse(oldServer.ok)
+            assertTrue(oldServer.message.contains("不支持"))
+
+            nextProbeStatus = 401
+            val unauthorized = ReaderPreferences.uploadEinkProbe(
+                session, "u-eink", "app-dev-1", "hanvon-n10", "Hanvon N10", "body",
+            )
+            assertFalse(unauthorized.ok)
+            assertTrue(unauthorized.message.contains("未登录"))
+        } finally {
+            server.close()
+        }
+    }
+
+    private class FakeProbeEnvironment(
+        private val fingerprint: Map<String, String> = mapOf("MANUFACTURER" to "Test", "MODEL" to "Eink1"),
+        val props: MutableMap<String, String> = mutableMapOf(),
+        val settings: MutableMap<String, String> = mutableMapOf(),
+        val serviceGetters: MutableMap<String, String> = mutableMapOf(),
+        private val vendorClasses: List<String> = emptyList(),
+        private val viewMethods: List<String> = emptyList(),
+        private val systemPackages: List<EinkDeviceProbe.SystemPackageInfo> = emptyList(),
+        private val binaries: List<File> = emptyList(),
+    ) : EinkDeviceProbe.ProbeEnvironment {
+        override fun deviceFingerprint(): Map<String, String> = fingerprint
+        override fun readFilteredProps(deadlineNs: Long): Map<String, String> =
+            props.filterKeys(EinkDeviceProbe::isAllowedKey)
+        override fun readFilteredSettings(context: Context, deadlineNs: Long): Map<String, String> =
+            settings.filterKeys { EinkDeviceProbe.isAllowedKey(it.substringAfter(':', it)) }
+        override fun readServiceGetters(context: Context, deadlineNs: Long): Pair<List<String>, Map<String, String>> =
+            listOf("eink -> FakeEinkService") to serviceGetters.toMap()
+        override fun inspectVendorClasses(deadlineNs: Long): List<String> = vendorClasses
+        override fun inspectViewAndSurfaceControl(deadlineNs: Long): List<String> = viewMethods
+        override fun listVendorSystemPackages(context: Context, deadlineNs: Long): List<EinkDeviceProbe.SystemPackageInfo> =
+            systemPackages
+        override fun fixedBinaryTargets(): List<File> = binaries
+    }
+}

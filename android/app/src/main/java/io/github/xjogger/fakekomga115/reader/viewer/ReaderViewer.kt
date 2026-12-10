@@ -24,6 +24,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.ScaleType
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
+import io.github.xjogger.fakekomga115.reader.ui.EinkWaterRipple
 import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import kotlinx.coroutines.CoroutineScope
 
@@ -138,9 +139,10 @@ internal fun createReaderViewer(
     events: ViewerEvents,
     startPage: Int,
     startHalf: PageHalf = PageHalf.FULL,
+    waterRipple: EinkWaterRipple = EinkWaterRipple.process,
 ): ReaderViewer =
     if (spec.effectiveMode.isWebtoonType) WebtoonViewer(context, scope, store, book, pages, spec, events, startPage, startHalf)
-    else PagerViewer(context, scope, store, book, pages, spec, events, startPage, startHalf)
+    else PagerViewer(context, scope, store, book, pages, spec, events, startPage, startHalf, waterRipple)
 
 internal fun Context.dp(value: Int): Int = (resources.displayMetrics.density * value + .5f).toInt()
 

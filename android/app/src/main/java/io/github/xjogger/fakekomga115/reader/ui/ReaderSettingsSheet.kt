@@ -95,7 +95,11 @@ internal fun ReaderSettingsSheet(
     lowBandwidthState: LowBandwidthState? = null,
     savingLowBandwidth: Boolean = false,
     onLowBandwidthChange: (Boolean) -> Unit = {},
-    waterRippleSupported: Boolean = SmartOsWaterRipple.process.isSupported,
+    waterRippleSupported: Boolean = EinkWaterRipple.process.isSupported,
+    onMarkEinkProbeBaseline: (() -> Unit)? = null,
+    onReportEinkProbe: (() -> Unit)? = null,
+    einkProbeBaselineMarked: Boolean = false,
+    einkProbeBusy: Boolean = false,
 ) {
     val einkMode = LocalReaderEinkMode.current
     val colorPreview = selectedTab == ReaderColorTab
@@ -107,7 +111,15 @@ internal fun ReaderSettingsSheet(
                 if (showLowBandwidth) {
                     lowBandwidthBlocks(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
                 }
-                generalSettingsPage(config, controls, waterRippleSupported && effectiveMode.isHorizontalPaged)
+                generalSettingsPage(
+                    config,
+                    controls,
+                    waterRippleSupported && effectiveMode.isHorizontalPaged,
+                    onMarkEinkProbeBaseline = onMarkEinkProbeBaseline,
+                    onReportEinkProbe = onReportEinkProbe,
+                    einkProbeBaselineMarked = einkProbeBaselineMarked,
+                    einkProbeBusy = einkProbeBusy,
+                )
             }
             ReaderColorTab -> colorFilterPage(config, controls)
         }
@@ -405,6 +417,10 @@ private fun SettingBlocks.generalSettingsPage(
     config: ReaderConfigSnapshot,
     controls: ReaderSettingControls,
     showWaterRipple: Boolean,
+    onMarkEinkProbeBaseline: (() -> Unit)? = null,
+    onReportEinkProbe: (() -> Unit)? = null,
+    einkProbeBaselineMarked: Boolean = false,
+    einkProbeBusy: Boolean = false,
 ) {
     if (!einkMode) choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
     choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
@@ -439,6 +455,29 @@ private fun SettingBlocks.generalSettingsPage(
         numberSetting(if (einkMode) "全刷间隔" else "闪屏间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
     } else if (einkMode) {
         add { Text("默认每 $EinkDefaultFlashInterval 次翻页全刷一次。", style = MaterialTheme.typography.bodySmall) }
+    }
+    if (einkMode && onMarkEinkProbeBaseline != null && onReportEinkProbe != null) {
+        add { Text("墨水屏硬件探测（免 ADB）", style = MaterialTheme.typography.titleSmall) }
+        add {
+            Text(
+                when {
+                    einkProbeBusy -> "正在探测并上报硬件信息…"
+                    einkProbeBaselineMarked -> "已记录基线，切换系统阅读器翻页后可切回上报"
+                    else -> "先记录基线，切到系统阅读器翻页后再切回上报"
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        add {
+            EinkButton("记录基线（翻页前点）", Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
+                onMarkEinkProbeBaseline()
+            }
+        }
+        add {
+            EinkButton("探测并上报硬件信息", Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
+                onReportEinkProbe()
+            }
+        }
     }
     if (einkMode) return
     add { Text("默认阅读器", style = MaterialTheme.typography.titleSmall) }

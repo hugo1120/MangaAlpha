@@ -667,6 +667,33 @@ class ReaderUiScreenshotTest {
     }
 
     @Test
+    fun einkGeneralSettingsShowHardwareProbeButtonsWhenCallbacksProvided() {
+        var baselineClicks = 0
+        var reportClicks = 0
+        var baselineMarked by mutableStateOf(false)
+        compose.setContent {
+            ReaderTheme(einkMode = true) {
+                Box(Modifier.size(380.dp, 420.dp)) {
+                    ReaderSettingsSheet(
+                        config, ReadingMode.RIGHT_TO_LEFT, ReadingMode.RIGHT_TO_LEFT,
+                        controls, 1, {}, {},
+                        onMarkEinkProbeBaseline = {
+                            baselineClicks++
+                            baselineMarked = true
+                        },
+                        onReportEinkProbe = { reportClicks++ },
+                        einkProbeBaselineMarked = baselineMarked,
+                    )
+                }
+            }
+        }
+        turnTo("记录基线（翻页前点）").performClick()
+        assertEquals(1, baselineClicks)
+        turnTo("探测并上报硬件信息").performClick()
+        assertEquals(1, reportClicks)
+    }
+
+    @Test
     fun splitPageBadgesAreShownInTheIndicatorAndProgressNavigator() {
         var page by mutableIntStateOf(1)
         var half by mutableStateOf<Int?>(1)

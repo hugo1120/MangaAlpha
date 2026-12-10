@@ -113,6 +113,7 @@ public final class GitHubApkUpdater {
 
         File dir = new File(context.getCacheDir(), "updates");
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法创建更新缓存目录");
+        UpdateInstaller.cleanupStaleApks(context, null, 0L);
         File apk = File.createTempFile("mangaalpha-update-", ".apk", dir);
         boolean verified = false;
         try {

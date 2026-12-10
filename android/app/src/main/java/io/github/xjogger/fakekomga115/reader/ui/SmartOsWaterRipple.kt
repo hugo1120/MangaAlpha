@@ -7,21 +7,52 @@ import android.view.Surface
 import java.lang.reflect.Modifier
 import java.util.concurrent.TimeUnit
 
-internal enum class WaterRippleMode(val label: String, val commandFlag: Int) {
-    OFF("关闭", -1), SLOW("慢", 128), STANDARD("标准", 64), FAST("快", 0),
-}
+internal class SmartOsWaterRipple(private val postCommand: ((String) -> Unit)?) : EinkWaterRipple(
+    probes = if (postCommand != null) {
+        listOf(Probe(Strategy.SMARTOS_EPDC) { Driver(postCommand) })
+    } else {
+        emptyList()
+    },
+) {
+    internal class Driver(private val postCommand: (String) -> Unit) : WaterRippleDriver {
+        override val strategy: Strategy = Strategy.SMARTOS_EPDC
 
-internal class SmartOsWaterRipple(private val postCommand: ((String) -> Unit)?) {
-    val isSupported: Boolean get() = postCommand != null
-
-    fun prepare(forward: Boolean, rightToLeft: Boolean, rotation: Int, mode: WaterRippleMode) {
-        val command = command(forward, rightToLeft, rotation, mode) ?: return
-        runCatching { postCommand?.invoke(command) }
+        override fun prepare(forward: Boolean, rightToLeft: Boolean, rotation: Int, mode: WaterRippleMode): Boolean =
+            send(postCommand, forward, rightToLeft, rotation, mode)
     }
 
     companion object {
+        internal const val FORCE_POST_MODE_COMMAND = "epdc-force-next-post-mode 1000063"
+
         val process: SmartOsWaterRipple by lazy {
             SmartOsWaterRipple(detect(Build.MANUFACTURER, Build.BRAND, ::smartOsVersion, ::findCommand))
+        }
+
+        internal fun probe(
+            manufacturer: String = Build.MANUFACTURER,
+            brand: String = Build.BRAND,
+            readVersion: () -> String? = ::smartOsVersion,
+            findCommand: () -> ((String) -> Unit)? = ::findCommand,
+        ): Probe = Probe(Strategy.SMARTOS_EPDC) {
+            detect(manufacturer, brand, readVersion, findCommand)?.let(::Driver)
+        }
+
+        internal fun send(
+            postCommand: ((String) -> Unit)?,
+            forward: Boolean,
+            rightToLeft: Boolean,
+            rotation: Int,
+            mode: WaterRippleMode,
+        ): Boolean {
+            if (postCommand == null) return false
+            val mainCommand = command(forward, rightToLeft, rotation, mode) ?: return false
+            val mainResult = runCatching { postCommand.invoke(mainCommand) }
+            if (mainResult.isFailure) return false
+            // Reinforce post-mode on SmartOS (Ocean 4 Turbo / Ocean 6 Pro) so water ripple
+            // does not silently degrade after ~15 consecutive pages without global full refresh.
+            // Ignore errors independently so older firmware remains unaffected.
+            runCatching { postCommand.invoke(FORCE_POST_MODE_COMMAND) }
+            return true
         }
 
         internal fun detect(

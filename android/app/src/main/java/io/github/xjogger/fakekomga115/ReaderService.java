@@ -21,6 +21,7 @@ import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.Documents;
+import io.github.xjogger.fakekomga115.updater.UpdateInstaller;
 
 import java.io.File;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -215,6 +216,7 @@ public final class ReaderService extends Service {
                         return;
                     }
                     File dir = new File(getCacheDir(), "updates");
+                    UpdateInstaller.cleanupStaleApks(ReaderService.this, null, 0L);
                     final long[] lastEmit = {0L};
                     UpdateProgressCallback bridgeCb = (done, total) -> {
                         if (onProgress == null) return;

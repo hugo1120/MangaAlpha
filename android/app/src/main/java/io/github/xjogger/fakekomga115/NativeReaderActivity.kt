@@ -103,7 +103,7 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSetting
 import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSettingsSheet
 import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingControls
 import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingsSheet
-import io.github.xjogger.fakekomga115.reader.ui.SmartOsWaterRipple
+import io.github.xjogger.fakekomga115.reader.ui.EinkWaterRipple
 import io.github.xjogger.fakekomga115.reader.ui.ReaderStatus
 import io.github.xjogger.fakekomga115.reader.ui.ReaderStatusOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderTapZonesOverlay
@@ -125,6 +125,7 @@ import io.github.xjogger.fakekomga115.reader.viewer.ViewerSpec
 import io.github.xjogger.fakekomga115.reader.viewer.createReaderViewer
 import io.github.xjogger.fakekomga115.reader.viewer.readerKeyDirection
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
+import io.github.xjogger.fakekomga115.shell.EinkDeviceProbe
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import kotlinx.coroutines.CancellationException
@@ -137,6 +138,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -230,6 +232,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var settingsRevision by mutableIntStateOf(0)
     private var pageJumpOpen by mutableStateOf(false)
     private var pageActionsTarget by mutableStateOf<LongPressPageTarget?>(null)
+    private var einkProbeBaselineMarked by mutableStateOf(EinkDeviceProbe.hasBaseline())
+    private var einkProbeBusy by mutableStateOf(false)
+    private var einkProbeJob: Job? = null
 
     private enum class Sheet { MODE, ORIENTATION, SETTINGS }
     private data class PendingUnlock(val bookId: String, val retry: () -> Unit)
@@ -506,6 +511,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     lowBandwidthState = lowBandwidthState,
                     savingLowBandwidth = savingLowBandwidth,
                     onLowBandwidthChange = ::changeLowBandwidth,
+                    onMarkEinkProbeBaseline = if (einkMode) ::markEinkProbeBaseline else null,
+                    onReportEinkProbe = if (einkMode) ::reportEinkProbe else null,
+                    einkProbeBaselineMarked = einkProbeBaselineMarked,
+                    einkProbeBusy = einkProbeBusy,
                 )
                 null -> Unit
             }
@@ -942,7 +951,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         ready = true
         if (resumed) {
             val instantPager = !effectiveMode.isWebtoonType &&
-                viewerSpec?.instantPageTurns(SmartOsWaterRipple.process.isSupported) == true
+                viewerSpec?.instantPageTurns(EinkWaterRipple.process.isSupported) == true
             if (turned && !einkMode && !instantPager && shouldRefreshOnPageTurn()) refreshAfterPageTurn()
             progress?.viewed(current, page, pages.size, pageFinished)
             if (shouldPrefetch) {
@@ -1410,6 +1419,54 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
     }
 
+    private fun markEinkProbeBaseline() {
+        if (!einkMode || closing || einkProbeBusy) return
+        einkProbeBusy = true
+        val appContext = applicationContext
+        einkProbeJob = readerScope.launch {
+            try {
+                withContext(Dispatchers.IO) { EinkDeviceProbe.markBaseline(appContext) }
+                einkProbeBaselineMarked = EinkDeviceProbe.hasBaseline()
+                toast("已记录硬件基线，请切到系统阅读器翻页后切回上报")
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                toast("记录基线失败，请重试")
+            } finally {
+                einkProbeBusy = false
+            }
+        }
+    }
+
+    private fun reportEinkProbe() {
+        if (!einkMode || closing || einkProbeBusy) return
+        einkProbeBusy = true
+        val appContext = applicationContext
+        val session = api.session
+        val knownUid = api.userId
+        val appDeviceId = AppBootstrapPrefs(this).deviceId()
+        einkProbeJob = readerScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    EinkDeviceProbe.probeAndUpload(appContext, session, knownUid, appDeviceId)
+                }
+                if (!closing && !isDestroyed) {
+                    Toast.makeText(
+                        this@NativeReaderActivity,
+                        result.message,
+                        if (result.ok) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                toast("硬件探测上报失败，请重试")
+            } finally {
+                einkProbeBusy = false
+            }
+        }
+    }
+
     private fun dismissSheet() {
         sheet = null
         colorPreview = null
@@ -1565,6 +1622,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     override fun onResume() {
         super.onResume()
         resumed = true
+        einkProbeBaselineMarked = EinkDeviceProbe.hasBaseline()
         if (::api.isInitialized && !api.session.current()) {
             finish()
             return
@@ -1638,6 +1696,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         changingVolume?.cancel()
         exportingPage?.cancel()
         downloadingEpub?.cancel()
+        einkProbeJob?.cancel()
         pendingEpubDownloadsSave = null
         stopFlash()
         readerScope.launch {

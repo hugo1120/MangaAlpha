@@ -58,6 +58,7 @@ import io.github.xjogger.fakekomga115.shell.ReaderLaunchInterceptor;
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerHttp;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
+import io.github.xjogger.fakekomga115.updater.UpdateInstaller;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -160,6 +161,8 @@ public final class MainActivity extends Activity {
             readerReturnScript = ServerHttp.readText(getAssets().open("reader-return.js"), 64 * 1024);
         } catch (java.io.IOException ignored) {}
         bootstrap = new AppBootstrapPrefs(this);
+        final Context appCtx = getApplicationContext();
+        preferencesIO.execute(() -> UpdateInstaller.cleanupStaleApks(appCtx, null));
         boolean sysDark = isSystemNightMode();
         statusPane = new LinearLayout(this);
         statusPane.setOrientation(LinearLayout.VERTICAL);

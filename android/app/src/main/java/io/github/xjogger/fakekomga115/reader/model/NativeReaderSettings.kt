@@ -4,7 +4,7 @@ package io.github.xjogger.fakekomga115.reader.model
 
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
-import io.github.xjogger.fakekomga115.reader.ui.SmartOsWaterRipple
+import io.github.xjogger.fakekomga115.reader.ui.EinkWaterRipple
 import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
@@ -93,7 +93,7 @@ internal class NativeReaderSettings(
     private val api: ReaderApi,
     seriesId: String,
     private val einkMode: Boolean,
-    private val waterRippleSupported: Boolean = SmartOsWaterRipple.process.isSupported,
+    private val waterRippleSupported: Boolean = EinkWaterRipple.process.isSupported,
 ) {
     private val globalKey = ReaderApi.globalKey(einkMode)
     private val seriesKey = ReaderApi.seriesKey(seriesId, einkMode)

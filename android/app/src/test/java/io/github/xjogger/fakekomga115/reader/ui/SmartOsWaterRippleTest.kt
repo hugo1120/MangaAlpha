@@ -2,8 +2,10 @@ package io.github.xjogger.fakekomga115.reader.ui
 
 import android.view.Surface
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SmartOsWaterRippleTest {
@@ -42,6 +44,53 @@ class SmartOsWaterRippleTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun prepareSendsMainRippleCommandFollowedByForcePostModeCommand() {
+        val sent = mutableListOf<String>()
+        val ripple = SmartOsWaterRipple { sent += it }
+
+        assertTrue(ripple.isSupported)
+        assertEquals(EinkWaterRipple.Strategy.SMARTOS_EPDC, ripple.strategy)
+        assertTrue(ripple.prepare(forward = true, rightToLeft = false, rotation = Surface.ROTATION_0, mode = WaterRippleMode.STANDARD))
+        assertEquals(
+            listOf("next-effect-type 65", SmartOsWaterRipple.FORCE_POST_MODE_COMMAND),
+            sent,
+        )
+
+        sent.clear()
+        assertFalse(ripple.prepare(forward = true, rightToLeft = false, rotation = Surface.ROTATION_0, mode = WaterRippleMode.OFF))
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun forcePostModeFailureIsSwallowedIndependentlyWithoutBreakingMainRipple() {
+        val sent = mutableListOf<String>()
+        val ripple = SmartOsWaterRipple { cmd ->
+            sent += cmd
+            if (cmd == SmartOsWaterRipple.FORCE_POST_MODE_COMMAND) {
+                throw IllegalStateException("older firmware does not support epdc-force-next-post-mode")
+            }
+        }
+
+        assertTrue(ripple.prepare(forward = true, rightToLeft = true, rotation = Surface.ROTATION_0, mode = WaterRippleMode.FAST))
+        assertEquals(
+            listOf("next-effect-type 2", "epdc-force-next-post-mode 1000063"),
+            sent,
+        )
+    }
+
+    @Test
+    fun mainRippleFailureReturnsFalseAndSkipsForcePostMode() {
+        val sent = mutableListOf<String>()
+        val ripple = SmartOsWaterRipple { cmd ->
+            sent += cmd
+            throw UnsupportedOperationException("main command rejected")
+        }
+
+        assertFalse(ripple.prepare(forward = true, rightToLeft = false, rotation = Surface.ROTATION_0, mode = WaterRippleMode.STANDARD))
+        assertEquals(listOf("next-effect-type 65"), sent)
     }
 
     @Test

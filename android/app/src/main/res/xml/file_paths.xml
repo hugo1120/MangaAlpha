@@ -2,4 +2,5 @@
 <paths>
     <cache-path name="shared_pages" path="shared_pages/" />
     <cache-path name="shared_books" path="shared_books/" />
+    <cache-path name="updates" path="updates/" />
 </paths>

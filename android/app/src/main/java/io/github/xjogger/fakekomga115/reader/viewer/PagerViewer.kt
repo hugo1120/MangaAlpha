@@ -36,7 +36,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.ScaleType
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
-import io.github.xjogger.fakekomga115.reader.ui.SmartOsWaterRipple
+import io.github.xjogger.fakekomga115.reader.ui.EinkWaterRipple
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -102,7 +102,7 @@ internal class PagerViewer(
     private val events: ViewerEvents,
     start: Int,
     startHalf: PageHalf = PageHalf.FULL,
-    private val waterRipple: SmartOsWaterRipple = SmartOsWaterRipple.process,
+    private val waterRipple: EinkWaterRipple = EinkWaterRipple.process,
     private val renderBase: (InputStream, Rect?, Boolean, Int, Int, DownsampleFilter, Int) -> Bitmap? = ::decodeResampledBase,
 ) : ReaderViewer {
     private val mode = spec.effectiveMode

@@ -2164,16 +2164,39 @@ def _bub_open_settings(page):
 
 
 def _bub_close_settings_and_overlay(page):
-    page.keyboard.press("Escape")
-    page.wait_for_timeout(300)
-    if page.get_by_text("Volume 01.cbz").first.is_visible():
-        page.keyboard.press("m")
-    _bub_assert_overlay_closed(page)
+    dialog = page.locator('[role="dialog"]')
+    if dialog.count() > 0 and dialog.first.is_visible():
+        # Toggling a default-backed control can disable the clicked button and
+        # drop focus back to <body>, so Escape no longer reaches the MUI Dialog.
+        # Move focus inside the dialog first, then fall back to an outside click.
+        try:
+            dialog.first.focus(timeout=2000)
+        except Exception:
+            try:
+                dialog.first.evaluate("el => el.focus()")
+            except Exception:
+                pass
+        page.keyboard.press("Escape")
+        try:
+            dialog.first.wait_for(state="hidden", timeout=500)
+        except Exception:
+            viewport = page.viewport_size or {"width": 1280, "height": 800}
+            page.mouse.click(viewport["width"] - 8, 8)
+        try:
+            dialog.first.wait_for(state="hidden", timeout=3000)
+        except Exception:
+            raise AssertionError("settings dialog is still visible")
+    _bub_close_overlay(page)
 
 
 def _bub_close_overlay(page):
-    if page.get_by_text("Volume 01.cbz").first.is_visible():
+    locator = page.get_by_text("Volume 01.cbz")
+    if locator.count() > 0 and locator.first.is_visible():
         page.keyboard.press("m")
+        page.wait_for_timeout(400)
+        if locator.first.is_visible():
+            viewport = page.viewport_size or {"width": 1280, "height": 800}
+            page.mouse.click(viewport["width"] * 0.5, viewport["height"] * 0.5)
     _bub_assert_overlay_closed(page)
 
 

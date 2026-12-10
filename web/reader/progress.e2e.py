@@ -60,6 +60,40 @@ def bordered_png_page(number, width=1400, height=500, margin=80):
             + chunk(b"IDAT", zlib.compress(pixels, 0)) + chunk(b"IEND", b""))
 
 
+def screentone_png_page(width=480, height=640):
+    def chunk(kind, content):
+        return (struct.pack(">I", len(content)) + kind + content
+                + struct.pack(">I", zlib.crc32(kind + content)))
+
+    # Top half: high-frequency colorful + grayscale halftone pattern (moire + color test).
+    # Bottom half: distinct deep-blue band so vertical orientation checks detect flips immediately.
+    rows = []
+    half = height // 2
+    for y in range(height):
+        row = bytearray(1 + width * 3)
+        if y < half:
+            for x in range(width):
+                tone = 235 if ((x + y) % 2 == 0) else 25
+                r = tone
+                g = min(255, tone // 2) if (x % 4 < 2) else tone
+                b = min(255, tone // 3)
+                off = 1 + x * 3
+                row[off] = r
+                row[off + 1] = g
+                row[off + 2] = b
+        else:
+            for x in range(width):
+                off = 1 + x * 3
+                row[off] = 20
+                row[off + 1] = 40
+                row[off + 2] = 210
+        rows.append(bytes(row))
+    pixels = b"".join(rows)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(pixels, 0)) + chunk(b"IEND", b""))
+
+
 def write_comic_epub(path, pages, direction="rtl", title="Comic EPUB"):
     container = (
         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -186,6 +220,12 @@ class ReaderFixture:
         with ZipFile(bordered / "Volume 01.cbz", "w") as archive:
             for number in range(1, 7):
                 archive.writestr(f"{number:03}.png", bordered_png_page(number))
+        filters = comic_dir / "Filters"
+        filters.mkdir()
+        filter_pages = [screentone_png_page()] + pages[:3]
+        with ZipFile(filters / "Volume 01.cbz", "w") as archive:
+            for number, png in enumerate(filter_pages, 1):
+                archive.writestr(f"{number:03}.png", png)
         epub_comic = comic_dir / "EpubComic"
         epub_comic.mkdir()
         write_comic_epub(epub_comic / "Volume 01.epub", pages[:5], direction="rtl", title="RTL Comic EPUB")
@@ -204,7 +244,7 @@ class ReaderFixture:
         deadline = time.monotonic() + 10
         while True:
             series = self.call("GET", "/api/agent/v1/series")["items"]
-            if len(series) == 9:
+            if len(series) == 10:
                 break
             assert time.monotonic() < deadline, "scan did not index fixture series"
             time.sleep(0.05)
@@ -1268,6 +1308,187 @@ def mobile_temp_low_bw_and_settings_clear(fixture):
     print("PASS mobile temporary low_bw blocks auto-crop bypass and saving OFF in settings clears lowBandwidthSession")
 
 
+def manga_filters_moire_levels_and_per_series_scope(fixture):
+    fixture.settings({
+        "webUI_readingMode": "0",
+        "webUI_readingDirection": "0",
+        "webUI_shouldUseAutoWebtoonMode": "false",
+    })
+    book, = fixture.books("Filters")
+    series_key = f"webui.reader.series.{fixture.series['Filters']}"
+    page1_path = f"/api/v1/books/{book['id']}/pages/1"
+
+    sample_metrics = """async () => {
+        const img = document.querySelector('img[alt="Page #1"]');
+        if (!img || !img.complete || !img.naturalWidth) return null;
+        await img.decode().catch(() => {});
+        const w = img.naturalWidth;
+        const h = img.naturalHeight;
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, w, h);
+        const data = ctx.getImageData(0, 0, w, h).data;
+        let colorful = 0;
+        let topR = 0;
+        let topB = 0;
+        let botR = 0;
+        let botB = 0;
+        let hfEnergy = 0;
+        let hfSamples = 0;
+        const halfY = Math.floor(h / 2);
+        const topStart = Math.max(0, Math.floor(halfY / 2) - 24);
+        const topEnd = Math.min(halfY, topStart + 48);
+        const botStart = Math.min(h - 1, halfY + Math.floor((h - halfY) / 2) - 24);
+        const botEnd = Math.min(h, botStart + 48);
+        const x0 = Math.max(0, Math.floor(w / 2) - 48);
+        const x1 = Math.min(w, x0 + 96);
+        let topCount = 0;
+        let botCount = 0;
+        let total = 0;
+        for (let y = topStart; y < topEnd; y += 1) {
+            for (let x = x0; x < x1; x += 1) {
+                const i = (y * w + x) * 4;
+                const r = data[i];
+                const g = data[i + 1];
+                const b = data[i + 2];
+                total += 1;
+                if (Math.abs(r - g) + Math.abs(g - b) > 18) colorful += 1;
+                topR += r;
+                topB += b;
+                topCount += 1;
+                if (x + 1 < x1) {
+                    const j = (y * w + x + 1) * 4;
+                    hfEnergy += Math.abs(r - data[j]);
+                    hfSamples += 1;
+                }
+            }
+        }
+        for (let y = botStart; y < botEnd; y += 1) {
+            for (let x = x0; x < x1; x += 1) {
+                const i = (y * w + x) * 4;
+                const r = data[i];
+                const g = data[i + 1];
+                const b = data[i + 2];
+                total += 1;
+                if (Math.abs(r - g) + Math.abs(g - b) > 18) colorful += 1;
+                botR += r;
+                botB += b;
+                botCount += 1;
+            }
+        }
+        return {
+            src: img.currentSrc || img.src,
+            width: w,
+            height: h,
+            colorful,
+            total,
+            topR: topR / Math.max(1, topCount),
+            topB: topB / Math.max(1, topCount),
+            botR: botR / Math.max(1, botCount),
+            botB: botB / Math.max(1, botCount),
+            hf: hfEnergy / Math.max(1, hfSamples),
+        };
+    }"""
+
+    try:
+        with reader_page(fixture) as page:
+            page.goto(fixture.entry("Filters", book))
+            expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[alt="Page #1"]');
+                    return Boolean(img && img.complete && img.naturalWidth > 0);
+                }"""
+            )
+            original = page.evaluate(sample_metrics)
+            assert original and original["colorful"] > original["total"] // 2, original
+            assert original["topR"] > original["botR"] + 60, original
+            assert original["botB"] > original["topB"] + 60, original
+
+            page.keyboard.press("m")
+            quick = page.get_by_role("button", name="一键抗撞网清晰", exact=True)
+            try:
+                expect(quick).to_be_visible(timeout=2000)
+            except AssertionError:
+                page.mouse.click(550, 400)
+                expect(quick).to_be_visible(timeout=5000)
+            quick.click()
+            expect(page.get_by_role("button", name="抗撞网已开启", exact=True)).to_be_visible()
+
+            deadline = time.monotonic() + 20
+            antimoire = None
+            while time.monotonic() < deadline:
+                antimoire = page.evaluate(sample_metrics)
+                if antimoire and antimoire["src"].startswith("blob:") and antimoire["hf"] < original["hf"]:
+                    break
+                page.wait_for_timeout(100)
+            assert antimoire and antimoire["src"].startswith("blob:"), antimoire
+            assert antimoire["hf"] < original["hf"], f"expected moire attenuation: before={original} after={antimoire}"
+            assert antimoire["topR"] > antimoire["botR"] + 60, f"image inverted vertically: {antimoire}"
+            assert antimoire["botB"] > antimoire["topB"] + 60, f"image inverted vertically: {antimoire}"
+
+            page.get_by_role("button", name="调色与抗撞网", exact=True).click()
+            preset = page.get_by_role("button", name="黑白漫提纯", exact=True)
+            expect(preset).to_be_visible(timeout=5000)
+            preset.click()
+
+            deadline = time.monotonic() + 20
+            filtered = None
+            while time.monotonic() < deadline:
+                filtered = page.evaluate(sample_metrics)
+                if filtered and filtered["src"].startswith("blob:") and filtered["colorful"] <= 2:
+                    break
+                page.wait_for_timeout(100)
+            assert filtered and filtered["colorful"] <= 2, filtered
+            assert filtered["topR"] > filtered["botR"] + 40, f"monochrome inverted vertically: {filtered}"
+            timing = page.evaluate("""() => performance.getEntriesByType('resource').map(
+                ({ name, transferSize }) => [new URL(name).pathname, transferSize])""")
+            transfers = sum(1 for p, size in timing if p == page1_path and size > 0)
+            assert transfers <= 1, f"duplicate network transfer during filter bake: transfers={transfers}, timing={timing}"
+
+            deadline = time.monotonic() + 10
+            custom = None
+            while time.monotonic() < deadline:
+                settings = fixture.call("GET", "/api/v1/client-settings/user/list")
+                entry = settings.get(series_key)
+                meta = json.loads(entry["value"]) if entry else {}
+                custom = json.loads(meta.get("webUI_customFilter", "null") or "null")
+                if custom:
+                    break
+                page.wait_for_timeout(100)
+            assert custom, "per-series customFilter was not persisted"
+            manga_filter = custom["mangaFilter"]
+            assert manga_filter["antiMoire"]["enabled"] is True, manga_filter
+            assert manga_filter["level"]["enabled"] is True, manga_filter
+            assert manga_filter["monochrome"]["enabled"] is True, manga_filter
+            global_meta = json.loads(settings.get(GLOBAL_SETTING, {}).get("value", "{}"))
+            assert "webUI_customFilter" not in global_meta, global_meta
+
+        paged, = fixture.books("Paged")
+        fixture.call("PATCH", fixture.progress(paged), {"page": 1, "completed": False})
+        with reader_page(fixture) as page:
+            page.goto(fixture.entry("Paged", paged))
+            expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[alt="Page #1"]');
+                    return Boolean(img && img.complete && img.naturalWidth > 0);
+                }"""
+            )
+            other = page.evaluate(sample_metrics)
+            assert other and other["colorful"] > other["total"] // 2, other
+
+        settings = fixture.call("GET", "/api/v1/client-settings/user/list")
+        paged_entry = settings.get(f"webui.reader.series.{fixture.series['Paged']}")
+        paged_meta = json.loads(paged_entry["value"]) if paged_entry else {}
+        assert "webUI_customFilter" not in paged_meta, paged_meta
+    finally:
+        fixture.settings({"webUI_customFilter": None}, key=series_key)
+    print("PASS manga filters bake anti-moire/levels/monochrome per series without leaking to global or other series")
+
+
 def load_status_polling_pause_and_concurrency_cap(fixture):
     book, = fixture.books("Paged")
     fixture.settings({
@@ -1398,6 +1619,7 @@ def main():
             epub_reflow_card_and_skip_next(fixture)
             mobile_autocrop_singleflight_and_low_bw_cache_isolation(fixture)
             mobile_temp_low_bw_and_settings_clear(fixture)
+            manga_filters_moire_levels_and_per_series_scope(fixture)
             load_status_polling_pause_and_concurrency_cap(fixture)
             context.close()
             browser.close()

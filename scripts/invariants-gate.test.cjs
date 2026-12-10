@@ -122,3 +122,44 @@ test('invariant: SPA exposes window.__mangaalphaOnReaderReturn and Android reade
     'android reader-return.js must detect window.__mangaalphaOnReaderReturn and yield'
   );
 });
+
+test('invariant: reader image filter bakes reuse page singleflight and low-bandwidth invalidation', () => {
+  const filterService = fs.readFileSync(
+    path.join(REPO_ROOT, 'web/reader/host/ReaderImageFilterService.ts'),
+    'utf8'
+  );
+
+  assert.match(
+    filterService,
+    /requestManager\.requestImage\s*\(/,
+    'ReaderImageFilterService must load page pixels through requestManager.requestImage (ImageSingleflight)'
+  );
+  assert.match(
+    filterService,
+    /useReaderPageURL\s*\(/,
+    'ReaderImageFilterService must resolve page URLs through useReaderPageURL (?u=<userId>, low_bw=1)'
+  );
+  assert.match(
+    filterService,
+    /subscribeLowBandwidthInvalidation\s*\(/,
+    'ReaderImageFilterService must subscribe to low-bandwidth invalidation'
+  );
+  assert.match(
+    filterService,
+    /clearReaderImageFilterCache/,
+    'ReaderImageFilterService must expose cache clearing for low-bandwidth switches'
+  );
+
+  const rawPageFetchPatterns = [
+    /fetch\s*\(\s*['"`]\/api\/v1\/books\//,
+    /fetch\s*\(\s*['"`]\/api\/v1\/series\//,
+    /['"`]\/api\/v1\/books\/[^'"`\n]*\/pages\//,
+  ];
+  for (const pattern of rawPageFetchPatterns) {
+    assert.equal(
+      pattern.test(filterService),
+      false,
+      `ReaderImageFilterService must not bypass useReaderPageURL/ImageSingleflight with ${pattern}`
+    );
+  }
+});

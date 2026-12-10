@@ -652,7 +652,11 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         long_press(blank_x, blank_y)
         page.wait_for_timeout(300)
         expect(popup).not_to_be_visible()
-        expect_indicator(page, 1, rtl=True, total=4)
+        # The zoomed tap falls through to the reader's tap zones, which can open
+        # the overlay (whose progress bar renders current/total as separate
+        # nodes). Assert the actual page image so this check is independent of
+        # overlay visibility.
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
 
         assert not errors, errors
     finally:

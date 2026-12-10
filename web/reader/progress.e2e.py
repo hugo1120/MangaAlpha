@@ -2031,10 +2031,22 @@ def _bub_parse_value(raw):
     return raw
 
 
+def _bub_unwrap_entry(entry):
+    """Unwrap ``{"allowUnauthenticated": bool, "value": "<json>"}`` scope entries."""
+    if isinstance(entry, dict) and "value" in entry:
+        return entry.get("value")
+    return entry
+
+
 def _bub_scope_value(settings, scope_key):
     if scope_key not in settings:
         return None
-    return _bub_parse_value(settings.get(scope_key))
+    entry = _bub_unwrap_entry(settings.get(scope_key))
+    if entry is None:
+        return None
+    if isinstance(entry, str) and not entry.strip():
+        return None
+    return _bub_parse_value(entry)
 
 
 def _bub_bubble_value(settings, scope_key, setting_key="webUI_bubbleMagnifier"):
@@ -2053,7 +2065,7 @@ def _bub_bubble_value(settings, scope_key, setting_key="webUI_bubbleMagnifier"):
             return scope
         return None
     if scope_key == GLOBAL_SETTING and setting_key in settings:
-        return _bub_parse_value(settings.get(setting_key))
+        return _bub_parse_value(_bub_unwrap_entry(settings.get(setting_key)))
     return None
 
 
@@ -2070,7 +2082,10 @@ def _bub_enabled(settings, scope_key):
 def _bub_has_setting(settings, scope_key, setting_key="webUI_bubbleMagnifier"):
     if scope_key not in settings:
         if scope_key == GLOBAL_SETTING and setting_key in settings:
-            return settings.get(setting_key) not in (None, "", "null")
+            raw = _bub_unwrap_entry(settings.get(setting_key))
+            if isinstance(raw, str) and not raw.strip():
+                return False
+            return raw not in (None, "", "null")
         return False
     scope = _bub_scope_value(settings, scope_key)
     if not isinstance(scope, dict):

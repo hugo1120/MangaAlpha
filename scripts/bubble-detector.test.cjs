@@ -101,6 +101,15 @@ function bubbleImage({ outlineGap = 0, innerPanel = false } = {}) {
   return { width, height, rgba };
 }
 
+function cropImage(image, { sx, sy, sw, sh }) {
+  const rgba = new Uint8ClampedArray(sw * sh * 4);
+  for (let y = 0; y < sh; y += 1) {
+    const srcStart = ((sy + y) * image.width + sx) * 4;
+    rgba.set(image.rgba.subarray(srcStart, srcStart + sw * 4), y * sw * 4);
+  }
+  return { width: sw, height: sh, rgba };
+}
+
 test('white speech bubble with text is detected with a tight bounding box', async () => {
   const { detectBubbles } = await corePromise;
   const input = bubbleImage();
@@ -432,4 +441,30 @@ test('custom bubble detector providers swap the active detector and restore clas
   }
   assert.equal(getActiveBubbleDetector().id, 'classic-cv');
   assert.match(getBubbleDetectorSourceToken(img), /^classic-cv@/);
+});
+
+test('long-strip local window keeps its full width near the right/bottom edge', async () => {
+  const { detectBubbles } = await corePromise;
+  const { computeLocalRegionBounds } = await servicePromise;
+  const width = 480;
+  const height = 1800;
+  const rgba = createImage(width, height);
+  const cx = 330;
+  const cy = 1330;
+  ellipse(rgba, width, height, cx, cy, 76, 66, 10, 6);
+  drawText(rgba, width, height, cx, cy, 4, 3, 10);
+
+  // Click on the lower-right bubble: clamping must not truncate the crop to
+  // 342px, because the detector's max stroke width scales with region width.
+  const bounds = computeLocalRegionBounds(cx, cy, width, height, 240, 384, 0.45);
+  assert.deepEqual(bounds, { sx: 0, sy: 1090, sw: 480, sh: 480 });
+
+  const local = cropImage({ width, height, rgba }, bounds);
+  const bubbles = detectBubbles(local, { readingDirection: 'rtl', maxCandidates: 8 });
+  assert.equal(bubbles.length, 1, `expected one bubble, got ${JSON.stringify(bubbles)}`);
+  const expected = { x: cx - 76, y: cy - bounds.sy - 66, w: 152, h: 132 };
+  assert.ok(
+    iou(bubbles[0].rect, expected) > 0.7,
+    `IoU too low: ${JSON.stringify(bubbles[0].rect)} vs ${JSON.stringify(expected)}`,
+  );
 });

@@ -440,6 +440,44 @@ export async function detectForImage(
     return result;
 }
 
+export interface LocalRegionBounds {
+    sx: number;
+    sy: number;
+    sw: number;
+    sh: number;
+}
+
+/**
+ * Pure geometry helper for the local bubble search window. The window size is
+ * clamped first and the origin is then pulled inside the image bounds, so a
+ * click near an edge never shrinks the crop. Shrinking matters because the
+ * detector's max stroke budget scales with the region width: on a 480px-wide
+ * long strip a right-edge click used to produce a ~342px crop, which made
+ * `0.08 * width` too small and dropped legitimate text strokes.
+ */
+export function computeLocalRegionBounds(
+    pointX: number,
+    pointY: number,
+    naturalWidth: number,
+    naturalHeight: number,
+    minRadius: number,
+    maxRadius: number,
+    ratio = 0.45,
+): LocalRegionBounds {
+    if (!(naturalWidth > 0) || !(naturalHeight > 0)) {
+        return { sx: 0, sy: 0, sw: 0, sh: 0 };
+    }
+    const radius = Math.max(
+        minRadius,
+        Math.min(maxRadius, Math.round(ratio * Math.min(naturalWidth, naturalHeight))),
+    );
+    const sw = Math.min(naturalWidth, radius * 2);
+    const sh = Math.min(naturalHeight, radius * 2);
+    const sx = Math.max(0, Math.min(naturalWidth - sw, Math.floor(pointX - sw / 2)));
+    const sy = Math.max(0, Math.min(naturalHeight - sh, Math.floor(pointY - sh / 2)));
+    return { sx, sy, sw, sh };
+}
+
 export async function detectLocalForImage(
     img: HTMLImageElement,
     clientX: number,
@@ -449,11 +487,14 @@ export async function detectLocalForImage(
     if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
     const point = clientToNatural(img, clientX, clientY);
     if (!point) return null;
-    const radius = Math.max(256, Math.min(384, Math.round(0.45 * Math.min(img.naturalWidth, img.naturalHeight))));
-    const sx = Math.max(0, Math.floor(point.x - radius));
-    const sy = Math.max(0, Math.floor(point.y - radius));
-    const sw = Math.min(img.naturalWidth - sx, radius * 2);
-    const sh = Math.min(img.naturalHeight - sy, radius * 2);
+    const { sx, sy, sw, sh } = computeLocalRegionBounds(
+        point.x,
+        point.y,
+        img.naturalWidth,
+        img.naturalHeight,
+        256,
+        384,
+    );
     const region = readRegion(img, sx, sy, sw, sh, 768);
     if (!region) return null;
     const localX = (point.x - sx) * region.scale;
@@ -530,11 +571,14 @@ export function detectClickCandidateSync(
             return { bubbles: cached, index: cached.indexOf(hit) };
         }
     }
-    const radius = Math.max(192, Math.min(384, Math.round(0.4 * Math.min(img.naturalWidth, img.naturalHeight))));
-    const sx = Math.max(0, Math.floor(point.x - radius));
-    const sy = Math.max(0, Math.floor(point.y - radius));
-    const sw = Math.min(img.naturalWidth - sx, radius * 2);
-    const sh = Math.min(img.naturalHeight - sy, radius * 2);
+    const { sx, sy, sw, sh } = computeLocalRegionBounds(
+        point.x,
+        point.y,
+        img.naturalWidth,
+        img.naturalHeight,
+        240,
+        384,
+    );
     const region = readRegion(img, sx, sy, sw, sh, 960);
     if (!region) return null;
     const bubbles = detectBubbles(

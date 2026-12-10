@@ -509,7 +509,11 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         expect(page.get_by_text("Volume 01.cbz").first).to_be_visible()
         # Mobile quick toggles live inside the bottom bar's "Quick settings" dialog,
         # unlike the desktop navigation which renders them inline.
-        quick_settings = page.locator('button:has(svg[data-testid="AppSettingsAltIcon"])')
+        # MUI tooltips expose their title as the child's aria-label; upstream icon
+        # SVGs carry no data-testid in the production bundle.
+        quick_settings = page.get_by_role(
+            "button", name=re.compile(r"^(快捷设置|Quick settings)$")
+        )
         expect(quick_settings).to_be_visible()
         quick_settings.click()
         bubble_toggle = page.get_by_role("button", name="开启气泡放大", exact=True)

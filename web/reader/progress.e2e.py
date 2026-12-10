@@ -2393,6 +2393,18 @@ def bubble_magnifier_interactions_and_modes(fixture):
             _bub_assert_overlay_closed(page)
 
             # --- Backdrop direct switch + blank close. ---
+            # Pin a non-auto zoom: at the 1100x800 viewport the `auto` popup
+            # grows large enough to cover the sibling bubble, so a later click
+            # lands on the card (stopPropagation) instead of the backdrop.
+            fixture.settings(
+                {
+                    setting_key: json.dumps(
+                        {"enabled": True, "showOutlines": False, "zoom": 1.5}
+                    )
+                },
+                key=bubbles_key,
+            )
+            goto_page("Page #1")
             click_point("Page #1", 215, 415)
             _bub_wait_popup(page)
             _bub_wait_counter(page, "2 / 2")
@@ -2432,6 +2444,17 @@ def bubble_magnifier_interactions_and_modes(fixture):
             _bub_assert_overlay_closed(page)
             page.remove_listener("request", record_page_request)
 
+            # Restore the series bubble zoom to `auto` before the double-page
+            # pass so the popup keeps its default sizing behaviour.
+            fixture.settings(
+                {
+                    setting_key: json.dumps(
+                        {"enabled": True, "showOutlines": False, "zoom": "auto"}
+                    )
+                },
+                key=bubbles_key,
+            )
+
             # --- Double page: switching bubble source across both pages. ---
             fixture.settings({
                 "webUI_readingMode": "1",
@@ -2445,6 +2468,18 @@ def bubble_magnifier_interactions_and_modes(fixture):
                 page.locator(
                     f'img[data-reader-page-image="true"][alt="{alt}"]'
                 ).wait_for(state="visible", timeout=20000)
+            page.wait_for_function(
+                """() => {
+                    const alts = ["Page #1", "Page #2"];
+                    return alts.every((alt) => {
+                        const img = document.querySelector(
+                            `img[data-reader-page-image="true"][alt="${alt}"]`
+                        );
+                        return !!img && img.complete && img.naturalWidth > 0;
+                    });
+                }""",
+                timeout=20000,
+            )
             page.wait_for_timeout(300)
 
             click_point("Page #1", 380, 205)
@@ -2533,6 +2568,13 @@ def bubble_magnifier_interactions_and_modes(fixture):
             page.locator(
                 'img[data-reader-page-image="true"][alt="Page #4"]'
             ).wait_for(state="visible", timeout=20000)
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[data-reader-page-image="true"][alt="Page #4"]');
+                    return !!img && img.complete && img.naturalWidth > 0;
+                }""",
+                timeout=20000,
+            )
             page.wait_for_timeout(350)
 
             click_point("Page #4", 310, 340)

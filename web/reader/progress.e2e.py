@@ -2399,7 +2399,7 @@ def bubble_magnifier_interactions_and_modes(fixture):
             fixture.settings(
                 {
                     setting_key: json.dumps(
-                        {"enabled": True, "showOutlines": False, "zoom": 1.5}
+                        {"enabled": True, "showOutlines": False, "zoom": "1.5"}
                     )
                 },
                 key=bubbles_key,

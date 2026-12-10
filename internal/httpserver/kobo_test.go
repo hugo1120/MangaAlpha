@@ -5,18 +5,23 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,6 +29,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
 
@@ -271,7 +277,8 @@ func TestKoboHTTPDeviceInitializationAndSync(t *testing.T) {
 	if item["koboSync"] != true {
 		t.Fatal("collection opt-in was not saved")
 	}
-	cursor := f.sync(path, "", "NewEntitlement", "comic:kbook")
+	bookAlias := database.KoboAliasID("comic", "kbook")
+	cursor := f.sync(path, "", "NewEntitlement", bookAlias)
 	cursor = f.sync(path, cursor, "", "")
 	f.jsonRequest("PATCH", "/api/v1/books/kbook/read-progress", owner, map[string]any{"page": 4}, 204)
 	stateDelta := f.request("GET", path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": cursor}, 200)
@@ -283,7 +290,7 @@ func TestKoboHTTPDeviceInitializationAndSync(t *testing.T) {
 	}
 	cursor = stateDelta.Header().Get("x-kobo-synctoken")
 	f.jsonRequest("PATCH", collection, owner, map[string]any{"koboSync": false}, 204)
-	cursor = f.sync(path, cursor, "ChangedEntitlement", "comic:kbook")
+	cursor = f.sync(path, cursor, "ChangedEntitlement", bookAlias)
 	readList := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/api/v1/readlists", owner,
 		map[string]any{"name": "Fixture readlist", "bookIds": []string{"kbook"}}, 200))
 	readListPath := "/api/v1/readlists/" + readList["id"].(string)
@@ -292,11 +299,11 @@ func TestKoboHTTPDeviceInitializationAndSync(t *testing.T) {
 	if r["koboSync"] != true {
 		t.Fatal("readlist opt-in was not saved")
 	}
-	cursor = f.sync(path, cursor, "NewEntitlement", "comic:kbook")
+	cursor = f.sync(path, cursor, "NewEntitlement", bookAlias)
 	devicePath := "/admin/api/me/kobo/devices/" + deviceID
 	f.jsonRequest("PATCH", devicePath, owner, map[string]any{"unreadOnly": true, "adoptDetectedModel": true}, 200)
 	f.jsonRequest("PATCH", "/api/v1/books/kbook/read-progress", owner, map[string]any{"completed": true}, 204)
-	f.sync(path, cursor, "ChangedEntitlement", "comic:kbook")
+	f.sync(path, cursor, "ChangedEntitlement", bookAlias)
 	rotated := koboTestDecode[map[string]any](t, f.jsonRequest("POST", devicePath+"/rotate-token", owner, nil, 200))
 	f.request("GET", path+"/v1/initialization", "", nil, nil, 401)
 	replacement, err := url.Parse(rotated["syncUrl"].(string))
@@ -396,7 +403,8 @@ func TestKoboHTTPSendUploadIsolationProgressAndRemoval(t *testing.T) {
 	if cover.Header().Get("Content-Type") != "image/png" || cover.Header().Get("Cache-Control") != "private, no-store" {
 		t.Fatal("invalid protected cover headers")
 	}
-	cursor := f.sync(path, "", "NewEntitlement", "upload:"+id)
+	uploadAlias := database.KoboAliasID("upload", id)
+	cursor := f.sync(path, "", "NewEntitlement", uploadAlias)
 	f.sync(otherPath, "", "", "")
 	dl := f.request("GET", path+item+"/download", "", nil, nil, 200)
 	if dl.Header().Get("Content-Type") != "application/epub+zip" || !strings.Contains(dl.Header().Get("Content-Disposition"), "fixture.kepub.epub") {
@@ -416,7 +424,7 @@ func TestKoboHTTPSendUploadIsolationProgressAndRemoval(t *testing.T) {
 		}, 200)
 	}
 	state := koboTestDecode[[]koboReadingState](t, f.request("GET", stateURL, "", nil, nil, 200))[0]
-	if *state.CurrentBookmark.ProgressPercent != 72 || !bytes.Contains(state.CurrentBookmark.Location, []byte("kobo.2.1")) {
+	if *state.CurrentBookmark.ProgressPercent != 72 || !bytes.Contains(state.CurrentBookmark.Location, []byte("kobo.2.1")) || state.EntitlementID != uploadAlias {
 		t.Fatal("upload state lost LWW ordering or bookmark")
 	}
 	list := koboTestDecode[map[string]any](t, f.jsonRequest("GET", "/admin/api/kobo-send", reader, nil, 200))
@@ -425,7 +433,7 @@ func TestKoboHTTPSendUploadIsolationProgressAndRemoval(t *testing.T) {
 	}
 	f.jsonRequest("DELETE", sendPath, reader, nil, 204)
 	f.request("GET", path+item+"/download", "", nil, nil, 404)
-	f.sync(path, cursor, "ChangedEntitlement", "upload:"+id)
+	f.sync(path, cursor, "ChangedEntitlement", uploadAlias)
 	deviceRow, err := f.store.KoboDeviceByTokenHash(t.Context(), koboTokenHash(filepath.Base(path)))
 	if err != nil {
 		t.Fatal(err)
@@ -504,15 +512,18 @@ func TestKoboHTTPDownloadPriorityAndAdminCompatibility(t *testing.T) {
 	if resources["library_sync"] != "https://reader.example.test/shelf"+path+"/v1/library/sync" {
 		t.Fatal("configured base URL was not used")
 	}
-	f.request("POST", path+"/v1/auth/device", "", nil, nil, 404)
+	if resources["image_host"] != "https://reader.example.test" {
+		t.Fatalf("image_host = %q, want pure origin https://reader.example.test", resources["image_host"])
+	}
+	// Offline compatibility is enabled by default and stub endpoints always return 200 OK.
+	f.request("POST", path+"/v1/auth/device", "", nil, nil, 200)
 	f.jsonRequest("PUT", "/admin/api/settings", owner, map[string]any{"kobo_offline_compat_enabled": true, "kobo_base_url": ""}, 200)
-	for _, ep := range []string{"auth/device", "auth/refresh", "analytics/gettests"} {
+	for _, ep := range []string{"auth/device", "auth/refresh", "analytics/gettests", "analytics/event"} {
 		f.request("POST", path+"/v1/"+ep, "", nil, nil, 200)
 	}
-	for _, ep := range []string{"user/profile", "user/loyalty/benefits", "deals", "analytics/gettests"} {
+	for _, ep := range []string{"user/profile", "user/loyalty/benefits", "deals", "library/tags", "user/wishlist", "user/recommendations", "analytics/gettests"} {
 		f.request("GET", path+"/v1/"+ep, "", nil, nil, 200)
 	}
-	f.request("POST", path+"/v1/analytics/event", "", nil, nil, 204)
 	patch := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/admin/api/me/kobo/kobopatch", owner, map[string]string{
 		"firmwareVersion": "4.38.12345", "apiEndpoint": "https://reader.example.test" + path,
 	}, 200))
@@ -611,7 +622,10 @@ SELECT printf('fixture-%03d',n),?,'fixture.epub','Fixture','fixture',1,1,1 FROM 
 	if err != nil || device.LastSyncAt == 0 || device.SyncPointJSON == "{}" {
 		t.Fatal("device checkpoint was not persisted")
 	}
-	f.request("GET", path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": "not_base64"}, 400)
+	degraded := f.request("GET", path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": "not_base64"}, 200)
+	if degraded.Header().Get("x-kobo-sync") != "continue" || len(koboTestDecode[[]json.RawMessage](t, degraded)) != koboSyncPageSize {
+		t.Fatal("malformed sync token did not degrade gracefully to full sync")
+	}
 }
 
 func TestKoboHTTPFullSyncWithoutCursorPaginatesAndReplays(t *testing.T) {
@@ -665,7 +679,7 @@ SELECT printf('fixture-%03d',n),?,'fixture.epub','Fixture','fixture',1,1,1 FROM 
 					if n <= removed {
 						kind = "ChangedEntitlement"
 					}
-					want[fmt.Sprintf("upload:fixture-%03d", n)] = kind
+					want[database.KoboAliasID("upload", fmt.Sprintf("fixture-%03d", n))] = kind
 				}
 				for _, item := range append(firstItems, secondItems...) {
 					for kind, change := range item {
@@ -892,7 +906,7 @@ func TestKoboReadyToReadClearsContinueReadingAndRejectsOlderProgress(t *testing.
 	write(stamp, "ReadyToRead")
 	write(saved.UpdatedAt.Add(time.Millisecond), "Reading")
 	read := koboTestDecode[[]koboReadingState](t, f.request("GET", statePath, "", nil, nil, 200))[0]
-	if list() || read.StatusInfo.Status != "ReadyToRead" || !read.LastModified.Equal(stamp) {
+	if list() || read.StatusInfo.Status != "ReadyToRead" || !read.LastModified.Equal(stamp.UTC().Truncate(time.Second)) || read.LastModified.Nanosecond() != 0 {
 		t.Fatalf("reset was lost or still appeared in continue reading: %+v", read)
 	}
 }
@@ -913,10 +927,11 @@ func TestKoboSyncUsesReadyToReadTombstoneTimestamp(t *testing.T) {
 			"CurrentBookmark": map[string]int{"ProgressPercent": 30},
 		}, 200)
 	}
-	write("Reading", time.Nanosecond)
-	cursor := f.sync(path, "", "NewEntitlement", "comic:"+book.ID)
-	for _, offset := range []time.Duration{2 * time.Nanosecond, 4 * time.Nanosecond} {
-		write("Reading", offset-time.Nanosecond)
+	bookAlias := database.KoboAliasID("comic", book.ID)
+	write("Reading", time.Second)
+	cursor := f.sync(path, "", "NewEntitlement", bookAlias)
+	for _, offset := range []time.Duration{3 * time.Second, 5 * time.Second} {
+		write("Reading", offset-time.Second)
 		write("ReadyToRead", offset)
 		w := f.request("GET", path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": cursor}, 200)
 		changes := koboTestDecode[[]struct {
@@ -928,7 +943,7 @@ func TestKoboSyncUsesReadyToReadTombstoneTimestamp(t *testing.T) {
 		got := changes[0].ChangedReadingState.ReadingState
 		single := koboTestDecode[[]koboReadingState](t, f.request("GET", statePath, "", nil, nil, 200))[0]
 		if got.StatusInfo.Status != "ReadyToRead" || !got.LastModified.Equal(at.Add(offset)) ||
-			!got.LastModified.Equal(single.LastModified) || len(got.CurrentBookmark.Location) != 0 {
+			!got.LastModified.Equal(single.LastModified) || got.LastModified.Nanosecond() != 0 || len(got.CurrentBookmark.Location) != 0 {
 			t.Fatalf("sync state for reset %v differs from the tombstone: %+v", offset, got)
 		}
 		cursor = w.Header().Get("x-kobo-synctoken")
@@ -940,7 +955,7 @@ func TestKoboSyncUsesReadyToReadTombstoneTimestamp(t *testing.T) {
 	items := koboTestDecode[[]struct {
 		NewEntitlement struct{ ReadingState koboReadingState }
 	}](t, w)
-	if len(items) != 1 || !items[0].NewEntitlement.ReadingState.LastModified.Equal(at.Add(4*time.Nanosecond)) {
+	if len(items) != 1 || !items[0].NewEntitlement.ReadingState.LastModified.Equal(at.Add(5*time.Second)) {
 		t.Fatal("new entitlement lost the reset timestamp")
 	}
 }
@@ -1047,7 +1062,6 @@ func TestKoboHTTPUploadsAfterDataDirMove(t *testing.T) {
 			content        []byte
 		}{
 			{device + "/v1/books/" + item + "/download", "", contents[1]},
-			{device + "/v1/books/" + item + "/thumbnail", "", contents[2]},
 			{sendURL + "/cover", owner, contents[2]},
 		} {
 			rec := f.request("GET", target.path, target.username, nil, nil, 200)
@@ -1055,7 +1069,15 @@ func TestKoboHTTPUploadsAfterDataDirMove(t *testing.T) {
 				t.Fatalf("%s: served the wrong file", style)
 			}
 		}
-		cursor = f.sync(device, cursor, "NewEntitlement", item)
+		thumbRec := f.request("GET", device+"/v1/books/"+item+"/thumbnail", "", nil, nil, 200)
+		if thumbRec.Header().Get("Content-Type") != "image/jpeg" {
+			t.Fatalf("%s: kobo thumbnail Content-Type = %q, want image/jpeg", style, thumbRec.Header().Get("Content-Type"))
+		}
+		if _, err := jpeg.Decode(bytes.NewReader(thumbRec.Body.Bytes())); err != nil {
+			t.Fatalf("%s: kobo thumbnail is not valid JPEG: %v", style, err)
+		}
+		uploadAlias := database.KoboAliasID("upload", u.ID)
+		cursor = f.sync(device, cursor, "NewEntitlement", uploadAlias)
 		// Simulate an acknowledged revision produced by a pre-move server.
 		fields, err := json.Marshal([]string{u.Title, u.Authors, u.Summary, u.Language, legacy[0], legacy[1], legacy[2]})
 		if err != nil {
@@ -1069,7 +1091,7 @@ func TestKoboHTTPUploadsAfterDataDirMove(t *testing.T) {
 		f.sql(`UPDATE kobo_device_entitlements SET revision=? WHERE device_id=? AND item_id=?`, revision, deviceID, u.ID)
 		cursor = f.sync(device, cursor, "", "")
 		f.jsonRequest("DELETE", sendURL, owner, nil, 204)
-		cursor = f.sync(device, cursor, "ChangedEntitlement", item)
+		cursor = f.sync(device, cursor, "ChangedEntitlement", uploadAlias)
 		for i, rel := range originals {
 			if _, err := os.Stat(filepath.Join(f.server.kobo.UploadsDir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
 				t.Errorf("%s: moved upload survived deletion: %v", style, err)
@@ -1082,4 +1104,672 @@ func TestKoboHTTPUploadsAfterDataDirMove(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestKoboInitializationTemplateModesAndUnknownRoutes(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	devicePath, _ := f.createDevice(owner, map[string]any{"name": "Init Test Device"})
+
+	getInit := func() map[string]string {
+		t.Helper()
+		rec := f.request("GET", devicePath+"/v1/initialization", "", nil, nil, 200)
+		return koboTestDecode[map[string]map[string]string](t, rec)["Resources"]
+	}
+
+	assertCoreAndKeys := func(t *testing.T, res map[string]string, wantOrigin, wantBase string) {
+		t.Helper()
+		if len(res) < 120 {
+			t.Fatalf("initialization Resources has %d keys, want >= 120", len(res))
+		}
+		for _, oldWrong := range []string{"device_auth_refresh", "get_tests", "analytics_event", "loyalty_benefits"} {
+			if _, exists := res[oldWrong]; exists {
+				t.Fatalf("old misspelled resource key %q must not exist", oldWrong)
+			}
+		}
+		for _, required := range []string{"library_metadata", "library_items", "device_refresh", "get_tests_request", "post_analytics_event", "user_loyalty_benefits"} {
+			if res[required] == "" {
+				t.Fatalf("required resource key %q missing or empty", required)
+			}
+		}
+		if res["image_host"] != wantOrigin {
+			t.Fatalf("image_host = %q, want pure origin %q", res["image_host"], wantOrigin)
+		}
+		if strings.Contains(res["image_host"], "/kobo/") {
+			t.Fatalf("image_host must not include /kobo/{token}: %q", res["image_host"])
+		}
+		wantCore := map[string]string{
+			"image_url_template":         wantBase + "/v1/books/{ImageId}/thumbnail/{Width}/{Height}/{IsGreyscale}/image.jpg",
+			"image_url_quality_template": wantBase + "/v1/books/{ImageId}/thumbnail/{Width}/{Height}/{Quality}/{IsGreyscale}/image.jpg",
+			"library_sync":               wantBase + "/v1/library/sync",
+			"library_metadata":           wantBase + "/v1/library/{Ids}/metadata",
+			"reading_state":              wantBase + "/v1/library/{Ids}/state",
+			"book_download":              wantBase + "/v1/books/{RevisionId}/download",
+			"user_wishlist":              wantBase + "/v1/user/wishlist",
+			"user_recommendations":       wantBase + "/v1/user/recommendations",
+		}
+		for k, want := range wantCore {
+			if res[k] != want {
+				t.Fatalf("core resource %q = %q, want %q", k, res[k], want)
+			}
+		}
+	}
+
+	// Default mode: offline_compat_enabled=true, kobo_compat_host="" -> auxiliary endpoints point to local device base.
+	wantOrigin := "http://kobo.example.test"
+	wantBase := wantOrigin + devicePath
+	res := getInit()
+	assertCoreAndKeys(t, res, wantOrigin, wantBase)
+	if res["device_auth"] != wantBase+"/v1/auth/device" ||
+		res["device_refresh"] != wantBase+"/v1/auth/refresh" ||
+		res["user_profile"] != wantBase+"/v1/user/profile" ||
+		res["get_tests_request"] != wantBase+"/v1/analytics/gettests" ||
+		res["post_analytics_event"] != wantBase+"/v1/analytics/event" ||
+		res["user_loyalty_benefits"] != wantBase+"/v1/user/loyalty/benefits" ||
+		res["deals"] != wantBase+"/v1/deals" ||
+		res["tags"] != wantBase+"/v1/library/tags" ||
+		res["library_items"] != wantBase+"/v1/user/library" ||
+		res["reading_services_host"] != wantBase {
+		t.Fatalf("offline self-hosted mode did not rewrite auxiliary endpoints to local base: device_refresh=%q get_tests_request=%q post_analytics_event=%q library_items=%q reading_services_host=%q",
+			res["device_refresh"], res["get_tests_request"], res["post_analytics_event"], res["library_items"], res["reading_services_host"])
+	}
+
+	// Reject invalid kobo_compat_host values.
+	f.jsonRequest("PUT", "/admin/api/settings", owner, map[string]any{"kobo_compat_host": "ftp://bad.example.test"}, 400)
+	f.jsonRequest("PUT", "/admin/api/settings", owner, map[string]any{"kobo_compat_host": "https://kb.malpha.cc?q=1"}, 400)
+
+	// Compat host mode: offline_compat_enabled=true, kobo_compat_host="https://kb.malpha.cc/" (trailing slash trimmed).
+	f.jsonRequest("PUT", "/admin/api/settings", owner, map[string]any{
+		"kobo_offline_compat_enabled": true,
+		"kobo_compat_host":            "https://kb.malpha.cc/",
+		"kobo_base_url":               "https://reader.example.test/subpath/",
+	}, 200)
+	settings := koboTestDecode[map[string]string](t, f.request("GET", "/admin/api/settings", owner, nil, nil, 200))
+	if settings["kobo_compat_host"] != "https://kb.malpha.cc" {
+		t.Fatalf("normalized kobo_compat_host = %q, want https://kb.malpha.cc", settings["kobo_compat_host"])
+	}
+	res = getInit()
+	assertCoreAndKeys(t, res, "https://reader.example.test", "https://reader.example.test/subpath"+devicePath)
+	if res["device_auth"] != "https://kb.malpha.cc/v1/auth/device" ||
+		res["device_refresh"] != "https://kb.malpha.cc/v1/auth/refresh" ||
+		res["get_tests_request"] != "https://kb.malpha.cc/v1/analytics/gettests" ||
+		res["post_analytics_event"] != "https://kb.malpha.cc/v1/analytics/event" ||
+		res["tags"] != "https://kb.malpha.cc/v1/library/tags" ||
+		res["reading_services_host"] != "https://kb.malpha.cc" {
+		t.Fatalf("compat host mode did not rewrite auxiliary endpoints: device_refresh=%q tags=%q reading_services_host=%q",
+			res["device_refresh"], res["tags"], res["reading_services_host"])
+	}
+
+	// Offline compat disabled mode: keeps official Kobo domains for auxiliary endpoints, still returns 120+ keys + core local endpoints.
+	f.jsonRequest("PUT", "/admin/api/settings", owner, map[string]any{
+		"kobo_offline_compat_enabled": false,
+		"kobo_base_url":               "",
+	}, 200)
+	res = getInit()
+	assertCoreAndKeys(t, res, wantOrigin, wantBase)
+	if res["device_auth"] != "https://storeapi.kobo.com/v1/auth/device" ||
+		res["device_refresh"] != "https://storeapi.kobo.com/v1/auth/refresh" ||
+		res["get_tests_request"] != "https://storeapi.kobo.com/v1/analytics/gettests" ||
+		res["post_analytics_event"] != "https://storeapi.kobo.com/v1/analytics/event" ||
+		res["library_items"] != "https://storeapi.kobo.com/v1/user/library" ||
+		res["reading_services_host"] != "https://readingservices.kobo.com" {
+		t.Fatalf("offline disabled mode did not preserve official Kobo domains: device_refresh=%q library_items=%q reading_services_host=%q",
+			res["device_refresh"], res["library_items"], res["reading_services_host"])
+	}
+
+	// Unknown routes & stub routes always return 200 OK for valid tokens, and 401 for invalid tokens.
+	for _, listEP := range []string{"/v1/user/loyalty/benefits", "/v1/deals", "/v1/library/tags", "/v1/user/wishlist", "/v1/user/recommendations"} {
+		rec := f.request("GET", devicePath+listEP, "", nil, nil, 200)
+		if strings.TrimSpace(rec.Body.String()) != "[]" {
+			t.Fatalf("GET %s body = %q, want []", listEP, rec.Body.String())
+		}
+		f.request("GET", "/kobo/invalid-token"+listEP, "", nil, nil, 401)
+	}
+	for _, unknown := range []struct{ method, ep string }{
+		{"GET", "/v1/unknown/endpoint"},
+		{"POST", "/v1/custom/telemetry"},
+		{"DELETE", "/v1/library/arbitrary-rev"},
+		{"POST", "/v1/library/tags"},
+		{"POST", "/v1/analytics/event"},
+		{"POST", "/v1/auth/device"},
+		{"POST", "/v1/auth/refresh"},
+		{"GET", "/v1/user/profile"},
+	} {
+		rec := f.request(unknown.method, devicePath+unknown.ep, "", nil, nil, 200)
+		if !json.Valid(rec.Body.Bytes()) {
+			t.Fatalf("%s %s returned invalid JSON: %q", unknown.method, unknown.ep, rec.Body.String())
+		}
+		f.request(unknown.method, "/kobo/invalid-token"+unknown.ep, "", nil, nil, 401)
+	}
+}
+
+func TestKoboBaseURLPortRestorationAndProxySafety(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	devicePath, _ := f.createDevice("fixture-owner", map[string]any{"name": "Port Test Device"})
+
+	runInit := func(host string, localAddr net.Addr, headers map[string]string) string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, devicePath+"/v1/initialization", nil)
+		r.Host = host
+		r.RemoteAddr = "127.0.0.1:45678"
+		if localAddr != nil {
+			r = r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, localAddr))
+		}
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		f.server.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("host=%q status=%d body=%s", host, w.Code, w.Body.String())
+		}
+		res := koboTestDecode[map[string]map[string]string](t, w)["Resources"]
+		return res["image_host"]
+	}
+
+	lan25600 := &net.TCPAddr{IP: net.ParseIP("10.0.0.10"), Port: 25600}
+	v6Local := &net.TCPAddr{IP: net.ParseIP("::1"), Port: 25600}
+	directPublic := &net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 25600}
+	http80 := &net.TCPAddr{IP: net.ParseIP("10.0.0.10"), Port: 80}
+
+	cases := []struct {
+		name      string
+		host      string
+		localAddr net.Addr
+		headers   map[string]string
+		want      string
+	}{
+		{"private IPv4 10.x restores port", "10.0.0.10", lan25600, nil, "http://10.0.0.10:25600"},
+		{"private IPv4 172.16.x restores port", "172.16.0.5", lan25600, nil, "http://172.16.0.5:25600"},
+		{"loopback IPv4 restores port", "127.0.0.1", lan25600, nil, "http://127.0.0.1:25600"},
+		{"localhost restores port", "localhost", lan25600, nil, "http://localhost:25600"},
+		{"link-local IPv4 restores port", "169.254.1.9", lan25600, nil, "http://169.254.1.9:25600"},
+		{"loopback IPv6 restores port", "[::1]", v6Local, nil, "http://[::1]:25600"},
+		{"direct local IP match restores port", "203.0.113.10", directPublic, nil, "http://203.0.113.10:25600"},
+		{"standard port 80 not appended", "10.0.0.10", http80, nil, "http://10.0.0.10"},
+		{"explicit port preserved", "10.0.0.10:8080", lan25600, nil, "http://10.0.0.10:8080"},
+		{"public domain NEVER gets port appended", "manga.example.com", lan25600, nil, "http://manga.example.com"},
+		{"unrelated public IP NEVER gets port appended", "203.0.113.99", lan25600, nil, "http://203.0.113.99"},
+		{"Forwarded header suppresses port append", "10.0.0.10", lan25600, map[string]string{"Forwarded": "proto=http"}, "http://10.0.0.10"},
+		{"X-Forwarded-Host suppresses port append", "10.0.0.10", lan25600, map[string]string{"X-Forwarded-Host": "10.0.0.10"}, "http://10.0.0.10"},
+		{"X-Forwarded-Port suppresses port append", "10.0.0.10", lan25600, map[string]string{"X-Forwarded-Port": "80"}, "http://10.0.0.10"},
+		{"X-Forwarded-Proto suppresses port append", "10.0.0.10", lan25600, map[string]string{"X-Forwarded-Proto": "https"}, "https://10.0.0.10"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := runInit(tc.host, tc.localAddr, tc.headers); got != tc.want {
+				t.Fatalf("image_host = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestKoboShortAliasIDsAndLegacyV1ToV2Migration(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	book := f.seedComic(false)
+	col := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/api/v1/collections", owner,
+		map[string]any{"name": "Legacy Migration Col", "seriesIds": []string{book.SeriesID}}, 200))
+	f.jsonRequest("PATCH", "/api/v1/collections/"+col["id"].(string), owner, map[string]bool{"koboSync": true}, 204)
+	f.jsonRequest("PATCH", "/api/v1/books/"+book.ID+"/read-progress", owner, map[string]int{"page": 4}, 204)
+
+	uploadResp := koboTestDecode[map[string]any](t, f.upload(owner, bytes.NewReader(koboFixtureEPUB(t)), "", 201))
+	uploadID := uploadResp["id"].(string)
+
+	comicAlias := database.KoboAliasID("comic", book.ID)
+	uploadAlias := database.KoboAliasID("upload", uploadID)
+	hex32 := regexp.MustCompile(`^[0-9a-f]{32}$`)
+	for _, alias := range []string{comicAlias, uploadAlias} {
+		if !hex32.MatchString(alias) || len(alias) > 36 || strings.Contains(alias, ":") {
+			t.Fatalf("invalid alias ID %q", alias)
+		}
+	}
+
+	// 1. Legacy v1 device with EMPTY entitlements upgrades directly to v2 and emits only aliasIDs.
+	emptyV1Path, emptyV1ID := f.createDevice(owner, map[string]any{"name": "Empty V1"})
+	f.sql(`UPDATE kobo_devices SET id_format_version=1 WHERE id=?`, emptyV1ID)
+	wEmpty := f.request("GET", emptyV1Path+"/v1/library/sync", "", nil, nil, 200)
+	emptyEntries := koboTestDecode[[]map[string]json.RawMessage](t, wEmpty)
+	if len(emptyEntries) != 2 {
+		t.Fatalf("empty v1 device sync returned %d entries, want 2", len(emptyEntries))
+	}
+	for _, entry := range emptyEntries {
+		if _, ok := entry["NewEntitlement"]; !ok {
+			t.Fatalf("empty v1 device expected only NewEntitlement, got %v", entry)
+		}
+	}
+	devEmpty, err := f.store.KoboDeviceByID(t.Context(), emptyV1ID)
+	if err != nil || devEmpty.IDFormatVersion != database.KoboDeviceFormatVersionV2 {
+		t.Fatalf("empty v1 device format version = %d (err=%v), want 2", devEmpty.IDFormatVersion, err)
+	}
+
+	// Verify koboLookup & koboPutState accept aliasID, legacy "comic:"/"upload:", and bare "<bookID>".
+	f.request("GET", emptyV1Path+"/v1/library/"+comicAlias+"/metadata", "", nil, nil, 200)
+	f.request("GET", emptyV1Path+"/v1/library/comic:"+book.ID+"/metadata", "", nil, nil, 200)
+	f.request("GET", emptyV1Path+"/v1/library/"+book.ID+"/metadata", "", nil, nil, 200)
+	f.request("GET", emptyV1Path+"/v1/library/"+uploadAlias+"/metadata", "", nil, nil, 200)
+	f.request("GET", emptyV1Path+"/v1/library/upload:"+uploadID+"/metadata", "", nil, nil, 200)
+
+	at := time.Now().UTC().Add(10 * time.Second).Truncate(time.Second)
+	for idx, tc := range []struct{ urlID, bodyID string }{
+		{comicAlias, comicAlias},
+		{"comic:" + book.ID, "comic:" + book.ID},
+		{book.ID, book.ID},
+	} {
+		putRec := f.jsonRequest("PUT", emptyV1Path+"/v1/library/"+tc.urlID+"/state", "", map[string]any{
+			"ReadingStates": []any{map[string]any{
+				"EntitlementId":   tc.bodyID,
+				"LastModified":    at.Add(time.Duration(idx+1) * time.Second),
+				"StatusInfo":      map[string]string{"Status": "Reading"},
+				"CurrentBookmark": map[string]int{"ProgressPercent": 40 + idx*10},
+			}},
+		}, 200)
+		resp := koboTestDecode[map[string]any](t, putRec)
+		results := resp["UpdateResults"].([]any)
+		if results[0].(map[string]any)["EntitlementId"] != comicAlias {
+			t.Fatalf("putState(%s) returned EntitlementId=%v, want %s", tc.urlID, results[0].(map[string]any)["EntitlementId"], comicAlias)
+		}
+	}
+
+	// 2. Legacy v1 device with NON-EMPTY entitlements emits old wire ID tombstones (IsRemoved=true)
+	// followed by new aliasID NewEntitlements carrying latest progress, then upgrades to v2.
+	v1Path, v1ID := f.createDevice(owner, map[string]any{"name": "Legacy V1 With Books"})
+	f.sql(`UPDATE kobo_devices SET id_format_version=1, sync_point_json='{"cursor":"v1cur"}', last_sync_at=100 WHERE id=?`, v1ID)
+	f.sql(`INSERT INTO kobo_device_entitlements(device_id,item_type,item_id,revision,is_removed,updated_at)
+VALUES(?,'comic',?,'oldrev',0,100),(?,'comic','stale-removed','oldrev',1,100),(?,'upload',?,'oldrev',0,100)`,
+		v1ID, book.ID, v1ID, v1ID, uploadID)
+
+	oldToken := koboCursor("v1cur")
+	migRec := f.request("GET", v1Path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": oldToken}, 200)
+	type wireEntry struct {
+		ChangedEntitlement *struct {
+			BookEntitlement struct {
+				ID        string `json:"Id"`
+				IsRemoved bool   `json:"IsRemoved"`
+			} `json:"BookEntitlement"`
+		} `json:"ChangedEntitlement"`
+		NewEntitlement *struct {
+			BookEntitlement struct {
+				ID        string `json:"Id"`
+				IsRemoved bool   `json:"IsRemoved"`
+			} `json:"BookEntitlement"`
+			BookMetadata map[string]any   `json:"BookMetadata"`
+			ReadingState koboReadingState `json:"ReadingState"`
+		} `json:"NewEntitlement"`
+	}
+	entries := koboTestDecode[[]wireEntry](t, migRec)
+	// 2 legacy active items tombstoned (comic + upload; stale-removed was already is_removed=1) + 2 new aliasID items = 4 entries.
+	if len(entries) != 4 {
+		t.Fatalf("v1->v2 migration returned %d entries, want 4: %s", len(entries), migRec.Body.String())
+	}
+	// First 2 entries MUST be legacy wire ID tombstones with IsRemoved=true.
+	if entries[0].ChangedEntitlement == nil || entries[0].ChangedEntitlement.BookEntitlement.ID != "comic:"+book.ID || !entries[0].ChangedEntitlement.BookEntitlement.IsRemoved {
+		t.Fatalf("entry[0] = %+v, want legacy comic tombstone", entries[0])
+	}
+	if entries[1].ChangedEntitlement == nil || entries[1].ChangedEntitlement.BookEntitlement.ID != "upload:"+uploadID || !entries[1].ChangedEntitlement.BookEntitlement.IsRemoved {
+		t.Fatalf("entry[1] = %+v, want legacy upload tombstone", entries[1])
+	}
+	// Next 2 entries MUST be new 32-char hex aliasID NewEntitlements carrying latest progress.
+	seenNew := map[string]bool{}
+	for _, e := range entries[2:] {
+		if e.NewEntitlement == nil || e.NewEntitlement.BookEntitlement.IsRemoved {
+			t.Fatalf("expected NewEntitlement after legacy tombstones, got %+v", e)
+		}
+		id := e.NewEntitlement.BookEntitlement.ID
+		seenNew[id] = true
+		if id == comicAlias {
+			if e.NewEntitlement.ReadingState.EntitlementID != comicAlias || e.NewEntitlement.ReadingState.StatusInfo.Status != "Reading" {
+				t.Fatalf("migrated comic lost reading state: %+v", e.NewEntitlement.ReadingState)
+			}
+		}
+	}
+	if !seenNew[comicAlias] || !seenNew[uploadAlias] {
+		t.Fatalf("migrated NewEntitlements missing expected aliases: %+v", seenNew)
+	}
+
+	// Retry with previous v1 token replays identically.
+	replayRec := f.request("GET", v1Path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": oldToken}, 200)
+	if !bytes.Equal(replayRec.Body.Bytes(), migRec.Body.Bytes()) {
+		t.Fatal("v1->v2 migration retry did not replay identically")
+	}
+
+	devV1Upgraded, err := f.store.KoboDeviceByID(t.Context(), v1ID)
+	if err != nil || devV1Upgraded.IDFormatVersion != database.KoboDeviceFormatVersionV2 {
+		t.Fatalf("migrated device id_format_version = %d (err=%v), want 2", devV1Upgraded.IDFormatVersion, err)
+	}
+	// Subsequent incremental sync returns empty (no double books).
+	f.sync(v1Path, migRec.Header().Get("x-kobo-synctoken"), "", "")
+
+	// 3. Multi-page v1->v2 migration (>100 legacy items): keeps id_format_version=1 until final tombstone page.
+	bigV1Path, bigV1ID := f.createDevice(owner, map[string]any{"name": "Big Legacy V1"})
+	f.sql(`UPDATE kobo_devices SET id_format_version=1 WHERE id=?`, bigV1ID)
+	f.sql(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 105)
+INSERT INTO kobo_device_entitlements(device_id,item_type,item_id,revision,is_removed,updated_at)
+SELECT ?,'comic',printf('old-%03d',n),'rev',0,100 FROM seq`, bigV1ID)
+
+	p1 := f.request("GET", bigV1Path+"/v1/library/sync", "", nil, nil, 200)
+	if p1.Header().Get("x-kobo-sync") != "continue" {
+		t.Fatal("multi-page v1 migration page 1 missing x-kobo-sync: continue")
+	}
+	p1Entries := koboTestDecode[[]wireEntry](t, p1)
+	if len(p1Entries) != koboSyncPageSize || p1Entries[0].ChangedEntitlement == nil || !strings.HasPrefix(p1Entries[0].ChangedEntitlement.BookEntitlement.ID, "comic:old-") {
+		t.Fatalf("page 1 expected %d legacy tombstones, got %d", koboSyncPageSize, len(p1Entries))
+	}
+	devBig, _ := f.store.KoboDeviceByID(t.Context(), bigV1ID)
+	if devBig.IDFormatVersion != database.KoboDeviceFormatVersionV1 {
+		t.Fatalf("multi-page v1 migration upgraded prematurely on page 1: version=%d", devBig.IDFormatVersion)
+	}
+
+	p2 := f.request("GET", bigV1Path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": p1.Header().Get("x-kobo-synctoken")}, 200)
+	p2Entries := koboTestDecode[[]wireEntry](t, p2)
+	// 5 remaining legacy tombstones + 2 active items = 7 entries, no more pages.
+	if len(p2Entries) != 7 || p2.Header().Get("x-kobo-sync") != "" {
+		t.Fatalf("page 2 expected 7 entries (5 tombstones + 2 new), got %d (continue=%q)", len(p2Entries), p2.Header().Get("x-kobo-sync"))
+	}
+	for i := range 5 {
+		if p2Entries[i].ChangedEntitlement == nil || !p2Entries[i].ChangedEntitlement.BookEntitlement.IsRemoved {
+			t.Fatalf("page 2 entry %d expected legacy tombstone, got %+v", i, p2Entries[i])
+		}
+	}
+	for i := 5; i < 7; i++ {
+		if p2Entries[i].NewEntitlement == nil || strings.Contains(p2Entries[i].NewEntitlement.BookEntitlement.ID, ":") {
+			t.Fatalf("page 2 entry %d expected aliasID NewEntitlement, got %+v", i, p2Entries[i])
+		}
+	}
+	devBig, _ = f.store.KoboDeviceByID(t.Context(), bigV1ID)
+	if devBig.IDFormatVersion != database.KoboDeviceFormatVersionV2 {
+		t.Fatalf("multi-page v1 migration did not upgrade to v2 on page 2: version=%d", devBig.IDFormatVersion)
+	}
+	f.sync(bigV1Path, p2.Header().Get("x-kobo-synctoken"), "", "")
+}
+
+func TestKoboSyncDegradesIncompatibleTokensToFullSync(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	diagRec, err := diagnostics.New(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.server.WithDiagnostics(diagRec)
+
+	const owner = "fixture-owner"
+	book := f.seedComic(false)
+	col := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/api/v1/collections", owner,
+		map[string]any{"name": "Degrade Col", "seriesIds": []string{book.SeriesID}}, 200))
+	f.jsonRequest("PATCH", "/api/v1/collections/"+col["id"].(string), owner, map[string]bool{"koboSync": true}, 204)
+	devicePath, _ := f.createDevice(owner, map[string]any{"name": "Degrade Device"})
+
+	bookAlias := database.KoboAliasID("comic", book.ID)
+	cursor := f.sync(devicePath, "", "NewEntitlement", bookAlias)
+	f.sync(devicePath, cursor, "", "")
+
+	tokens := []struct {
+		name  string
+		token string
+	}{
+		{"invalid base64", "%%%not-base64%%%"},
+		{"base64 non-JSON", base64.StdEncoding.EncodeToString([]byte("raw-binary-kobo-token"))},
+		{"version mismatch", base64.StdEncoding.EncodeToString([]byte(`{"v":99,"cursor":"abc"}`))},
+		{"official Kobo token", base64.StdEncoding.EncodeToString([]byte(`{"version":"1-1-0","data":{"rawKoboStoreToken":"secret-store-token"}}`))},
+		{"original Komga token", base64.StdEncoding.EncodeToString([]byte(`{"booksLastModified":"2026-01-01T00:00:00Z","rawKoboSyncToken":"komga-tok"}`))},
+		{"unknown/stale cursor", koboCursor("non-existent-cursor-id")},
+	}
+	for _, tc := range tokens {
+		t.Run(tc.name, func(t *testing.T) {
+			nextCursor := f.sync(devicePath, tc.token, "NewEntitlement", bookAlias)
+			if nextCursor == "" {
+				t.Fatal("missing refreshed sync token after degradation")
+			}
+			// Subsequent sync with refreshed token is clean empty delta.
+			f.sync(devicePath, nextCursor, "", "")
+		})
+	}
+
+	events := diagRec.Recent(50)
+	degradeCount := 0
+	for _, ev := range events {
+		if ev.Component == "kobo" && ev.Action == "degrade_full_sync" {
+			degradeCount++
+			if strings.Contains(ev.Detail, "secret-store-token") || strings.Contains(ev.Detail, "komga-tok") {
+				t.Fatalf("diagnostics event leaked raw sync token: %+v", ev)
+			}
+		}
+	}
+	if degradeCount < len(tokens) {
+		t.Fatalf("recorded %d degrade diagnostics events, want >= %d", degradeCount, len(tokens))
+	}
+}
+
+func TestKoboMetadataFieldsCachedKepubSizeZeroImplicitUnpackAndSecondTimestamps(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	ctx := t.Context()
+	const owner = "fixture-owner"
+
+	cbzBytes := koboFixtureZip(t, map[string][]byte{
+		"001.png": koboFixturePNG(t),
+		"002.png": koboFixturePNG(t),
+	})
+	var remoteReads atomic.Int32
+	dav := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteReads.Add(1)
+		http.ServeContent(w, r, "remote.cbz", time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC), bytes.NewReader(cbzBytes))
+	}))
+	t.Cleanup(dav.Close)
+
+	acct, err := f.store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "MetaWD", BaseURL: dav.URL, RatePerSecond: 100},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpsertLibrary(ctx, database.Library{
+		ID: "metawd", Name: "Meta WebDAV", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: acct.ID, RootCID: "webdav:metawd", RootPath: "/comics", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Insert with non-zero nanoseconds to verify all emitted Kobo timestamps truncate to whole seconds.
+	tsWithNanos := "2026-05-06T07:08:09.123456789Z"
+	f.sql(`INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('metas','metawd','metas','Meta Series','Meta Series',1,?,?,'scan')`, tsWithNanos, tsWithNanos)
+	f.sql(`INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('metacomic','metas','metawd','/Meta Series/01.cbz','metas','','01.cbz',?,1,?,?,'scan')`, len(cbzBytes), tsWithNanos, tsWithNanos)
+
+	col := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/api/v1/collections", owner,
+		map[string]any{"name": "Meta Col", "seriesIds": []string{"metas"}}, 200))
+	f.jsonRequest("PATCH", "/api/v1/collections/"+col["id"].(string), owner, map[string]bool{"koboSync": true}, 204)
+	devicePath, _ := f.createDevice(owner, map[string]any{"name": "Meta Device"})
+
+	comicAlias := database.KoboAliasID("comic", "metacomic")
+
+	// Cold sync & HEAD must NOT touch remote archive or enqueue conversion.
+	syncRec := f.request("GET", devicePath+"/v1/library/sync", "", nil, nil, 200)
+	f.request(http.MethodHead, devicePath+"/v1/books/"+comicAlias+"/download", "", nil, nil, 200)
+	if reads := remoteReads.Load(); reads != 0 {
+		t.Fatalf("cold sync/HEAD implicitly read remote archive %d times, want 0", reads)
+	}
+	if qs := f.server.kobo.Queue.Status(); qs.ActiveJob != nil || len(qs.QueuedJobs) != 0 || qs.CompletedCount != 0 {
+		t.Fatalf("cold sync/HEAD unexpectedly triggered conversion queue: %+v", qs)
+	}
+
+	// Verify second-precision UTC timestamps (no fractional nanoseconds anywhere in sync payload).
+	nanoRe := regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z`)
+	if hit := nanoRe.FindString(syncRec.Body.String()); hit != "" {
+		t.Fatalf("sync response contained sub-second timestamp %q: %s", hit, syncRec.Body.String())
+	}
+
+	// Verify all standard Komga metadata fields & cold fallback size.
+	syncEntries := koboTestDecode[[]map[string]any](t, syncRec)
+	ne := syncEntries[0]["NewEntitlement"].(map[string]any)
+	meta := ne["BookMetadata"].(map[string]any)
+	if meta["Genre"] != koboDefaultGenreUUID {
+		t.Fatalf("Genre = %v, want %s", meta["Genre"], koboDefaultGenreUUID)
+	}
+	cats := meta["Categories"].([]any)
+	if len(cats) != 1 || cats[0] != koboDefaultGenreUUID {
+		t.Fatalf("Categories = %v, want [%s]", cats, koboDefaultGenreUUID)
+	}
+	price := meta["CurrentDisplayPrice"].(map[string]any)
+	if price["CurrencyCode"] != "USD" || price["TotalAmount"].(float64) != 0 {
+		t.Fatalf("CurrentDisplayPrice = %+v", price)
+	}
+	lovePrice := meta["CurrentLoveDisplayPrice"].(map[string]any)
+	if lovePrice["TotalAmount"].(float64) != 0 {
+		t.Fatalf("CurrentLoveDisplayPrice = %+v", lovePrice)
+	}
+	if extIDs := meta["ExternalIds"].([]any); len(extIDs) != 0 {
+		t.Fatalf("ExternalIds = %+v, want []", extIDs)
+	}
+	if meta["IsPreOrder"] != false || meta["IsEligibleForKoboLove"] != false {
+		t.Fatalf("IsPreOrder=%v IsEligibleForKoboLove=%v", meta["IsPreOrder"], meta["IsEligibleForKoboLove"])
+	}
+	if ph := meta["PhoneticPronunciations"].(map[string]any); len(ph) != 0 {
+		t.Fatalf("PhoneticPronunciations = %+v, want {}", ph)
+	}
+	if meta["PublicationDate"] != "2026-05-06T07:08:09Z" {
+		t.Fatalf("PublicationDate = %v, want 2026-05-06T07:08:09Z", meta["PublicationDate"])
+	}
+	dls := meta["DownloadUrls"].([]any)
+	dl0 := dls[0].(map[string]any)
+	if dl0["Format"] != "KEPUB" || int(dl0["Size"].(float64)) != len(cbzBytes) {
+		t.Fatalf("cold DownloadUrls[0] = %+v, want Format=KEPUB Size=%d", dl0, len(cbzBytes))
+	}
+
+	// Explicit GET converts and caches the KePub on disk.
+	dlRec := f.request("GET", devicePath+"/v1/books/"+comicAlias+"/download", "", nil, nil, 200)
+	kepubSize := dlRec.Body.Len()
+	if kepubSize == 0 || kepubSize == len(cbzBytes) {
+		t.Fatalf("unexpected converted KePub size %d (cbz=%d)", kepubSize, len(cbzBytes))
+	}
+	readsAfterDownload := remoteReads.Load()
+	if readsAfterDownload == 0 {
+		t.Fatal("expected explicit GET download to read remote archive")
+	}
+
+	// Once cached, metadata and full sync report real cached KePub size via os.Stat with ZERO additional archive reads!
+	metaRec := f.request("GET", devicePath+"/v1/library/"+comicAlias+"/metadata", "", nil, nil, 200)
+	if hit := nanoRe.FindString(metaRec.Body.String()); hit != "" {
+		t.Fatalf("metadata response contained sub-second timestamp %q", hit)
+	}
+	metaList := koboTestDecode[[]map[string]any](t, metaRec)
+	warmDL := metaList[0]["DownloadUrls"].([]any)[0].(map[string]any)
+	if warmDL["Format"] != "KEPUB" || int(warmDL["Size"].(float64)) != kepubSize {
+		t.Fatalf("cached metadata DownloadUrls[0] = %+v, want Format=KEPUB Size=%d", warmDL, kepubSize)
+	}
+	warmSync := f.request("GET", devicePath+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": koboCursor("force-full")}, 200)
+	warmSyncMeta := koboTestDecode[[]map[string]any](t, warmSync)[0]["NewEntitlement"].(map[string]any)["BookMetadata"].(map[string]any)
+	warmSyncDL := warmSyncMeta["DownloadUrls"].([]any)[0].(map[string]any)
+	if int(warmSyncDL["Size"].(float64)) != kepubSize {
+		t.Fatalf("cached sync DownloadUrls[0].Size = %v, want %d", warmSyncDL["Size"], kepubSize)
+	}
+	if remoteReads.Load() != readsAfterDownload {
+		t.Fatalf("cached metadata/sync triggered extra remote archive reads: got %d, want %d", remoteReads.Load(), readsAfterDownload)
+	}
+}
+
+func TestKoboThumbnailAllBranchesOutputJPEG(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	devicePath, _ := f.createDevice(owner, map[string]any{"name": "Thumb Device"})
+
+	assertValidJPEG := func(t *testing.T, rec *httptest.ResponseRecorder) image.Image {
+		t.Helper()
+		if rec.Header().Get("Content-Type") != "image/jpeg" {
+			t.Fatalf("Content-Type = %q, want image/jpeg", rec.Header().Get("Content-Type"))
+		}
+		if rec.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("Cache-Control = %q, want private, no-store", rec.Header().Get("Cache-Control"))
+		}
+		img, err := jpeg.Decode(bytes.NewReader(rec.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("response body is not valid JPEG: %v", err)
+		}
+		return img
+	}
+
+	// Minimal valid 1x1 lossless WebP (VP8L).
+	webpBytes, err := base64.StdEncoding.DecodeString("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1a. Upload cover: transparent PNG -> JPEG with white background.
+	var transPNGBuf bytes.Buffer
+	transImg := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	if err := png.Encode(&transPNGBuf, transImg); err != nil {
+		t.Fatal(err)
+	}
+	pngEPUB := koboFixtureZip(t, map[string][]byte{
+		"mimetype":               []byte("application/epub+zip"),
+		"META-INF/container.xml": []byte(`<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>`),
+		"book.opf":               []byte(`<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>PNG Cover</dc:title></metadata><manifest><item id="t" href="ch.xhtml" media-type="application/xhtml+xml"/><item id="c" href="cover.png" media-type="image/png" properties="cover-image"/></manifest><spine><itemref idref="t"/></spine></package>`),
+		"ch.xhtml":               []byte(`<html xmlns="http://www.w3.org/1999/xhtml"><body><p>hi</p></body></html>`),
+		"cover.png":              transPNGBuf.Bytes(),
+	})
+	pngUpload := koboTestDecode[map[string]any](t, f.upload(owner, bytes.NewReader(pngEPUB), "", 201))
+	pngThumb := f.request("GET", devicePath+"/v1/books/upload:"+pngUpload["id"].(string)+"/thumbnail", "", nil, nil, 200)
+	decodedPNGThumb := assertValidJPEG(t, pngThumb)
+	r, g, b, _ := decodedPNGThumb.At(0, 0).RGBA()
+	if r>>8 < 240 || g>>8 < 240 || b>>8 < 240 {
+		t.Fatalf("transparent PNG did not composite onto white background: rgb=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+
+	// 1b. Upload cover: WebP -> JPEG.
+	webpEPUB := koboFixtureZip(t, map[string][]byte{
+		"mimetype":               []byte("application/epub+zip"),
+		"META-INF/container.xml": []byte(`<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>`),
+		"book.opf":               []byte(`<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>WebP Cover</dc:title></metadata><manifest><item id="t" href="ch.xhtml" media-type="application/xhtml+xml"/><item id="c" href="cover.webp" media-type="image/webp" properties="cover-image"/></manifest><spine><itemref idref="t"/></spine></package>`),
+		"ch.xhtml":               []byte(`<html xmlns="http://www.w3.org/1999/xhtml"><body><p>hi</p></body></html>`),
+		"cover.webp":             webpBytes,
+	})
+	webpUpload := koboTestDecode[map[string]any](t, f.upload(owner, bytes.NewReader(webpEPUB), "", 201))
+	webpThumb := f.request("GET", devicePath+"/v1/books/upload:"+webpUpload["id"].(string)+"/thumbnail/300/400/80/false/image.jpg", "", nil, nil, 200)
+	assertValidJPEG(t, webpThumb)
+
+	// 2. Library cover: PNG and WebP book covers via thumbs -> JPEG, and missing cover -> JPEG placeholder.
+	book := f.seedComic(false)
+	if _, err := f.store.UpsertMetadataSource(t.Context(), database.MetadataSource{
+		ID: "kobo-thumb-src", Kind: "offline_sqlite", Name: "Thumb Src", Enabled: true, Ready: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2a. No cover -> JPEG placeholder (not PNG).
+	placeholderRec := f.request("GET", devicePath+"/v1/books/comic:"+book.ID+"/thumbnail", "", nil, nil, 200)
+	assertValidJPEG(t, placeholderRec)
+
+	// 2b. Library book cover returning WebP -> converted to JPEG.
+	if err := f.store.UpsertBookCoverCandidates(t.Context(), []database.BookCoverCandidate{{
+		BookID: book.ID, SourceID: "kobo-thumb-src", EntryID: "e1", RankOrder: 1,
+		CoverKind: database.CoverKindHTTPURL, CoverRef: "https://covers.example.invalid/webp-cover.webp", NSFWKnown: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	f.server.thumbs.SetBookExternalCoverFetcher(func(_ context.Context, _, _, _, _ string) ([]byte, string, error) {
+		return webpBytes, "image/webp", nil
+	})
+	libWebPRec := f.request("GET", devicePath+"/v1/books/comic:"+book.ID+"/thumbnail", "", nil, nil, 200)
+	assertValidJPEG(t, libWebPRec)
+
+	// 2c. Library book cover returning PNG -> converted to JPEG.
+	var solidPNGBuf bytes.Buffer
+	solidImg := image.NewRGBA(image.Rect(0, 0, 12, 16))
+	for y := range 16 {
+		for x := range 12 {
+			solidImg.Set(x, y, color.RGBA{20, 120, 210, 255})
+		}
+	}
+	if err := png.Encode(&solidPNGBuf, solidImg); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpsertBookCoverCandidates(t.Context(), []database.BookCoverCandidate{{
+		BookID: book.ID, SourceID: "kobo-thumb-src", EntryID: "e2", RankOrder: 1,
+		CoverKind: database.CoverKindHTTPURL, CoverRef: "https://covers.example.invalid/png-cover.png", NSFWKnown: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	f.server.thumbs.SetBookExternalCoverFetcher(func(_ context.Context, _, _, _, _ string) ([]byte, string, error) {
+		return solidPNGBuf.Bytes(), "image/png", nil
+	})
+	libPNGRec := f.request("GET", devicePath+"/v1/books/comic:"+book.ID+"/thumbnail/300/400/false/image.jpg", "", nil, nil, 200)
+	assertValidJPEG(t, libPNGRec)
 }

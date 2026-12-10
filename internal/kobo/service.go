@@ -265,13 +265,15 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 }
 
 type SyncPlan struct {
-	PreviousPoint string
-	Books         []database.Book
-	Uploads       []UploadedBook
-	Active        []database.KoboEntitlement
-	Changes       []database.KoboEntitlement
-	Progress      map[string]database.BookReadProgress
-	StateOnly     map[string]bool
+	PreviousPoint   string
+	IDFormatVersion int
+	Books           []database.Book
+	Uploads         []UploadedBook
+	Previous        []database.KoboEntitlement
+	Active          []database.KoboEntitlement
+	Changes         []database.KoboEntitlement
+	Progress        map[string]database.BookReadProgress
+	StateOnly       map[string]bool
 }
 
 // PlanSync calculates a delta from the device's last committed state using
@@ -319,12 +321,20 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 		}
 	}
 	uploadedBooks := make([]UploadedBook, 0, len(uploads))
+	aliases := make([]database.KoboItemAlias, 0, len(books)+len(uploads))
+	for _, b := range books {
+		aliases = append(aliases, database.KoboItemAlias{ItemType: "comic", ItemID: b.ID})
+	}
 	for _, u := range uploads {
+		aliases = append(aliases, database.KoboItemAlias{ItemType: "upload", ItemID: u.ID})
 		uploadedBooks = append(uploadedBooks, s.UploadedBook(u))
 		content := s.uploadContentRevision(u, contentRevisions["upload:"+u.ID])
 		state := hashRevision(u.ReadingStateJSON)
 		desired = append(desired, database.KoboEntitlement{DeviceID: deviceID, ItemID: u.ID, ItemType: "upload",
 			Revision: content + ":" + state})
+	}
+	if err := s.store.EnsureKoboItemAliases(ctx, aliases); err != nil {
+		return SyncPlan{}, err
 	}
 
 	changes := diffEntitlements(previous, desired)
@@ -336,8 +346,17 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 			stateOnly[id] = true
 		}
 	}
-	return SyncPlan{PreviousPoint: device.SyncPointJSON, Books: books, Uploads: uploadedBooks,
-		Active: desired, Changes: changes, Progress: progress, StateOnly: stateOnly}, nil
+	return SyncPlan{
+		PreviousPoint:   device.SyncPointJSON,
+		IDFormatVersion: device.IDFormatVersion,
+		Books:           books,
+		Uploads:         uploadedBooks,
+		Previous:        previous,
+		Active:          desired,
+		Changes:         changes,
+		Progress:        progress,
+		StateOnly:       stateOnly,
+	}, nil
 }
 
 func diffEntitlements(previous, desired []database.KoboEntitlement) []database.KoboEntitlement {

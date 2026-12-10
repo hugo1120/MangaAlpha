@@ -49,7 +49,7 @@ func (s *Server) lowBandwidthPage(r *http.Request, bookID string, pageNumber int
 	ctx := r.Context()
 	var key string
 	if s.cache != nil {
-		key = bookID + ":" + strconv.Itoa(pageNumber) + ":" + pageDigest(original) + ":lowbw:w1280q75"
+		key = bookID + ":" + strconv.Itoa(pageNumber) + ":" + pageDigest(original) + ":lowbw:w1280q75c1"
 		if data, hit, _ := s.cache.GetFresh(ctx, cache.TypePage, key, lowBandwidthCacheAge); hit {
 			return data
 		}
@@ -129,7 +129,7 @@ func resamplePage(original []byte) []byte {
 	}
 	if width != cfg.Width {
 		scaled := image.NewRGBA(image.Rect(0, 0, width, height))
-		draw.BiLinear.Scale(scaled, scaled.Bounds(), img, img.Bounds(), draw.Src, nil)
+		draw.CatmullRom.Scale(scaled, scaled.Bounds(), img, img.Bounds(), draw.Src, nil)
 		img = scaled
 	}
 	out := smallerJPEG{limit: len(original)}

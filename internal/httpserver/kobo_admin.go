@@ -139,7 +139,10 @@ func (s *Server) koboCreateDevice(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &patch) {
 		return
 	}
-	device := database.KoboDevice{ID: "kobo_" + rand.Text(), ReadingDirection: "RTL", SpreadMode: "split", CropMargins: true, Gamma: 1}
+	device := database.KoboDevice{
+		ID: "kobo_" + rand.Text(), ReadingDirection: "RTL", SpreadMode: "split",
+		CropMargins: true, Gamma: 1, IDFormatVersion: database.KoboDeviceFormatVersionV2,
+	}
 	if err := patch.apply(&device); err != nil {
 		writeError(w, 400, "INVALID_KOBO_DEVICE", err.Error())
 		return
@@ -149,11 +152,11 @@ func (s *Server) koboCreateDevice(w http.ResponseWriter, r *http.Request) {
 	device.TokenPreview = token[:6]
 	_, err := s.store.DB().ExecContext(ctx, `
 INSERT INTO kobo_devices(id,user_id,name,token_hash,token_preview,model_id,custom_width,custom_height,is_color,
- reading_direction,spread_mode,crop_margins,gamma,anti_rainbow,unread_only,created_at,updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, device.ID, database.UserIDFromContext(ctx),
+ reading_direction,spread_mode,crop_margins,gamma,anti_rainbow,unread_only,id_format_version,created_at,updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, device.ID, database.UserIDFromContext(ctx),
 		device.Name, koboTokenHash(token), device.TokenPreview, device.ModelID, device.CustomWidth, device.CustomHeight,
 		device.IsColor, device.ReadingDirection, device.SpreadMode, device.CropMargins, device.Gamma, device.AntiRainbow,
-		device.UnreadOnly, now, now)
+		device.UnreadOnly, database.KoboDeviceFormatVersionV2, now, now)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
@@ -300,15 +303,19 @@ func (s *Server) koboPatchWizard(w http.ResponseWriter, r *http.Request) {
 
 var koboSettingDefaults = map[string]string{
 	"kobo_convert_qps": "1", "kobo_cache_max_gib": "10", "kobo_base_url": "",
-	"kobo_upload_max_book_mib": "200", "kobo_upload_user_quota_gib": "5", "kobo_offline_compat_enabled": "false",
+	"kobo_upload_max_book_mib": "200", "kobo_upload_user_quota_gib": "5",
+	"kobo_offline_compat_enabled": "true", "kobo_compat_host": "",
 }
 
 func normalizeKoboSetting(key, value string) (string, bool) {
 	value = strings.TrimSpace(value)
 	switch key {
-	case "kobo_base_url":
+	case "kobo_base_url", "kobo_compat_host":
+		if value == "" {
+			return "", true
+		}
 		_, ok := parseKoboURL(value)
-		return strings.TrimRight(value, "/"), value == "" || ok && len(value) <= 1024
+		return strings.TrimRight(value, "/"), ok && len(value) <= 1024
 	case "kobo_offline_compat_enabled":
 		flag, err := strconv.ParseBool(value)
 		return strconv.FormatBool(flag), err == nil

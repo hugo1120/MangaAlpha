@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync"
+	"time"
 )
 
 const createSeriesMetadataExtIndex = `CREATE INDEX IF NOT EXISTS idx_series_metadata_ext ON series_metadata(ext_source_id, ext_entry_id) WHERE ext_source_id <> ''`
@@ -227,7 +230,10 @@ func applyMigrations(db *sql.DB) error {
 	if err := clearLegacyBangumiBookTitles(db); err != nil {
 		return err
 	}
-	return ensureSeriesBooksMetadata(db)
+	if err := ensureSeriesBooksMetadata(db); err != nil {
+		return err
+	}
+	return ensureKoboV41Migration(db)
 }
 
 const readingDirectionMigrationKey = "migration_v362_reading_direction_default_done"
@@ -802,8 +808,58 @@ func ensureSeriesMetadataExtColumns(db *sql.DB) error {
 	return mtx.Commit()
 }
 
+const legacyMatchOriginMigrationKey = "migration_v41_legacy_match_origin_done"
+
+var migrationLoggers sync.Map // map[*sql.DB]*slog.Logger
+
+func applyMigrationsLogged(db *sql.DB, logger *slog.Logger) error {
+	if logger != nil {
+		migrationLoggers.Store(db, logger)
+		defer migrationLoggers.Delete(db)
+	}
+	start := time.Now()
+	if logger != nil {
+		logger.Info("database migration start")
+	}
+	err := applyMigrations(db)
+	if logger != nil {
+		if err != nil {
+			logger.Warn("database migration failed", "duration_ms", time.Since(start).Milliseconds(), "error", err)
+		} else {
+			logger.Info("database migration complete", "duration_ms", time.Since(start).Milliseconds())
+		}
+	}
+	return err
+}
+
+func logMigrationStep(db *sql.DB, step string, started time.Time, skipped bool) {
+	if raw, ok := migrationLoggers.Load(db); ok {
+		if logger, ok := raw.(*slog.Logger); ok && logger != nil {
+			logger.Info("database migration step", "step", step, "skipped", skipped, "duration_ms", time.Since(started).Milliseconds())
+		}
+	}
+}
+
 func backfillLegacyMatchOrigin(db *sql.DB) error {
-	_, err := db.Exec(`
+	start := time.Now()
+	var done bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM settings WHERE key=?)`, legacyMatchOriginMigrationKey).Scan(&done); err != nil {
+		return err
+	}
+	if done {
+		logMigrationStep(db, "backfill_legacy_match_origin", start, true)
+		return nil
+	}
+	mtx, err := beginDBTx(context.Background(), db)
+	if err != nil {
+		return err
+	}
+	defer mtx.Rollback()
+	tx := mtx.tx
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM settings WHERE key=?)`, legacyMatchOriginMigrationKey).Scan(&done); err != nil || done {
+		return err
+	}
+	if _, err := tx.Exec(`
 UPDATE series_metadata
 SET match_origin = CASE
   WHEN coalesce(scrape_confidence, 0) >= 0.999
@@ -817,8 +873,19 @@ SET match_origin = CASE
 END
 WHERE coalesce(match_origin, '') = ''
   AND bgm_subject_id > 0
-  AND coalesce(ext_entry_id, '') = ''`)
-	return err
+  AND coalesce(ext_entry_id, '') = ''`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+INSERT INTO settings(key,value,updated_at) VALUES(?,'1',?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, legacyMatchOriginMigrationKey, nowText()); err != nil {
+		return err
+	}
+	if err := mtx.Commit(); err != nil {
+		return err
+	}
+	logMigrationStep(db, "backfill_legacy_match_origin", start, false)
+	return nil
 }
 
 func columnExistsTx(tx *sql.Tx, table, column string) (bool, error) {

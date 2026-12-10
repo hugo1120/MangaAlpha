@@ -22,6 +22,7 @@ import (
 
 type trayConfig struct {
 	Version  string
+	Host     string
 	Port     int
 	ShelfURL string
 	AdminURL string
@@ -42,8 +43,10 @@ const (
 	wmRButtonUp       = 0x0205
 	wmApp             = 0x8000
 	wmTrayCallback    = wmApp + 1
+	wmUpdatePort      = wmApp + 2
 
 	nimAdd    = 0x00000000
+	nimModify = 0x00000001
 	nimDelete = 0x00000002
 
 	nifMessage = 0x00000001
@@ -487,6 +490,34 @@ func runWindowsTrayLoop(cancel context.CancelFunc, cfg trayConfig, readyCh chan<
 	return nil
 }
 
+func (s *windowsTrayState) snapshotPortConfig() (port int, shelfURL, adminURL string) {
+	activeTrayMu.RLock()
+	port = s.cfg.Port
+	shelfURL = s.cfg.ShelfURL
+	adminURL = s.cfg.AdminURL
+	activeTrayMu.RUnlock()
+	return port, shelfURL, adminURL
+}
+
+func updateTrayPort(port int) {
+	if port <= 0 {
+		return
+	}
+	activeTrayMu.Lock()
+	st := activeTray
+	var hwnd uintptr
+	if st != nil {
+		st.cfg.Port = port
+		st.cfg.ShelfURL = localAdminURL(st.cfg.Host, port)
+		st.cfg.AdminURL = strings.TrimRight(st.cfg.ShelfURL, "/") + "/admin"
+		hwnd = st.hwnd
+	}
+	activeTrayMu.Unlock()
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(hwnd, wmUpdatePort, 0, 0)
+	}
+}
+
 func (s *windowsTrayState) buildNID() notifyIconDataW {
 	var nid notifyIconDataW
 	nid.cbSize = uint32(unsafe.Sizeof(nid))
@@ -496,7 +527,8 @@ func (s *windowsTrayState) buildNID() notifyIconDataW {
 	nid.uCallbackMessage = wmTrayCallback
 	nid.hIcon = s.hIcon
 
-	tip := fmt.Sprintf("MangaAlpha %s (:%d)", s.cfg.Version, s.cfg.Port)
+	port, _, _ := s.snapshotPortConfig()
+	tip := fmt.Sprintf("MangaAlpha %s (:%d)", s.cfg.Version, port)
 	copyUTF16Bounded(nid.szTip[:], tip)
 	return nid
 }
@@ -522,6 +554,11 @@ func (s *windowsTrayState) addIcon() bool {
 	nid := s.buildNID()
 	ret, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	return ret != 0
+}
+
+func (s *windowsTrayState) modifyIcon() {
+	nid := s.buildNID()
+	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 }
 
 func (s *windowsTrayState) removeIcon() {
@@ -554,7 +591,8 @@ func (s *windowsTrayState) showContextMenu() {
 		_, _, _ = procAppendMenuW.Call(hMenu, uintptr(flags), id, uintptr(unsafe.Pointer(ptr)))
 	}
 
-	appendItem(mfString|mfGrayed|mfDisabled, 0, fmt.Sprintf("MangaAlpha %s（端口 %d）", s.cfg.Version, s.cfg.Port))
+	port, _, _ := s.snapshotPortConfig()
+	appendItem(mfString|mfGrayed|mfDisabled, 0, fmt.Sprintf("MangaAlpha %s（端口 %d）", s.cfg.Version, port))
 	appendItem(mfSeparator, 0, "")
 	appendItem(mfString, cmdOpenShelf, "打开网页书架")
 	appendItem(mfString, cmdOpenAdmin, "打开管理后台")
@@ -581,9 +619,11 @@ func (s *windowsTrayState) showContextMenu() {
 
 	switch cmd {
 	case cmdOpenShelf:
-		go openWindowsURL(s.cfg.ShelfURL)
+		_, shelfURL, _ := s.snapshotPortConfig()
+		go openWindowsURL(shelfURL)
 	case cmdOpenAdmin:
-		go openWindowsURL(s.cfg.AdminURL)
+		_, _, adminURL := s.snapshotPortConfig()
+		go openWindowsURL(adminURL)
 	case cmdOpenDataDir:
 		go func() { _ = openWindowsPath(s.cfg.DataDir) }()
 	case cmdOpenLog:
@@ -611,13 +651,17 @@ func trayWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 		switch msg {
+		case wmUpdatePort:
+			st.modifyIcon()
+			return 0
 		case wmTrayCallback:
 			switch uint32(lParam & 0xffff) {
 			case wmLButtonUp:
 				now := time.Now()
 				if now.Sub(st.lastOpenShelf) >= trayClickDebounceWindow {
 					st.lastOpenShelf = now
-					go openWindowsURL(st.cfg.ShelfURL)
+					_, shelfURL, _ := st.snapshotPortConfig()
+					go openWindowsURL(shelfURL)
 				}
 			case wmRButtonUp, wmContextMenu:
 				st.showContextMenu()

@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -8,22 +9,251 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"maps"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
+	_ "golang.org/x/image/bmp"
+
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
 
 type koboDeviceContextKey struct{}
+
+const koboDefaultGenreUUID = "00000000-0000-0000-0000-000000000001"
+
+// koboNativeResources mirrors the full official Kobo /v1/initialization
+// Resources template (as used in Komga's KoboController.kt nativeKoboResources)
+// so real Kobo devices never clear Kobo eReader.conf keys on initialization.
+var koboNativeResources = map[string]string{
+	"account_page":                                      "https://secure.kobobooks.com/profile",
+	"account_page_rakuten":                              "https://my.rakuten.co.jp/",
+	"add_device":                                        "https://storeapi.kobo.com/v1/user/add-device",
+	"add_entitlement":                                   "https://storeapi.kobo.com/v1/library/{RevisionIds}",
+	"affiliaterequest":                                  "https://storeapi.kobo.com/v1/affiliate",
+	"audiobook":                                         "https://storeapi.kobo.com/v1/products/audiobooks/{ProductId}",
+	"audiobook_detail_page":                             "https://www.kobo.com/{region}/{language}/audiobook/{slug}",
+	"audiobook_get_credits":                             "https://www.kobo.com/{region}/{language}/audiobooks/plans",
+	"audiobook_landing_page":                            "https://www.kobo.com/{region}/{language}/audiobooks",
+	"audiobook_preview":                                 "https://storeapi.kobo.com/v1/products/audiobooks/{Id}/preview",
+	"audiobook_purchase_withcredit":                     "https://storeapi.kobo.com/v1/store/audiobook/{Id}",
+	"audiobook_subscription_management":                 "https://www.kobo.com/{region}/{language}/account/subscriptions",
+	"audiobook_subscription_orange_deal_inclusion_url":  "https://authorize.kobo.com/inclusion",
+	"audiobook_subscription_purchase":                   "https://www.kobo.com/{region}/{language}/checkoutoption/21C6D938-934B-4A91-B979-E14D70B2F280",
+	"audiobook_subscription_tiers":                      "https://www.kobo.com/{region}/{language}/checkoutoption/21C6D938-934B-4A91-B979-E14D70B2F280",
+	"authorproduct_recommendations":                     "https://storeapi.kobo.com/v1/products/books/recommendations",
+	"autocomplete":                                      "https://storeapi.kobo.com/v1/products/autocomplete",
+	"book":                                              "https://storeapi.kobo.com/v1/products/books/{ProductId}",
+	"book_detail_page":                                  "https://www.kobo.com/{region}/{language}/ebook/{slug}",
+	"book_detail_page_rakuten":                          "http://books.rakuten.co.jp/rk/{crossrevisionid}",
+	"book_download":                                     "https://storeapi.kobo.com/v1/books/{RevisionId}/download",
+	"book_landing_page":                                 "https://www.kobo.com/ebooks",
+	"book_subscription":                                 "https://storeapi.kobo.com/v1/products/books/subscriptions",
+	"browse_history":                                    "https://storeapi.kobo.com/v1/user/browsehistory",
+	"categories":                                        "https://storeapi.kobo.com/v1/categories",
+	"categories_page":                                   "https://www.kobo.com/ebooks/categories",
+	"category":                                          "https://storeapi.kobo.com/v1/categories/{CategoryId}",
+	"category_featured_lists":                           "https://storeapi.kobo.com/v1/categories/{CategoryId}/featured",
+	"category_products":                                 "https://storeapi.kobo.com/v1/categories/{CategoryId}/products",
+	"checkout_borrowed_book":                            "https://storeapi.kobo.com/v1/library/borrow",
+	"client_authd_referral":                             "https://authorize.kobo.com/api/AuthenticatedReferral/client/v1/getLink",
+	"configuration_data":                                "https://storeapi.kobo.com/v1/configuration",
+	"content_access_book":                               "https://storeapi.kobo.com/v1/products/books/{ProductId}/access",
+	"customer_care_live_chat":                           "https://v2.zopim.com/widget/livechat.html?key=Y6gwUmnu4corACNVPttZ8QdbEZGuxUX4",
+	"daily_deal":                                        "https://storeapi.kobo.com/v1/products/dailydeal",
+	"deals":                                             "https://storeapi.kobo.com/v1/deals",
+	"delete_entitlement":                                "https://storeapi.kobo.com/v1/library/{RevisionId}",
+	"delete_tag":                                        "https://storeapi.kobo.com/v1/library/tags/{TagId}",
+	"delete_tag_items":                                  "https://storeapi.kobo.com/v1/library/tags/{TagId}/items/delete",
+	"device_auth":                                       "https://storeapi.kobo.com/v1/auth/device",
+	"device_refresh":                                    "https://storeapi.kobo.com/v1/auth/refresh",
+	"dictionary_host":                                   "https://ereaderfiles.kobo.com",
+	"discovery_host":                                    "https://discovery.kobobooks.com",
+	"display_accessibility_enabled":                     "False",
+	"ereaderdevices":                                    "https://storeapi.kobo.com/v2/products/EReaderDeviceFeeds",
+	"eula_page":                                         "https://www.kobo.com/termsofuse?style=onestore",
+	"exchange_auth":                                     "https://storeapi.kobo.com/v1/auth/exchange",
+	"external_book":                                     "https://storeapi.kobo.com/v1/products/books/external/{Ids}",
+	"facebook_sso_page":                                 "https://authorize.kobo.com/signin/provider/Facebook/login?returnUrl=http://kobo.com/",
+	"featured_list":                                     "https://storeapi.kobo.com/v1/products/featured/{FeaturedListId}",
+	"featured_lists":                                    "https://storeapi.kobo.com/v1/products/featured",
+	"free_books_page":                                   "https://www.kobo.com/{region}/{language}/p/free-ebooks",
+	"fte_feedback":                                      "https://storeapi.kobo.com/v1/products/ftefeedback",
+	"funnel_metrics":                                    "https://storeapi.kobo.com/v1/funnelmetrics",
+	"get_download_keys":                                 "https://storeapi.kobo.com/v1/library/downloadkeys",
+	"get_download_link":                                 "https://storeapi.kobo.com/v1/library/downloadlink",
+	"get_tests_request":                                 "https://storeapi.kobo.com/v1/analytics/gettests",
+	"giftcard_epd_redeem_url":                           "https://www.kobo.com/{storefront}/{language}/redeem-ereader",
+	"giftcard_redeem_url":                               "https://www.kobo.com/{storefront}/{language}/redeem",
+	"gpb_flow_enabled":                                  "False",
+	"help_page":                                         "http://www.kobo.com/help",
+	"image_host":                                        "https://cdn.kobo.com/book-images",
+	"image_url_quality_template":                        "https://cdn.kobo.com/book-images/{ImageId}/{Width}/{Height}/{Quality}/{IsGreyscale}/image.jpg",
+	"image_url_template":                                "https://cdn.kobo.com/book-images/{ImageId}/{Width}/{Height}/{IsGreyscale}/image.jpg",
+	"instapaper_enabled":                                "False",
+	"instapaper_env_url":                                "https://www.instapaper.com/api/kobo",
+	"instapaper_link_account_start":                     "https://authorize.kobo.com/{region}/{language}/linkinstapaper",
+	"instapaper_link_account_status":                    "https://authorize.kobo.com/api/internal/instapaper/status",
+	"kobo_audiobooks_credit_redemption":                 "False",
+	"kobo_audiobooks_enabled":                           "False",
+	"kobo_audiobooks_orange_deal_enabled":               "False",
+	"kobo_audiobooks_subscriptions_enabled":             "False",
+	"kobo_display_price":                                "True",
+	"kobo_dropbox_link_account_enabled":                 "False",
+	"kobo_googledrive_link_account_enabled":             "False",
+	"kobo_nativeborrow_enabled":                         "True",
+	"kobo_onestorelibrary_enabled":                      "False",
+	"kobo_privacyCentre_url":                            "https://www.kobo.com/privacy",
+	"kobo_redeem_enabled":                               "True",
+	"kobo_shelfie_enabled":                              "False",
+	"kobo_subscriptions_enabled":                        "True",
+	"kobo_superpoints_enabled":                          "True",
+	"kobo_wishlist_enabled":                             "True",
+	"library_book":                                      "https://storeapi.kobo.com/v1/user/library/books/{LibraryItemId}",
+	"library_items":                                     "https://storeapi.kobo.com/v1/user/library",
+	"library_metadata":                                  "https://storeapi.kobo.com/v1/library/{Ids}/metadata",
+	"library_prices":                                    "https://storeapi.kobo.com/v1/user/library/previews/prices",
+	"library_search":                                    "https://storeapi.kobo.com/v1/library/search",
+	"library_stack":                                     "https://storeapi.kobo.com/v1/user/library/stacks/{LibraryItemId}",
+	"library_sync":                                      "https://storeapi.kobo.com/v1/library/sync",
+	"love_dashboard_page":                               "https://www.kobo.com/{region}/{language}/kobosuperpoints",
+	"love_points_redemption_page":                       "https://www.kobo.com/{region}/{language}/KoboSuperPointsRedemption?productId={ProductId}",
+	"magazine_landing_page":                             "https://www.kobo.com/emagazines",
+	"more_sign_in_options":                              "https://authorize.kobo.com/signin?returnUrl=http://kobo.com/#allProviders",
+	"notebooks":                                         "https://storeapi.kobo.com/api/internal/notebooks",
+	"notifications_registration_issue":                  "https://storeapi.kobo.com/v1/notifications/registration",
+	"oauth_host":                                        "https://oauth.kobo.com",
+	"overdrive_account":                                 "https://auth.overdrive.com/account",
+	"overdrive_library":                                 "https://{libraryKey}.auth.overdrive.com/library",
+	"overdrive_library_finder_host":                     "https://libraryfinder.api.overdrive.com",
+	"overdrive_thunder_host":                            "https://thunder.api.overdrive.com",
+	"password_retrieval_page":                           "https://www.kobo.com/passwordretrieval.html",
+	"personalizedrecommendations":                       "https://storeapi.kobo.com/v2/users/personalizedrecommendations",
+	"pocket_link_account_start":                         "https://authorize.kobo.com/{region}/{language}/linkpocket",
+	"post_analytics_event":                              "https://storeapi.kobo.com/v1/analytics/event",
+	"ppx_purchasing_url":                                "https://purchasing.kobo.com",
+	"privacy_page":                                      "https://www.kobo.com/privacypolicy?style=onestore",
+	"product_nextread":                                  "https://storeapi.kobo.com/v1/products/{ProductIds}/nextread",
+	"product_prices":                                    "https://storeapi.kobo.com/v1/products/{ProductIds}/prices",
+	"product_recommendations":                           "https://storeapi.kobo.com/v1/products/{ProductId}/recommendations",
+	"product_reviews":                                   "https://storeapi.kobo.com/v1/products/{ProductIds}/reviews",
+	"products":                                          "https://storeapi.kobo.com/v1/products",
+	"productsv2":                                        "https://storeapi.kobo.com/v2/products",
+	"provider_external_sign_in_page":                    "https://authorize.kobo.com/ExternalSignIn/{providerName}?returnUrl=http://kobo.com/",
+	"purchase_buy":                                      "https://www.kobo.com/checkoutoption/",
+	"purchase_buy_templated":                            "https://www.kobo.com/{region}/{language}/checkoutoption/{ProductId}",
+	"quickbuy_checkout":                                 "https://storeapi.kobo.com/v1/store/quickbuy/{PurchaseId}/checkout",
+	"quickbuy_create":                                   "https://storeapi.kobo.com/v1/store/quickbuy/purchase",
+	"rakuten_token_exchange":                            "https://storeapi.kobo.com/v1/auth/rakuten_token_exchange",
+	"rating":                                            "https://storeapi.kobo.com/v1/products/{ProductId}/rating/{Rating}",
+	"reading_services_host":                             "https://readingservices.kobo.com",
+	"reading_state":                                     "https://storeapi.kobo.com/v1/library/{Ids}/state",
+	"redeem_interstitial_page":                          "https://www.kobo.com",
+	"registration_page":                                 "https://authorize.kobo.com/signup?returnUrl=http://kobo.com/",
+	"related_items":                                     "https://storeapi.kobo.com/v1/products/{Id}/related",
+	"remaining_book_series":                             "https://storeapi.kobo.com/v1/products/books/series/{SeriesId}",
+	"rename_tag":                                        "https://storeapi.kobo.com/v1/library/tags/{TagId}",
+	"review":                                            "https://storeapi.kobo.com/v1/products/reviews/{ReviewId}",
+	"review_sentiment":                                  "https://storeapi.kobo.com/v1/products/reviews/{ReviewId}/sentiment/{Sentiment}",
+	"shelfie_recommendations":                           "https://storeapi.kobo.com/v1/user/recommendations",
+	"sign_in_page":                                      "https://auth.kobobooks.com/ActivateOnWeb",
+	"social_authorization_host":                         "https://social.kobobooks.com:8443",
+	"social_host":                                       "https://social.kobobooks.com",
+	"store_home":                                        "www.kobo.com/{region}/{language}",
+	"store_host":                                        "www.kobo.com",
+	"store_newreleases":                                 "https://www.kobo.com/{region}/{language}/List/new-releases/961XUjtsU0qxkFItWOutGA",
+	"store_search":                                      "https://www.kobo.com/{region}/{language}/Search?Query={query}",
+	"store_top50":                                       "https://www.kobo.com/{region}/{language}/ebooks/Top",
+	"subs_landing_page":                                 "https://www.kobo.com/{region}/{language}/plus",
+	"subs_management_page":                              "https://www.kobo.com/{region}/{language}/account/subscriptions",
+	"subs_plans_page":                                   "https://www.kobo.com/{region}/{language}/plus/plans",
+	"subs_purchase_buy_templated":                       "https://www.kobo.com/{region}/{language}/Checkoutoption/{ProductId}",
+	"subscription_publisher_price_page":                 "https://www.kobo.com/{region}/{language}/subscriptionpublisherprice",
+	"tag_items":                                         "https://storeapi.kobo.com/v1/library/tags/{TagId}/Items",
+	"tags":                                              "https://storeapi.kobo.com/v1/library/tags",
+	"taste_profile":                                     "https://storeapi.kobo.com/v1/products/tasteprofile",
+	"terms_of_sale_page":                                "https://authorize.kobo.com/{region}/{language}/terms/termsofsale",
+	"update_accessibility_to_preview":                   "https://storeapi.kobo.com/v1/library/{EntitlementIds}/preview",
+	"use_one_store":                                     "True",
+	"user_loyalty_benefits":                             "https://storeapi.kobo.com/v1/user/loyalty/benefits",
+	"user_platform":                                     "https://storeapi.kobo.com/v1/user/platform",
+	"user_profile":                                      "https://storeapi.kobo.com/v1/user/profile",
+	"user_ratings":                                      "https://storeapi.kobo.com/v1/user/ratings",
+	"user_recommendations":                              "https://storeapi.kobo.com/v1/user/recommendations",
+	"user_reviews":                                      "https://storeapi.kobo.com/v1/user/reviews",
+	"user_wishlist":                                     "https://storeapi.kobo.com/v1/user/wishlist",
+	"userguide_host":                                    "https://ereaderfiles.kobo.com",
+	"wishlist_page":                                     "https://www.kobo.com/{region}/{language}/account/wishlist",
+}
+
+var koboOfficialAuxOrigins = []string{
+	"https://storeapi.kobo.com",
+	"https://readingservices.kobo.com",
+	"https://oauth.kobo.com",
+	"https://authorize.kobo.com",
+	"https://discovery.kobobooks.com",
+	"https://purchasing.kobo.com",
+	"https://social.kobobooks.com:8443",
+	"https://social.kobobooks.com",
+	"https://auth.kobobooks.com",
+	"https://secure.kobobooks.com",
+}
+
+var (
+	koboPlaceholderOnce sync.Once
+	koboPlaceholderJPEG []byte
+)
+
+func getKoboPlaceholderJPEG(srcPNG []byte) []byte {
+	koboPlaceholderOnce.Do(func() {
+		if len(srcPNG) > 0 {
+			if img, _, err := image.Decode(bytes.NewReader(srcPNG)); err == nil {
+				var buf bytes.Buffer
+				if jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}) == nil {
+					koboPlaceholderJPEG = buf.Bytes()
+					return
+				}
+			}
+		}
+		img := image.NewRGBA(image.Rect(0, 0, 240, 340))
+		for y := 0; y < 340; y++ {
+			for x := 0; x < 240; x++ {
+				shade := uint8(34)
+				if x < 12 || x >= 228 || y < 12 || y >= 328 {
+					shade = 48
+				}
+				img.Set(x, y, color.RGBA{shade, shade, shade, 255})
+			}
+		}
+		var buf bytes.Buffer
+		_ = jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85})
+		koboPlaceholderJPEG = buf.Bytes()
+	})
+	return koboPlaceholderJPEG
+}
+
+func koboTime(t time.Time) time.Time {
+	if t.IsZero() {
+		return t
+	}
+	return t.UTC().Truncate(time.Second)
+}
 
 func koboTokenHash(token string) string {
 	sum := sha256.Sum256([]byte(token))
@@ -103,10 +333,16 @@ func (s *Server) koboRoutes(r chi.Router) {
 	r.Get("/v1/user/profile", s.koboOfflineProfile)
 	r.Get("/v1/user/loyalty/benefits", s.koboOfflineEmptyList)
 	r.Get("/v1/deals", s.koboOfflineEmptyList)
+	r.Get("/v1/library/tags", s.koboOfflineEmptyList)
+	r.Get("/v1/user/wishlist", s.koboOfflineEmptyList)
+	r.Get("/v1/user/recommendations", s.koboOfflineEmptyList)
 	r.Get("/v1/analytics/gettests", s.koboOfflineTests)
 	r.Post("/v1/analytics/gettests", s.koboOfflineTests)
 	r.Post("/v1/analytics/event", s.koboOfflineEvent)
-	r.NotFound(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	r.HandleFunc("/*", s.koboFallbackOK)
+	fallback := s.koboAuthenticate(http.HandlerFunc(s.koboFallbackOK))
+	r.NotFound(fallback.ServeHTTP)
+	r.MethodNotAllowed(fallback.ServeHTTP)
 }
 
 func parseKoboURL(value string) (*url.URL, bool) {
@@ -114,6 +350,65 @@ func parseKoboURL(value string) (*url.URL, bool) {
 	return u, err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" &&
 		u.User == nil && !u.ForceQuery && u.RawQuery == "" && u.Fragment == "" &&
 		!strings.ContainsAny(value, " \t\r\n\\#")
+}
+
+func hasKoboProxyForwardHeaders(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return strings.TrimSpace(r.Header.Get("Forwarded")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Forwarded-Host")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Forwarded-Port")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")) != ""
+}
+
+func splitKoboHostWithoutPort(rawHost string) (hostname string, hasPort bool) {
+	rawHost = strings.TrimSpace(rawHost)
+	if rawHost == "" {
+		return "", false
+	}
+	if _, port, err := net.SplitHostPort(rawHost); err == nil && port != "" {
+		return "", true
+	}
+	if strings.HasPrefix(rawHost, "[") && strings.HasSuffix(rawHost, "]") {
+		return rawHost[1 : len(rawHost)-1], false
+	}
+	return rawHost, false
+}
+
+func koboLocalAddrIPAndPort(r *http.Request) (net.IP, string) {
+	if r == nil {
+		return nil, ""
+	}
+	addr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if !ok || addr == nil {
+		return nil, ""
+	}
+	if tcpAddr, ok := addr.(*net.TCPAddr); ok {
+		if tcpAddr.Port <= 0 {
+			return tcpAddr.IP, ""
+		}
+		return tcpAddr.IP, strconv.Itoa(tcpAddr.Port)
+	}
+	h, p, err := net.SplitHostPort(addr.String())
+	if err != nil || p == "" || p == "0" {
+		return nil, ""
+	}
+	return net.ParseIP(h), p
+}
+
+func isKoboLocalOrPrivateHost(hostname string, localIP net.IP) bool {
+	if strings.EqualFold(hostname, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(hostname)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return true
+	}
+	return localIP != nil && !localIP.IsUnspecified() && ip.Equal(localIP)
 }
 
 func (s *Server) koboBaseURL(r *http.Request) string {
@@ -124,32 +419,75 @@ func (s *Server) koboBaseURL(r *http.Request) string {
 	if s.isHTTPSRequest(r) {
 		proto = "https"
 	}
-	return (&url.URL{Scheme: proto, Host: r.Host}).String()
+	host := strings.TrimSpace(r.Host)
+	if !hasKoboProxyForwardHeaders(r) {
+		if hostname, hasPort := splitKoboHostWithoutPort(host); !hasPort && hostname != "" {
+			localIP, port := koboLocalAddrIPAndPort(r)
+			if port != "" && port != "0" && !(proto == "http" && port == "80") && !(proto == "https" && port == "443") {
+				if isKoboLocalOrPrivateHost(hostname, localIP) {
+					host = net.JoinHostPort(hostname, port)
+				}
+			}
+		}
+	}
+	return (&url.URL{Scheme: proto, Host: host}).String()
 }
 
 func (s *Server) koboEndpoint(r *http.Request) string {
 	return s.koboBaseURL(r) + "/kobo/" + url.PathEscape(chi.URLParam(r, "token"))
 }
 
+func koboOriginURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+		return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+	}
+	return raw
+}
+
+func rewriteKoboAuxURL(raw, auxBase string) string {
+	for _, origin := range koboOfficialAuxOrigins {
+		if strings.HasPrefix(raw, origin) {
+			rest := raw[len(origin):]
+			if rest == "" || rest[0] == '/' || rest[0] == '?' {
+				return auxBase + rest
+			}
+		}
+	}
+	return raw
+}
+
 func (s *Server) koboInitialization(w http.ResponseWriter, r *http.Request) {
 	base := s.koboEndpoint(r)
 	w.Header().Set("x-kobo-apitoken", "e30=")
+
+	resources := make(map[string]string, len(koboNativeResources))
+	maps.Copy(resources, koboNativeResources)
+
+	if s.store.BoolSetting(r.Context(), "kobo_offline_compat_enabled", true) {
+		auxBase := base
+		if compatRaw, _ := s.store.GetSetting(r.Context(), "kobo_compat_host"); compatRaw != "" {
+			compatHost := strings.TrimRight(strings.TrimSpace(compatRaw), "/")
+			if _, ok := parseKoboURL(compatHost); ok {
+				auxBase = compatHost
+			}
+		}
+		for key, val := range resources {
+			resources[key] = rewriteKoboAuxURL(val, auxBase)
+		}
+	}
+
 	image := base + "/v1/books/{ImageId}/thumbnail"
-	resources := map[string]string{
-		"image_host": base, "image_url_template": image + "/{Width}/{Height}/{IsGreyscale}/image.jpg",
-		"image_url_quality_template": image + "/{Width}/{Height}/{Quality}/{IsGreyscale}/image.jpg",
-		"library_sync":               base + "/v1/library/sync", "library_items": base + "/v1/library/{Ids}/metadata",
-		"reading_state": base + "/v1/library/{Ids}/state", "book_download": base + "/v1/books/{RevisionId}/download",
-	}
-	if s.store.BoolSetting(r.Context(), "kobo_offline_compat_enabled", false) {
-		resources["device_auth"] = base + "/v1/auth/device"
-		resources["device_auth_refresh"] = base + "/v1/auth/refresh"
-		resources["user_profile"] = base + "/v1/user/profile"
-		resources["loyalty_benefits"] = base + "/v1/user/loyalty/benefits"
-		resources["deals"] = base + "/v1/deals"
-		resources["get_tests"] = base + "/v1/analytics/gettests"
-		resources["analytics_event"] = base + "/v1/analytics/event"
-	}
+	resources["image_host"] = koboOriginURL(base)
+	resources["image_url_template"] = image + "/{Width}/{Height}/{IsGreyscale}/image.jpg"
+	resources["image_url_quality_template"] = image + "/{Width}/{Height}/{Quality}/{IsGreyscale}/image.jpg"
+	resources["library_sync"] = base + "/v1/library/sync"
+	resources["library_metadata"] = base + "/v1/library/{Ids}/metadata"
+	resources["reading_state"] = base + "/v1/library/{Ids}/state"
+	resources["book_download"] = base + "/v1/books/{RevisionId}/download"
+	resources["user_wishlist"] = base + "/v1/user/wishlist"
+	resources["user_recommendations"] = base + "/v1/user/recommendations"
+	resources["shelfie_recommendations"] = base + "/v1/user/recommendations"
+
 	writeJSON(w, 200, map[string]any{"Resources": resources})
 }
 
@@ -158,22 +496,47 @@ type koboItem struct {
 	upload kobo.UploadedBook
 }
 
-func (i koboItem) id() string {
+func (i koboItem) itemType() string {
 	if i.upload.ID != "" {
-		return "upload:" + i.upload.ID
+		return "upload"
 	}
-	return "comic:" + i.book.ID
+	return "comic"
+}
+
+func (i koboItem) rawID() string {
+	if i.upload.ID != "" {
+		return i.upload.ID
+	}
+	return i.book.ID
+}
+
+func (i koboItem) legacyID() string {
+	return i.itemType() + ":" + i.rawID()
+}
+
+func (i koboItem) aliasID() string {
+	return database.KoboAliasID(i.itemType(), i.rawID())
 }
 
 func (i koboItem) modified() time.Time {
 	if i.upload.ID != "" {
 		// Reading progress does not change the uploaded publication.
-		return time.Unix(i.upload.CreatedAt, 0).UTC()
+		return koboTime(time.Unix(i.upload.CreatedAt, 0))
 	}
-	return i.book.UpdatedAt.UTC()
+	return koboTime(i.book.UpdatedAt)
 }
 
-func (i koboItem) metadata(base string) map[string]any {
+func (s *Server) koboItemMetadata(i koboItem, base string, device database.KoboDevice) map[string]any {
+	var cachedSize int64
+	if i.upload.ID == "" && i.book.ID != "" && !archive.IsEPUB(i.book.Name) && s.kobo != nil && s.kobo.Cache != nil {
+		if sz, ok := s.kobo.Cache.Stat(koboComicCacheKey(i.book, device)); ok && sz > 0 {
+			cachedSize = sz
+		}
+	}
+	return i.metadata(base, cachedSize)
+}
+
+func (i koboItem) metadata(base string, cachedSize int64) map[string]any {
 	title := database.StripArchiveExt(i.book.Name)
 	var authors []string
 	var description, language string
@@ -192,6 +555,8 @@ func (i koboItem) metadata(base string) map[string]any {
 		} else {
 			format = "EPUB3"
 		}
+	} else if cachedSize > 0 {
+		size = cachedSize
 	}
 	if authors == nil {
 		authors = []string{}
@@ -203,35 +568,76 @@ func (i koboItem) metadata(base string) map[string]any {
 	if language == "" {
 		language = "en"
 	}
-	id := i.id()
+	id := i.aliasID()
 	return map[string]any{
-		"RevisionId": id, "EntitlementId": id, "CrossRevisionId": id, "Title": title,
-		"WorkId": id, "Contributors": authors, "ContributorRoles": roles, "Description": description, "Language": language,
-		"CoverImageId": id, "CoverImageUrl": base + "/v1/books/" + url.PathEscape(id) + "/thumbnail",
-		"DownloadUrls": []any{map[string]any{"Url": base + "/v1/books/" + url.PathEscape(id) + "/download",
-			"Format": format, "Size": size, "DrmType": "None", "Platform": "Generic"}},
-		"IsSocialEnabled": false, "IsInternetArchive": false, "PublicationDate": i.modified(),
+		"RevisionId":              id,
+		"EntitlementId":           id,
+		"CrossRevisionId":         id,
+		"Title":                   title,
+		"WorkId":                  id,
+		"Contributors":            authors,
+		"ContributorRoles":        roles,
+		"Description":             description,
+		"Language":                language,
+		"CoverImageId":            id,
+		"CoverImageUrl":           base + "/v1/books/" + url.PathEscape(id) + "/thumbnail",
+		"Categories":              []string{koboDefaultGenreUUID},
+		"Genre":                   koboDefaultGenreUUID,
+		"CurrentDisplayPrice":     map[string]any{"CurrencyCode": "USD", "TotalAmount": 0},
+		"CurrentLoveDisplayPrice": map[string]any{"TotalAmount": 0},
+		"ExternalIds":             []any{},
+		"IsPreOrder":              false,
+		"IsEligibleForKoboLove":   false,
+		"PhoneticPronunciations":  map[string]any{},
+		"DownloadUrls": []any{map[string]any{
+			"Url":      base + "/v1/books/" + url.PathEscape(id) + "/download",
+			"Format":   format,
+			"Size":     size,
+			"DrmType":  "None",
+			"Platform": "Generic",
+		}},
+		"IsSocialEnabled":   false,
+		"IsInternetArchive": false,
+		"PublicationDate":   i.modified(),
 	}
 }
 
-func (s *Server) koboLookup(r *http.Request) (koboItem, error) {
-	id, err := url.PathUnescape(chi.URLParam(r, "itemID"))
-	if err != nil {
-		return koboItem{}, sql.ErrNoRows
+func (s *Server) lookupKoboUploadItem(ctx context.Context, deviceID, uploadID string) (koboItem, error) {
+	u, err := s.store.KoboUploadByID(ctx, uploadID)
+	if err == nil && (u.DeletedAt != 0 || (u.TargetDeviceID != "" && u.TargetDeviceID != deviceID)) {
+		err = sql.ErrNoRows
 	}
-	ctx := r.Context()
-	if uploadID, ok := strings.CutPrefix(id, "upload:"); ok {
-		u, err := s.store.KoboUploadByID(ctx, uploadID)
-		if err == nil && (u.DeletedAt != 0 || (u.TargetDeviceID != "" && u.TargetDeviceID != koboDevice(r).ID)) {
-			err = sql.ErrNoRows
-		}
-		return koboItem{upload: s.kobo.UploadedBook(u)}, err
-	}
-	b, err := s.store.BookByID(ctx, strings.TrimPrefix(id, "comic:"))
+	return koboItem{upload: s.kobo.UploadedBook(u)}, err
+}
+
+func (s *Server) lookupKoboComicItem(ctx context.Context, bookID string) (koboItem, error) {
+	b, err := s.store.BookByID(ctx, bookID)
 	if scope, _ := database.UserScopeFromContext(ctx); err == nil && !scope.DisplaysLibrary(b.LibraryID) {
 		err = sql.ErrNoRows
 	}
 	return koboItem{book: b}, err
+}
+
+func (s *Server) koboLookup(r *http.Request) (koboItem, error) {
+	id, err := url.PathUnescape(chi.URLParam(r, "itemID"))
+	if err != nil || id == "" {
+		return koboItem{}, sql.ErrNoRows
+	}
+	ctx := r.Context()
+	deviceID := koboDevice(r).ID
+	if itemType, itemID, found, err := s.store.LookupKoboItemAlias(ctx, id); err != nil {
+		return koboItem{}, err
+	} else if found {
+		if itemType == "upload" {
+			return s.lookupKoboUploadItem(ctx, deviceID, itemID)
+		}
+		return s.lookupKoboComicItem(ctx, itemID)
+	}
+	// Permanent backward compatibility for legacy wire IDs ("upload:<id>", "comic:<id>", bare "<bookID>").
+	if uploadID, ok := strings.CutPrefix(id, "upload:"); ok {
+		return s.lookupKoboUploadItem(ctx, deviceID, uploadID)
+	}
+	return s.lookupKoboComicItem(ctx, strings.TrimPrefix(id, "comic:"))
 }
 
 func (s *Server) koboMetadata(w http.ResponseWriter, r *http.Request) {
@@ -240,7 +646,15 @@ func (s *Server) koboMetadata(w http.ResponseWriter, r *http.Request) {
 		s.writeKoboItemError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, []any{i.metadata(s.koboEndpoint(r))})
+	if err := s.store.EnsureKoboItemAliases(r.Context(), []database.KoboItemAlias{{
+		AliasID:  i.aliasID(),
+		ItemType: i.itemType(),
+		ItemID:   i.rawID(),
+	}}); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, 200, []any{s.koboItemMetadata(i, s.koboEndpoint(r), koboDevice(r))})
 }
 
 func koboHashRevision(parts ...string) string {
@@ -360,6 +774,68 @@ func serveKoboContent(w http.ResponseWriter, r *http.Request, f *os.File, name, 
 	http.ServeContent(w, r, name, info.ModTime(), f)
 }
 
+func (s *Server) writeKoboPlaceholderJPEG(w http.ResponseWriter) {
+	data := getKoboPlaceholderJPEG(s.placeholder)
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
+}
+
+func (s *Server) writeKoboJPEG(w http.ResponseWriter, r *http.Request, raw []byte) {
+	if writeThumbnailCanceled(w, r, nil) {
+		return
+	}
+	if len(raw) == 0 {
+		s.writeKoboPlaceholderJPEG(w)
+		return
+	}
+	detected := http.DetectContentType(raw)
+	if strings.EqualFold(detected, "image/jpeg") {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+		_, _ = w.Write(raw)
+		return
+	}
+	converted, outType := convertImageToJPEG(r.Context(), raw, detected)
+	if writeThumbnailCanceled(w, r, r.Context().Err()) {
+		return
+	}
+	if strings.EqualFold(outType, "image/jpeg") && len(converted) > 0 {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Content-Length", strconv.Itoa(len(converted)))
+		_, _ = w.Write(converted)
+		return
+	}
+	s.writeKoboPlaceholderJPEG(w)
+}
+
+func (s *Server) readKoboUploadCover(userID, stored string) ([]byte, bool) {
+	if s.kobo == nil {
+		return nil, false
+	}
+	f, err := s.kobo.OpenUpload(userID, stored)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	const maxCoverBytes = 32 << 20
+	if info.Size() <= 0 || info.Size() > maxCoverBytes {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxCoverBytes+1))
+	if err != nil || int64(len(raw)) > maxCoverBytes {
+		return nil, false
+	}
+	return raw, true
+}
+
 func (s *Server) koboThumbnail(w http.ResponseWriter, r *http.Request) {
 	i, err := s.koboLookup(r)
 	if err != nil {
@@ -367,7 +843,14 @@ func (s *Server) koboThumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if i.upload.CoverPath != "" {
-		s.serveKoboUpload(w, r, i.upload.UserID, i.upload.CoverPath, "", "")
+		if raw, ok := s.readKoboUploadCover(i.upload.UserID, i.upload.CoverPath); ok {
+			s.writeKoboJPEG(w, r, raw)
+			return
+		}
+		if writeThumbnailCanceled(w, r, nil) {
+			return
+		}
+		s.writeKoboPlaceholderJPEG(w)
 		return
 	}
 	if i.book.ID != "" && s.thumbs != nil {
@@ -376,7 +859,7 @@ func (s *Server) koboThumbnail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err == nil && ok {
-			writeBookCover(w, cover)
+			s.writeKoboJPEG(w, r, cover.Bytes)
 			return
 		}
 		cover, ok, err = s.thumbs.Get(r.Context(), i.book.SeriesID)
@@ -384,55 +867,41 @@ func (s *Server) koboThumbnail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err == nil && ok {
-			writeBookCover(w, cover)
+			s.writeKoboJPEG(w, r, cover.Bytes)
 			return
 		}
 	}
 	if writeThumbnailCanceled(w, r, nil) {
 		return
 	}
-	s.writeUncachedPlaceholder(w)
-}
-
-func (s *Server) koboOfflineEnabled(w http.ResponseWriter, r *http.Request) bool {
-	on := s.store.BoolSetting(r.Context(), "kobo_offline_compat_enabled", false)
-	if !on {
-		http.NotFound(w, r)
-	}
-	return on
+	s.writeKoboPlaceholderJPEG(w)
 }
 
 func (s *Server) koboOfflineAuth(w http.ResponseWriter, r *http.Request) {
-	if s.koboOfflineEnabled(w, r) {
-		writeJSON(w, 200, map[string]any{
-			"AccessToken": "offline", "RefreshToken": "offline", "TokenType": "Bearer",
-			"UserKey": koboDevice(r).ID, "TrackingId": koboDevice(r).ID,
-		})
-	}
+	writeJSON(w, 200, map[string]any{
+		"AccessToken": "offline", "RefreshToken": "offline", "TokenType": "Bearer",
+		"UserKey": koboDevice(r).ID, "TrackingId": koboDevice(r).ID,
+	})
 }
 
 func (s *Server) koboOfflineProfile(w http.ResponseWriter, r *http.Request) {
-	if s.koboOfflineEnabled(w, r) {
-		writeJSON(w, 200, map[string]any{"UserKey": koboDevice(r).ID, "IsAnonymous": false})
-	}
+	writeJSON(w, 200, map[string]any{"UserKey": koboDevice(r).ID, "IsAnonymous": false})
 }
 
-func (s *Server) koboOfflineEmptyList(w http.ResponseWriter, r *http.Request) {
-	if s.koboOfflineEnabled(w, r) {
-		writeJSON(w, 200, []any{})
-	}
+func (s *Server) koboOfflineEmptyList(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, []any{})
 }
 
-func (s *Server) koboOfflineTests(w http.ResponseWriter, r *http.Request) {
-	if s.koboOfflineEnabled(w, r) {
-		writeJSON(w, 200, map[string]any{"Result": "Success", "TestKey": "", "Tests": []any{}})
-	}
+func (s *Server) koboOfflineTests(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, map[string]any{"Result": "Success", "TestKey": "", "Tests": []any{}})
 }
 
-func (s *Server) koboOfflineEvent(w http.ResponseWriter, r *http.Request) {
-	if s.koboOfflineEnabled(w, r) {
-		w.WriteHeader(http.StatusNoContent)
-	}
+func (s *Server) koboOfflineEvent(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, map[string]any{})
+}
+
+func (s *Server) koboFallbackOK(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, map[string]any{})
 }
 
 func decodeKoboCursor(value string) (string, bool) {

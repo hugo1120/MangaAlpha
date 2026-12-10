@@ -138,6 +138,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Post("/pipelines/{runID}/cancel", s.cancelPipelineRun)
 		ar.Get("/settings", s.getSettings)
 		ar.Put("/settings", s.putSettings)
+		ar.Post("/system/port", s.postSystemPort)
 		ar.Get("/scans", s.listScans)
 		ar.Post("/scans", s.startScan)
 		ar.Post("/scans/{runID}/cancel", s.cancelScan)
@@ -210,6 +211,7 @@ func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	matched, unmatched, _, _ := s.store.ScrapeSummary(adminCtx)
+	rt := s.RuntimeInfo()
 	writeJSON(w, 200, map[string]any{
 		"configured":      account.RefreshToken != "" || len(webdavAccounts) > 0 || (libraries+hiddenLibraries) > 0,
 		"configured115":   account.RefreshToken != "",
@@ -224,9 +226,13 @@ func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 		"showNsfw":        showNSFW,
 		"nsfwSeries":      nsfwSeries,
 		"version":         buildinfo.Version,
-		"dataDir":         s.runtime.DataDir,
-		"adminUrl":        localServiceURL(s.runtime.Host, s.runtime.Port),
-		"mihonAddresses":  mihonAddresses(s.runtime.Host, s.runtime.Port),
+		"dataDir":         rt.DataDir,
+		"port":            rt.Port,
+		"listenPort":      rt.Port,
+		"portManagedBy":   rt.PortManagedBy,
+		"portEditable":    rt.PortManagedBy == "",
+		"adminUrl":        localServiceURL(rt.Host, rt.Port),
+		"mihonAddresses":  mihonAddresses(rt.Host, rt.Port),
 		"performance":     performance,
 	})
 }
@@ -1042,7 +1048,81 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 			settings[key] = fallback
 		}
 	}
+	rt := s.RuntimeInfo()
+	portStr := strconv.Itoa(rt.Port)
+	settings["listen_port"] = portStr
+	settings["port"] = portStr
+	settings["listenPort"] = portStr
+	settings["portManagedBy"] = rt.PortManagedBy
+	settings["portEditable"] = strconv.FormatBool(rt.PortManagedBy == "")
 	writeJSON(w, 200, settings)
+}
+
+func portManagedReason(managedBy string) string {
+	switch managedBy {
+	case "cli":
+		return "当前监听端口由启动参数 --port 指定，不支持在管理后台修改。"
+	case "env":
+		return "当前监听端口由环境变量 FK115_PORT 指定，不支持在管理后台修改。"
+	case "docker":
+		return "当前运行在 Docker 容器中，监听端口由容器映射管理，不支持在管理后台修改。"
+	case "android":
+		return "当前运行在 Android 本机内置模式，监听端口由客户端管理，不支持在管理后台修改。"
+	default:
+		return "当前监听端口由运行环境托管，不支持在管理后台修改。"
+	}
+}
+
+func (s *Server) postSystemPort(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Port int `json:"port"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	rt := s.RuntimeInfo()
+	if rt.PortManagedBy != "" {
+		writeError(w, http.StatusConflict, "PORT_MANAGED", portManagedReason(rt.PortManagedBy))
+		return
+	}
+	if req.Port < 1024 || req.Port > 65535 {
+		writeError(w, http.StatusBadRequest, "INVALID_PORT", "监听端口必须在 1024 到 65535 之间。")
+		return
+	}
+	prevPort := rt.Port
+	if req.Port == prevPort {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"port":         prevPort,
+			"previousPort": prevPort,
+			"restarted":    false,
+		})
+		return
+	}
+	switcher := s.portSwitcher()
+	if switcher == nil {
+		writeError(w, http.StatusServiceUnavailable, "PORT_SWITCH_UNAVAILABLE", "当前运行模式不支持在线切换端口。")
+		return
+	}
+	if err := switcher(r.Context(), req.Port); err != nil {
+		switch {
+		case errors.Is(err, ErrPortManaged):
+			writeError(w, http.StatusConflict, "PORT_MANAGED", portManagedReason(s.RuntimeInfo().PortManagedBy))
+		case errors.Is(err, ErrPortInvalid):
+			writeError(w, http.StatusBadRequest, "INVALID_PORT", "监听端口必须在 1024 到 65535 之间。")
+		case errors.Is(err, ErrPortInUse):
+			writeError(w, http.StatusConflict, "PORT_IN_USE", fmt.Sprintf("端口 %d 已被占用，请更换其他端口。", req.Port))
+		case errors.Is(err, ErrServerShuttingDown):
+			writeError(w, http.StatusServiceUnavailable, "SERVER_SHUTTING_DOWN", "服务正在关闭或重启，请稍后再试。")
+		default:
+			writeError(w, http.StatusInternalServerError, "PORT_SWITCH_FAILED", "切换监听端口失败。")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"port":         req.Port,
+		"previousPort": prevPort,
+		"restarted":    false,
+	})
 }
 
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {

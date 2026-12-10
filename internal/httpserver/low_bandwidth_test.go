@@ -187,7 +187,7 @@ func TestLowBandwidthCacheReuseAndExpiry(t *testing.T) {
 	if err := store.DB().QueryRowContext(t.Context(), "SELECT path,cache_key FROM cache_entries WHERE cache_type='page'").Scan(&path, &key); err != nil {
 		t.Fatal(err)
 	}
-	if key != "book:1:"+pageDigest(original)+":lowbw:w1280q75" {
+	if key != "book:1:"+pageDigest(original)+":lowbw:w1280q75c1" {
 		t.Fatalf("derived cache key = %q", key)
 	}
 	at := time.Now().Add(-time.Minute)

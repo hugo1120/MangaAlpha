@@ -38,21 +38,43 @@ import (
 
 const SettingDiagnosticsVerbose = "diagnostics_verbose"
 
+// StartupStagger configures staggered start delays for background maintenance
+// workers so the HTTP server stays responsive immediately after binding.
+type StartupStagger struct {
+	WarmShelfDelay          time.Duration
+	FTSStartDelay           time.Duration
+	GalleryMaintenanceDelay time.Duration
+	BangumiAutoUpgradeDelay time.Duration
+}
+
+func defaultStartupStagger() StartupStagger {
+	return StartupStagger{
+		WarmShelfDelay:          2 * time.Second,
+		FTSStartDelay:           4 * time.Second,
+		GalleryMaintenanceDelay: 6 * time.Second,
+		BangumiAutoUpgradeDelay: 8 * time.Second,
+	}
+}
+
 type Options struct {
 	Host                 string
 	Port                 int
+	PortManagedBy        string
 	DataDir              string
 	Logger               *slog.Logger
 	LoopbackToken        string
 	TrustedProxies       string
 	InitialAdminUsername string
 	InitialAdminPassword string
+	OnPortChanged        func(int)
+	StartupStagger       *StartupStagger
 }
 
 type App struct {
 	server     *http.Server
 	httpSrv    *httpserver.Server
 	rawHandler http.Handler
+	routes     http.Handler
 	store      *database.Store
 	scanner    *scanner.Manager
 	pipelines  *pipeline.Manager
@@ -76,6 +98,22 @@ type App struct {
 	closeDone  chan struct{}
 	closeErr   error
 
+	host           string
+	port           int
+	portManagedBy  string
+	onPortChanged  func(int)
+	stagger        StartupStagger
+	initStartedAt  time.Time
+	srvMu          sync.Mutex
+	activeSrv      *activeHTTPServer
+	drainingSrvs   map[*activeHTTPServer]struct{}
+	shuttingDown   bool
+	errCh          chan error
+	errChClosed    bool
+	drainDelay     time.Duration
+	shutdownCh     chan struct{}
+	shutdownChOnce sync.Once
+
 	lanMu     sync.Mutex
 	lanServer *http.Server
 	lanPort   int
@@ -84,11 +122,16 @@ type App struct {
 }
 
 func New(ctx context.Context, options Options) (*App, error) {
+	initStart := time.Now()
 	if options.LoopbackToken != "" && options.Host != "127.0.0.1" {
 		return nil, errors.New("loopback guard requires IPv4 loopback")
 	}
 	if options.Logger == nil {
 		options.Logger = slog.Default()
+	}
+	stagger := defaultStartupStagger()
+	if options.StartupStagger != nil {
+		stagger = *options.StartupStagger
 	}
 	dataDir, err := filepath.Abs(options.DataDir)
 	if err != nil {
@@ -104,7 +147,12 @@ func New(ctx context.Context, options Options) (*App, error) {
 	}
 	diagnostics.SetDefault(diagRecorder)
 
-	store, err := database.Open(filepath.Join(dataDir, "fake-komga-115.db"))
+	stageStart := time.Now()
+	options.Logger.Info("startup stage start", "stage", "database")
+	store, err := database.OpenWithOptions(filepath.Join(dataDir, "fake-komga-115.db"), database.OpenOptions{
+		Logger:        options.Logger,
+		FTSStartDelay: stagger.FTSStartDelay,
+	})
 	if err != nil {
 		diagRecorder.Record(diagnostics.Event{
 			Level:     diagnostics.LevelError,
@@ -116,6 +164,18 @@ func New(ctx context.Context, options Options) (*App, error) {
 		})
 		return nil, err
 	}
+	options.Logger.Info("startup stage complete", "stage", "database", "duration_ms", time.Since(stageStart).Milliseconds())
+
+	portManagedBy := resolveAppPortManagedBy(options)
+	effectivePort := options.Port
+	if portManagedBy == "" {
+		if rawPort, pErr := store.GetSetting(context.Background(), SettingListenPort); pErr == nil {
+			if parsed, convErr := strconv.Atoi(strings.TrimSpace(rawPort)); convErr == nil && parsed >= 1024 && parsed <= 65535 {
+				effectivePort = parsed
+			}
+		}
+	}
+
 	if rawVerbose, sErr := store.GetSetting(context.Background(), SettingDiagnosticsVerbose); sErr == nil {
 		if parsed, pErr := strconv.ParseBool(strings.TrimSpace(rawVerbose)); pErr == nil {
 			diagRecorder.SetVerbose(parsed)
@@ -136,6 +196,8 @@ func New(ctx context.Context, options Options) (*App, error) {
 	archiveService := archive.NewServiceWithWebDAV(store, client, webdavManager, cacheManager, options.Logger)
 	archiveService.SetComicInfoParser(parseBookComicInfo)
 
+	stageStart = time.Now()
+	options.Logger.Info("startup stage start", "stage", "bangumi")
 	bangumiService, err := bangumi.NewService(store, filepath.Join(dataDir, "bangumi"), options.Logger)
 	if err != nil {
 		archiveService.Close()
@@ -144,7 +206,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 		store.Close()
 		return nil, err
 	}
+	options.Logger.Info("startup stage complete", "stage", "bangumi", "duration_ms", time.Since(stageStart).Milliseconds())
 
+	stageStart = time.Now()
 	thumbnailService, err := thumbnail.NewWithDataDir(
 		store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, options.Logger,
 	)
@@ -156,6 +220,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		store.Close()
 		return nil, err
 	}
+	options.Logger.Info("startup stage complete", "stage", "thumbnails", "duration_ms", time.Since(stageStart).Milliseconds())
 	thumbnailService.SetBangumiCoverFetcher(bangumiService.FetchCoverBytes)
 	archiveService.SetEPUBCoverSink(thumbnailService)
 	thumbnailService.SetTankobonMatcher(func(ctx context.Context, series database.Series, meta database.SeriesMetadata, books []thumbnail.VolumeMatchBook, allowLive bool) ([]thumbnail.VolumeMatchResult, error) {
@@ -201,6 +266,8 @@ func New(ctx context.Context, options Options) (*App, error) {
 		proxy, _ := store.GetSetting(ctx, bangumi.SettingProxyURL)
 		return proxy
 	}
+	stageStart = time.Now()
+	options.Logger.Info("startup stage start", "stage", "extmeta")
 	externalCovers, err := extmeta.NewCoverService(extmeta.CoverConfig{DataDir: dataDir, ProxyURLProvider: proxyURLProvider})
 	var metadataManager *extmeta.Manager
 	if err == nil {
@@ -217,6 +284,10 @@ func New(ctx context.Context, options Options) (*App, error) {
 		store.Close()
 		return nil, err
 	}
+	options.Logger.Info("startup stage complete", "stage", "extmeta", "duration_ms", time.Since(stageStart).Milliseconds())
+
+	stageStart = time.Now()
+	options.Logger.Info("startup stage start", "stage", "kobo")
 	koboService, err := kobo.NewService(ctx, dataDir, store, archiveService)
 	if err != nil {
 		metadataManager.Close()
@@ -228,6 +299,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		store.Close()
 		return nil, fmt.Errorf("init Kobo service: %w", err)
 	}
+	options.Logger.Info("startup stage complete", "stage", "kobo", "duration_ms", time.Since(stageStart).Milliseconds())
 	store.SetImportedCoverCleanup(metadataManager.RemoveUnusedImportedCovers)
 	thumbnailService.SetExternalCoverFetcher(metadataManager.FetchCover)
 	publicCovers := rate.NewLimiter(12, 8)
@@ -265,7 +337,8 @@ func New(ctx context.Context, options Options) (*App, error) {
 		coverManager, maintenanceManager, httpserver.RuntimeInfo{
 			DataDir:        dataDir,
 			Host:           options.Host,
-			Port:           options.Port,
+			Port:           effectivePort,
+			PortManagedBy:  portManagedBy,
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
 	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService)
@@ -278,19 +351,28 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if options.LoopbackToken != "" {
 		routes = loopbackGuard(options.LoopbackToken, routes)
 	}
+	initialAddr := net.JoinHostPort(options.Host, strconv.Itoa(effectivePort))
 	server := &http.Server{
-		Addr:              net.JoinHostPort(options.Host, strconv.Itoa(options.Port)),
+		Addr:              initialAddr,
 		Handler:           routes,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
-	bangumiService.StartLegacyArchiveAutoUpgrade(5 * time.Second)
-	return &App{
-		server: server, httpSrv: handler, rawHandler: rawHandler, store: store, scanner: scanManager, pipelines: pipelineManager,
+	bangumiService.StartLegacyArchiveAutoUpgrade(stagger.BangumiAutoUpgradeDelay)
+	a := &App{
+		server: server, httpSrv: handler, rawHandler: rawHandler, routes: routes, store: store, scanner: scanManager, pipelines: pipelineManager,
 		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, bangumi: bangumiService,
 		updater: updaterService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
 		publicCov: publicCoverFetcher, Kobo: koboService,
-	}, nil
+		host: options.Host, port: effectivePort, portManagedBy: portManagedBy, onPortChanged: options.OnPortChanged,
+		stagger: stagger, initStartedAt: initStart,
+		drainingSrvs: make(map[*activeHTTPServer]struct{}),
+		drainDelay:   defaultOldPortDrainWait,
+		shutdownCh:   make(chan struct{}),
+	}
+	handler.WithPortSwitcher(a.SwitchPort)
+	options.Logger.Info("application initialized", "port", effectivePort, "port_managed_by", portManagedBy, "duration_ms", time.Since(initStart).Milliseconds())
+	return a, nil
 }
 
 func (a *App) Diagnostics() *diagnostics.Recorder { return a.diag }
@@ -482,51 +564,117 @@ func (a *App) Run() error {
 
 // ListenAddr returns the bound TCP address after Start succeeds (useful when Port is 0, e.g., embedded mobile runtimes).
 func (a *App) ListenAddr() string {
-	if v, ok := a.listenAddr.Load().(string); ok {
+	if v, ok := a.listenAddr.Load().(string); ok && v != "" {
 		return v
 	}
-	return a.server.Addr
+	a.srvMu.Lock()
+	addr := net.JoinHostPort(a.host, strconv.Itoa(a.port))
+	a.srvMu.Unlock()
+	return addr
+}
+
+func waitContextDelay(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
 }
 
 // Start binds the listening socket before returning. Callers can safely open a
 // browser after this succeeds without racing a later bind failure.
 func (a *App) Start() (<-chan error, error) {
-	listener, err := net.Listen("tcp", a.server.Addr)
+	a.srvMu.Lock()
+	if a.shuttingDown {
+		a.srvMu.Unlock()
+		return nil, httpserver.ErrServerShuttingDown
+	}
+	listenTarget := net.JoinHostPort(a.host, strconv.Itoa(a.port))
+	listener, err := net.Listen("tcp", listenTarget)
 	if err != nil {
+		a.srvMu.Unlock()
 		return nil, err
 	}
 	addr := listener.Addr().String()
+	boundPort := a.port
+	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		boundPort = tcpAddr.Port
+	}
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	srv := newHTTPServer(addr, a.routes, baseCtx)
+	inst := &activeHTTPServer{
+		srv:        srv,
+		cancelBase: cancelBase,
+		port:       boundPort,
+		addr:       addr,
+		done:       make(chan struct{}),
+	}
+	a.port = boundPort
+	a.server = srv
+	a.activeSrv = inst
 	a.listenAddr.Store(addr)
-	a.logger.Info("server listening", "address", addr)
+	a.httpSrv.SetRuntimePort(boundPort)
+	errCh := make(chan error, 1)
+	a.errCh = errCh
+	a.errChClosed = false
+	a.srvMu.Unlock()
+
+	a.logger.Info("server listening", "address", addr, "port", boundPort, "startup_duration_ms", time.Since(a.initStartedAt).Milliseconds())
 	a.diag.Record(diagnostics.Event{
 		Level:     diagnostics.LevelInfo,
 		Component: "app",
 		Stage:     "startup",
 		Action:    "listening",
 		Detail:    "HTTP server started",
+		Meta:      map[string]any{"port": boundPort},
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	a.warmCancel, a.warmDone = cancel, make(chan struct{})
+	stagger := a.stagger
 	go func() {
 		defer close(a.warmDone)
-		a.store.WarmShelf(ctx)
-	}()
-	errCh := make(chan error, 1)
-	go func() {
-		err := a.server.Serve(listener)
-		if err == http.ErrServerClosed {
-			err = nil
+		var bgWG sync.WaitGroup
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			if !waitContextDelay(ctx, stagger.WarmShelfDelay) {
+				return
+			}
+			a.store.WarmShelf(ctx)
+		}()
+		if a.metadata != nil {
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				if !waitContextDelay(ctx, stagger.GalleryMaintenanceDelay) {
+					return
+				}
+				a.metadata.StartGalleryMaintenance()
+			}()
 		}
-		errCh <- err
-		close(errCh)
+		bgWG.Wait()
 	}()
-	if a.metadata != nil {
-		a.metadata.StartGalleryMaintenance()
-	}
+	go a.serveHTTP(inst, listener)
 	return errCh, nil
 }
 
 func (a *App) Shutdown(ctx context.Context) error {
+	a.srvMu.Lock()
+	a.shuttingDown = true
+	active := a.activeSrv
+	draining := make([]*activeHTTPServer, 0, len(a.drainingSrvs))
+	for inst := range a.drainingSrvs {
+		draining = append(draining, inst)
+	}
+	a.srvMu.Unlock()
+	a.signalShutdownCh()
+
 	a.cancelWork()
 	a.diag.Record(diagnostics.Event{
 		Level:     diagnostics.LevelInfo,
@@ -536,15 +684,49 @@ func (a *App) Shutdown(ctx context.Context) error {
 		Detail:    "HTTP server shutting down",
 	})
 	lanErr := a.stopLANServer(ctx)
-	err := a.server.Shutdown(ctx)
-	if err != nil {
-		_ = a.server.Close()
+
+	targets := make([]*activeHTTPServer, 0, len(draining)+1)
+	if active != nil {
+		targets = append(targets, active)
 	}
-	var koboErr error
+	targets = append(targets, draining...)
+
+	var (
+		wg    sync.WaitGroup
+		errMu sync.Mutex
+		errs  []error
+	)
+	if lanErr != nil {
+		errs = append(errs, lanErr)
+	}
+	for _, target := range targets {
+		target.cancelBase()
+		wg.Add(1)
+		go func(inst *activeHTTPServer) {
+			defer wg.Done()
+			err := inst.srv.Shutdown(ctx)
+			if err != nil {
+				_ = inst.srv.Close()
+			}
+			select {
+			case <-inst.done:
+			case <-ctx.Done():
+			}
+			if err != nil {
+				errMu.Lock()
+				errs = append(errs, err)
+				errMu.Unlock()
+			}
+		}(target)
+	}
+	wg.Wait()
+
 	if a.Kobo != nil {
-		koboErr = a.Kobo.Wait(ctx)
+		if koboErr := a.Kobo.Wait(ctx); koboErr != nil {
+			errs = append(errs, koboErr)
+		}
 	}
-	return errors.Join(lanErr, err, koboErr)
+	return errors.Join(errs...)
 }
 
 func (a *App) cancelWork() {
@@ -592,7 +774,19 @@ func (a *App) CloseContext(ctx context.Context) error {
 }
 
 func (a *App) closeResources() error {
+	a.signalShutdownCh()
 	_ = a.StopLANServer()
+	a.srvMu.Lock()
+	draining := make([]*activeHTTPServer, 0, len(a.drainingSrvs))
+	for inst := range a.drainingSrvs {
+		draining = append(draining, inst)
+	}
+	a.srvMu.Unlock()
+	for _, inst := range draining {
+		inst.cancelBase()
+		_ = inst.srv.Close()
+		<-inst.done
+	}
 	if a.warmDone != nil {
 		<-a.warmDone
 	}

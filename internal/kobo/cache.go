@@ -103,6 +103,35 @@ func (c *Cache) Get(key CacheKey) (string, bool) {
 	return location, true
 }
 
+// Stat returns the on-disk byte size of a cached KePub via os.Stat without
+// opening any comic archive or triggering conversion.
+func (c *Cache) Stat(key CacheKey) (int64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	name := key.filename()
+	c.mu.Lock()
+	_, ok := c.files[name]
+	c.mu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	location := filepath.Join(c.dir, name)
+	info, err := os.Stat(location)
+	if err != nil || !info.Mode().IsRegular() {
+		if errors.Is(err, os.ErrNotExist) {
+			c.mu.Lock()
+			if cur, exists := c.files[name]; exists {
+				delete(c.files, name)
+				c.total -= cur.size
+			}
+			c.mu.Unlock()
+		}
+		return 0, false
+	}
+	return info.Size(), true
+}
+
 func (c *Cache) Write(ctx context.Context, key CacheKey, write func(io.Writer) error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

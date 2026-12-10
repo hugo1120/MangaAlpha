@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/xJogger/fake-komga-115/internal/app"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
 )
 
@@ -82,5 +83,31 @@ func TestRollingLogWriterRotation(t *testing.T) {
 	bak, err := os.ReadFile(logPath + ".1")
 	if err != nil || len(bak) != 32 {
 		t.Fatalf("unexpected backup log: len=%d err=%v", len(bak), err)
+	}
+}
+
+func TestResolvePortManagedByPriority(t *testing.T) {
+	cases := []struct {
+		name            string
+		goos            string
+		loopbackToken   string
+		inDocker        bool
+		explicitCLIPort bool
+		hasEnvPort      bool
+		want            string
+	}{
+		{"editable desktop", "linux", "", false, false, false, ""},
+		{"cli overrides env", "linux", "", false, true, true, "cli"},
+		{"env locks port", "windows", "", false, false, true, "env"},
+		{"docker locks even with cli", "linux", "", true, true, true, "docker"},
+		{"android goos locks", "android", "", false, false, false, "android"},
+		{"android loopback token locks", "linux", "tok", false, false, false, "android"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := app.ResolvePortManagedBy(tc.goos, tc.loopbackToken, tc.inDocker, tc.explicitCLIPort, tc.hasEnvPort); got != tc.want {
+				t.Fatalf("ResolvePortManagedBy = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

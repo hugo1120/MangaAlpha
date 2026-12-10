@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -20,6 +21,10 @@ const (
 var (
 	legacyBangumiCoverPattern    = regexp.MustCompile(`^bgm_[0-9]+\.jpg(\.public)?$`)
 	canonicalBangumiCoverPattern = regexp.MustCompile(`^bgm_[0-9]+\.jpg$`)
+
+	legacyMigrationDelay   = 3 * time.Second
+	legacyMigrateBatchSize = 32
+	legacyMigrateYield     = 15 * time.Millisecond
 )
 
 type coverWarmProbeKey struct{}
@@ -291,6 +296,18 @@ func (s *Service) migrateLegacyBangumiCovers(ctx context.Context) {
 	if s.legacyBgmDir == "" || filepath.Clean(s.legacyBgmDir) == filepath.Clean(s.bgmDir) {
 		return
 	}
+	if legacyMigrationDelay > 0 {
+		timer := time.NewTimer(legacyMigrationDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	entries, err := os.ReadDir(s.legacyBgmDir)
 	if err != nil {
 		return
@@ -323,11 +340,22 @@ func (s *Service) migrateLegacyBangumiCovers(ctx context.Context) {
 	if len(pairs) == 0 {
 		return
 	}
+	processed := 0
 	for base, pair := range pairs {
 		if ctx.Err() != nil {
 			return
 		}
 		s.migrateOneLegacyBangumiCover(base, pair.hasJPG, pair.hasPublic)
+		processed++
+		if legacyMigrateBatchSize > 0 && processed%legacyMigrateBatchSize == 0 && legacyMigrateYield > 0 {
+			timer := time.NewTimer(legacyMigrateYield)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
 	}
 }
 
@@ -337,22 +365,16 @@ func (s *Service) migrateOneLegacyBangumiCover(base string, hasJPG, hasPublic bo
 	dstJPG := filepath.Join(s.bgmDir, base)
 	dstPub := dstJPG + ".public"
 
-	s.bgmMu.Lock()
-	_, dstErr := os.Stat(dstJPG)
-	if dstErr == nil {
-		// Destination already exists: keep destination intact (including its own .public state)
-		// and clean up duplicate legacy files.
+	// Fast pre-check outside s.bgmMu so already-migrated files and orphan markers never stall readers.
+	if _, dstErr := os.Stat(dstJPG); dstErr == nil {
 		if hasJPG {
 			_ = os.Remove(srcJPG)
 		}
 		if hasPublic {
 			_ = os.Remove(srcPub)
 		}
-		s.bgmMu.Unlock()
 		return
-	}
-	if !errors.Is(dstErr, fs.ErrNotExist) {
-		s.bgmMu.Unlock()
+	} else if !errors.Is(dstErr, fs.ErrNotExist) {
 		return
 	}
 	if !hasJPG {
@@ -360,23 +382,47 @@ func (s *Service) migrateOneLegacyBangumiCover(base string, hasJPG, hasPublic bo
 		if hasPublic {
 			_ = os.Remove(srcPub)
 		}
+		return
+	}
+
+	s.bgmMu.Lock()
+	_, dstErr := os.Stat(dstJPG)
+	if dstErr == nil {
+		s.bgmMu.Unlock()
+		_ = os.Remove(srcJPG)
+		if hasPublic {
+			_ = os.Remove(srcPub)
+		}
+		return
+	}
+	if !errors.Is(dstErr, fs.ErrNotExist) {
 		s.bgmMu.Unlock()
 		return
 	}
 	if err := os.Rename(srcJPG, dstJPG); err == nil {
 		if hasPublic {
-			if pubErr := os.Rename(srcPub, dstPub); pubErr != nil {
-				if tmpPub, tErr := writeTempCacheFile(s.bgmDir, ".bgm-pub-*", nil); tErr == nil {
-					if os.Rename(tmpPub, dstPub) == nil {
-						_ = os.Remove(srcPub)
-					} else {
-						_ = os.Remove(tmpPub)
+			if pubErr := os.Rename(srcPub, dstPub); pubErr == nil {
+				s.bgmMu.Unlock()
+				return
+			}
+			clearEpoch := s.bgmClearEpoch
+			s.bgmMu.Unlock()
+			if tmpPub, tErr := writeTempCacheFile(s.bgmDir, ".bgm-pub-*", nil); tErr == nil {
+				s.bgmMu.Lock()
+				if s.bgmClearEpoch == clearEpoch {
+					if _, err := os.Stat(dstJPG); err == nil && os.Rename(tmpPub, dstPub) == nil {
+						tmpPub = ""
 					}
 				}
+				s.bgmMu.Unlock()
+				if tmpPub != "" {
+					_ = os.Remove(tmpPub)
+				}
+				_ = os.Remove(srcPub)
 			}
-		} else {
-			_ = os.Remove(dstPub)
+			return
 		}
+		_ = os.Remove(dstPub)
 		s.bgmMu.Unlock()
 		return
 	}
@@ -402,11 +448,12 @@ func (s *Service) migrateOneLegacyBangumiCover(base string, hasJPG, hasPublic bo
 		defer os.Remove(tmpPub)
 	}
 	s.bgmMu.Lock()
-	defer s.bgmMu.Unlock()
 	if s.bgmClearEpoch != clearEpoch {
+		s.bgmMu.Unlock()
 		return
 	}
 	if _, err := os.Stat(dstJPG); err == nil {
+		s.bgmMu.Unlock()
 		_ = os.Remove(srcJPG)
 		if hasPublic {
 			_ = os.Remove(srcPub)
@@ -414,16 +461,20 @@ func (s *Service) migrateOneLegacyBangumiCover(base string, hasJPG, hasPublic bo
 		return
 	}
 	if err := os.Rename(tmpCover, dstJPG); err != nil {
+		s.bgmMu.Unlock()
 		return
 	}
 	if hasPublic {
 		if err := os.Rename(tmpPub, dstPub); err != nil {
 			_ = os.Remove(dstJPG)
+			s.bgmMu.Unlock()
 			return
 		}
 	} else {
 		_ = os.Remove(dstPub)
 	}
+	s.bgmMu.Unlock()
+
 	_ = os.Remove(srcJPG)
 	if hasPublic {
 		_ = os.Remove(srcPub)

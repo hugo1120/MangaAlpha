@@ -53,11 +53,12 @@ type Event struct {
 
 // Recorder persists sanitized diagnostic events to bounded rotating JSONL files.
 type Recorder struct {
-	dir          string
-	eventsPath   string
-	backupPath   string
-	androidPath  string
-	maxFileBytes int64
+	dir           string
+	eventsPath    string
+	backupPath    string
+	androidPath   string
+	einkProbePath string
+	maxFileBytes  int64
 
 	verbose atomic.Bool
 	mu      sync.Mutex
@@ -90,11 +91,12 @@ func New(dataDir string, verbose bool) (*Recorder, error) {
 		return nil, err
 	}
 	r := &Recorder{
-		dir:          dir,
-		eventsPath:   filepath.Join(dir, eventsFileName),
-		backupPath:   filepath.Join(dir, backupEventsFileName),
-		androidPath:  filepath.Join(dir, androidEventsFileName),
-		maxFileBytes: MaxFileBytes,
+		dir:           dir,
+		eventsPath:    filepath.Join(dir, eventsFileName),
+		backupPath:    filepath.Join(dir, backupEventsFileName),
+		androidPath:   filepath.Join(dir, androidEventsFileName),
+		einkProbePath: filepath.Join(dir, einkProbeFileName),
+		maxFileBytes:  MaxFileBytes,
 	}
 	r.verbose.Store(verbose)
 	return r, nil
@@ -211,6 +213,7 @@ type Status struct {
 	TotalBytes    int64  `json:"totalBytes"`
 	MaxTotalBytes int64  `json:"maxTotalBytes"`
 	HasAndroidLog bool   `json:"hasAndroidLog"`
+	HasEinkProbe  bool   `json:"hasEinkProbe"`
 }
 
 func (r *Recorder) Status() Status {
@@ -221,11 +224,15 @@ func (r *Recorder) Status() Status {
 	defer r.mu.Unlock()
 	var total int64
 	hasAndroid := false
-	for _, p := range []string{r.backupPath, r.eventsPath, r.androidPath} {
+	hasEinkProbe := false
+	for _, p := range []string{r.backupPath, r.eventsPath, r.androidPath, r.einkProbePath} {
 		if info, err := os.Stat(p); err == nil {
 			total += info.Size()
 			if p == r.androidPath && info.Size() > 0 {
 				hasAndroid = true
+			}
+			if p == r.einkProbePath && info.Size() > 0 {
+				hasEinkProbe = true
 			}
 		}
 	}
@@ -237,6 +244,7 @@ func (r *Recorder) Status() Status {
 		TotalBytes:    total,
 		MaxTotalBytes: r.maxFileBytes * 2,
 		HasAndroidLog: hasAndroid,
+		HasEinkProbe:  hasEinkProbe,
 	}
 }
 
@@ -265,7 +273,7 @@ func (r *Recorder) Clear() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var firstErr error
-	for _, p := range []string{r.eventsPath, r.backupPath, r.androidPath} {
+	for _, p := range []string{r.eventsPath, r.backupPath, r.androidPath, r.einkProbePath} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 			firstErr = err
 		}
@@ -293,6 +301,7 @@ func (r *Recorder) ExportText(limit int) string {
 	r.mu.Lock()
 	events := r.readAllLocked()
 	androidRaw := readAndroidTailLocked(r.androidPath, 300)
+	einkProbes := r.readEinkProbesLocked()
 	r.mu.Unlock()
 
 	if len(events) > limit {
@@ -311,6 +320,23 @@ func (r *Recorder) ExportText(limit int) string {
 		for _, line := range androidRaw {
 			buf.WriteString(line)
 			buf.WriteByte('\n')
+		}
+	}
+	if len(einkProbes) > 0 {
+		fmt.Fprintf(&buf, "\n## E-Ink Hardware Probe (%d)\n", len(einkProbes))
+		for i, rec := range einkProbes {
+			fmt.Fprintf(&buf, "\n### Device %d: %s", i+1, SanitizeToken(rec.DeviceID))
+			if label := SanitizeText(rec.Label); label != "" {
+				fmt.Fprintf(&buf, " (%s)", label)
+			}
+			if ts := SanitizeText(rec.UpdatedAt); ts != "" {
+				fmt.Fprintf(&buf, " [%s]", ts)
+			}
+			buf.WriteByte('\n')
+			if report := SanitizeMultilineText(rec.Report, maxEinkProbePerEntry); report != "" {
+				buf.WriteString(report)
+				buf.WriteByte('\n')
+			}
 		}
 	}
 	return buf.String()

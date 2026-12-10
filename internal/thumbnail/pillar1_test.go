@@ -582,3 +582,213 @@ func TestNonDeferBudgetAndLocalDiskWarming(t *testing.T) {
 		t.Fatalf("local-disk derivation wait = (%q, %v, %v), want derived cover", data.Bytes, found, err)
 	}
 }
+
+func TestAsyncCleanupOrphansTOCTOUConcurrency(t *testing.T) {
+	origDelay, origMinAge := orphanCleanupDelay, orphanMinAge
+	orphanCleanupDelay = 15 * time.Millisecond
+	orphanMinAge = 2 * time.Minute
+	t.Cleanup(func() {
+		orphanCleanupDelay = origDelay
+		orphanMinAge = origMinAge
+	})
+
+	store, first, _ := thumbnailTestStore(t)
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	root := filepath.Join(dataDir, "thumbnails", "series")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTime := time.Now().Add(-5 * time.Minute)
+	oldOrphan := filepath.Join(root, "stale-orphan.jpg")
+	freshOrphan := filepath.Join(root, "fresh-orphan.jpg")
+	dotTemp := filepath.Join(root, ".thumbnail-in-flight-12345")
+	for _, p := range []string{oldOrphan, freshOrphan, dotTemp} {
+		if err := os.WriteFile(p, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(oldOrphan, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dotTemp, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := NewWithDataDir(store, root, dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	// Concurrently generate thumbnails, call writeAtomic directly, and run cleanupOrphans under -race.
+	page := testPNG(t, 40, 60)
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for i := range 6 {
+		wg.Go(func() {
+			for iter := range 6 {
+				if err := svc.GenerateWithOptions(ctx, first, page, true); err != nil {
+					errs <- fmt.Errorf("worker %d GenerateWithOptions %d: %w", i, iter, err)
+					return
+				}
+				target := filepath.Join(root, fmt.Sprintf("atomic-%d-%d.jpg", i, iter))
+				if err := writeAtomic(target, []byte("fresh-atomic-payload")); err != nil {
+					errs <- fmt.Errorf("worker %d writeAtomic %d: %w", i, iter, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 8 {
+			if err := svc.cleanupOrphans(ctx); err != nil {
+				errs <- fmt.Errorf("concurrent cleanupOrphans: %w", err)
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	})
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if err := svc.WaitOrphanCleanup(ctx); err != nil {
+		t.Fatalf("WaitOrphanCleanup: %v", err)
+	}
+
+	// Referenced thumbnail (even if backdated older than 2 minutes) must never be deleted.
+	refPath := svc.path(fileName(first.SeriesID))
+	if err := os.Chtimes(refPath, oldTime, oldTime); err != nil {
+		t.Fatalf("backdate referenced thumbnail: %v", err)
+	}
+	if err := svc.cleanupOrphans(ctx); err != nil {
+		t.Fatalf("final cleanupOrphans: %v", err)
+	}
+
+	if _, err := os.Stat(oldOrphan); !os.IsNotExist(err) {
+		t.Fatalf("old orphan %s should have been deleted, err=%v", oldOrphan, err)
+	}
+	for label, p := range map[string]string{
+		"fresh orphan":         freshOrphan,
+		"dot temp file":        dotTemp,
+		"referenced thumbnail": refPath,
+		"atomic target":        filepath.Join(root, "atomic-0-0.jpg"),
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s (%s) was wrongly removed: %v", label, p, err)
+		}
+	}
+
+	// Verify Service.Close cancels a pending delayed orphan cleanup immediately.
+	orphanCleanupDelay = 10 * time.Second
+	svc2, err := NewWithDataDir(store, root, dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeStart := time.Now()
+	svc2.Close()
+	if elapsed := time.Since(closeStart); elapsed > time.Second {
+		t.Fatalf("Service.Close took %v while cancelling delayed cleanupOrphans", elapsed)
+	}
+}
+
+func TestMigrateLegacyBangumiCoversConcurrentReadAndAtomicity(t *testing.T) {
+	origDelay, origBatch, origYield := legacyMigrationDelay, legacyMigrateBatchSize, legacyMigrateYield
+	legacyMigrationDelay = 0
+	legacyMigrateBatchSize = 8
+	legacyMigrateYield = 2 * time.Millisecond
+	t.Cleanup(func() {
+		legacyMigrationDelay = origDelay
+		legacyMigrateBatchSize = origBatch
+		legacyMigrateYield = origYield
+	})
+
+	store, _, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	root := filepath.Join(dataDir, "thumbnails", "series")
+	newBgmDir := filepath.Join(dataDir, "thumbnails", "bangumi")
+	legacyDir := filepath.Join(dataDir, "bangumi")
+	if err := os.MkdirAll(newBgmDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const totalCovers = 64
+	for i := 1; i <= totalCovers; i++ {
+		base := fmt.Sprintf("bgm_%d.jpg", 1000+i)
+		payload := fmt.Appendf(nil, "cover-%d", i)
+		if err := os.WriteFile(filepath.Join(legacyDir, base), payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 {
+			if err := os.WriteFile(filepath.Join(legacyDir, base+".public"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	svc, err := NewWithDataDir(store, root, dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	// Hammer concurrent readBangumiCover calls while background migration runs.
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for r := range 4 {
+		wg.Go(func() {
+			for iter := range 3 {
+				for i := 1; i <= totalCovers; i++ {
+					target := filepath.Join(newBgmDir, fmt.Sprintf("bgm_%d.jpg", 1000+i))
+					isPublic := i%2 == 1
+					start := time.Now()
+					gotPublic := svc.readBangumiCover(target, true)
+					if dur := time.Since(start); dur > 500*time.Millisecond {
+						errs <- fmt.Errorf("reader %d iter %d cover %d blocked %v on readBangumiCover", r, iter, i, dur)
+						return
+					}
+					if !isPublic && len(gotPublic) > 0 {
+						errs <- fmt.Errorf("private cover %d leaked under publicOnly=true during migration", i)
+						return
+					}
+					gotAll := svc.readBangumiCover(target, false)
+					if len(gotAll) == 0 {
+						errs <- fmt.Errorf("cover %d temporarily unreadable during migration", i)
+						return
+					}
+				}
+			}
+		})
+	}
+
+	if err := svc.WaitLegacyMigration(t.Context()); err != nil {
+		t.Fatalf("WaitLegacyMigration: %v", err)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// Verify final on-disk state preserves exact .public vs private isolation.
+	for i := 1; i <= totalCovers; i++ {
+		target := filepath.Join(newBgmDir, fmt.Sprintf("bgm_%d.jpg", 1000+i))
+		isPublic := i%2 == 1
+		if raw := svc.readBangumiCover(target, false); string(raw) != fmt.Sprintf("cover-%d", i) {
+			t.Fatalf("migrated cover %d bytes = %q", i, raw)
+		}
+		gotPub := svc.readBangumiCover(target, true)
+		if isPublic && len(gotPub) == 0 {
+			t.Fatalf("public cover %d lost .public marker after migration", i)
+		}
+		if !isPublic && len(gotPub) != 0 {
+			t.Fatalf("private cover %d gained .public marker after migration", i)
+		}
+	}
+}

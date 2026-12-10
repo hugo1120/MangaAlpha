@@ -1,12 +1,16 @@
 package database
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
@@ -381,6 +385,10 @@ VALUES(?,?,?,?,?,'')`, row.id, row.subject, row.confidence, row.extEntry, row.or
 				t.Fatal(err)
 			}
 		}
+	}
+	// Simulate an existing pre-v4.1 database that has not executed this one-time migration yet.
+	if _, err := store.DB().Exec(`DELETE FROM settings WHERE key=?`, legacyMatchOriginMigrationKey); err != nil {
+		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -769,5 +777,143 @@ func TestLowBandwidthMigrationPreservesExistingUsers(t *testing.T) {
 	got, _, err := s.UserLowBandwidth(ctx, user.ID)
 	if err != nil || got == nil || *got {
 		t.Fatalf("explicit false after repeat migration: %v, %v", got, err)
+	}
+}
+
+func TestOpenSingleConnMigrationCacheSizePoolRestored(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "cache-size-pool.db")
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	store, err := OpenWithLogger(path, logger)
+	if err != nil {
+		t.Fatalf("OpenWithLogger: %v", err)
+	}
+	defer store.Close()
+
+	logs := logBuf.String()
+	for _, want := range []string{"open_sqlite", "schema_and_migrations", "database migration complete", "database ready", "duration_ms"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("startup logs missing %q:\n%s", want, logs)
+		}
+	}
+
+	// Acquire all 8 pooled connections simultaneously so SQLite opens every slot in the pool
+	// and verify none retain the temporary migration cache_size (-65536).
+	const poolSize = 8
+	conns := make([]*sql.Conn, 0, poolSize)
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	for i := range poolSize {
+		c, err := store.DB().Conn(ctx)
+		if err != nil {
+			t.Fatalf("acquire conn %d: %v", i, err)
+		}
+		conns = append(conns, c)
+		var cacheSize int
+		if err := c.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&cacheSize); err != nil {
+			t.Fatalf("query PRAGMA cache_size on conn %d: %v", i, err)
+		}
+		if cacheSize != defaultSQLiteCacheSizeKB {
+			t.Fatalf("conn %d PRAGMA cache_size = %d, want %d", i, cacheSize, defaultSQLiteCacheSizeKB)
+		}
+	}
+}
+
+func TestOpenWithFTSStartDelayClosesPromptly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fts-delay.db")
+	store, err := OpenWithOptions(path, OpenOptions{FTSStartDelay: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	started := time.Now()
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("Close waited %v for delayed FTS worker; want immediate cancellation", elapsed)
+	}
+}
+
+func TestBackfillLegacyMatchOriginZeroWriteOnSecondOpen(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "legacy-origin-once.db")
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, err := store.GetSetting(ctx, legacyMatchOriginMigrationKey)
+	if err != nil || marker != "1" {
+		t.Fatalf("migration marker after first open = %q, err = %v", marker, err)
+	}
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib1", RootCID: "r1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('s-later','lib1','c-later','Later','Later','','','scan');
+INSERT INTO series_metadata(series_id,bgm_subject_id,scrape_confidence,ext_entry_id,match_origin,updated_at)
+VALUES('s-later',42,1.0,'','','');
+CREATE TRIGGER forbid_legacy_origin_update BEFORE UPDATE OF match_origin ON series_metadata
+BEGIN
+  SELECT RAISE(ABORT, 'backfillLegacyMatchOrigin must not write on subsequent opens');
+END;
+CREATE TRIGGER forbid_legacy_origin_marker_write BEFORE UPDATE ON settings
+WHEN NEW.key='migration_v41_legacy_match_origin_done'
+BEGIN
+  SELECT RAISE(ABORT, 'backfillLegacyMatchOrigin marker must not be rewritten');
+END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening must skip backfillLegacyMatchOrigin completely without triggering any write.
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("second Open unexpectedly wrote during backfillLegacyMatchOrigin: %v", err)
+	}
+	defer reopened.Close()
+
+	var origin string
+	if err := reopened.DB().QueryRow(`SELECT match_origin FROM series_metadata WHERE series_id='s-later'`).Scan(&origin); err != nil {
+		t.Fatal(err)
+	}
+	if origin != "" {
+		t.Fatalf("second open unexpectedly backfilled match_origin=%q", origin)
+	}
+
+	// Ultimate zero-write-transaction proof: running backfillLegacyMatchOrigin on a read-only
+	// SQLite connection must return nil without even opening a write transaction.
+	roDSN := SQLiteFileURI(path, "mode=ro&_pragma=busy_timeout(5000)")
+	roDB, err := sql.Open("sqlite", roDSN)
+	if err != nil {
+		t.Fatalf("open read-only sqlite: %v", err)
+	}
+	defer roDB.Close()
+	if err := backfillLegacyMatchOrigin(roDB); err != nil {
+		t.Fatalf("backfillLegacyMatchOrigin attempted a write on read-only DB after marker was set: %v", err)
+	}
+
+	// Verify helper handles restore failure gracefully by reopening cleanly.
+	closedDB, err := sql.Open("sqlite", SQLiteFileURI(path, "_pragma=cache_size(-16384)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closedDB.Close()
+	recovered, err := restoreMigrationCacheSize(closedDB, SQLiteFileURI(path, "_pragma=cache_size(-16384)"))
+	if err != nil {
+		t.Fatalf("restoreMigrationCacheSize fallback reopen failed: %v", err)
+	}
+	defer recovered.Close()
+	var recoveredCache int
+	if err := recovered.QueryRowContext(context.Background(), "PRAGMA cache_size").Scan(&recoveredCache); err != nil || recoveredCache != defaultSQLiteCacheSizeKB {
+		t.Fatalf("recovered PRAGMA cache_size = %d, err = %v", recoveredCache, err)
 	}
 }

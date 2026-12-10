@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -49,26 +50,79 @@ type Store struct {
 	downloadWG            sync.WaitGroup
 }
 
+const (
+	defaultSQLiteCacheSizeKB   = -16384
+	migrationSQLiteCacheSizeKB = -65536
+)
+
+// OpenOptions configures optional startup logging and background worker staggering.
+type OpenOptions struct {
+	Logger        *slog.Logger
+	FTSStartDelay time.Duration
+}
+
 func Open(path string) (*Store, error) {
+	return OpenWithOptions(path, OpenOptions{})
+}
+
+// OpenWithLogger opens the SQLite store while emitting structured startup stage logs.
+func OpenWithLogger(path string, logger *slog.Logger) (*Store, error) {
+	return OpenWithOptions(path, OpenOptions{Logger: logger})
+}
+
+// OpenWithOptions opens the SQLite store with optional startup logging and FTS stagger.
+func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
+	openStart := time.Now()
+	logger := opts.Logger
 	registerCJKSQLFunctions()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
 	dsn := SQLiteFileURI(path, "_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16384)&_pragma=temp_store(MEMORY)")
+
+	if logger != nil {
+		logger.Info("database stage start", "stage", "open_sqlite")
+	}
+	stageStart := time.Now()
 	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// Pin to a single connection while running schema + migrations so PRAGMA cache_size=-65536
+	// accelerates index creation on that sole connection and is deterministically restored before
+	// expanding the connection pool.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA cache_size=%d", migrationSQLiteCacheSizeKB)); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("configure migration cache_size: %w", err)
+	}
+	if logger != nil {
+		logger.Info("database stage complete", "stage", "open_sqlite", "duration_ms", time.Since(stageStart).Milliseconds())
+	}
+
+	if logger != nil {
+		logger.Info("database stage start", "stage", "schema_and_migrations")
+	}
+	stageStart = time.Now()
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	if err := applyMigrationsLogged(db, logger); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("apply migrations: %w", err)
+	}
+	db, err = restoreMigrationCacheSize(db, dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(4)
-	if _, err := db.Exec(schema); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("apply schema: %w", err)
+	if logger != nil {
+		logger.Info("database stage complete", "stage", "schema_and_migrations", "duration_ms", time.Since(stageStart).Milliseconds())
 	}
-	if err := applyMigrations(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("apply migrations: %w", err)
-	}
+
 	if err := os.Chmod(path, 0o600); err != nil {
 		db.Close()
 		return nil, err
@@ -91,8 +145,55 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s.startSearchFTSWorker()
+	if opts.FTSStartDelay > 0 {
+		s.ftsWG.Add(1)
+		go func() {
+			defer s.ftsWG.Done()
+			timer := time.NewTimer(opts.FTSStartDelay)
+			defer timer.Stop()
+			select {
+			case <-s.ftsStopCtx.Done():
+				return
+			case <-timer.C:
+			}
+			if s.ftsStopCtx.Err() != nil {
+				return
+			}
+			s.startSearchFTSWorker()
+		}()
+	} else {
+		s.startSearchFTSWorker()
+	}
+	if logger != nil {
+		logger.Info("database ready", "duration_ms", time.Since(openStart).Milliseconds(), "fts_delay_ms", opts.FTSStartDelay.Milliseconds())
+	}
 	return s, nil
+}
+
+func restoreMigrationCacheSize(db *sql.DB, dsn string) (*sql.DB, error) {
+	ctx := context.Background()
+	restored := false
+	if conn, err := db.Conn(ctx); err == nil {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size=%d", defaultSQLiteCacheSizeKB)); err == nil {
+			var got int
+			if qErr := conn.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&got); qErr == nil && got == defaultSQLiteCacheSizeKB {
+				restored = true
+			}
+		}
+		if !restored {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		_ = conn.Close()
+	}
+	if !restored {
+		_ = db.Close()
+		reopened, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, fmt.Errorf("reopen sqlite after cache_size restore failure: %w", err)
+		}
+		db = reopened
+	}
+	return db, nil
 }
 
 func (s *Store) Close() error {

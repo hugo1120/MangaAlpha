@@ -12,6 +12,7 @@ import (
 
 type trayConfig struct {
 	Version  string
+	Host     string
 	Port     int
 	ShelfURL string
 	AdminURL string
@@ -26,6 +27,8 @@ func isWindowsTrayEnabled(_ bool) bool { return false }
 func printVersionForPlatform(ver string) { fmt.Println(ver) }
 
 func showStartupErrorDialog(_ error, _ int, _ string, _ string) {}
+
+func updateTrayPort(_ int) {}
 
 func configureCommandForPlatform(_ *exec.Cmd) {}
 

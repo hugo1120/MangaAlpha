@@ -67,6 +67,11 @@ var nonDeferForegroundBudget = 4 * time.Second
 
 var queuedForegroundBudget = 60 * time.Millisecond
 
+var (
+	orphanCleanupDelay = 5 * time.Second
+	orphanMinAge       = 2 * time.Minute
+)
+
 type bgmNSFWFailure struct {
 	consecutive int
 	until       time.Time
@@ -129,6 +134,8 @@ type Service struct {
 	bookCoverMu       sync.RWMutex
 	bookThumbnailMu   sync.RWMutex
 
+	cleanupCancel context.CancelFunc
+	cleanupDone   chan struct{}
 	migrateCancel context.CancelFunc
 	migrateDone   chan struct{}
 	closeOnce     sync.Once
@@ -166,9 +173,10 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 		bgmUserEpoch:      make(map[string]uint64),
 		inflight:          make(map[string]struct{}),
 	}
-	if err := service.cleanupOrphans(context.Background()); err != nil && logger != nil {
-		logger.Warn("clean orphan series thumbnails", "error", err)
-	}
+	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
+	service.cleanupCancel = cleanupCancel
+	service.cleanupDone = make(chan struct{})
+	go service.runStartupOrphanCleanup(cleanupCtx, orphanCleanupDelay)
 	if filepath.Clean(legacyBgmDir) != filepath.Clean(bgmDir) {
 		migrateCtx, migrateCancel := context.WithCancel(context.Background())
 		service.migrateCancel = migrateCancel
@@ -178,19 +186,38 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 	return service, nil
 }
 
-// Close stops background cover maintenance such as legacy Bangumi cover migration.
+// Close stops background cover maintenance such as orphan cleanup and legacy Bangumi cover migration.
 func (s *Service) Close() {
 	if s == nil {
 		return
 	}
 	s.closeOnce.Do(func() {
+		if s.cleanupCancel != nil {
+			s.cleanupCancel()
+		}
 		if s.migrateCancel != nil {
 			s.migrateCancel()
+		}
+		if s.cleanupDone != nil {
+			<-s.cleanupDone
 		}
 		if s.migrateDone != nil {
 			<-s.migrateDone
 		}
 	})
+}
+
+// WaitOrphanCleanup blocks until the startup orphan thumbnail cleanup finishes or ctx ends.
+func (s *Service) WaitOrphanCleanup(ctx context.Context) error {
+	if s == nil || s.cleanupDone == nil {
+		return nil
+	}
+	select {
+	case <-s.cleanupDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // WaitLegacyMigration blocks until the startup legacy Bangumi cover migration finishes or ctx ends.
@@ -1410,7 +1437,39 @@ func (s *Service) release(seriesID string) {
 	s.inflightMu.Unlock()
 }
 
+func (s *Service) runStartupOrphanCleanup(ctx context.Context, delay time.Duration) {
+	defer close(s.cleanupDone)
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if err := s.cleanupOrphans(ctx); err != nil &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!strings.Contains(err.Error(), "database is closed") &&
+		s.logger != nil {
+		s.logger.Warn("clean orphan series thumbnails", "error", err)
+	}
+}
+
 func (s *Service) cleanupOrphans(ctx context.Context) error {
+	if s == nil || s.store == nil || s.store.DB() == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cleanupStartedAt := time.Now()
+	cutoff := cleanupStartedAt.Add(-orphanMinAge)
+
 	rows, err := s.store.DB().QueryContext(ctx, `SELECT path FROM series_thumbnails`)
 	if err != nil {
 		return err
@@ -1427,19 +1486,55 @@ func (s *Service) cleanupOrphans(ctx context.Context) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	entries, err := os.ReadDir(s.root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if entry.IsDir() {
 			continue
 		}
-		if _, ok := known[entry.Name()]; !ok {
-			_ = os.Remove(filepath.Join(s.root, entry.Name()))
+		name := entry.Name()
+		// Skip dotfiles (including concurrent writeAtomic ".thumbnail-*" temp files).
+		if strings.HasPrefix(name, ".") {
+			continue
 		}
+		if _, ok := known[name]; ok {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		s.removeOrphanIfUnreferenced(ctx, name, filepath.Join(s.root, name), cutoff)
 	}
 	return nil
+}
+
+func (s *Service) removeOrphanIfUnreferenced(ctx context.Context, name, fullPath string, cutoff time.Time) {
+	s.operationMu.RLock()
+	defer s.operationMu.RUnlock()
+	if ctx.Err() != nil {
+		return
+	}
+	info, err := os.Stat(fullPath)
+	if err != nil || info.IsDir() || !info.ModTime().Before(cutoff) {
+		return
+	}
+	var exists bool
+	if err := s.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM series_thumbnails WHERE path=?)`, name).Scan(&exists); err != nil || exists {
+		return
+	}
+	_ = os.Remove(fullPath)
 }
 
 func fileName(seriesID string) string {

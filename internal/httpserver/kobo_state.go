@@ -46,25 +46,69 @@ func koboProgressHasPosition(progress database.BookReadProgress) bool {
 	return progress.Completed || progress.Page != nil && *progress.Page > 0
 }
 
+func normalizeKoboStatisticsTimestamp(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return raw
+	}
+	if lm, ok := obj["LastModified"].(string); ok && lm != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, lm); err == nil {
+			obj["LastModified"] = koboTime(parsed)
+			if encoded, err := json.Marshal(obj); err == nil {
+				return encoded
+			}
+		}
+	}
+	return raw
+}
+
 func (s *Server) koboReadingState(i koboItem, progress database.BookReadProgress, pages []int) json.RawMessage {
 	created, updated := i.created(), i.created()
 	status := "ReadyToRead"
 	percent, page := 0.0, 0
 	var location json.RawMessage
+	wireID := i.aliasID()
 	if u := i.upload; u.ID != "" {
 		var stored koboReadingState
 		if u.LastReadAt > 0 {
 			if json.Unmarshal([]byte(u.ReadingStateJSON), &stored) == nil && !stored.LastModified.IsZero() {
-				return json.RawMessage(u.ReadingStateJSON)
+				stored.EntitlementID = wireID
+				stored.LastModified = koboTime(stored.LastModified)
+				if stored.Created.IsZero() {
+					stored.Created = created
+				} else {
+					stored.Created = koboTime(stored.Created)
+				}
+				if stored.PriorityTimestamp.IsZero() {
+					stored.PriorityTimestamp = stored.LastModified
+				} else {
+					stored.PriorityTimestamp = koboTime(stored.PriorityTimestamp)
+				}
+				if stored.StatusInfo.LastModified.IsZero() {
+					stored.StatusInfo.LastModified = stored.LastModified
+				} else {
+					stored.StatusInfo.LastModified = koboTime(stored.StatusInfo.LastModified)
+				}
+				if stored.CurrentBookmark.LastModified.IsZero() {
+					stored.CurrentBookmark.LastModified = stored.LastModified
+				} else {
+					stored.CurrentBookmark.LastModified = koboTime(stored.CurrentBookmark.LastModified)
+				}
+				stored.Statistics = normalizeKoboStatisticsTimestamp(stored.Statistics)
+				raw, _ := json.Marshal(stored)
+				return raw
 			}
-			updated, percent = time.Unix(u.LastReadAt, 0).UTC(), u.ProgressPercent
+			updated, percent = koboTime(time.Unix(u.LastReadAt, 0)), u.ProgressPercent
 			status = "Reading"
 			if u.Completed {
 				status = "Finished"
 			}
 		}
 	} else if !progress.UpdatedAt.IsZero() {
-		updated = progress.UpdatedAt.UTC()
+		updated = koboTime(progress.UpdatedAt)
 		if progress.Page != nil {
 			page = *progress.Page
 			status = "Reading"
@@ -93,7 +137,7 @@ func (s *Server) koboReadingState(i koboItem, progress database.BookReadProgress
 		}
 	}
 	state := koboReadingState{
-		EntitlementID: i.id(), Created: created, LastModified: updated, PriorityTimestamp: updated,
+		EntitlementID: wireID, Created: created, LastModified: updated, PriorityTimestamp: updated,
 		StatusInfo:      koboStatus{LastModified: updated, Status: status},
 		CurrentBookmark: koboBookmark{LastModified: updated, ProgressPercent: &percent, ContentPercent: new(float64), Location: location},
 	}
@@ -153,7 +197,11 @@ func (s *Server) koboPutState(w http.ResponseWriter, r *http.Request) {
 	}
 	status := state.StatusInfo.Status
 	state.LastModified = state.LastModified.UTC()
-	if len(request.ReadingStates) > 1 || (state.EntitlementID != "" && state.EntitlementID != i.id() && state.EntitlementID != i.book.ID) ||
+	validEntitlementID := state.EntitlementID == "" ||
+		state.EntitlementID == i.aliasID() ||
+		state.EntitlementID == i.legacyID() ||
+		state.EntitlementID == i.rawID()
+	if len(request.ReadingStates) > 1 || !validEntitlementID ||
 		state.LastModified.Unix() <= 0 || percent < 0 ||
 		(status != "ReadyToRead" && status != "Reading" && status != "Finished") {
 		writeError(w, 400, "INVALID_KOBO_STATE", "Invalid Kobo reading state.")
@@ -165,7 +213,8 @@ func (s *Server) koboPutState(w http.ResponseWriter, r *http.Request) {
 	if status == "ReadyToRead" {
 		percent = 0
 	}
-	state.EntitlementID = i.id()
+	wireID := i.aliasID()
+	state.EntitlementID = wireID
 	if state.Created.IsZero() {
 		state.Created = i.created()
 	}
@@ -199,7 +248,7 @@ func (s *Server) koboPutState(w http.ResponseWriter, r *http.Request) {
 	}
 	success := map[string]string{"Result": "Success"}
 	writeJSON(w, 200, map[string]any{"RequestResult": "Success", "UpdateResults": []any{map[string]any{
-		"EntitlementId": i.id(), "CurrentBookmarkResult": success, "StatusInfoResult": success,
+		"EntitlementId": wireID, "CurrentBookmarkResult": success, "StatusInfoResult": success,
 		"StatisticsResult": map[string]string{"Result": "Ignored"},
 	}}})
 }

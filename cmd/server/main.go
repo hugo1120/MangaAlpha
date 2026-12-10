@@ -48,11 +48,18 @@ func main() {
 	)
 	flag.Parse()
 	explicitDataDir := false
+	explicitPort := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "data-dir" {
+		switch f.Name {
+		case "data-dir":
 			explicitDataDir = true
+		case "port":
+			explicitPort = true
 		}
 	})
+	envPortRaw, envPortExists := os.LookupEnv("FK115_PORT")
+	hasEnvPort := envPortExists && strings.TrimSpace(envPortRaw) != ""
+	portManagedBy := app.ResolvePortManagedBy(runtime.GOOS, "", app.IsDockerEnv(), explicitPort, hasEnvPort)
 	dataDir, dataDirWarning, err := prepareStartupDataDir(*showVersion, *waitPID,
 		func() { printVersionForPlatform(buildinfo.Version) }, waitForPIDExit,
 		func() (string, error, error) {
@@ -75,6 +82,15 @@ func main() {
 
 	logger, logPath, closeLogger := newServerLogger(dataDir, trayMode)
 	defer closeLogger()
+	logger.Info("starting mangaalpha",
+		"version", buildinfo.Version,
+		"os", runtime.GOOS,
+		"arch", runtime.GOARCH,
+		"host", *host,
+		"port", *port,
+		"port_managed_by", portManagedBy,
+		"tray", trayMode,
+	)
 	if dataDirWarning != nil {
 		logger.Warn("data directory fallback", "error", dataDirWarning)
 	}
@@ -87,16 +103,16 @@ func main() {
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	adminURL := strings.TrimRight(shelfURL, "/") + "/admin"
-
 	a, err := app.New(ctx, app.Options{
 		Host:                 *host,
 		Port:                 *port,
+		PortManagedBy:        portManagedBy,
 		DataDir:              dataDir,
 		Logger:               logger,
 		TrustedProxies:       *trustedProxies,
 		InitialAdminUsername: os.Getenv("FK115_ADMIN_USERNAME"),
 		InitialAdminPassword: os.Getenv("FK115_ADMIN_PASSWORD"),
+		OnPortChanged:        updateTrayPort,
 	})
 	if err != nil {
 		diagnostics.WriteStartupFailure(dataDir, "server", "startup", err)
@@ -106,13 +122,16 @@ func main() {
 		}
 		os.Exit(1)
 	}
+	activePort := a.Port()
+	shelfURL = localAdminURL(*host, activePort)
+	adminURL := strings.TrimRight(shelfURL, "/") + "/admin"
 	errCh, err := a.Start()
 	if err != nil {
 		diagnostics.WriteStartupFailure(dataDir, "server", "startup", err)
 		logger.Error("start server", "error", err)
 		_ = a.Close()
 		if trayMode {
-			showStartupErrorDialog(err, *port, shelfURL, logPath)
+			showStartupErrorDialog(err, activePort, shelfURL, logPath)
 		}
 		os.Exit(1)
 	}
@@ -151,7 +170,8 @@ func main() {
 	if trayMode {
 		runErr = runPlatformLoop(ctx, cancel, errCh, trayConfig{
 			Version:  buildinfo.Version,
-			Port:     *port,
+			Host:     *host,
+			Port:     activePort,
 			ShelfURL: shelfURL,
 			AdminURL: adminURL,
 			DataDir:  dataDir,
@@ -170,7 +190,8 @@ func main() {
 		logger.Error("server stopped", "error", runErr)
 		_ = a.Close()
 		if trayMode {
-			showStartupErrorDialog(runErr, *port, shelfURL, logPath)
+			curPort := a.Port()
+			showStartupErrorDialog(runErr, curPort, localAdminURL(*host, curPort), logPath)
 		}
 		os.Exit(1)
 	}

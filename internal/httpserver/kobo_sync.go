@@ -7,38 +7,99 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 )
 
-const koboSyncPageSize = 100
+const (
+	koboSyncPageSize     = 100
+	koboSyncTokenVersion = 2
+)
 
 // Each committed page retains its change IDs for a retry of the previous cursor.
 type koboSyncPoint struct {
-	Cursor    string                     `json:"cursor"`
-	Previous  string                     `json:"previous,omitempty"`
-	Page      []database.KoboEntitlement `json:"page,omitempty"`
-	StateOnly map[string]bool            `json:"stateOnly,omitempty"`
-	More      bool                       `json:"more,omitempty"`
-	SentAt    *time.Time                 `json:"sentAt,omitempty"`
+	Cursor         string                     `json:"cursor"`
+	Previous       string                     `json:"previous,omitempty"`
+	LegacyRemovals []database.KoboEntitlement `json:"legacyRemovals,omitempty"`
+	Page           []database.KoboEntitlement `json:"page,omitempty"`
+	StateOnly      map[string]bool            `json:"stateOnly,omitempty"`
+	More           bool                       `json:"more,omitempty"`
+	SentAt         *time.Time                 `json:"sentAt,omitempty"`
 }
 
 func koboCursor(cursor string) string {
-	raw, _ := json.Marshal(map[string]string{"cursor": cursor})
+	raw, _ := json.Marshal(struct {
+		Version int    `json:"v"`
+		Cursor  string `json:"cursor"`
+	}{Version: koboSyncTokenVersion, Cursor: cursor})
 	return base64.StdEncoding.EncodeToString(raw)
 }
 
-func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
-	var received koboSyncPoint
-	raw := r.Header.Get("x-kobo-synctoken")
-	if raw != "" {
-		jsonCursor, ok := decodeKoboCursor(raw)
-		if !ok || json.Unmarshal([]byte(jsonCursor), &received) != nil {
-			writeError(w, 400, "INVALID_SYNC_TOKEN", "Invalid Kobo sync token.")
-			return
+func parseKoboSyncToken(raw string) (cursor string, isEmpty bool, degradeReason string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", true, ""
+	}
+	jsonCursor, ok := decodeKoboCursor(raw)
+	if !ok {
+		return "", false, "malformed_token"
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(jsonCursor), &obj); err != nil {
+		return "", false, "malformed_token"
+	}
+	if len(obj) == 0 {
+		return "", true, ""
+	}
+	if _, hasVersion := obj["version"]; hasVersion {
+		return "", false, "foreign_token"
+	}
+	if rawVer, hasV := obj["v"]; hasV {
+		var ver int
+		if err := json.Unmarshal(rawVer, &ver); err != nil || (ver != 1 && ver != koboSyncTokenVersion) {
+			return "", false, "version_mismatch"
 		}
 	}
+	for key := range obj {
+		if key != "cursor" && key != "v" {
+			return "", false, "foreign_token"
+		}
+	}
+	rawCursor, hasCursor := obj["cursor"]
+	if !hasCursor {
+		return "", false, "foreign_token"
+	}
+	if err := json.Unmarshal(rawCursor, &cursor); err != nil || strings.TrimSpace(cursor) == "" {
+		return "", false, "foreign_token"
+	}
+	return cursor, false, ""
+}
+
+func (s *Server) recordKoboSyncDegrade(deviceID, reason string) {
+	if rec := s.diagnosticsRecorder(); rec != nil {
+		rec.Record(diagnostics.Event{
+			Level:     diagnostics.LevelInfo,
+			Component: "kobo",
+			Stage:     "kobo_sync",
+			Action:    "degrade_full_sync",
+			Detail:    "Degraded incompatible or stale x-kobo-synctoken to full sync.",
+			Meta: map[string]any{
+				"deviceId": deviceID,
+				"reason":   reason,
+			},
+		})
+	}
+	if s.logger != nil {
+		s.logger.Debug("Kobo sync token degraded to full sync", "deviceId", deviceID, "reason", reason)
+	}
+}
+
+func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
+	receivedCursor, isEmptyToken, degradeReason := parseKoboSyncToken(r.Header.Get("x-kobo-synctoken"))
+
 	ctx := r.Context()
 	device := koboDevice(r)
 	plan, err := s.kobo.PlanSync(ctx, device.ID)
@@ -46,66 +107,171 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+
 	var current koboSyncPoint
 	_ = json.Unmarshal([]byte(plan.PreviousPoint), &current)
-	replay := current.Cursor != "" && received.Cursor == current.Previous
-	full := raw == "" && !replay
-	if raw != "" && !replay && received.Cursor != current.Cursor {
-		writeError(w, http.StatusConflict, "KOBO_SYNC_CONFLICT", "The Kobo sync cursor is no longer current.")
-		return
+
+	degraded := degradeReason != ""
+	var replay bool
+	var full bool
+	if !degraded {
+		if isEmptyToken {
+			if current.Cursor != "" && current.Previous == "" {
+				replay = true
+			} else {
+				full = true
+			}
+		} else {
+			if current.Cursor != "" && receivedCursor == current.Previous {
+				replay = true
+			} else if current.Cursor != "" && receivedCursor == current.Cursor {
+				full = false
+			} else {
+				degraded = true
+				degradeReason = "unknown_sync_point"
+				full = true
+			}
+		}
+	} else {
+		full = true
+	}
+	if degraded {
+		s.recordKoboSyncDegrade(device.ID, degradeReason)
 	}
 
 	items := make(map[string]koboItem, len(plan.Books)+len(plan.Uploads))
 	for _, book := range plan.Books {
 		i := koboItem{book: book}
-		items[i.id()] = i
+		items[i.legacyID()] = i
 	}
 	for _, upload := range plan.Uploads {
 		i := koboItem{upload: upload}
-		items[i.id()] = i
+		items[i.legacyID()] = i
 	}
 
-	now := time.Now().UTC()
+	now := koboTime(time.Now())
 	next := current
 	more := current.More || len(plan.Changes) > 0
 	var pendingRemovals []string
+	var commitChanges []database.KoboEntitlement
+	resetExisting := full
+	upgradeToV2 := false
+
 	if !replay {
-		cs := plan.Changes
 		previous := current.Cursor
-		if full {
+		if full || degraded || isEmptyToken {
 			previous = ""
-			// Active and removed items are disjoint and each list contains unique IDs.
-			var removals []database.KoboEntitlement
-			for _, change := range plan.Changes {
-				if change.IsRemoved {
-					removals = append(removals, change)
-				}
-			}
-			if len(removals) > koboSyncPageSize {
-				for _, change := range removals[koboSyncPageSize:] {
-					pendingRemovals = append(pendingRemovals, change.ItemType+":"+change.ItemID)
-				}
-			}
-			cs = append(removals, plan.Active...)
 		}
-		more = len(cs) > koboSyncPageSize
-		if more {
-			cs = cs[:koboSyncPageSize]
-		}
-		next = koboSyncPoint{Cursor: rand.Text(), Previous: previous, Page: cs, More: more, StateOnly: make(map[string]bool), SentAt: &now}
-		if !full {
-			for _, c := range cs {
-				id := c.ItemType + ":" + c.ItemID
-				if plan.StateOnly[id] {
-					next.StateOnly[id] = true
+
+		if plan.IDFormatVersion < database.KoboDeviceFormatVersionV2 {
+			// Legacy v1 device migration: tombstone any old non-removed v1 items
+			// using their original wire IDs ("comic:<id>" / "upload:<id>"), then
+			// emit fresh v2 aliasID entitlements and upgrade id_format_version to 2.
+			var legacyTombstones []database.KoboEntitlement
+			for _, e := range plan.Previous {
+				if !e.IsRemoved {
+					removed := e
+					removed.IsRemoved = true
+					legacyTombstones = append(legacyTombstones, removed)
 				}
 			}
+			switch {
+			case len(legacyTombstones) == 0:
+				upgradeToV2 = true
+				resetExisting = true
+				cs := plan.Active
+				more = len(cs) > koboSyncPageSize
+				if more {
+					cs = cs[:koboSyncPageSize]
+				}
+				next = koboSyncPoint{
+					Cursor:    rand.Text(),
+					Previous:  previous,
+					Page:      cs,
+					More:      more,
+					StateOnly: make(map[string]bool),
+					SentAt:    &now,
+				}
+				commitChanges = next.Page
+			case len(legacyTombstones) > koboSyncPageSize:
+				upgradeToV2 = false
+				resetExisting = false
+				legacyPage := legacyTombstones[:koboSyncPageSize]
+				more = true
+				next = koboSyncPoint{
+					Cursor:         rand.Text(),
+					Previous:       previous,
+					LegacyRemovals: legacyPage,
+					More:           true,
+					StateOnly:      make(map[string]bool),
+					SentAt:         &now,
+				}
+				commitChanges = legacyPage
+			default:
+				upgradeToV2 = true
+				resetExisting = true
+				rem := koboSyncPageSize - len(legacyTombstones)
+				cs := plan.Active
+				more = len(cs) > rem
+				if more {
+					cs = cs[:rem]
+				}
+				next = koboSyncPoint{
+					Cursor:         rand.Text(),
+					Previous:       previous,
+					LegacyRemovals: legacyTombstones,
+					Page:           cs,
+					More:           more,
+					StateOnly:      make(map[string]bool),
+					SentAt:         &now,
+				}
+				commitChanges = next.Page
+			}
+		} else {
+			cs := plan.Changes
+			if full {
+				// Active and removed items are disjoint and each list contains unique IDs.
+				var removals []database.KoboEntitlement
+				for _, change := range plan.Changes {
+					if change.IsRemoved {
+						removals = append(removals, change)
+					}
+				}
+				if len(removals) > koboSyncPageSize {
+					for _, change := range removals[koboSyncPageSize:] {
+						pendingRemovals = append(pendingRemovals, change.ItemType+":"+change.ItemID)
+					}
+				}
+				cs = append(removals, plan.Active...)
+			}
+			more = len(cs) > koboSyncPageSize
+			if more {
+				cs = cs[:koboSyncPageSize]
+			}
+			next = koboSyncPoint{
+				Cursor:    rand.Text(),
+				Previous:  previous,
+				Page:      cs,
+				More:      more,
+				StateOnly: make(map[string]bool),
+				SentAt:    &now,
+			}
+			if !full {
+				for _, c := range cs {
+					key := c.ItemType + ":" + c.ItemID
+					if plan.StateOnly[key] {
+						next.StateOnly[key] = true
+					}
+				}
+			}
+			commitChanges = next.Page
 		}
 	}
+
 	base := s.koboEndpoint(r)
 	sentAt := now
 	if next.SentAt != nil {
-		sentAt = *next.SentAt
+		sentAt = koboTime(*next.SentAt)
 	}
 	var positionedBooks []database.Book
 	for _, c := range next.Page {
@@ -115,28 +281,42 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	pageMaps := s.kobo.CachedComicPageMaps(ctx, positionedBooks, device, !replay)
-	results := make([]any, 0, len(next.Page))
+	results := make([]any, 0, len(next.LegacyRemovals)+len(next.Page))
+	for _, c := range next.LegacyRemovals {
+		legacyID := c.ItemType + ":" + c.ItemID
+		results = append(results, map[string]any{"ChangedEntitlement": map[string]any{
+			"BookEntitlement": koboEntitlement(legacyID, sentAt, sentAt, true),
+			"BookMetadata": map[string]any{
+				"Title": legacyID, "RevisionId": legacyID, "EntitlementId": legacyID,
+				"CrossRevisionId": legacyID, "WorkId": legacyID,
+			},
+		}})
+	}
 	for _, c := range next.Page {
-		id := c.ItemType + ":" + c.ItemID
-		i, active := items[id]
+		key := c.ItemType + ":" + c.ItemID
+		wireID := database.KoboAliasID(c.ItemType, c.ItemID)
+		i, active := items[key]
 		if c.IsRemoved || !active {
 			results = append(results, map[string]any{"ChangedEntitlement": map[string]any{
-				"BookEntitlement": koboEntitlement(id, sentAt, sentAt, true),
-				"BookMetadata": map[string]any{"Title": id, "RevisionId": id, "EntitlementId": id,
-					"CrossRevisionId": id, "WorkId": id},
+				"BookEntitlement": koboEntitlement(wireID, sentAt, sentAt, true),
+				"BookMetadata": map[string]any{
+					"Title": wireID, "RevisionId": wireID, "EntitlementId": wireID,
+					"CrossRevisionId": wireID, "WorkId": wireID,
+				},
 			}})
 			continue
 		}
 		progress := plan.Progress[i.book.ID]
-		if next.StateOnly[id] {
+		if next.StateOnly[key] {
 			results = append(results, map[string]any{"ChangedReadingState": map[string]any{
 				"ReadingState": s.koboReadingState(i, progress, pageMaps[i.book.ID]),
 			}})
 			continue
 		}
 		results = append(results, map[string]any{"NewEntitlement": map[string]any{
-			"BookEntitlement": koboEntitlement(id, i.created(), i.modified(), false),
-			"BookMetadata":    i.metadata(base), "ReadingState": s.koboReadingState(i, progress, pageMaps[i.book.ID]),
+			"BookEntitlement": koboEntitlement(wireID, i.created(), i.modified(), false),
+			"BookMetadata":    s.koboItemMetadata(i, base, device),
+			"ReadingState":    s.koboReadingState(i, progress, pageMaps[i.book.ID]),
 		}})
 	}
 	if !replay {
@@ -145,7 +325,11 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 			s.writeDBError(w, r, err)
 			return
 		}
-		err = s.store.CommitKoboSync(ctx, device.ID, plan.PreviousPoint, string(encoded), now.Unix(), next.Page, full, pendingRemovals...)
+		newFormatVersion := 0
+		if upgradeToV2 {
+			newFormatVersion = database.KoboDeviceFormatVersionV2
+		}
+		err = s.store.CommitKoboSyncWithFormatVersion(ctx, device.ID, plan.PreviousPoint, string(encoded), now.Unix(), commitChanges, resetExisting, newFormatVersion, pendingRemovals...)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusConflict, "KOBO_SYNC_CONFLICT", "Another request updated this device's sync.")
 			return
@@ -164,12 +348,14 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 
 func (i koboItem) created() time.Time {
 	if i.upload.ID != "" {
-		return time.Unix(i.upload.CreatedAt, 0).UTC()
+		return koboTime(time.Unix(i.upload.CreatedAt, 0))
 	}
-	return i.book.CreatedAt.UTC()
+	return koboTime(i.book.CreatedAt)
 }
 
 func koboEntitlement(id string, created, modified time.Time, removed bool) map[string]any {
+	created = koboTime(created)
+	modified = koboTime(modified)
 	return map[string]any{
 		"Id": id, "CrossRevisionId": id, "RevisionId": id, "IsRemoved": removed, "Created": created,
 		"LastModified": modified, "Accessibility": "Full", "Status": "Active", "OriginCategory": "Imported",

@@ -492,10 +492,16 @@ VALUES('wdcomic','wdseries','wdlib','/Remote Series/01.cbz','wdseries','','01.cb
 
 	devicePath, _ := f.createDevice(owner, map[string]any{"name": "Kobo Libra"})
 
-	// 1. GET /kobo/{token}/v1/library/sync MUST NOT enqueue conversion or touch remote archive!
+	// 1. GET /kobo/{token}/v1/library/sync MUST emit FAT32-safe short alias IDs and MUST NOT enqueue conversion or touch remote archive!
+	wdAlias := database.KoboAliasID("comic", "wdcomic")
+	epubAlias := database.KoboAliasID("comic", "localepub")
 	syncRec := f.request("GET", devicePath+"/v1/library/sync", "", nil, nil, 200)
-	if !strings.Contains(syncRec.Body.String(), "comic:wdcomic") || !strings.Contains(syncRec.Body.String(), "comic:localepub") {
-		t.Fatalf("sync missing expected items: %s", syncRec.Body.String())
+	syncBody := syncRec.Body.String()
+	if !strings.Contains(syncBody, wdAlias) || !strings.Contains(syncBody, epubAlias) {
+		t.Fatalf("sync missing expected short alias items (%s, %s): %s", wdAlias, epubAlias, syncBody)
+	}
+	if strings.Contains(syncBody, "comic:wdcomic") || strings.Contains(syncBody, "comic:localepub") {
+		t.Fatalf("sync leaked legacy colon wire IDs into v2 payload: %s", syncBody)
 	}
 	qStatus := f.server.kobo.Queue.Status()
 	if len(qStatus.QueuedJobs) != 0 || qStatus.ActiveJob != nil || qStatus.CompletedCount != 0 || qStatus.FailedCount != 0 {
@@ -505,16 +511,18 @@ VALUES('wdcomic','wdseries','wdlib','/Remote Series/01.cbz','wdseries','','01.cb
 		t.Fatalf("library/sync implicitly read remote archive %d times, want 0", n)
 	}
 
-	// 2. HEAD /v1/books/comic:wdcomic/download while cold MUST NOT convert or touch archive!
-	headCold := f.request(http.MethodHead, devicePath+"/v1/books/comic:wdcomic/download", "", nil, nil, 200)
-	if headCold.Header().Get("Content-Type") != "application/epub+zip" {
-		t.Fatalf("cold HEAD Content-Type=%q, want application/epub+zip", headCold.Header().Get("Content-Type"))
-	}
-	if headCold.Header().Get("Content-Length") != "" {
-		t.Fatalf("cold HEAD should omit Content-Length, got %q", headCold.Header().Get("Content-Length"))
-	}
-	if headCold.Body.Len() != 0 {
-		t.Fatalf("cold HEAD wrote %d bytes", headCold.Body.Len())
+	// 2. HEAD /v1/books/{shortID|legacyID}/download while cold MUST NOT convert or touch archive!
+	for _, itemID := range []string{wdAlias, "comic:wdcomic"} {
+		headCold := f.request(http.MethodHead, devicePath+"/v1/books/"+itemID+"/download", "", nil, nil, 200)
+		if headCold.Header().Get("Content-Type") != "application/epub+zip" {
+			t.Fatalf("cold HEAD (%s) Content-Type=%q, want application/epub+zip", itemID, headCold.Header().Get("Content-Type"))
+		}
+		if headCold.Header().Get("Content-Length") != "" {
+			t.Fatalf("cold HEAD (%s) should omit Content-Length, got %q", itemID, headCold.Header().Get("Content-Length"))
+		}
+		if headCold.Body.Len() != 0 {
+			t.Fatalf("cold HEAD (%s) wrote %d bytes", itemID, headCold.Body.Len())
+		}
 	}
 	if n := davBodyReads.Load(); n != 0 {
 		t.Fatalf("cold HEAD implicitly unpacked remote archive (%d reads), want 0", n)

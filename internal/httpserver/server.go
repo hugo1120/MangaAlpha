@@ -67,6 +67,9 @@ type Server struct {
 	router         chi.Router
 	web            *template.Template
 	runtime        RuntimeInfo
+	runtimeMu      sync.RWMutex
+	runtimePort    int
+	onPortChange   func(ctx context.Context, newPort int) error
 	sse            *sseHub
 	trustedProxies *trustedProxyChecker
 	authLimiter    *authRateLimiter
@@ -86,10 +89,18 @@ type Server struct {
 	clientConnNewWindows map[string]clientConnWindow
 }
 
+var (
+	ErrPortManaged        = errors.New("listen port is managed by the runtime environment")
+	ErrPortInUse          = errors.New("listen port is already in use")
+	ErrPortInvalid        = errors.New("listen port must be between 1024 and 65535")
+	ErrServerShuttingDown = errors.New("server is shutting down")
+)
+
 type RuntimeInfo struct {
 	DataDir        string
 	Host           string
 	Port           int
+	PortManagedBy  string
 	TrustedProxies string
 }
 
@@ -114,6 +125,7 @@ func New(
 		archive: archiveService, thumbs: thumbnailService, covers: coverManager,
 		tasks:          maintenanceManager,
 		runtime:        runtimeInfo,
+		runtimePort:    runtimeInfo.Port,
 		logger:         logger,
 		sse:            newSSEHub(),
 		trustedProxies: newTrustedProxyChecker(runtimeInfo.TrustedProxies),
@@ -177,6 +189,39 @@ func (s *Server) WithUpdater(u *updater.Service) *Server {
 func (s *Server) WithKobo(service *kobo.Service) *Server {
 	s.kobo = service
 	return s
+}
+
+func (s *Server) WithPortSwitcher(fn func(ctx context.Context, newPort int) error) *Server {
+	s.runtimeMu.Lock()
+	s.onPortChange = fn
+	s.runtimeMu.Unlock()
+	return s
+}
+
+func (s *Server) RuntimeInfo() RuntimeInfo {
+	s.runtimeMu.RLock()
+	info := s.runtime
+	if s.runtimePort > 0 {
+		info.Port = s.runtimePort
+	}
+	s.runtimeMu.RUnlock()
+	return info
+}
+
+func (s *Server) SetRuntimePort(port int) {
+	if s == nil {
+		return
+	}
+	s.runtimeMu.Lock()
+	s.runtimePort = port
+	s.runtimeMu.Unlock()
+}
+
+func (s *Server) portSwitcher() func(ctx context.Context, newPort int) error {
+	s.runtimeMu.RLock()
+	fn := s.onPortChange
+	s.runtimeMu.RUnlock()
+	return fn
 }
 
 func (s *Server) Handler() http.Handler { return s.router }
@@ -329,7 +374,10 @@ func (s *Server) routes() chi.Router {
 	r.Route("/opds/v1.2", s.komgaOPDSRoutes)
 
 	// Komga v1 & v2 compatibility API
-	r.Route("/api/v1", s.komgaRoutes)
+	r.Route("/api/v1", func(r chi.Router) {
+		s.komgaRoutes(r)
+		r.Post("/eink/probe", s.postEinkProbe)
+	})
 	r.Get("/api/v2/users/me", s.komgaMe)
 	r.Patch("/api/v2/users/me/password", s.komgaPatchMyPassword)
 	r.Get("/api/v2/authors", s.komgaAuthorsV2)
@@ -862,17 +910,37 @@ func setStaticContentType(w http.ResponseWriter, rel string) {
 	}
 }
 
+func redactRequestLogPath(r *http.Request) string {
+	if r == nil || r.URL == nil {
+		return ""
+	}
+	escaped := r.URL.EscapedPath()
+	if strings.HasPrefix(escaped, "/kobo/") {
+		return redactKoboPath(escaped)
+	}
+	if strings.HasPrefix(r.URL.Path, "/kobo/") {
+		return redactKoboPath(r.URL.Path)
+	}
+	return r.URL.Path
+}
+
+func redactKoboPath(p string) string {
+	rest := strings.TrimPrefix(p, "/kobo/")
+	if rest == "" {
+		return "/kobo/"
+	}
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		return "/kobo/{token}" + rest[slash:]
+	}
+	return "/kobo/{token}"
+}
+
 func (s *Server) requestLogger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Device credentials are embedded in the route, including on authentication failures.
-		if strings.HasPrefix(r.URL.Path, "/kobo/") || strings.HasPrefix(r.URL.EscapedPath(), "/kobo/") {
-			next.ServeHTTP(w, r)
-			return
-		}
 		start := time.Now()
 		wrapped := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		next.ServeHTTP(wrapped, r)
-		s.logger.Info("request", "method", r.Method, "path", r.URL.Path,
+		s.logger.Info("request", "method", r.Method, "path", redactRequestLogPath(r),
 			"status", wrapped.Status(), "duration", time.Since(start))
 	})
 }
@@ -913,10 +981,7 @@ func (s *Server) writeDBErrorMessage(w http.ResponseWriter, r *http.Request, err
 	if s.logger != nil {
 		method, urlPath := "", ""
 		if r != nil {
-			method, urlPath = r.Method, r.URL.Path
-			if strings.HasPrefix(urlPath, "/kobo/") {
-				urlPath = "/kobo/{token}"
-			}
+			method, urlPath = r.Method, redactRequestLogPath(r)
 		}
 		s.logger.Error("database error", "method", method, "path", urlPath, "error", err, "sqlite_code", database.SQLiteErrorCode(err))
 	}

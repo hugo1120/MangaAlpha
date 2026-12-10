@@ -2,12 +2,19 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
 	"strings"
 	"time"
+)
+
+const (
+	KoboDeviceFormatVersionV1 = 1
+	KoboDeviceFormatVersionV2 = 2
 )
 
 func koboSyncOption(options []*bool) *bool {
@@ -31,11 +38,12 @@ type KoboDevice struct {
 	DetectedAt                       int64
 	SyncPointJSON                    string
 	LastSyncAt, CreatedAt, UpdatedAt int64
+	IDFormatVersion                  int
 }
 
 const koboDeviceColumns = `id,user_id,name,token_hash,token_preview,model_id,custom_width,custom_height,
 is_color,reading_direction,spread_mode,crop_margins,gamma,anti_rainbow,unread_only,
-detected_model,detected_at,sync_point_json,last_sync_at,created_at,updated_at`
+detected_model,detected_at,sync_point_json,last_sync_at,created_at,updated_at,id_format_version`
 
 type koboScanner interface {
 	Scan(...any) error
@@ -45,7 +53,7 @@ func scanKoboDevice(row koboScanner) (d KoboDevice, err error) {
 	err = row.Scan(&d.ID, &d.UserID, &d.Name, &d.TokenHash, &d.TokenPreview, &d.ModelID,
 		&d.CustomWidth, &d.CustomHeight, &d.IsColor, &d.ReadingDirection, &d.SpreadMode,
 		&d.CropMargins, &d.Gamma, &d.AntiRainbow, &d.UnreadOnly, &d.DetectedModel,
-		&d.DetectedAt, &d.SyncPointJSON, &d.LastSyncAt, &d.CreatedAt, &d.UpdatedAt)
+		&d.DetectedAt, &d.SyncPointJSON, &d.LastSyncAt, &d.CreatedAt, &d.UpdatedAt, &d.IDFormatVersion)
 	return
 }
 
@@ -56,8 +64,8 @@ func (s *Store) CreateKoboDevice(ctx context.Context, name, tokenHash, tokenPrev
 	}
 	now := time.Now().Unix()
 	return scanKoboDevice(s.db.QueryRowContext(ctx, `INSERT INTO kobo_devices
-(id,user_id,name,token_hash,token_preview,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
-RETURNING `+koboDeviceColumns, newOrganizationID("kobo_"), UserIDFromContext(ctx), name, tokenHash, tokenPreview, now, now))
+(id,user_id,name,token_hash,token_preview,id_format_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)
+RETURNING `+koboDeviceColumns, newOrganizationID("kobo_"), UserIDFromContext(ctx), name, tokenHash, tokenPreview, KoboDeviceFormatVersionV2, now, now))
 }
 
 func (s *Store) ListKoboDevices(ctx context.Context) ([]KoboDevice, error) {
@@ -255,6 +263,122 @@ type KoboEntitlement struct {
 	UpdatedAt                            int64
 }
 
+type KoboItemAlias struct {
+	AliasID  string
+	ItemType string
+	ItemID   string
+}
+
+// KoboAliasID returns a deterministic, FAT32-safe 32-character lowercase hex ID
+// with no colons so Kobo devices can store `.kobo/kepub/<aliasID>` safely.
+func KoboAliasID(itemType, itemID string) string {
+	sum := sha256.Sum256([]byte("kobo-v2:" + itemType + ":" + itemID))
+	return hex.EncodeToString(sum[:16])
+}
+
+// EnsureKoboItemAliases lazily registers deterministic short alias IDs for the
+// given items without scanning the catalog upfront. Existing aliases are kept
+// intact and never cleared on device sync point resets.
+func (s *Store) EnsureKoboItemAliases(ctx context.Context, items []KoboItemAlias) error {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	normalized := make([]KoboItemAlias, 0, len(items))
+	for _, item := range items {
+		if (item.ItemType != "comic" && item.ItemType != "upload") || item.ItemID == "" {
+			continue
+		}
+		alias := item.AliasID
+		if alias == "" {
+			alias = KoboAliasID(item.ItemType, item.ItemID)
+		}
+		if _, dup := seen[alias]; dup {
+			continue
+		}
+		seen[alias] = struct{}{}
+		normalized = append(normalized, KoboItemAlias{
+			AliasID:  alias,
+			ItemType: item.ItemType,
+			ItemID:   item.ItemID,
+		})
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+
+	// Fast read check to avoid opening a write transaction when all aliases already exist.
+	const chunkSize = 500
+	existing := make(map[string]struct{}, len(normalized))
+	for start := 0; start < len(normalized); start += chunkSize {
+		end := min(start+chunkSize, len(normalized))
+		ids := make([]string, 0, end-start)
+		for _, item := range normalized[start:end] {
+			ids = append(ids, item.AliasID)
+		}
+		rawIDs, err := json.Marshal(ids)
+		if err != nil {
+			return err
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT alias_id FROM kobo_item_aliases WHERE alias_id IN (SELECT value FROM json_each(?))`, string(rawIDs))
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			existing[id] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+
+	var missing []KoboItemAlias
+	for _, item := range normalized {
+		if _, ok := existing[item.AliasID]; !ok {
+			missing = append(missing, item)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+
+	now := time.Now().Unix()
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO kobo_item_aliases(alias_id,item_type,item_id,created_at) VALUES(?,?,?,?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, item := range missing {
+			if _, err := stmt.ExecContext(ctx, item.AliasID, item.ItemType, item.ItemID, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) LookupKoboItemAlias(ctx context.Context, aliasID string) (itemType, itemID string, found bool, err error) {
+	if aliasID == "" {
+		return "", "", false, nil
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT item_type,item_id FROM kobo_item_aliases WHERE alias_id=?`, aliasID).Scan(&itemType, &itemID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return itemType, itemID, true, nil
+}
+
 func (s *Store) KoboComicPageMaps(ctx context.Context, cacheKeys []string) (map[string][]int, error) {
 	keys, err := json.Marshal(cacheKeys)
 	if err != nil {
@@ -314,6 +438,13 @@ WHERE d.user_id=? AND d.id=? ORDER BY e.item_type,e.item_id`, UserIDFromContext(
 // CommitKoboSync atomically records the delivered delta and advances its sync
 // point. Concurrent syncs based on an older point must rebuild their delta.
 func (s *Store) CommitKoboSync(ctx context.Context, deviceID, previousPoint, nextPoint string, at int64, changes []KoboEntitlement, resetExisting bool, pendingRemovals ...string) error {
+	return s.CommitKoboSyncWithFormatVersion(ctx, deviceID, previousPoint, nextPoint, at, changes, resetExisting, 0, pendingRemovals...)
+}
+
+// CommitKoboSyncWithFormatVersion commits a sync checkpoint and optionally
+// updates kobo_devices.id_format_version atomically within the same transaction.
+// Resetting device entitlements never clears kobo_item_aliases.
+func (s *Store) CommitKoboSyncWithFormatVersion(ctx context.Context, deviceID, previousPoint, nextPoint string, at int64, changes []KoboEntitlement, resetExisting bool, idFormatVersion int, pendingRemovals ...string) error {
 	if previousPoint == nextPoint || !json.Valid([]byte(nextPoint)) {
 		return errors.New("invalid next Kobo sync point")
 	}
@@ -323,9 +454,15 @@ func (s *Store) CommitKoboSync(ctx context.Context, deviceID, previousPoint, nex
 	}
 	defer mtx.Rollback()
 	tx := mtx.tx
-	err = koboAffected(tx.ExecContext(ctx, `UPDATE kobo_devices SET sync_point_json=?,last_sync_at=?
+	if idFormatVersion > 0 {
+		err = koboAffected(tx.ExecContext(ctx, `UPDATE kobo_devices SET sync_point_json=?,last_sync_at=?,id_format_version=?
 WHERE user_id=? AND id=? AND sync_point_json=? AND last_sync_at<=?`,
-		nextPoint, at, UserIDFromContext(ctx), deviceID, previousPoint, at))
+			nextPoint, at, idFormatVersion, UserIDFromContext(ctx), deviceID, previousPoint, at))
+	} else {
+		err = koboAffected(tx.ExecContext(ctx, `UPDATE kobo_devices SET sync_point_json=?,last_sync_at=?
+WHERE user_id=? AND id=? AND sync_point_json=? AND last_sync_at<=?`,
+			nextPoint, at, UserIDFromContext(ctx), deviceID, previousPoint, at))
+	}
 	if err != nil {
 		return err
 	}
